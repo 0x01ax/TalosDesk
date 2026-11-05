@@ -1,0 +1,240 @@
+using System.Windows;
+using System.Windows.Controls;
+using TalosDesk.Theming;
+
+namespace TalosDesk.Hosts;
+
+/// <summary>
+/// 临时连接对话框:给 SFTP 这类「用一次就走」的入口用。
+/// 口令只留在内存里,勾了「保存到主机清单」才由调用方去落盘。
+/// </summary>
+public partial class ManualConnectDialog : Window
+{
+    private HostProtocol _protocol = HostProtocol.Ssh;
+
+    public string Host => HostBox.Text.Trim();
+    public int Port { get; private set; } = 22;
+    public int BaudRate { get; private set; } = 9600;
+    public string User => UserBox.Text.Trim();
+    public string Password => SecretInput.Password;
+    public string KeyPath => KeyBox.Text.Trim();
+    public bool SaveToVault => SaveCheck.IsChecked == true;
+    public HostProtocol Protocol => _protocol;
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        DarkTitleBar.Apply(this);
+    }
+
+    public ManualConnectDialog()
+    {
+        InitializeComponent();
+        ApplyProtocol();
+        Loaded += (_, _) => HostBox.Focus();
+    }
+
+    private void OnPickSsh(object sender, RoutedEventArgs e) => Pick(HostProtocol.Ssh);
+
+    private void OnPickTelnet(object sender, RoutedEventArgs e) => Pick(HostProtocol.Telnet);
+
+    private void OnPickSerial(object sender, RoutedEventArgs e) => Pick(HostProtocol.Serial);
+
+    private void OnPickVnc(object sender, RoutedEventArgs e) => Pick(HostProtocol.Vnc);
+
+    private void OnPickRdp(object sender, RoutedEventArgs e) => Pick(HostProtocol.Rdp);
+
+    private void Pick(HostProtocol protocol)
+    {
+        if (_protocol == protocol)
+            return;
+
+        _protocol = protocol;
+        ApplyProtocol();
+    }
+
+    /// <summary>切协议时把界面改成对应的样子。端口默认值只在用户没改过时跳。</summary>
+    private void ApplyProtocol()
+    {
+        ProtoSsh.Tag = _protocol == HostProtocol.Ssh ? "active" : null;
+        ProtoTelnet.Tag = _protocol == HostProtocol.Telnet ? "active" : null;
+        ProtoSerial.Tag = _protocol == HostProtocol.Serial ? "active" : null;
+        ProtoVnc.Tag = _protocol == HostProtocol.Vnc ? "active" : null;
+        ProtoRdp.Tag = _protocol == HostProtocol.Rdp ? "active" : null;
+
+        var serial = _protocol == HostProtocol.Serial;
+        // VNC 只有口令,RDP 要「账号 + 口令」。
+        var vnc = _protocol == HostProtocol.Vnc;
+        var rdp = _protocol == HostProtocol.Rdp;
+
+        HostLabel.Text = serial ? "串口" : "主机 / IP";
+        PortPanel.Visibility = serial ? Visibility.Collapsed : Visibility.Visible;
+        BaudPanel.Visibility = serial ? Visibility.Visible : Visibility.Collapsed;
+        SerialListPanel.Visibility = serial ? Visibility.Visible : Visibility.Collapsed;
+        UserPanel.Visibility = serial || vnc ? Visibility.Collapsed : Visibility.Visible;
+        SecretPanel.Visibility = serial ? Visibility.Collapsed : Visibility.Visible;
+        KeyPanel.Visibility = _protocol == HostProtocol.Ssh ? Visibility.Visible : Visibility.Collapsed;
+
+        if (serial)
+            RefreshSerialPorts();
+
+        SecretLabel.Text = vnc ? "VNC 口令"
+            : rdp ? "口令(RDP 登录)"
+            : _protocol == HostProtocol.Ssh ? "口令" : "口令(设备登录)";
+
+        // 只在原来那个值还是旧协议的默认值时换,用户手填过的端口不动。
+        var text = PortBox.Text.Trim();
+        if (text.Length == 0 || text is "22" or "23" or "5900" or "3389")
+            PortBox.Text = _protocol switch
+            {
+                HostProtocol.Telnet => "23",
+                HostProtocol.Vnc => "5900",
+                HostProtocol.Rdp => "3389",
+                _ => "22",
+            };
+
+        ErrorText.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>本机能看到的串口拼成一行胶囊,点一下填进口名。</summary>
+    private void RefreshSerialPorts()
+    {
+        SerialListPanel.Children.Clear();
+
+        var ports = System.IO.Ports.SerialPort.GetPortNames()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(name => name.Length)
+            .ThenBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (ports.Length == 0)
+        {
+            var empty = new TextBlock { Text = "没检测到串口", FontSize = 11 };
+            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            SerialListPanel.Children.Add(empty);
+            return;
+        }
+
+        foreach (var port in ports)
+        {
+            var chip = new Button
+            {
+                Style = (Style)FindResource("ViewTab"),
+                Content = port,
+                Margin = new Thickness(0, 0, 4, 0),
+            };
+            var name = port;
+            chip.Click += (_, _) => HostBox.Text = name;
+            SerialListPanel.Children.Add(chip);
+        }
+    }
+
+    private void OnBrowseKey(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "选 SSH 私钥",
+            Filter = "私钥文件|id_*;*.pem;*.key|所有文件|*.*",
+            CheckFileExists = true,
+        };
+
+        if (dialog.ShowDialog(this) == true)
+            KeyBox.Text = dialog.FileName;
+    }
+
+    private void OnConfirm(object sender, RoutedEventArgs e)
+    {
+        if (Host.Length == 0)
+        {
+            Fail(_protocol == HostProtocol.Serial ? "串口不能为空,比如 COM3" : "主机不能为空");
+            return;
+        }
+
+        if (Host.Any(char.IsWhiteSpace))
+        {
+            Fail("主机里不能有空格");
+            return;
+        }
+
+        if (_protocol == HostProtocol.Serial)
+        {
+            if (!int.TryParse(BaudBox.Text.Trim(), out var baud) || baud is < 300 or > 921600)
+            {
+                Fail("波特率要是 300-921600 之间的数字");
+                return;
+            }
+
+            BaudRate = baud;
+            Port = 0;
+            DialogResult = true;
+            return;
+        }
+
+        if (!int.TryParse(PortBox.Text.Trim(), out var port) || port is <= 0 or > 65535)
+        {
+            Fail("端口要是 1-65535 之间的数字");
+            return;
+        }
+
+        if (_protocol != HostProtocol.Vnc && User.Length == 0)
+        {
+            Fail("用户名不能为空");
+            return;
+        }
+
+        if (_protocol != HostProtocol.Vnc && Password.Length == 0)
+        {
+            Fail("先填口令 —— 目前的认证只支持口令,网络设备的 AAA 基本都是这种");
+            return;
+        }
+
+        Port = port;
+        DialogResult = true;
+    }
+
+    private void Fail(string message)
+    {
+        ErrorText.Text = message;
+        ErrorText.Visibility = Visibility.Visible;
+    }
+
+    private void OnCancel(object sender, RoutedEventArgs e) => DialogResult = false;
+
+    /// <summary>
+    /// 按勾选项写进主机清单。SFTP 和终端共用这一处,
+    /// 免得两边各写一份「临时添加」的字段配法。
+    /// </summary>
+    public void SaveIfRequested()
+    {
+        if (!SaveToVault)
+            return;
+
+        var record = new DeviceRecord
+        {
+            Name = Host,
+            Host = Host,
+            Port = Port,
+            Protocol = _protocol,
+            BaudRate = BaudRate,
+            User = _protocol == HostProtocol.Vnc ? "" : User,
+            KeyPath = _protocol == HostProtocol.Ssh ? KeyPath : "",
+            Group = "临时添加",
+            RememberPassword = _protocol != HostProtocol.Serial,
+            VerifyHostKey = _protocol == HostProtocol.Ssh,
+        };
+
+        // 口令得在 Upsert 之前写好:Upsert 内部才落盘。原先先 Upsert 后 WritePassword,
+        // 存进去的记录 PasswordCipher 还是空的,重启就丢了这台主机的口令。
+        // 串口没有认证,不必往凭据库里塞一条空口令。
+        if (_protocol != HostProtocol.Serial)
+            DeviceStore.WritePassword(record, Password);
+
+        DeviceStore.Instance.Upsert(record);
+    }
+
+    public static bool TryAsk(Window owner, out ManualConnectDialog dialog)
+    {
+        dialog = new ManualConnectDialog { Owner = owner };
+        return dialog.ShowDialog() == true;
+    }
+}

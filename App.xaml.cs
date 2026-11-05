@@ -1,0 +1,36 @@
+using System;
+using System.Windows;
+using TalosDesk.Terminal;
+
+namespace TalosDesk;
+
+public partial class App : Application
+{
+    /// <summary>
+    /// 验收用的命令行开关:<c>--rdp-verify 主机 端口 账号 口令</c> 启动就直接拉一块 RDP 画面。
+    /// 只在开发期手工敲,正常启动不带这个参数,窗口行为一点不受影响。
+    /// </summary>
+    public static (string Host, int Port, string User, string Password)? RdpVerify { get; private set; }
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        RdpVerify = ParseRdpVerify(e.Args);
+
+        // 启动就把运行环境的判断依据记下来:本机终端点不开时,先看这一行是谁拉起的、权限到哪一级。
+        // 日志位置也一并写,免得事后去猜它到底写到哪个文件里了。
+        AppLog.Write($"启动 版本={typeof(App).Assembly.GetName().Version} 进程={Environment.ProcessId} "
+            + $"{ConPtySession.DescribeEnvironment()} 日志={AppLog.FilePath}");
+    }
+
+    private static (string Host, int Port, string User, string Password)? ParseRdpVerify(string[] args)
+    {
+        var at = Array.IndexOf(args, "--rdp-verify");
+        if (at < 0 || args.Length < at + 5)
+            return null;
+
+        var port = int.TryParse(args[at + 2], out var parsed) ? parsed : 3389;
+        return (args[at + 1], port, args[at + 3], args[at + 4]);
+    }
+}

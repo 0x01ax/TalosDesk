@@ -1,0 +1,324 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace TalosDesk.Hosts;
+
+/// <summary>连接协议。一个设备只用一种;SFTP 只在 SSH 上可用。</summary>
+public enum HostProtocol
+{
+    Ssh,
+    Telnet,
+    Serial,
+    Vnc,
+    Rdp,
+}
+
+/// <summary>一台可连的设备。</summary>
+public sealed class DeviceRecord
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "";
+    public string Host { get; set; } = "";
+    public int Port { get; set; } = 22;
+    public string User { get; set; } = "";
+
+    /// <summary>连接协议。旧的配置文件里没有这个字段,反序列化后就是默认的 SSH。</summary>
+    public HostProtocol Protocol { get; set; } = HostProtocol.Ssh;
+
+    /// <summary>串口波特率,只有 Protocol=Serial 时用。设备 Host 字段存的是 COM3 这种口名。</summary>
+    public int BaudRate { get; set; } = 9600;
+
+    /// <summary>SSH 私钥文件路径。留空就是纯口令认证;填了就先试公钥,过不去再退回口令。</summary>
+    public string KeyPath { get; set; } = "";
+
+    /// <summary>界面上用于说明这台设备怎么认证。</summary>
+    [JsonIgnore]
+    public string AuthLabel => Protocol switch
+    {
+        HostProtocol.Serial => "无",
+        HostProtocol.Telnet => "口令",
+        HostProtocol.Vnc => "口令",
+        HostProtocol.Rdp => "账号 + 口令",
+        _ => string.IsNullOrWhiteSpace(KeyPath) ? "口令" : "公钥 + 口令",
+    };
+
+    /// <summary>DPAPI 加密后的口令,只有当前用户能解开。</summary>
+    public string? PasswordCipher { get; set; }
+
+    public bool RememberPassword { get; set; } = true;
+
+    /// <summary>关掉之后不跟记住的指纹比对 —— 设备重装系统后不用手动删记录。</summary>
+    public bool VerifyHostKey { get; set; } = true;
+
+    /// <summary>分组名。空串就是未分组,树形视图据此建层级。</summary>
+    public string Group { get; set; } = "";
+
+    /// <summary>备注。只用于本地展示,不参与连接。</summary>
+    public string Note { get; set; } = "";
+
+    /// <summary>最近一次成功连上的时间,列表排序与“最近连接”用它。</summary>
+    public DateTime? LastConnectedAt { get; set; }
+
+    [JsonIgnore]
+    public string Target => string.IsNullOrWhiteSpace(User) ? Host : $"{User}@{Host}";
+
+    /// <summary>界面上显示协议名用的短标签。</summary>
+    [JsonIgnore]
+    public string ProtocolName => Protocol switch
+    {
+        HostProtocol.Telnet => "Telnet",
+        HostProtocol.Serial => "串口",
+        HostProtocol.Vnc => "VNC",
+        HostProtocol.Rdp => "RDP",
+        _ => "SSH",
+    };
+
+    /// <summary>该协议的常用端口。串口没有端口概念,给 0。</summary>
+    [JsonIgnore]
+    public int DefaultPort => Protocol switch
+    {
+        HostProtocol.Telnet => 23,
+        HostProtocol.Serial => 0,
+        HostProtocol.Vnc => 5900,
+        HostProtocol.Rdp => 3389,
+        _ => 22,
+    };
+
+    /// <summary>口令与指纹校验只对网络协议有意义;串口就是一根线。</summary>
+    [JsonIgnore]
+    public bool UsesPassword => Protocol != HostProtocol.Serial;
+
+    /// <summary>卡片头像上的那个字母:没名字就取主机名首字母。</summary>
+    [JsonIgnore]
+    public string Initial
+    {
+        get
+        {
+            var name = (string.IsNullOrWhiteSpace(Name) ? Host : Name).TrimStart();
+            return name.Length > 0 ? name[..1].ToUpperInvariant() : "?";
+        }
+    }
+
+    public DeviceRecord Clone() => (DeviceRecord)MemberwiseClone();
+}
+
+/// <summary>
+/// 设备清单,落在 %APPDATA%\TalosDesk\devices.json。口令用 DPAPI 存,换机器或换用户
+/// 都解不开,也不会跟着文件一起被拷走。
+/// </summary>
+public sealed class DeviceStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    private readonly List<DeviceRecord> _devices = new();
+
+    public static DeviceStore Instance { get; } = new();
+
+    public IReadOnlyList<DeviceRecord> Devices => _devices;
+
+    public static string FilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TalosDesk", "devices.json");
+
+    public void Load()
+    {
+        _devices.Clear();
+        try
+        {
+            if (!File.Exists(FilePath))
+                return;
+
+            var list = JsonSerializer.Deserialize<List<DeviceRecord>>(File.ReadAllText(FilePath), JsonOptions);
+            if (list is not null)
+                _devices.AddRange(list);
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            AppLog.Write($"读取设备清单失败: {ex.Message}");
+        }
+    }
+
+    public void Save()
+    {
+        try
+        {
+            var directory = Path.GetDirectoryName(FilePath)!;
+            Directory.CreateDirectory(directory);
+
+            // 先写临时文件再替换,避免写到一半断电把清单写废。
+            var temp = FilePath + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(_devices, JsonOptions), new UTF8Encoding(false));
+            File.Move(temp, FilePath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AppLog.Write($"保存设备清单失败: {ex.Message}");
+        }
+    }
+
+    public void Upsert(DeviceRecord record)
+    {
+        var index = _devices.FindIndex(d => d.Id == record.Id);
+        if (index >= 0)
+            _devices[index] = record;
+        else
+            _devices.Add(record);
+        Save();
+    }
+
+    /// <summary>记一次成功连接。失败的不记,否则“最近连接”会失真。</summary>
+    public void Touch(DeviceRecord record)
+    {
+        record.LastConnectedAt = DateTime.Now;
+        Save();
+    }
+
+    public void MoveToGroup(DeviceRecord record, string group)
+    {
+        record.Group = group ?? "";
+        Save();
+    }
+
+    /// <summary>已有分组名。树形视图与分组下拉都用它,不另存一份清单独自漂移。</summary>
+    public IReadOnlyList<string> Groups => _devices
+        .Select(d => d.Group)
+        .Where(g => !string.IsNullOrWhiteSpace(g))
+        .Distinct(StringComparer.CurrentCultureIgnoreCase)
+        .OrderBy(g => g, StringComparer.CurrentCulture)
+        .ToList();
+
+    public void Remove(DeviceRecord record)
+    {
+        _devices.RemoveAll(d => d.Id == record.Id);
+        Save();
+    }
+
+    public static string? ReadPassword(DeviceRecord record)
+    {
+        if (string.IsNullOrEmpty(record.PasswordCipher))
+            return null;
+
+        try
+        {
+            return SecretProtector.Unprotect(record.PasswordCipher);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"解密口令失败({record.Name}): {ex.Message}");
+            return null;
+        }
+    }
+
+    public static void WritePassword(DeviceRecord record, string password)
+    {
+        if (string.IsNullOrEmpty(password) || !record.RememberPassword)
+        {
+            record.PasswordCipher = null;
+            return;
+        }
+
+        try
+        {
+            record.PasswordCipher = SecretProtector.Protect(password);
+        }
+        catch (Exception ex)
+        {
+            record.PasswordCipher = null;
+            AppLog.Write($"加密口令失败({record.Name}): {ex.Message}");
+        }
+    }
+}
+
+/// <summary>DPAPI 的薄封装:crypt32 直接调,省掉一个额外依赖。</summary>
+internal static class SecretProtector
+{
+    private const int UiForbidden = 0x1;
+
+    public static string Protect(string text)
+    {
+        var data = Encoding.UTF8.GetBytes(text);
+        var input = ToBlob(data);
+        try
+        {
+            if (!CryptProtectData(ref input, "TalosDesk", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, UiForbidden, out var output))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+            try
+            {
+                return Convert.ToBase64String(FromBlob(output));
+            }
+            finally
+            {
+                LocalFree(output.pbData);
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(input.pbData);
+        }
+    }
+
+    public static string Unprotect(string cipher)
+    {
+        var data = Convert.FromBase64String(cipher);
+        var input = ToBlob(data);
+        try
+        {
+            if (!CryptUnprotectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, UiForbidden, out var output))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+            try
+            {
+                return Encoding.UTF8.GetString(FromBlob(output));
+            }
+            finally
+            {
+                LocalFree(output.pbData);
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(input.pbData);
+        }
+    }
+
+    private static DataBlob ToBlob(byte[] data)
+    {
+        var blob = new DataBlob { cbData = data.Length, pbData = Marshal.AllocHGlobal(data.Length) };
+        Marshal.Copy(data, 0, blob.pbData, data.Length);
+        return blob;
+    }
+
+    private static byte[] FromBlob(DataBlob blob)
+    {
+        var result = new byte[blob.cbData];
+        Marshal.Copy(blob.pbData, result, 0, blob.cbData);
+        return result;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DataBlob
+    {
+        public int cbData;
+        public IntPtr pbData;
+    }
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptProtectData(ref DataBlob input, string? description, IntPtr entropy,
+        IntPtr reserved, IntPtr prompt, int flags, out DataBlob output);
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptUnprotectData(ref DataBlob input, IntPtr description, IntPtr entropy,
+        IntPtr reserved, IntPtr prompt, int flags, out DataBlob output);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+}

@@ -1,0 +1,119 @@
+<Window x:Class="TalosDesk.Hosts.DeviceDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="新建设备" Width="430" SizeToContent="Height"
+        Icon="pack://application:,,,/Assets/TalosDesk.ico"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Background="{StaticResource BgBrush}"
+        FontFamily="{StaticResource UiFont}">
+
+    <StackPanel Margin="20,18,20,16">
+        <TextBlock Text="名称" Foreground="{StaticResource TextDimBrush}"
+                   FontSize="11.5" Margin="0,0,0,6" />
+        <TextBox x:Name="NameBox" Style="{StaticResource FieldBox}" />
+
+        <TextBlock Text="协议" Foreground="{StaticResource TextDimBrush}"
+                   FontSize="11.5" Margin="0,14,0,6" />
+        <StackPanel Orientation="Horizontal">
+            <Button x:Name="ProtoSsh" Style="{StaticResource ViewTab}" Content="SSH"
+                    Click="OnPickSsh" Tag="active" />
+            <Button x:Name="ProtoTelnet" Style="{StaticResource ViewTab}" Content="Telnet"
+                    Click="OnPickTelnet" Margin="4,0,0,0" />
+            <Button x:Name="ProtoSerial" Style="{StaticResource ViewTab}" Content="串口"
+                    Click="OnPickSerial" Margin="4,0,0,0" />
+            <Button x:Name="ProtoVnc" Style="{StaticResource ViewTab}" Content="VNC"
+                    Click="OnPickVnc" Margin="4,0,0,0" />
+            <Button x:Name="ProtoRdp" Style="{StaticResource ViewTab}" Content="RDP"
+                    Click="OnPickRdp" Margin="4,0,0,0" />
+        </StackPanel>
+
+        <Grid Margin="0,14,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="96" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel>
+                <TextBlock x:Name="HostLabel" Text="主机" Foreground="{StaticResource TextDimBrush}"
+                           FontSize="11.5" Margin="0,0,0,6" />
+                <TextBox x:Name="HostBox" Style="{StaticResource FieldBox}" />
+            </StackPanel>
+
+            <StackPanel x:Name="PortPanel" Grid.Column="1" Margin="10,0,0,0">
+                <TextBlock Text="端口" Foreground="{StaticResource TextDimBrush}"
+                           FontSize="11.5" Margin="0,0,0,6" />
+                <TextBox x:Name="PortBox" Style="{StaticResource FieldBox}" Text="22" />
+            </StackPanel>
+
+            <StackPanel x:Name="BaudPanel" Grid.Column="1" Margin="10,0,0,0"
+                        Visibility="Collapsed">
+                <TextBlock Text="波特率" Foreground="{StaticResource TextDimBrush}"
+                           FontSize="11.5" Margin="0,0,0,6" />
+                <TextBox x:Name="BaudBox" Style="{StaticResource FieldBox}" Text="9600" />
+            </StackPanel>
+        </Grid>
+
+        <!-- 串口模式下把本机能看到的口列出来,点一下填进口名。 -->
+        <WrapPanel x:Name="SerialListPanel" Margin="0,8,0,0" Visibility="Collapsed" />
+
+        <StackPanel x:Name="UserPanel">
+            <TextBlock Text="用户名" Foreground="{StaticResource TextDimBrush}"
+                       FontSize="11.5" Margin="0,14,0,6" />
+            <TextBox x:Name="UserBox" Style="{StaticResource FieldBox}" />
+        </StackPanel>
+
+        <Grid Margin="0,14,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel>
+                <TextBlock Text="分组" Foreground="{StaticResource TextDimBrush}"
+                           FontSize="11.5" Margin="0,0,0,6" />
+                <TextBox x:Name="GroupBox" Style="{StaticResource FieldBox}" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Margin="10,0,0,0">
+                <TextBlock Text="备注" Foreground="{StaticResource TextDimBrush}"
+                           FontSize="11.5" Margin="0,0,0,6" />
+                <TextBox x:Name="NoteBox" Style="{StaticResource FieldBox}" />
+            </StackPanel>
+        </Grid>
+
+        <StackPanel x:Name="SecretPanel">
+            <TextBlock x:Name="SecretLabel" Text="口令" Foreground="{StaticResource TextDimBrush}"
+                       FontSize="11.5" Margin="0,14,0,6" />
+            <PasswordBox x:Name="PasswordBox" Style="{StaticResource SecretBox}" />
+
+            <CheckBox x:Name="RememberBox" Content="记住口令" Style="{StaticResource CheckBoxItem}"
+                      Margin="0,14,0,0" />
+        </StackPanel>
+
+        <StackPanel x:Name="VerifyPanel">
+            <TextBlock Text="私钥(可选,填了就先试公钥)" Foreground="{StaticResource TextDimBrush}"
+                       FontSize="11.5" Margin="0,14,0,6" />
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="70" />
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="KeyBox" Style="{StaticResource FieldBox}" />
+                <Button Grid.Column="1" Style="{StaticResource OutlineButton}" Content="浏览"
+                        Margin="8,0,0,0" Click="OnBrowseKey" />
+            </Grid>
+
+            <CheckBox x:Name="VerifyBox" Content="校验主机指纹" Style="{StaticResource CheckBoxItem}"
+                      Margin="0,12,0,0" />
+        </StackPanel>
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+            <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"
+                    Foreground="{StaticResource TextDimBrush}" Margin="0,0,6,0" />
+            <Button Style="{StaticResource FlatButton}" Content="保存" Click="OnSave"
+                    Background="{StaticResource AccentFillBrush}"
+                    Foreground="{StaticResource TextBrush}" />
+        </StackPanel>
+    </StackPanel>
+</Window>

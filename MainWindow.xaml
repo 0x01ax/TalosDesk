@@ -1,0 +1,189 @@
+<Window x:Class="TalosDesk.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:agent="clr-namespace:TalosDesk.Agent"
+        xmlns:views="clr-namespace:TalosDesk.Views"
+        Title="Talos Desk" Height="920" Width="1460"
+        Icon="pack://application:,,,/Assets/TalosDesk.ico"
+        MinHeight="640" MinWidth="1120"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource BgBrush}"
+        FontFamily="{StaticResource UiFont}">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="44" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="26" />
+        </Grid.RowDefinitions>
+
+        <!--
+            顶栏:品牌 + 视图切换 + 标签条 + 动作。
+            标签条只在终端视图里有意义,其它视图那个位置放当前视图名。
+        -->
+        <Border Grid.Row="0" Background="{StaticResource BgElevBrush}"
+                BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1">
+            <Grid Margin="14,0,10,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!--
+                    品牌:22px 方块里放方碑 + 提示符,旁边是字标。
+                    字标只用两级灰度,不跟强调色走 —— 强调色要留给可操作的东西。
+                -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Style="{StaticResource BrandTile}">
+                        <Path x:Name="BrandMark" Data="{StaticResource IconBrand}"
+                              Stroke="{StaticResource TextBrush}" StrokeThickness="1.5"
+                              StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              Stretch="Uniform" Width="14" Height="14"
+                              HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <TextBlock Text="TALOS" Foreground="{StaticResource TextBrush}"
+                               FontSize="12.5" FontWeight="SemiBold" Margin="9,0,0,0"
+                               VerticalAlignment="Center" />
+                    <TextBlock Text="DESK" Foreground="{StaticResource TextFaintBrush}"
+                               FontSize="12.5" FontWeight="SemiBold" Margin="5,0,0,0"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+
+                <!-- 视图切换:图标 + 文字。图标的前景色跟着按钮走,选中时一起变亮。 -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
+                            Margin="18,0,10,0">
+                    <Button x:Name="ViewVaultButton" Style="{StaticResource ViewTab}" Click="OnShowVault">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource GlyphFit}" Width="13" Height="13"
+                                  Margin="0,0,6,0" Data="{StaticResource IconHosts}"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                            <TextBlock Text="工作区" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="ViewTerminalButton" Style="{StaticResource ViewTab}" Click="OnShowTerminal">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource GlyphFit}" Width="13" Height="13"
+                                  Margin="0,0,6,0" Data="{StaticResource IconTerminal}"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                            <TextBlock Text="终端" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="ViewSftpButton" Style="{StaticResource ViewTab}" Click="OnShowSftp">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource GlyphFit}" Width="13" Height="13"
+                                  Margin="0,0,6,0" Data="{StaticResource IconSftp}"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                            <TextBlock Text="SFTP" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+
+                <Grid Grid.Column="2" VerticalAlignment="Center">
+                    <!-- 终端视图:会话标签。其它视图不放东西 —— 顶栏那几个按钮已经亮着当前视图了,
+                         再在这里写一遍视图名就是重复。 -->
+                    <ScrollViewer x:Name="TabScroll" HorizontalScrollBarVisibility="Hidden"
+                                  VerticalScrollBarVisibility="Disabled" Margin="0,0,8,0">
+                        <StackPanel x:Name="TabStrip" Orientation="Horizontal" VerticalAlignment="Center" />
+                    </ScrollViewer>
+                </Grid>
+
+                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="SplitButton" Style="{StaticResource TopToolButton}" Click="OnSplit"
+                            ToolTip="左右分屏">
+                        <TextBlock Text="分屏" FontSize="11.5" Foreground="{StaticResource TextFaintBrush}"
+                                   VerticalAlignment="Center" />
+                    </Button>
+                    <Button Style="{StaticResource TopToolButton}" Click="OnOpenSettings"
+                            ToolTip="模型与密钥设置">
+                        <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconSliders}"
+                              Width="14" Height="14"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                    </Button>
+
+                    <Border Style="{StaticResource ToolDivider}" />
+
+                    <!--
+                        助手是全局的:三个视图里都能开,不再只在终端视图露出来。
+                        开着的时候按钮底色变亮,一眼能看出它是不是打开的。
+                    -->
+                    <Button x:Name="AgentToggleButton" Style="{StaticResource TopToolButton}"
+                            Click="OnToggleAgent" ToolTip="大模型助手">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconBolt}"
+                                  Width="13" Height="13" Margin="0,0,5,0"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                            <TextBlock Text="助手" FontSize="11.5" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!--
+            主区:三个视图叠在左列,助手面板常驻右列。
+            助手不绑在终端视图里 —— 在工作区/SFTP 里也能开,
+            没有活动会话时它的工具会如实回「没有可用的终端会话」。
+        -->
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" MinWidth="320" />
+                <ColumnDefinition x:Name="AgentColumn" Width="0" />
+            </Grid.ColumnDefinitions>
+
+            <Grid Grid.Column="0">
+                <views:VaultView x:Name="VaultViewHost" />
+
+                <Grid x:Name="TerminalViewHost" Background="{StaticResource TermBgBrush}"
+                      Visibility="Collapsed">
+                    <Grid x:Name="PaneHost" Background="{StaticResource TermBgBrush}" />
+
+                    <!-- 一个会话都没有时盖在窗格上的入口,有会话就收起来 -->
+                    <StackPanel x:Name="PaneEmpty" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                Visibility="Collapsed">
+                        <Path Data="{StaticResource IconTerminal}" Width="30" Height="30"
+                              Stroke="{StaticResource LineStrongBrush}" StrokeThickness="1.1"
+                              StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              Stretch="Uniform" HorizontalAlignment="Center" />
+                        <TextBlock Text="没有会话" FontSize="13" FontWeight="SemiBold"
+                                   HorizontalAlignment="Center" Foreground="{StaticResource TextDimBrush}"
+                                   Margin="0,14,0,0" />
+                        <TextBlock Text="从工作区选一台主机,或者先在本机开一个。" FontSize="11.5"
+                                   HorizontalAlignment="Center" Foreground="{StaticResource TextFaintBrush}"
+                                   Margin="0,6,0,0" />
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
+                            <Button Style="{StaticResource PrimaryButton}" Click="OnLocalPowerShell"
+                                    Content="本机 PowerShell" Padding="14,7" />
+                            <Button Style="{StaticResource OutlineButton}" Click="OnLocalCmd"
+                                    Content="本机命令提示符" Padding="14,6" Margin="8,0,0,0" />
+                            <Button Style="{StaticResource OutlineButton}" Click="OnManualConnect"
+                                    Content="连接未保存的主机" Padding="14,6" Margin="8,0,0,0" />
+                        </StackPanel>
+                    </StackPanel>
+                </Grid>
+
+                <views:SftpView x:Name="SftpViewHost" Visibility="Collapsed" />
+            </Grid>
+
+            <agent:AgentPanel Grid.Column="1" x:Name="AgentHost" Visibility="Collapsed" />
+        </Grid>
+
+        <!-- 状态栏:左侧一个状态点 + 会话,右侧等宽数字。 -->
+        <Border Grid.Row="2" Background="{StaticResource BgElevBrush}"
+                BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0">
+            <Grid Margin="14,0,14,0">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Style="{StaticResource StatusDot}" Fill="{StaticResource TextFaintBrush}" />
+                    <TextBlock x:Name="StatusSession" Text="就绪" Margin="7,0,0,0"
+                               Foreground="{StaticResource TextFaintBrush}" FontSize="11" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <TextBlock x:Name="StatusSize" Text="— × —" Style="{StaticResource MonoMeta}" />
+                    <Border Style="{StaticResource ToolDivider}" Margin="10,0" Height="11" />
+                    <TextBlock Text="UTF-8" Style="{StaticResource MonoMeta}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

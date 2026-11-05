@@ -1,0 +1,88 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    最小 RDP 端到端探针。
+    旧的 tools\probe-rdp\Program.cs 有两千多行、十几个历史探针变体,大部分已经用不上了,
+    这里另起一个干净的小工具:直接调产品代码 TalosDesk.Rdp.RdpClient,
+    连上 → 收帧 → 落 PNG,用于验证「能不能真的连上并出画面」。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>RdpCheck</RootNamespace>
+    <AssemblyName>rdpcheck</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\Rdp\RdpWire.cs" Link="Rdp\RdpWire.cs" />
+    <Compile Include="..\..\Rdp\RdpNegotiation.cs" Link="Rdp\RdpNegotiation.cs" />
+    <Compile Include="..\..\Rdp\RdpConnection.cs" Link="Rdp\RdpConnection.cs" />
+    <Compile Include="..\..\Rdp\RdpTap.cs" Link="Rdp\RdpTap.cs" />
+    <Compile Include="..\..\Rdp\RdpAsn1.cs" Link="Rdp\RdpAsn1.cs" />
+    <Compile Include="..\..\Rdp\RdpNtlm.cs" Link="Rdp\RdpNtlm.cs" />
+    <Compile Include="..\..\Rdp\RdpCredSsp.cs" Link="Rdp\RdpCredSsp.cs" />
+    <Compile Include="..\..\Rdp\RdpMcs.cs" Link="Rdp\RdpMcs.cs" />
+    <Compile Include="..\..\Rdp\RdpClientInfo.cs" Link="Rdp\RdpClientInfo.cs" />
+    <Compile Include="..\..\Rdp\RdpCapabilities.cs" Link="Rdp\RdpCapabilities.cs" />
+    <Compile Include="..\..\Rdp\RdpSharePdus.cs" Link="Rdp\RdpSharePdus.cs" />
+    <Compile Include="..\..\Rdp\RdpDynamicChannel.cs" Link="Rdp\RdpDynamicChannel.cs" />
+    <Compile Include="..\..\Rdp\RdpFrameReader.cs" Link="Rdp\RdpFrameReader.cs" />
+    <Compile Include="..\..\Rdp\RdpFastPath.cs" Link="Rdp\RdpFastPath.cs" />
+    <Compile Include="..\..\Rdp\RdpBitmapUpdate.cs" Link="Rdp\RdpBitmapUpdate.cs" />
+    <Compile Include="..\..\Rdp\RdpRleDecoder.cs" Link="Rdp\RdpRleDecoder.cs" />
+    <Compile Include="..\..\Rdp\RdpPlanarDecoder.cs" Link="Rdp\RdpPlanarDecoder.cs" />
+    <Compile Include="..\..\Rdp\RdpInput.cs" Link="Rdp\RdpInput.cs" />
+    <Compile Include="..\..\Rdp\RdpPointer.cs" Link="Rdp\RdpPointer.cs" />
+    <Compile Include="..\..\Rdp\RdpKeymap.cs" Link="Rdp\RdpKeymap.cs" />
+    <Compile Include="..\..\Rdp\RdpClient.cs" Link="Rdp\RdpClient.cs" />
+    <Compile Include="..\..\Remote\IRemoteSession.cs" Link="Remote\IRemoteSession.cs" />
+    <Compile Include="PngWriter.cs" />
+    <Compile Include="StoredCredential.cs" />
+    <Compile Include="NtlmOracle.cs" />
+    <Compile Include="SspiOracle.cs" />
+    <Compile Include="SelfCheck.cs" />
+    <Compile Include="InputLoop.cs" />
+    <Compile Include="LockWorkstation.cs" />
+    <Compile Include="ResizeRepro.cs" />
+    <Compile Include="TileDump.cs" />
+    <Compile Include="Twice.cs" />
+    <Compile Include="PointerDump.cs" />
+    <Compile Include="TileTrace.cs" />
+    <Compile Include="TileScan.cs" />
+    <Compile Include="AlignmentScan.cs" />
+    <Compile Include="TileSurvey.cs" />
+    <Compile Include="OffsetScan.cs" />
+    <Compile Include="StripCompare.cs" />
+    <Compile Include="OrderTrace.cs" />
+    <Compile Include="BiggestTile.cs" />
+    <Compile Include="EntryDump.cs" />
+    <Compile Include="CrossDecode.cs" />
+    <Compile Include="CodecSearch.cs" />
+    <Compile Include="FragmentScan.cs" />
+    <Compile Include="PixelSizeSearch.cs" />
+    <Compile Include="PartialTileDump.cs" />
+    <Compile Include="BigTilesOnly.cs" />
+    <Compile Include="UnknownCodeScan.cs" />
+    <Compile Include="OfflineCompose.cs" />
+    <Compile Include="VariantSearch.cs" />
+    <Compile Include="Capture.cs" />
+    <Compile Include="OfflineCapture.cs" />
+    <Compile Include="BruteForce.cs" />
+    <Compile Include="VerifyHypothesis.cs" />
+    <Compile Include="BigTileAnalysis.cs" />
+    <Compile Include="PixelStats.cs" />
+    <Compile Include="PlanarDump.cs" />
+    <Compile Include="OrderVariants.cs" />
+    <Compile Include="SegmentWalk.cs" />
+    <Compile Include="FrameStats.cs" />
+    <Compile Include="AsciiView.cs" />
+    <Compile Include="Crop.cs" />
+    <Compile Include="VerifyPng.cs" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+
+</Project>

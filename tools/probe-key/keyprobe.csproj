@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>keyprobe</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <BaseOutputPath>bin\</BaseOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\Ssh\SshWire.cs" Link="SshWire.cs" />
+    <Compile Include="..\..\Ssh\SshCrypto.cs" Link="SshCrypto.cs" />
+    <Compile Include="..\..\Ssh\SshHostKey.cs" Link="SshHostKey.cs" />
+    <Compile Include="..\..\Ssh\SshPrivateKey.cs" Link="SshPrivateKey.cs" />
+    <Compile Include="SshExceptionStub.cs" />
+    <Compile Include="Program.cs" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+  </ItemGroup>
+</Project>

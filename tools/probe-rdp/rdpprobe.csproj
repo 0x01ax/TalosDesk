@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>rdpprobe</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <BaseOutputPath>bin\</BaseOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\Rdp\RdpWire.cs" Link="RdpWire.cs" />
+    <Compile Include="..\..\Rdp\RdpNegotiation.cs" Link="RdpNegotiation.cs" />  
+    <Compile Include="..\..\Rdp\RdpConnection.cs" Link="RdpConnection.cs" />    
+    <Compile Include="..\..\Rdp\RdpTap.cs" Link="RdpTap.cs" />
+    <Compile Include="..\..\Rdp\RdpAsn1.cs" Link="RdpAsn1.cs" />
+    <Compile Include="..\..\Rdp\RdpNtlm.cs" Link="RdpNtlm.cs" />
+    <Compile Include="..\..\Rdp\RdpCredSsp.cs" Link="RdpCredSsp.cs" />
+    <Compile Include="..\..\Rdp\RdpMcs.cs" Link="RdpMcs.cs" />
+    <Compile Include="..\..\Rdp\RdpClientInfo.cs" Link="RdpClientInfo.cs" />
+    <Compile Include="..\..\Rdp\RdpCapabilities.cs" Link="RdpCapabilities.cs" />
+    <Compile Include="..\..\Rdp\RdpSharePdus.cs" Link="RdpSharePdus.cs" />
+    <Compile Include="..\..\Rdp\RdpDynamicChannel.cs" Link="RdpDynamicChannel.cs" />
+    <Compile Include="..\..\Rdp\RdpFrameReader.cs" Link="RdpFrameReader.cs" />
+    <Compile Include="..\..\Rdp\RdpFastPath.cs" Link="RdpFastPath.cs" />
+    <Compile Include="..\..\Rdp\RdpBitmapUpdate.cs" Link="RdpBitmapUpdate.cs" />
+    <Compile Include="..\..\Rdp\RdpRleDecoder.cs" Link="RdpRleDecoder.cs" />
+    <Compile Include="..\..\Rdp\RdpPlanarDecoder.cs" Link="RdpPlanarDecoder.cs" />
+    <Compile Include="..\..\Rdp\RdpInput.cs" Link="RdpInput.cs" />
+    <Compile Include="..\..\Remote\IRemoteSession.cs" Link="IRemoteSession.cs" />
+    <Compile Include="..\..\Rdp\RdpKeymap.cs" Link="RdpKeymap.cs" />
+    <Compile Include="..\..\Rdp\RdpClient.cs" Link="RdpClient.cs" />
+    <Compile Include="PngWriter.cs" />
+    <!--
+      Program.cs 曾经用 GBK 编码,被一次错误的 UTF-8 批量读写覆盖成了 5995 处 U+FFFD,
+      已经编译不过。它那 2700 行历史探针变体(几十种 NLA 时序/密钥/封包形状的对照实验)
+      已被 tools\rdp-check 取代 —— 新工具直接调产品 RdpClient,链路更短也更好维护。
+      这里把 Program.cs 移出编译列表,文件本体保留作参考,不再参与构建。
+    -->
+    <Compile Include="CredSspCapture.cs" />
+    <Compile Include="Deprecated.cs" />
+    <Compile Include="SspiOracle.cs" />
+    <Compile Include="SspiLoopback.cs" />
+  </ItemGroup>
+</Project>

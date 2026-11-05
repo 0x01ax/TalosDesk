@@ -1,0 +1,931 @@
+using System.Diagnostics;
+using System.IO;
+using System.Net.Sockets;
+using System.Text;
+
+namespace TalosDesk.Ssh;
+
+/// <summary>建一条 SSH 会话所需的一切。</summary>
+public sealed class SshConnectOptions
+{
+    public string Host { get; init; } = "";
+    public int Port { get; init; } = 22;
+    public string User { get; init; } = "";
+    public string Password { get; init; } = "";
+
+    /// <summary>私钥文件路径。给了就先试公钥认证,失败再退回口令。</summary>
+    public string? KeyPath { get; init; }
+
+    /// <summary>私钥本身带口令时用(PEM 加密格式)。</summary>
+    public string? KeyPassphrase { get; init; }
+
+    /// <summary>为 false 时只记录指纹,不跟上次比对(设备重装后免得连不上)。</summary>
+    public bool VerifyHostKey { get; init; } = true;
+
+    /// <summary>上次连上时记下的指纹,首次连接为空。</summary>
+    public string? KnownFingerprint { get; init; }
+
+    public int Cols { get; init; } = 80;
+    public int Rows { get; init; } = 24;
+    public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(15);
+}
+
+/// <summary>
+/// 一条已认证的 SSH 连接:一个 session 通道 + 远端 shell。
+///
+/// 认证只支持口令类 —— 网络设备的 AAA 基本都是口令或 keyboard-interactive,
+/// 后者在华为/Cisco 上很常见(登录时先给个提示再问密码),所以口令被拒时自动降级。
+/// </summary>
+public sealed class SshConnection : IDisposable
+{
+    private const uint ChannelId = 1;
+    private const uint LocalWindowSize = 2 * 1024 * 1024;
+    private const uint LocalMaxPacket = 32 * 1024;
+
+    private readonly SshTransport _transport;
+    private readonly Action<byte[]> _output;
+    private readonly Action<string>? _log;
+    private readonly object _windowLock = new();
+    private readonly object _outQueueLock = new();
+    private readonly Queue<byte[]> _outQueue = new();
+    private readonly Thread _reader;
+    private readonly Thread _writer;
+
+    private long _remoteWindow;
+    private uint _remoteMaxPacket = 32768;
+    private uint _localWindowLeft = LocalWindowSize;
+    private uint _remoteChannel;
+
+    /// <summary>
+    /// 通道是否已经打开。不能用 _remoteChannel == 0 判断:对端第一个通道号就是 0,
+    /// 那样 window-change 会被当成“通道还没开”全部丢掉。
+    /// </summary>
+    private bool _channelOpen;
+    private volatile bool _closed;
+    private int _exitCode = -1;
+
+    public SshHostKey? HostKey => _transport.HostKey;
+
+    public string? HostKeyFingerprint => _transport.HostKey?.FingerprintSha256;
+
+    public string Negotiated =>
+        $"kex={_transport.KexAlgorithm} hostkey={_transport.HostKeyAlgorithm} " +
+        $"c2s={_transport.CipherClientToServer}/{_transport.MacClientToServer} " +
+        $"s2c={_transport.CipherServerToClient}/{_transport.MacServerToClient}";
+
+    /// <summary>远端会话结束,参数为退出码(拿不到时为 -1)。</summary>
+    public event Action<int>? Closed;
+
+    private SshConnection(SshTransport transport, Action<byte[]> output, Action<string>? log)
+    {
+        _transport = transport;
+        _output = output;
+        _log = log;
+        _reader = new Thread(ReadLoop) { IsBackground = true, Name = "ssh-reader" };
+        _writer = new Thread(WriteLoop) { IsBackground = true, Name = "ssh-writer" };
+    }
+
+    /// <summary>连接 → 握手 → 认证 → 开通道起 shell。全部同步,调用方自己在后台线程跑。</summary>
+    public static SshConnection Open(SshConnectOptions options, Action<byte[]> output, Action<string>? log = null)
+    {
+        var (client, transport) = ConnectAuthenticated(options, output, log);
+        SshConnection? connection = null;
+
+        try
+        {
+            connection = new SshConnection(transport, output, log);
+            connection.OpenShell(options.Cols, options.Rows);
+
+            connection._reader.Start();
+            connection._writer.Start();
+            return connection;
+        }
+        catch
+        {
+            connection?.Dispose();
+            if (connection is null)
+            {
+                transport.Dispose();
+                client.Dispose();
+            }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 建 TCP、握手、认主机密钥、认证 —— 到“可以开通道”为止。
+    /// SFTP 用的是另一条独立连接(一个传输层只能有一个读循环),所以这段抽出来共用。
+    /// </summary>
+    internal static (TcpClient Client, SshTransport Transport) ConnectAuthenticated(
+        SshConnectOptions options, Action<byte[]> output, Action<string>? log)
+    {
+        var attempts = KexAttempts();
+
+        // 重连不能把建连延迟变成无界量:整个"建立到可认证"的过程(含全部重试)
+        // 共用一份时间预算,超了就直接把问题交回调用方。否则链路持续异常时,
+        // 用户看到的是"点了连接要等很久才报错",这比直接报错更难用。
+        var deadline = DateTime.UtcNow + options.Timeout;
+        SshKexIntegrityException? previous = null;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return ConnectOnce(options, output, log);
+            }
+            catch (SshKexIntegrityException ex)
+            {
+                // 只对"KEX 明文被改写"重连:这类失败在中间设备上就是间歇的,立刻重连才有效,
+                // 等一段时间再试只是把同一个概率重新掷一遍。
+                //
+                // 但重连前必须证明主机密钥没变 —— 换了就是真的被替换,重试会把它糊过去。
+                if (previous is not null &&
+                    !string.Equals(previous.HostKeyFingerprint, ex.HostKeyFingerprint, StringComparison.Ordinal))
+                {
+                    throw new SshException(
+                        $"重连时主机密钥指纹发生变化({previous.HostKeyFingerprint} → {ex.HostKeyFingerprint}),已中止。" +
+                        "这不像链路抖动,请核对设备身份。", ex);
+                }
+
+                var outOfAttempts = attempt >= attempts;
+                var outOfTime = DateTime.UtcNow >= deadline;
+                if (outOfAttempts || outOfTime)
+                    throw ExplainKexFailure(ex, attempt, attempts, outOfTime, options.Host);
+
+                previous = ex;
+                log?.Invoke(
+                    $"[kex] 第 {attempt} 次握手被链路改写(签名校验失败,主机密钥未变),立即重连 " +
+                    $"({attempt + 1}/{attempts}) —— 与口令无关");
+            }
+        }
+    }
+
+    /// <summary>
+    /// 重试用尽仍失败时,不要再抛一句"可能是中间人"了事 —— 这个现象有明确的处置动作,
+    /// 直接把结论和可执行建议交给调用方。
+    /// </summary>
+    private static SshException ExplainKexFailure(
+        SshKexIntegrityException ex, int attempts, int budgetedAttempts, bool outOfTime, string host)
+    {
+        var reason = outOfTime ? "超出建连时间预算" : $"已尝试 {attempts}/{budgetedAttempts} 次";
+
+        // "关掉代理"和"代理不再接管流量"是两件事:界面退了、Core/Helper 服务还在跑的情况很常见,
+        // 用户会以为已经排除。这里直接查进程,把猜测变成指认。
+        var proxy = DetectLocalProxy();
+        var advice = proxy is null
+            ? "处置:关闭本机代理软件,或把目标 IP 加入直连规则后重试;若必须走代理,换一个不会改写 SSH 的节点。"
+            : $"检测到本机代理进程 {proxy} 仍在运行 —— 关界面不等于解除接管(代理内核常驻并持有流量过滤器)," +
+              $"请从托盘完全退出或结束该进程,或把 {host} 加入直连规则后再试。";
+
+        return new SshException(
+            $"SSH 握手中断:{reason}。{ex.Message}\n" +
+            "主机密钥指纹在多次尝试中保持一致,说明不是设备被替换 —— 但签名不匹配只代表双方算出的交换哈希不同:" +
+            "既可能是 KEX 明文段(V_C/V_S/I_C/I_S,该阶段无完整性保护)被链路中继改写,也可能是客户端 KEX 编码有误。\n" +
+            "排查建议:先用系统 OpenSSH(ssh -o PreferredAuthentications=none 目标主机)同时刻连几次做对照," +
+            "它能通而本客户端不通就该查客户端实现,两者都不通才是链路问题。\n" + advice, ex);
+    }
+
+    /// <summary>本机上仍在运行的常见代理内核/前端。仅用于失败时给出可操作的提示,不参与任何连接决策。</summary>
+    private static string? DetectLocalProxy()
+    {
+        string[] hints =
+        [
+            "flclash", "clash", "mihomo", "v2ray", "xray", "sing-box", "netch", "shadowsocks", "trojan",
+        ];
+
+        try
+        {
+            foreach (var process in Process.GetProcesses())
+            {
+                using (process)
+                {
+                    foreach (var hint in hints)
+                    {
+                        if (process.ProcessName.Contains(hint, StringComparison.OrdinalIgnoreCase))
+                            return process.ProcessName;
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // 进程枚举失败(权限/退出竞争)不该影响建连路径,静默放弃提示。
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// KEX 完整性失败后的尝试次数(含首次)。默认 2 次:只重试一次 —— 足够覆盖间歇性改写,
+    /// 又不会让建连变成连续重连的抖动源。TALOS_SSH_KEX_RETRY=0 关闭重试(严格模式,任何异常都直接暴露)。
+    /// </summary>
+    private static int KexAttempts() =>
+        int.TryParse(Environment.GetEnvironmentVariable("TALOS_SSH_KEX_RETRY"), out var extra) && extra >= 0
+            ? Math.Min(extra, 4) + 1
+            : 2;
+
+    private static (TcpClient Client, SshTransport Transport) ConnectOnce(
+        SshConnectOptions options, Action<byte[]> output, Action<string>? log)
+    {
+        var client = new TcpClient { NoDelay = true };
+        try
+        {
+            var connect = client.ConnectAsync(options.Host, options.Port);
+            if (!connect.Wait(options.Timeout))
+                throw new SshException($"连接 {options.Host}:{options.Port} 超时");
+
+            client.ReceiveTimeout = 0;
+            client.SendTimeout = 0;
+        }
+        catch (Exception ex) when (ex is SocketException or AggregateException)
+        {
+            client.Dispose();
+            throw new SshException($"连不上 {options.Host}:{options.Port} —— {Describe(ex)}", ex);
+        }
+
+        var transport = new SshTransport(client.GetStream()) { Log = log };
+        try
+        {
+            transport.Handshake();
+
+            var hostKey = transport.HostKey ?? throw new SshException("服务端没有提供主机密钥");
+            if (options.VerifyHostKey &&
+                !string.IsNullOrEmpty(options.KnownFingerprint) &&
+                !string.Equals(hostKey.FingerprintSha256, options.KnownFingerprint, StringComparison.Ordinal))
+            {
+                throw new SshException(
+                    $"主机密钥与上次连接不同(当前 {hostKey.FingerprintSha256},记录中 {options.KnownFingerprint})。\n" +
+                    "如果设备刚重装过系统,把设备配置里的“校验主机密钥”关掉再连一次。");
+            }
+
+            Authenticate(transport, options, output, log);
+            return (client, transport);
+        }
+        catch
+        {
+            transport.Dispose();
+            client.Dispose();
+            throw;
+        }
+    }
+
+    private static string Describe(Exception ex)
+    {
+        var inner = ex is AggregateException aggregate && aggregate.InnerException is not null
+            ? aggregate.InnerException
+            : ex;
+        return inner is SocketException socket ? socket.Message : inner.Message;
+    }
+
+    // ---- 认证 ----
+
+    internal static void Authenticate(SshTransport transport, SshConnectOptions options, Action<byte[]> output, Action<string>? log)
+    {
+        var user = options.User;
+        var password = options.Password;
+
+        transport.WriteMessage(new SshWriter().Byte(5).String("ssh-userauth").ToArray());
+        var reply = transport.ReadMessage();
+        if (reply.Length == 0 || reply[0] != 6)
+            throw new SshException($"服务端拒绝用户认证服务(消息 {reply[0]})");
+
+        // 有私钥就先走公钥:公钥能过就不必把口令发出去。
+        var key = LoadKey(options, log);
+        if (key is not null && TryPublicKey(transport, user, key, output, log))
+            return;
+
+        // 私钥文件没配或没被接受时,看看 ssh-agent 里有没有能用的密钥(需服务端已授权对应公钥)。
+        if (TryAgentKeys(transport, user, output, log))
+            return;
+
+        transport.WriteMessage(new SshWriter()
+            .Byte(50)
+            .String(user)
+            .String("ssh-connection")
+            .String("password")
+            .Bool(false)
+            .String(password)
+            .ToArray());
+
+        var triedKeyboard = false;
+
+        while (true)
+        {
+            var message = transport.ReadMessage();
+            if (message.Length == 0)
+                continue;
+
+            switch (message[0])
+            {
+                case 52: // USERAUTH_SUCCESS
+                    return;
+
+                case 53: // USERAUTH_BANNER
+                {
+                    var reader = new SshReader(message, 1);
+                    var banner = reader.Text();
+                    if (banner.Length > 0)
+                        output(Encoding.UTF8.GetBytes(banner.Replace("\n", "\r\n") + "\r\n"));
+                    break;
+                }
+
+                case 60: // USERAUTH_INFO_REQUEST:keyboard-interactive 的追问
+                    AnswerPrompts(transport, message, password, output);
+                    break;
+
+                case 51: // USERAUTH_FAILURE
+                {
+                    var methods = new SshReader(message, 1).NameList();
+                    if (!triedKeyboard && Array.IndexOf(methods, "keyboard-interactive") >= 0)
+                    {
+                        triedKeyboard = true;
+                        log?.Invoke("口令认证被拒,改用 keyboard-interactive");
+                        transport.WriteMessage(new SshWriter()
+                            .Byte(50)
+                            .String(user)
+                            .String("ssh-connection")
+                            .String("keyboard-interactive")
+                            .String("")
+                            .String("")
+                            .ToArray());
+                        break;
+                    }
+
+                    throw new SshException(
+                        methods.Length == 0
+                            ? "认证失败,服务端没有给出可用的认证方式"
+                            : $"认证失败,服务端可接受的方式: {string.Join(", ", methods)}");
+                }
+
+                default:
+                    log?.Invoke($"认证阶段忽略消息类型 {message[0]}");
+                    break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 读私钥。读不出来不算致命错误 —— 只要还有口令可以试;
+    /// 但如果既能用私钥又没口令,那就直接报私钥的真实原因,别让人去猜“认证失败”。
+    /// </summary>
+    private static ISshSigningKey? LoadKey(SshConnectOptions options, Action<string>? log)
+    {
+        if (string.IsNullOrWhiteSpace(options.KeyPath))
+            return null;
+
+        try
+        {
+            var key = SshPrivateKey.Load(options.KeyPath, options.KeyPassphrase ?? "");
+            log?.Invoke($"使用私钥 {key.Summary} {options.KeyPath}");
+            return key;
+        }
+        catch (SshException ex)
+        {
+            if (string.IsNullOrEmpty(options.Password))
+                throw new SshException($"私钥没有用上: {ex.Message}", ex);
+
+            log?.Invoke($"私钥没有用上({ex.Message}),改试口令");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 公钥认证:先发不带签名的探测包(RFC 4252 允许),服务端回 PK_OK 再补签名。
+    /// 返回 false 表示这种方式走不通,调用方接着试口令。
+    /// </summary>
+    private static bool TryPublicKey(SshTransport transport, string user, ISshSigningKey key,
+        Action<byte[]> output, Action<string>? log)
+    {
+        transport.WriteMessage(new SshWriter()
+            .Byte(50)
+            .String(user)
+            .String("ssh-connection")
+            .String("publickey")
+            .Bool(false)
+            .String(key.Algorithm)
+            .String(key.PublicBlob)
+            .ToArray());
+
+        var answer = WaitForAuthReply(transport, output);
+        if (answer[0] == 52)
+            return true;
+
+        if (answer[0] != 60)
+        {
+            log?.Invoke($"公钥认证没被接受(消息 {answer[0]}),改试口令");
+            return false;
+        }
+
+        // PK_OK:服务端确认这把公钥可以试,补齐签名再发一次。
+        // 签的是「会话 ID + 这条请求本身」(签名之前的形态)。
+        var signed = new SshWriter()
+            .String(transport.SessionId)
+            .Byte(50)
+            .String(user)
+            .String("ssh-connection")
+            .String("publickey")
+            .Bool(true)
+            .String(key.Algorithm)
+            .String(key.PublicBlob)
+            .ToArray();
+
+        transport.WriteMessage(new SshWriter()
+            .Byte(50)
+            .String(user)
+            .String("ssh-connection")
+            .String("publickey")
+            .Bool(true)
+            .String(key.Algorithm)
+            .String(key.PublicBlob)
+            .String(key.Sign(signed))
+            .ToArray());
+
+        var final = WaitForAuthReply(transport, output);
+        if (final[0] == 52)
+            return true;
+
+        log?.Invoke($"公钥认证被拒(消息 {final[0]}),改试口令");
+        return false;
+    }
+
+    /// <summary>
+    /// 遍历 ssh-agent 里已加载的公钥逐个尝试 publickey 认证,命中(服务端已授权该公钥)即返回 true。
+    /// agent 不可用、没有密钥或全部被拒则返回 false,调用方继续走口令(标准客户端行为)。
+    /// </summary>
+    private static bool TryAgentKeys(SshTransport transport, string user, Action<byte[]> output, Action<string>? log)
+    {
+        using var agent = SshAgentClient.TryOpen(log);
+        if (agent is null)
+            return false;
+
+        List<(byte[] Blob, string Comment)> identities;
+        try
+        {
+            identities = agent.ListIdentities();
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"ssh-agent 列举身份失败:{ex.Message}");
+            return false;
+        }
+
+        if (identities.Count == 0)
+        {
+            log?.Invoke("ssh-agent 里没有已加载的密钥");
+            return false;
+        }
+
+        foreach (var (blob, comment) in identities)
+        {
+            if (!SshAgentKey.IsSupported(blob))
+            {
+                log?.Invoke("跳过 ssh-agent 中尚不支持的密钥类型");
+                continue;
+            }
+
+            var key = new SshAgentKey(agent, blob, comment);
+            try
+            {
+                if (TryPublicKey(transport, user, key, output, log))
+                {
+                    log?.Invoke($"通过 ssh-agent 公钥认证:{key.Summary}");
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"ssh-agent 密钥认证出错({key.Summary}):{ex.Message}");
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>等一条认证结论,路上遇到的服务器横幅先打出来。</summary>
+    private static byte[] WaitForAuthReply(SshTransport transport, Action<byte[]> output)
+    {
+        while (true)
+        {
+            var message = transport.ReadMessage();
+            if (message.Length == 0)
+                continue;
+
+            if (message[0] != 53)
+                return message;
+
+            var banner = new SshReader(message, 1).Text();
+            if (banner.Length > 0)
+                output(Encoding.UTF8.GetBytes(banner.Replace("\n", "\r\n") + "\r\n"));
+        }
+    }
+
+    private static void AnswerPrompts(SshTransport transport, byte[] message, string password, Action<byte[]> output)
+    {
+        var reader = new SshReader(message, 1);
+        reader.Text();                     // 名称
+        var instruction = reader.Text();   // 说明文字,例如 "Password:"
+        reader.Text();                     // 语言
+        var count = reader.UInt32();
+        if (count > 16)
+            throw new SshException($"服务端一次问了 {count} 个问题,超出预期");
+
+        if (instruction.Length > 0)
+            output(Encoding.UTF8.GetBytes(instruction.Replace("\n", "\r\n") + "\r\n"));
+
+        var writer = new SshWriter().Byte(61).UInt32(count);
+        for (var i = 0; i < count; i++)
+        {
+            reader.Text();   // 提问内容
+            reader.Bool();   // 是否回显
+            writer.String(password);
+        }
+        transport.WriteMessage(writer.ToArray());
+    }
+
+    // ---- 通道 ----
+
+    private void OpenShell(int cols, int rows)
+    {
+        _transport.WriteMessage(new SshWriter()
+            .Byte(90)
+            .String("session")
+            .UInt32(ChannelId)
+            .UInt32(LocalWindowSize)
+            .UInt32(LocalMaxPacket)
+            .ToArray());
+
+        while (true)
+        {
+            var message = _transport.ReadMessage();
+            switch (message[0])
+            {
+                case 91: // OPEN_CONFIRMATION
+                {
+                    var reader = new SshReader(message, 1);
+                    reader.UInt32();                       // 我方的通道号
+                    _remoteChannel = reader.UInt32();
+                    _remoteWindow = reader.UInt32();
+                    var maxPacket = reader.UInt32();
+                    _remoteMaxPacket = maxPacket is > 0 and <= 1024 * 1024 ? maxPacket : 32768;
+                    _localWindowLeft = LocalWindowSize;
+                    _channelOpen = true;
+                    RequestPty(cols, rows);
+                    RequestShell();
+                    return;
+                }
+
+                case 92: // OPEN_FAILURE
+                {
+                    var reader = new SshReader(message, 1);
+                    reader.UInt32();
+                    var reason = reader.UInt32();
+                    var description = reader.Text();
+                    throw new SshException($"服务端拒绝打开会话通道: {description}(原因码 {reason})");
+                }
+
+                default:
+                    HandleSessionMessage(message);
+                    break;
+            }
+        }
+    }
+
+    private void RequestPty(int cols, int rows)
+    {
+        // modes 只放一个 TTY_OP_END —— 老设备对多余的 opcode 并不宽容。
+        _transport.WriteMessage(new SshWriter()
+            .Byte(98)
+            .UInt32(_remoteChannel)
+            .String("pty-req")
+            .Bool(true)
+            .String("xterm-256color")
+            .UInt32((uint)Math.Clamp(cols, 1, 1000))
+            .UInt32((uint)Math.Clamp(rows, 1, 1000))
+            .UInt32(0)
+            .UInt32(0)
+            .String(new byte[] { 0 })
+            .ToArray());
+
+        WaitRequestReply("pty-req");
+    }
+
+    private void RequestShell()
+    {
+        _transport.WriteMessage(new SshWriter()
+            .Byte(98)
+            .UInt32(_remoteChannel)
+            .String("shell")
+            .Bool(true)
+            .ToArray());
+
+        WaitRequestReply("shell");
+    }
+
+    private void WaitRequestReply(string what)
+    {
+        while (true)
+        {
+            var message = _transport.ReadMessage();
+            switch (message[0])
+            {
+                case 99: // CHANNEL_SUCCESS
+                    return;
+                case 100: // CHANNEL_FAILURE
+                    throw new SshException($"服务端拒绝了 {what} 请求");
+                case 94:
+                case 95:
+                case 93:
+                case 96:
+                case 97:
+                case 98:
+                    HandleSessionMessage(message);
+                    if (message[0] == 97)
+                        throw new SshException($"服务端在 {what} 阶段关闭了通道");
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    // ---- 收发 ----
+
+    /// <summary>
+    /// 把要发的东西排进队列就返回。真正的写由写线程做 —— 对端窗口一时不够时要在那里等,
+    /// 绝不能把 UI 线程卡住,更不能把用户敲的字丢掉(丢了就找不回来)。
+    /// </summary>
+    public void Send(byte[] data)
+    {
+        if (data.Length == 0 || _closed)
+            return;
+
+        lock (_outQueueLock)
+        {
+            _outQueue.Enqueue(data);
+            Monitor.Pulse(_outQueueLock);
+        }
+    }
+
+    private void WriteLoop()
+    {
+        try
+        {
+            while (true)
+            {
+                byte[] data;
+                lock (_outQueueLock)
+                {
+                    while (_outQueue.Count == 0 && !_closed)
+                        Monitor.Wait(_outQueueLock);
+                    if (_outQueue.Count == 0)
+                        return;
+                    data = _outQueue.Dequeue();
+                }
+
+                SendChunked(data);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SshException or ObjectDisposedException or SocketException)
+        {
+            if (!_closed)
+                _log?.Invoke($"SSH 写线程结束: {ex.Message}");
+        }
+    }
+
+    /// <summary>按对端窗口切成若干 CHANNEL_DATA;窗口不够就在这儿等它补,不丢数据。</summary>
+    private void SendChunked(byte[] data)
+    {
+        var offset = 0;
+        var reported = false;
+        while (offset < data.Length && !_closed)
+        {
+            var want = Math.Min(data.Length - offset, (int)Math.Min(_remoteMaxPacket, 32 * 1024));
+            var budget = ReserveWindow(want, ref reported);
+            if (budget <= 0)
+                return;   // 连接已关
+
+            var chunk = new byte[budget];
+            Buffer.BlockCopy(data, offset, chunk, 0, budget);
+            _transport.WriteMessage(new SshWriter().Byte(94).UInt32(_remoteChannel).String(chunk).ToArray());
+            offset += budget;
+        }
+    }
+
+    /// <summary>
+    /// 从对端给的窗口里扣一段。窗口耗尽就一直等 WINDOW_ADJUST —— 等太久记一条日志,
+    /// 方便事后分清是“对端不给窗口”还是根本没走到发送。
+    /// </summary>
+    private int ReserveWindow(int want, ref bool reported)
+    {
+        lock (_windowLock)
+        {
+            var waited = 0;
+            while (_remoteWindow <= 0 && !_closed)
+            {
+                if (waited >= 5000 && !reported)
+                {
+                    reported = true;
+                    _log?.Invoke("对端窗口已用尽,等待 WINDOW_ADJUST 中");
+                }
+
+                Monitor.Wait(_windowLock, 250);
+                waited += 250;
+            }
+
+            if (_remoteWindow <= 0)
+                return 0;
+
+            var allowed = (int)Math.Min(want, _remoteWindow);
+            _remoteWindow -= allowed;
+            return allowed;
+        }
+    }
+
+    public void Resize(int cols, int rows)
+    {
+        if (_closed || !_channelOpen)
+            return;
+
+        _transport.WriteMessage(new SshWriter()
+            .Byte(98)
+            .UInt32(_remoteChannel)
+            .String("window-change")
+            .Bool(false)
+            .UInt32((uint)Math.Clamp(cols, 1, 1000))
+            .UInt32((uint)Math.Clamp(rows, 1, 1000))
+            .UInt32(0)
+            .UInt32(0)
+            .ToArray());
+    }
+
+    private void ReadLoop()
+    {
+        try
+        {
+            while (!_closed)
+            {
+                var message = _transport.ReadMessage();
+                if (message.Length == 0)
+                    continue;
+
+                HandleSessionMessage(message);
+                if (message[0] == 97)
+                    break;
+            }
+        }
+        catch (SshKexIntegrityException ex)
+        {
+            // 运行期重协商失败。不自动重连:换传输层等于丢掉 shell 状态和远端进程,
+            // 那才是真正的"连接不稳"。断开 + 说清楚,把是否重连交给用户。
+            if (!_closed)
+                _log?.Invoke(
+                    "[kex] 服务端发起重协商时握手被链路改写,会话已断开(不自动重连,以免丢失会话状态)。" +
+                    $"请检查本机代理/直连规则后重新连接。{ex.Message}");
+        }
+        catch (Exception ex) when (ex is IOException or SshException or ObjectDisposedException or SocketException)
+        {
+            if (!_closed)
+                _log?.Invoke($"SSH 读取线程结束: {ex.Message}");
+        }
+        finally
+        {
+            Finish();
+        }
+    }
+
+    private void HandleSessionMessage(byte[] message)
+    {
+        switch (message[0])
+        {
+            case 94: // CHANNEL_DATA
+            case 95: // CHANNEL_EXTENDED_DATA
+            {
+                var reader = new SshReader(message, 1);
+                reader.UInt32();
+                if (message[0] == 95)
+                    reader.UInt32();
+                var data = reader.String();
+                ConsumeWindow(data.Length);
+                _output(data);
+                break;
+            }
+
+            case 93: // WINDOW_ADJUST:先是通道号,后面那个才是可发的增量
+            {
+                var reader = new SshReader(message, 1);
+                reader.UInt32();
+                var increment = reader.UInt32();
+                lock (_windowLock)
+                {
+                    _remoteWindow += increment;
+                    Monitor.PulseAll(_windowLock);
+                }
+                break;
+            }
+
+            case 96: // EOF:对端不再发数据,但还会补一条 exit-status + close
+                break;
+
+            case 97: // CLOSE
+                SendClose();
+                break;
+
+            case 98: // CHANNEL_REQUEST
+            {
+                var reader = new SshReader(message, 1);
+                reader.UInt32();
+                var request = reader.Text();
+                var wantReply = reader.Bool();
+                if (request == "exit-status")
+                {
+                    _exitCode = (int)reader.UInt32();
+                }
+                else if (request == "exit-signal")
+                {
+                    _log?.Invoke("远端会话被信号终止");
+                    _exitCode = -1;
+                }
+
+                if (wantReply)
+                    _transport.WriteMessage(new SshWriter().Byte(99).UInt32(_remoteChannel).ToArray());
+                break;
+            }
+
+            case 80: // GLOBAL_REQUEST:一律回绝,我们不转发端口也不做 keepalive 应答
+            {
+                var reader = new SshReader(message, 1);
+                reader.Text();
+                if (reader.Bool())
+                    _transport.WriteMessage(new SshWriter().Byte(82).ToArray());
+                break;
+            }
+
+            default:
+                break;
+        }
+    }
+
+    private void ConsumeWindow(int bytes)
+    {
+        uint adjust;
+        lock (_windowLock)
+        {
+            _localWindowLeft -= (uint)bytes;
+            if (_localWindowLeft >= LocalWindowSize / 2)
+                return;
+            adjust = LocalWindowSize - _localWindowLeft;
+            _localWindowLeft = LocalWindowSize;
+        }
+
+        try
+        {
+            _transport.WriteMessage(new SshWriter().Byte(93).UInt32(_remoteChannel).UInt32(adjust).ToArray());
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            // 通道已经在拆了,不用补窗口
+        }
+    }
+
+    private void SendClose()
+    {
+        try
+        {
+            _transport.WriteMessage(new SshWriter().Byte(97).UInt32(_remoteChannel).ToArray());
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+        }
+    }
+
+    private void Finish()
+    {
+        if (_closed)
+            return;
+        _closed = true;
+        lock (_windowLock)
+        {
+            Monitor.PulseAll(_windowLock);
+        }
+
+        lock (_outQueueLock)
+        {
+            Monitor.PulseAll(_outQueueLock);
+        }
+
+        Closed?.Invoke(_exitCode);
+    }
+
+    public void Dispose()
+    {
+        if (_closed)
+        {
+            _transport.Dispose();
+            return;
+        }
+
+        SendClose();
+        Finish();
+        _transport.Dispose();
+    }
+}

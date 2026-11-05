@@ -1,0 +1,82 @@
+namespace TalosDesk.Remote;
+
+/// <summary>
+/// 远程图形会话。VNC 和 RDP 都实现这一层,窗格只认接口 ——
+/// 画面怎么来、输入怎么编码,上层不用关心。
+/// </summary>
+public interface IRemoteSession : IDisposable
+{
+    /// <summary>一块脏矩形。像素是 BGRA32,行主序。</summary>
+    event Action<RemoteFrame>? Frame;
+
+    /// <summary>状态文字:正在连接 / 已连上 / 断开原因。可能在任意线程触发。</summary>
+    event Action<string>? Status;
+
+    /// <summary>会话结束,参数为退出码。</summary>
+    event Action<int>? Closed;
+
+    bool IsAlive { get; }
+
+    int Width { get; }
+    int Height { get; }
+
+    /// <summary>按下一帧(全量)刷新。</summary>
+    void RequestFullUpdate();
+
+    /// <summary>
+    /// 把远端桌面改成指定像素尺寸(窗格尺寸变了时调)。
+    /// 能不能真改看服务端:实现方可以忽略(VNC 大多不支持客户端改分辨率)。
+    /// </summary>
+    void Resize(int width, int height);
+
+    /// <summary>keysym 是 X11 的键码,按下与抬起都要发。</summary>
+    void SendKey(bool down, int keysym);
+
+    /// <summary>buttons 是 X11 掩码:1 左、2 中、4 右,按下抬起都发。</summary>
+    void SendPointer(int x, int y, int buttons);
+
+    /// <summary>滚轮。delta 为正向上。</summary>
+    void SendWheel(int x, int y, int buttons, int delta);
+
+    /// <summary>
+    /// 远端光标形状/可见性变化(RDP 走指针更新;缺省实现是空 ——
+    /// VNC 没协商光标伪编码,光标本来就烧在像素里,不需要这一路)。
+    /// </summary>
+    event Action<RemotePointerState>? Pointer { add { } remove { } }
+
+    /// <summary>服务端主动报告的光标位置(键盘推动光标那种场景)。缺省同样为空。</summary>
+    event Action<int, int>? PointerPosition { add { } remove { } }
+}
+
+/// <summary>远端光标的一块形状:BGRA32、行主序、自上而下,带热点。</summary>
+public sealed record RemotePointerShape(byte[] Bgra, int Width, int Height, int HotspotX, int HotspotY);
+
+/// <summary>
+/// 远端光标状态。三种情形:
+///   · Shape 非空 → 画这块形状;
+///   · Shape 为空且 Visible → 「系统默认箭头」,把本地箭头还回来就行;
+///   · Visible 为 false → 隐藏(锁屏、全屏视频那种) —— 也还本地箭头,别留个死影。
+/// </summary>
+public sealed record RemotePointerState(RemotePointerShape? Shape, bool Visible);
+
+/// <summary>
+/// 一块更新区域。像素是 BGRA32、行主序,只含这块矩形的内容 ——
+/// 整幅画面每帧拷一遍太贵,服务端本来也只送变化的部分。
+/// </summary>
+public sealed class RemoteFrame
+{
+    public int X { get; init; }
+    public int Y { get; init; }
+    public int Width { get; init; }
+    public int Height { get; init; }
+
+    /// <summary>脏矩形的像素,步长 = Width * 4。</summary>
+    public byte[] Block { get; init; } = [];
+
+    /// <summary>当前整幅画面的尺寸,画布按它定大小。</summary>
+    public int ScreenWidth { get; init; }
+    public int ScreenHeight { get; init; }
+
+    /// <summary>会话换了分辨率,画布要重建位图。</summary>
+    public bool Resized { get; init; }
+}

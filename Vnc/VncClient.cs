@@ -1,0 +1,628 @@
+using System.IO;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using TalosDesk.Remote;
+
+namespace TalosDesk.Vnc;
+
+/// <summary>
+/// 自研的 VNC(RFB 3.3 / 3.7 / 3.8)客户端,不外挂任何 VNC 程序或第三方库。
+///
+/// 只做「能看能操作」这一层:握手、VNC 认证、ServerInit、Raw / CopyRect / Hextile
+/// 三种编码、DesktopSize 自适应,输入走 KeyEvent / PointerEvent。
+/// ZRLE、Tight、Cursor 伪编码没协商,所以服务端不会发过来。
+/// </summary>
+public sealed class VncClient : IRemoteSession
+{
+    private const int EncodingRaw = 0;
+    private const int EncodingCopyRect = 1;
+    private const int EncodingHextile = 5;
+    private const int EncodingDesktopSize = -223;
+    private const int EncodingLastRect = -224;
+
+    private const byte HextileRaw = 1;
+    private const byte HextileBackground = 2;
+    private const byte HextileForeground = 4;
+    private const byte HextileAnySubrects = 8;
+    private const byte HextileSubrectsColoured = 16;
+
+    private readonly TcpClient _tcp;
+    private readonly Stream _stream;
+    private readonly VncReader _reader;
+    private readonly VncWriter _writer;
+    private readonly object _sendLock = new();
+    private readonly Action<string> _log;
+
+    private byte[] _pixels = [];
+    private int _width;
+    private int _height;
+    private volatile bool _alive;
+    private Thread? _loop;
+
+    public event Action<RemoteFrame>? Frame;
+    public event Action<string>? Status;
+    public event Action<int>? Closed;
+
+    /// <summary>服务端在 ServerInit 里报的名字,状态栏用。</summary>
+    public string ServerName { get; private set; } = string.Empty;
+
+    public bool IsAlive => _alive;
+    public int Width => _width;
+    public int Height => _height;
+
+    private VncClient(TcpClient tcp, Action<string> log)
+    {
+        _tcp = tcp;
+        _stream = tcp.GetStream();
+        _reader = new VncReader(_stream);
+        _writer = new VncWriter(_stream);
+        _log = log;
+    }
+
+    /// <summary>
+    /// 连一台 VNC 服务端并完成握手。失败直接抛 VncException,消息可以直接给用户看。
+    /// 返回时画面还没到,读线程已经起来了。
+    /// </summary>
+    public static VncClient Connect(string host, int port, string password, Action<string> log)
+    {
+        var tcp = new TcpClient { NoDelay = true };
+        try
+        {
+            if (!tcp.ConnectAsync(host, port).Wait(TimeSpan.FromSeconds(8)))
+                throw new VncException($"连 {host}:{port} 超时");
+
+            var client = new VncClient(tcp, log);
+            client.Handshake(password);
+            client.Start();
+            return client;
+        }
+        catch (AggregateException ex) when (ex.InnerException is not null)
+        {
+            tcp.Dispose();
+            throw new VncException($"连 {host}:{port} 失败: {ex.InnerException.Message}", ex.InnerException);
+        }
+        catch
+        {
+            tcp.Dispose();
+            throw;
+        }
+    }
+
+    // ---- 握手 ----
+
+    private void Handshake(string password)
+    {
+        var banner = new byte[12];
+        _reader.ReadExactly(banner);
+        var text = Encoding.ASCII.GetString(banner);
+        if (!text.StartsWith("RFB ", StringComparison.Ordinal) || text.Length < 12 || text[^1] != '\n')
+            throw new VncException($"对端不是 VNC 服务端(收到 {text.Trim()})");
+
+        // 版本号形如 003.008:只认前两段,后面不补零的写法(Debian 的一些服务端)也容忍。
+        var ver = text[4..11].Split('.');
+        if (ver.Length != 2 || !int.TryParse(ver[0], out var major) || !int.TryParse(ver[1], out var minor))
+            throw new VncException($"看不懂的 VNC 版本: {text.Trim()}");
+
+        var (useMajor, useMinor) = major > 3 ? (3, 8) : (major, Math.Min(minor, 8));
+        _writer.Raw(Encoding.ASCII.GetBytes($"RFB {useMajor:000}.{useMinor:000}\n"));
+        _writer.Flush();
+        _log($"VNC 版本协商: 服务端 {text.Trim()} → 使用 {useMajor}.{useMinor}");
+
+        var security = NegotiateSecurity(useMajor, useMinor, password);
+
+        // SecurityResult:3.8 里 None 也有;3.3/3.7 只有 VNC 认证才有。
+        var hasResult = security == 2 || (useMajor == 3 && useMinor >= 8);
+        if (hasResult)
+        {
+            var result = _reader.S32();
+            if (result != 0)
+            {
+                var reason = useMinor >= 8 ? _reader.Reason() : string.Empty;
+                throw new VncException(string.IsNullOrEmpty(reason) ? "VNC 认证失败(口令不对)" : $"VNC 认证失败: {reason}");
+            }
+        }
+
+        _writer.U8(1); // ClientInit: shared=1,别人已经连着的会话也允许我们进
+        _writer.Flush();
+
+        _width = _reader.U16();
+        _height = _reader.U16();
+        if (_width <= 0 || _height <= 0 || _width > 16384 || _height > 16384)
+            throw new VncException($"服务端报的桌面尺寸不合理: {_width}x{_height}");
+
+        var pixelFormat = new byte[16];
+        _reader.ReadExactly(pixelFormat);
+        if (pixelFormat[3] == 0)
+            throw new VncException("服务端用的是调色板模式,这里只支持真彩色");
+
+        var nameLength = _reader.S32();
+        ServerName = nameLength is > 0 and < 4096 ? _reader.Ascii(nameLength) : string.Empty;
+
+        _pixels = new byte[_width * _height * 4];
+
+        SendPixelFormat();
+        SendEncodings();
+        _alive = true;
+        _log($"VNC 已连上 {ServerName} {_width}x{_height}");
+        Status?.Invoke($"已连上 {(_width > 0 ? $"{_width}x{_height}" : string.Empty)}");
+    }
+
+    /// <summary>返回选中的安全类型:1 = 无认证,2 = VNC 认证。</summary>
+    private int NegotiateSecurity(int major, int minor, string password)
+    {
+        int security;
+        if (major == 3 && minor >= 7)
+        {
+            var count = _reader.U8();
+            if (count == 0)
+                throw new VncException($"服务端拒绝连接: {_reader.Reason()}");
+
+            var types = new byte[count];
+            _reader.ReadExactly(types);
+
+            if (Array.IndexOf(types, (byte)2) >= 0)
+                security = 2;
+            else if (Array.IndexOf(types, (byte)1) >= 0)
+                security = 1;
+            else
+                throw new VncException($"服务端只提供不支持的认证方式: {string.Join(",", types)}");
+
+            _writer.U8((byte)security);
+            _writer.Flush();
+        }
+        else
+        {
+            security = _reader.S32();
+            if (security == 0)
+                throw new VncException($"服务端拒绝连接: {_reader.Reason()}");
+            if (security != 1 && security != 2)
+                throw new VncException($"服务端要求的认证方式(类型 {security})不支持");
+        }
+
+        if (security == 2)
+        {
+            if (string.IsNullOrEmpty(password))
+                throw new VncException("服务端要求 VNC 口令,但当前没有提供");
+
+            var challenge = new byte[16];
+            _reader.ReadExactly(challenge);
+            _writer.Raw(VncAuth.Respond(password, challenge));
+            _writer.Flush();
+        }
+
+        return security;
+    }
+
+    private void SendPixelFormat()
+    {
+        lock (_sendLock)
+        {
+            // 统一要 32bpp/24 深度真彩色、BGRA 小端:服务端按这个格式发像素,
+            // 我们就不用每帧做颜色转换。
+            _writer.U8(0);
+            _writer.U8(0);
+            _writer.U8(0);
+            _writer.U8(0);
+            _writer.Raw(new byte[] { 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0 });
+            _writer.Flush();
+        }
+    }
+
+    private void SendEncodings()
+    {
+        lock (_sendLock)
+        {
+            _writer.U8(2);
+            _writer.U8(0);
+            _writer.U16(5);
+            _writer.S32(EncodingRaw);
+            _writer.S32(EncodingCopyRect);
+            _writer.S32(EncodingHextile);
+            _writer.S32(EncodingDesktopSize);
+            _writer.S32(EncodingLastRect);
+            _writer.Flush();
+        }
+    }
+
+    private void Start()
+    {
+        _loop = new Thread(Pump)
+        {
+            IsBackground = true,
+            Name = "vnc-read",
+        };
+        _loop.Start();
+        RequestUpdate(incremental: false);
+    }
+
+    // ---- 读循环 ----
+
+    private void Pump()
+    {
+        try
+        {
+            while (_alive)
+            {
+                var type = _reader.U8();
+                switch (type)
+                {
+                    case 0:
+                        ReadFramebufferUpdate();
+                        break;
+                    case 1:
+                        SkipColourMap();
+                        break;
+                    case 2:
+                        break; // bell,不处理
+                    case 3:
+                        SkipServerCutText();
+                        break;
+                    default:
+                        throw new VncException($"收到不认识的 VNC 消息类型 {type}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (_alive)
+            {
+                _log($"VNC 读循环结束: {ex.Message}");
+                Status?.Invoke("连接断开: " + ex.Message);
+            }
+        }
+        finally
+        {
+            var wasAlive = _alive;
+            _alive = false;
+            if (wasAlive)
+                Closed?.Invoke(1);
+        }
+    }
+
+    private void SkipColourMap()
+    {
+        _reader.U8();          // padding
+        _reader.U16();         // first colour
+        var count = _reader.U16();
+        var scratch = new byte[count * 6];
+        _reader.ReadExactly(scratch);
+    }
+
+    private void SkipServerCutText()
+    {
+        _reader.U8();
+        _reader.U8();
+        _reader.U8();
+        var length = _reader.S32();
+        if (length is > 0 and < 8 * 1024 * 1024)
+        {
+            var scratch = new byte[length];
+            _reader.ReadExactly(scratch);
+        }
+    }
+
+    private void ReadFramebufferUpdate()
+    {
+        _reader.U8(); // padding
+        var count = _reader.U16();
+
+        var minX = int.MaxValue;
+        var minY = int.MaxValue;
+        var maxX = -1;
+        var maxY = -1;
+        var resized = false;
+        var done = false;
+
+        for (var i = 0; i < count && !done; i++)
+        {
+            int x = _reader.U16();
+            int y = _reader.U16();
+            int w = _reader.U16();
+            int h = _reader.U16();
+            var encoding = _reader.S32();
+
+            switch (encoding)
+            {
+                case EncodingRaw:
+                    ReadRaw(x, y, w, h);
+                    break;
+                case EncodingCopyRect:
+                {
+                    int srcX = _reader.U16();
+                    int srcY = _reader.U16();
+                    CopyRect(x, y, w, h, srcX, srcY);
+                    break;
+                }
+                case EncodingHextile:
+                    ReadHextile(x, y, w, h);
+                    break;
+                case EncodingDesktopSize:
+                    ApplyDesktopSize(w, h);
+                    resized = true;
+                    break;
+                case EncodingLastRect:
+                    done = true;
+                    continue;
+                default:
+                    throw new VncException($"服务端用了没协商的编码 {encoding}");
+            }
+
+            if (encoding == EncodingDesktopSize)
+                continue;
+
+            minX = Math.Min(minX, x);
+            minY = Math.Min(minY, y);
+            maxX = Math.Max(maxX, x + w);
+            maxY = Math.Max(maxY, y + h);
+        }
+
+        if (resized)
+        {
+            PushFrame(0, 0, _width, _height, resized: true);
+            RequestUpdate(incremental: false);
+            return;
+        }
+
+        if (maxX > minX && maxY > minY)
+            PushFrame(minX, minY, maxX - minX, maxY - minY, resized: false);
+
+        RequestUpdate(incremental: true);
+    }
+
+    private void ApplyDesktopSize(int width, int height)
+    {
+        if (width <= 0 || height <= 0 || width > 16384 || height > 16384)
+            throw new VncException($"服务端改的尺寸不合理: {width}x{height}");
+
+        _width = width;
+        _height = height;
+        _pixels = new byte[width * height * 4];
+    }
+
+    private void ReadRaw(int x, int y, int w, int h)
+    {
+        var stride = w * 4;
+        var buffer = new byte[stride * h];
+        _reader.ReadExactly(buffer);
+        Blit(x, y, w, h, buffer, stride);
+    }
+
+    private void CopyRect(int x, int y, int w, int h, int srcX, int srcY)
+    {
+        var stride = _width * 4;
+        x = Math.Clamp(x, 0, _width);
+        y = Math.Clamp(y, 0, _height);
+        w = Math.Clamp(w, 0, _width - x);
+        h = Math.Clamp(h, 0, _height - y);
+        if (w <= 0 || h <= 0)
+            return;
+
+        // 源和目标可能重叠,先整块搬到临时缓冲再写回,省得按方向判断。
+        var temp = new byte[w * 4 * h];
+        var srcStride = stride;
+        for (var row = 0; row < h; row++)
+        {
+            var sy = Math.Clamp(srcY + row, 0, _height - 1);
+            var sx = Math.Clamp(srcX, 0, _width);
+            var take = Math.Min(w, _width - sx) * 4;
+            if (take > 0)
+                Array.Copy(_pixels, sy * srcStride + sx * 4, temp, row * w * 4, take);
+        }
+
+        for (var row = 0; row < h; row++)
+            Array.Copy(temp, row * w * 4, _pixels, (y + row) * stride + x * 4, w * 4);
+    }
+
+    private void Blit(int x, int y, int w, int h, byte[] source, int sourceStride)
+    {
+        var stride = _width * 4;
+        x = Math.Clamp(x, 0, _width);
+        y = Math.Clamp(y, 0, _height);
+        var copyW = Math.Clamp(w, 0, _width - x);
+        var copyH = Math.Clamp(h, 0, _height - y);
+        if (copyW <= 0 || copyH <= 0)
+            return;
+
+        for (var row = 0; row < copyH; row++)
+        {
+            var destination = (y + row) * stride + x * 4;
+            Array.Copy(source, row * sourceStride, _pixels, destination, copyW * 4);
+
+            // 24 位真彩里第 4 个字节是填充,WPF 的 Bgra32 却当真当透明度用 ——
+            // 不改成不透明,整块画面就是全透明的(看起来一片黑)。
+            for (var i = destination + 3; i < destination + copyW * 4; i += 4)
+                _pixels[i] = 0xFF;
+        }
+    }
+
+    private void ReadHextile(int x, int y, int w, int h)
+    {
+        var background = new byte[4];
+        var foreground = new byte[4];
+        var tile = new byte[16 * 16 * 4];
+
+        for (var top = 0; top < h; top += 16)
+        {
+            var tileH = Math.Min(16, h - top);
+            for (var left = 0; left < w; left += 16)
+            {
+                var tileW = Math.Min(16, w - left);
+                var sub = _reader.U8();
+
+                if ((sub & HextileRaw) != 0)
+                {
+                    var raw = new byte[tileW * tileH * 4];
+                    _reader.ReadExactly(raw);
+                    Blit(x + left, y + top, tileW, tileH, raw, tileW * 4);
+                    continue;
+                }
+
+                if ((sub & HextileBackground) != 0)
+                    _reader.ReadExactly(background);
+                if ((sub & HextileForeground) != 0)
+                    _reader.ReadExactly(foreground);
+
+                Array.Clear(tile);
+                for (var row = 0; row < tileH; row++)
+                    for (var col = 0; col < tileW; col++)
+                        background.CopyTo(tile, (row * tileW + col) * 4);
+
+                if ((sub & HextileAnySubrects) != 0)
+                {
+                    var count = _reader.U8();
+                    for (var i = 0; i < count; i++)
+                    {
+                        var colour = background;
+                        if ((sub & HextileSubrectsColoured) != 0)
+                        {
+                            var raw = new byte[4];
+                            _reader.ReadExactly(raw);
+                            colour = raw;
+                        }
+
+                        var xy = _reader.U8();
+                        var wh = _reader.U8();
+                        var sx = xy >> 4;
+                        var sy = xy & 0x0F;
+                        var sw = (wh >> 4) + 1;
+                        var sh = (wh & 0x0F) + 1;
+
+                        for (var row = sy; row < Math.Min(sy + sh, tileH); row++)
+                            for (var col = sx; col < Math.Min(sx + sw, tileW); col++)
+                                colour.CopyTo(tile, (row * tileW + col) * 4);
+                    }
+                }
+
+                Blit(x + left, y + top, tileW, tileH, tile, tileW * 4);
+            }
+        }
+    }
+
+    private void PushFrame(int x, int y, int w, int h, bool resized)
+    {
+        var stride = _width * 4;
+        var block = new byte[w * 4 * h];
+        for (var row = 0; row < h; row++)
+            Array.Copy(_pixels, (y + row) * stride + x * 4, block, row * w * 4, w * 4);
+
+        Frame?.Invoke(new RemoteFrame
+        {
+            X = x,
+            Y = y,
+            Width = w,
+            Height = h,
+            Block = block,
+            ScreenWidth = _width,
+            ScreenHeight = _height,
+            Resized = resized,
+        });
+    }
+
+    // ---- 发消息 ----
+
+    private void RequestUpdate(bool incremental)
+    {
+        if (!_alive)
+            return;
+
+        lock (_sendLock)
+        {
+            try
+            {
+                _writer.U8(3);
+                _writer.U8(incremental ? (byte)1 : (byte)0);
+                _writer.U16(0);
+                _writer.U16(0);
+                _writer.U16(_width);
+                _writer.U16(_height);
+                _writer.Flush();
+            }
+            catch (Exception ex)
+            {
+                _log($"VNC 请求更新失败: {ex.Message}");
+            }
+        }
+    }
+
+    public void RequestFullUpdate() => RequestUpdate(incremental: false);
+
+    /// <summary>
+    /// VNC 的尺寸由服务端定,客户端只能靠 SetDesktopSize 碰运气(还要求服务端支持
+    /// 扩展),所以这里什么都不做 —— 窗格继续等比缩放,和以前一样。
+    /// </summary>
+    public void Resize(int width, int height)
+    {
+    }
+
+    public void SendKey(bool down, int keysym)
+    {
+        if (!_alive)
+            return;
+
+        lock (_sendLock)
+        {
+            try
+            {
+                _writer.U8(4);
+                _writer.U8(down ? (byte)1 : (byte)0);
+                _writer.U8(0);
+                _writer.U8(0);
+                _writer.S32(keysym);
+                _writer.Flush();
+            }
+            catch (Exception ex)
+            {
+                _log($"VNC 发送按键失败: {ex.Message}");
+            }
+        }
+    }
+
+    public void SendPointer(int x, int y, int buttons)
+    {
+        if (!_alive)
+            return;
+
+        lock (_sendLock)
+        {
+            try
+            {
+                _writer.U8(5);
+                _writer.U8((byte)(buttons & 0xFF));
+                _writer.U16(Math.Max(0, Math.Min(x, _width - 1)));
+                _writer.U16(Math.Max(0, Math.Min(y, _height - 1)));
+                _writer.Flush();
+            }
+            catch (Exception ex)
+            {
+                _log($"VNC 发送鼠标失败: {ex.Message}");
+            }
+        }
+    }
+
+    public void SendWheel(int x, int y, int buttons, int delta)
+    {
+        // VNC 没有独立的滚轮消息:滚轮就是按键 4(上)/5(下) 的按下再抬起。
+        var button = delta > 0 ? 4 : 5;
+        var mask = buttons | 1 << (button - 1);
+        SendPointer(x, y, mask);
+        SendPointer(x, y, buttons);
+    }
+
+    public void Dispose()
+    {
+        _alive = false;
+        try
+        {
+            _tcp.Close();
+        }
+        catch
+        {
+            // 关连接失败没什么可做的
+        }
+
+        if (_loop is { IsAlive: true } && _loop != Thread.CurrentThread)
+            _loop.Join(500);
+        _tcp.Dispose();
+    }
+}

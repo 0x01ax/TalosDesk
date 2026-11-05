@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>sshprobe</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <BaseOutputPath>bin\</BaseOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 完整握手模式要链接真实传输层/密码实现,才能拿真机(GitHub 也是真 OpenSSH)验证 GCM/ETM 分帧 -->
+    <Compile Include="..\..\Ssh\SshWire.cs" Link="SshWire.cs" />
+    <Compile Include="..\..\Ssh\SshCrypto.cs" Link="SshCrypto.cs" />
+    <Compile Include="..\..\Ssh\Umac.cs" Link="Umac.cs" />
+    <Compile Include="..\..\Ssh\SshHostKey.cs" Link="SshHostKey.cs" />
+    <Compile Include="..\..\Ssh\SshKex.cs" Link="SshKex.cs" />
+    <Compile Include="..\..\Ssh\SshTransport.cs" Link="SshTransport.cs" />
+    <Compile Include="..\..\Ssh\SshPrivateKey.cs" Link="SshPrivateKey.cs" />
+    <Compile Include="..\..\Ssh\SshAgent.cs" Link="SshAgent.cs" />
+    <Compile Include="..\..\Ssh\SshConnection.cs" Link="SshConnection.cs" />
+    <!-- 端口转发:global request + direct-tcpip / forwarded-tcpip 通道,真机 -L/-R 验证靠它 -->
+    <Compile Include="..\..\Ssh\SshPortForward.cs" Link="SshPortForward.cs" />
+    <Compile Include="Program.cs" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+  </ItemGroup>
+</Project>

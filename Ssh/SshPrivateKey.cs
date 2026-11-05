@@ -1,0 +1,530 @@
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using Org.BouncyCastle.Crypto;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
+using Org.BouncyCastle.OpenSsl;
+
+namespace TalosDesk.Ssh;
+
+/// <summary>
+/// 用户私钥。支持两种文件形态:
+///
+/// 1. OpenSSH 新格式(ssh-keygen 默认的 -----BEGIN OPENSSH PRIVATE KEY-----),
+///    内嵌公钥,所以不用从私钥反推;目前只认无口令的。
+/// 2. PEM:PKCS#1 RSA、SEC1 EC、PKCS#8(含带口令的 ENCRYPTED PRIVATE KEY,
+///    这两种 .NET 自己就能解)。
+///
+/// 带口令的 OpenSSH 新格式要用 bcrypt_pbkdf(OpenBSD 的 Blowfish 变体)解,
+/// .NET 和 BouncyCastle 都没有现成的这个函数,所以这里如实报错并给出导出命令,
+/// 而不是假装支持然后在连接时报「认证失败」。
+/// </summary>
+public sealed class SshPrivateKey : ISshSigningKey
+{
+    private RSA? _rsa;
+    private ECDsa? _ecdsa;
+    private byte[]? _ed25519Seed;
+    private int _ecFieldSize;
+    private HashAlgorithmName _ecHash;
+
+    /// <summary>认证请求里要报的算法名:ssh-ed25519 / rsa-sha2-256 / ecdsa-sha2-nistp256。</summary>
+    public string Algorithm { get; private set; } = "";
+
+    /// <summary>给人看的一句话,写日志用。</summary>
+    public string Summary { get; private set; } = "";
+
+    public string Comment { get; private set; } = "";
+
+    /// <summary>SSH 线格式的公钥 blob,认证请求里要原样带上。</summary>
+    public byte[] PublicBlob { get; private set; } = Array.Empty<byte>();
+
+    public static SshPrivateKey Load(string path, string passphrase)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new SshException("没有指定私钥文件");
+
+        if (!File.Exists(path))
+            throw new SshException($"找不到私钥文件: {path}");
+
+        var text = File.ReadAllText(path);
+        return text.Contains("BEGIN OPENSSH PRIVATE KEY", StringComparison.Ordinal)
+            ? FromOpenSsh(text, passphrase)
+            : FromPem(text, passphrase);
+    }
+
+    // ---- OpenSSH 容器 ----
+
+    private static SshPrivateKey FromOpenSsh(string text, string passphrase)
+    {
+        var blob = Convert.FromBase64String(ExtractBody(text, "OPENSSH PRIVATE KEY"));
+
+        // 开头这个魔数是裸的 15 字节,不带 uint32 长度前缀,所以不能当 SSH 字符串读。
+        ReadOnlySpan<byte> magic = "openssh-key-v1\0"u8;
+        if (blob.Length < magic.Length || !blob.AsSpan(0, magic.Length).SequenceEqual(magic))
+            throw new SshException("不是 openssh-key-v1 格式的私钥");
+
+        var reader = new SshReader(blob, magic.Length);
+
+        var cipher = reader.Text();
+        var kdf = reader.Text();
+        reader.String(); // kdfoptions,只有加密时才有内容
+        var count = reader.UInt32();
+        if (count != 1)
+            throw new SshException($"这个文件里装了 {count} 个密钥,只支持单密钥文件");
+
+        var publicBlob = reader.String();
+        var privatePart = reader.String();
+
+        if (cipher != "none")
+        {
+            _ = kdf;
+            throw new SshException(string.IsNullOrEmpty(passphrase)
+                ? "这个私钥带口令保护。目前只能读无口令的 OpenSSH 私钥:请先运行 ssh-keygen -p -N \"\" -f 你的私钥 导出一份无口令副本。"
+                : "带口令的 OpenSSH 新格式私钥需要 bcrypt_pbkdf,当前没有实现。请先运行 ssh-keygen -p -m PEM 转成 PEM 格式再选它(或 -N \"\" 去掉口令)。");
+        }
+
+        var priv = new SshReader(privatePart);
+        var check1 = priv.UInt32();
+        var check2 = priv.UInt32();
+        if (check1 != check2)
+            throw new SshException("私钥校验值不一致,文件可能被改坏了");
+
+        var type = priv.Text();
+        var key = new SshPrivateKey { PublicBlob = publicBlob };
+
+        switch (type)
+        {
+            case "ssh-ed25519":
+            {
+                priv.String();                   // 公钥(32 字节)
+                var seed = priv.String();        // 私钥 64 字节 = seed || 公钥
+                key._ed25519Seed = seed[..32];
+                key.Algorithm = "ssh-ed25519";
+                key.Summary = "ED25519";
+                break;
+            }
+
+            case "ssh-rsa":
+            {
+                var n = priv.Mpint();
+                var e = priv.Mpint();
+                var d = priv.Mpint();
+                priv.Mpint();                    // iqmp
+                var p = priv.Mpint();
+                var q = priv.Mpint();
+
+                var rsa = RSA.Create();
+                rsa.ImportParameters(new RSAParameters
+                {
+                    Modulus = SshWriter.UnsignedBytes(n),
+                    Exponent = SshWriter.UnsignedBytes(e),
+                    D = SshWriter.UnsignedBytes(d),
+                    P = SshWriter.UnsignedBytes(p),
+                    Q = SshWriter.UnsignedBytes(q),
+                    DP = SshWriter.UnsignedBytes(d % (p - 1)),
+                    DQ = SshWriter.UnsignedBytes(d % (q - 1)),
+                    InverseQ = SshWriter.UnsignedBytes(ModInverse(q, p)),
+                });
+
+                key._rsa = rsa;
+                key.Algorithm = "rsa-sha2-256";
+                key.Summary = $"RSA {rsa.KeySize}";
+                break;
+            }
+
+            case "ecdsa-sha2-nistp256":
+            case "ecdsa-sha2-nistp384":
+            case "ecdsa-sha2-nistp521":
+            {
+                var curve = priv.Text();
+                var point = priv.String();
+                var d = priv.Mpint();
+
+                var (ec, fieldSize, hash) = ImportEc(curve, point);
+                var parameters = ec.ExportParameters(false);
+                parameters.D = SshWriter.UnsignedBytes(d);
+
+                var withKey = ECDsa.Create();
+                withKey.ImportParameters(parameters);
+
+                key._ecdsa = withKey;
+                key._ecFieldSize = fieldSize;
+                key._ecHash = hash;
+                key.Algorithm = type;
+                key.Summary = $"ECDSA {curve}";
+                break;
+            }
+
+            default:
+                throw new SshException($"不支持的私钥类型: {type}(支持 ed25519 / rsa / ecdsa)");
+        }
+
+        key.Comment = priv.Remaining > 0 ? priv.Text() : "";
+        return key;
+    }
+
+    // ---- PEM ----
+
+    private static SshPrivateKey FromPem(string text, string passphrase)
+    {
+        var key = new SshPrivateKey();
+        var secret = string.IsNullOrEmpty(passphrase) ? null : passphrase;
+
+        if (text.Contains("BEGIN ENCRYPTED PRIVATE KEY", StringComparison.Ordinal))
+        {
+            if (secret is null)
+                throw new SshException("这个私钥带口令,请填私钥口令");
+
+            key._rsa = TryImport(() => { var rsa = RSA.Create(); rsa.ImportFromEncryptedPem(text, secret); return rsa; });
+            if (key._rsa is not null)
+            {
+                key.Algorithm = "rsa-sha2-256";
+                key.Summary = $"RSA {key._rsa.KeySize}";
+                key.PublicBlob = BuildRsaBlob(key._rsa);
+                return key;
+            }
+
+            key._ecdsa = TryImport(() => { var ec = ECDsa.Create(); ec.ImportFromEncryptedPem(text, secret); return ec; });
+            if (key._ecdsa is not null)
+                return key.FromEc(ecIsPrimary: true);
+        }
+
+        // 老的加密 PEM(-----BEGIN RSA PRIVATE KEY----- 带 Proc-Type: 4,ENCRYPTED),
+        // .NET 的 ImportFromEncryptedPem 只认 PKCS#8 的 ENCRYPTED PRIVATE KEY,
+        // 这种得靠 BouncyCastle 按 DEK-Info 头自己解。
+        var legacy = TryLegacyPem(text, secret);
+        if (legacy is not null)
+            return legacy;
+
+        // 明文 PEM:PKCS#1 RSA / SEC1 EC / PKCS#8(两种都试)
+        key._rsa = TryImport(() => { var rsa = RSA.Create(); rsa.ImportFromPem(text); return rsa; });
+        if (key._rsa is not null)
+        {
+            key.Algorithm = "rsa-sha2-256";
+            key.Summary = $"RSA {key._rsa.KeySize}";
+            key.PublicBlob = BuildRsaBlob(key._rsa);
+            return key;
+        }
+
+        key._ecdsa = TryImport(() => { var ec = ECDsa.Create(); ec.ImportFromPem(text); return ec; });
+        if (key._ecdsa is not null)
+            return key.FromEc(ecIsPrimary: true);
+
+        // Ed25519 的 PKCS#8:.NET 不认,交给 BouncyCastle。
+        var der = TryDecodeBody(text, "PRIVATE KEY");
+        if (der is not null)
+        {
+            try
+            {
+                var parameters = Org.BouncyCastle.Security.PrivateKeyFactory.CreateKey(der);
+                if (parameters is Ed25519PrivateKeyParameters ed)
+                {
+                    key._ed25519Seed = ed.GetEncoded();
+                    var pub = ed.GeneratePublicKey().GetEncoded();
+                    key.PublicBlob = new SshWriter().String("ssh-ed25519").String(pub).ToArray();
+                    key.Algorithm = "ssh-ed25519";
+                    key.Summary = "ED25519";
+                    return key;
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new SshException($"读不出这个私钥: {ex.Message}");
+            }
+        }
+
+        throw new SshException("认不出这个私钥格式(支持 OpenSSH 新格式、PEM 的 RSA/EC/PKCS#8)");
+    }
+
+    /// <summary>老的加密 PEM:头里有 Proc-Type / DEK-Info,交给 BouncyCastle 解。</summary>
+    private static SshPrivateKey? TryLegacyPem(string text, string? passphrase)
+    {
+        if (!text.Contains("Proc-Type:", StringComparison.Ordinal))
+            return null;
+
+        if (string.IsNullOrEmpty(passphrase))
+            throw new SshException("这个私钥带口令,请填私钥口令");
+
+        AsymmetricKeyParameter? parameters;
+        try
+        {
+            using var reader = new PemReader(new StringReader(text), new FixedPassword(passphrase));
+            parameters = reader.ReadObject() switch
+            {
+                AsymmetricCipherKeyPair pair => pair.Private,
+                AsymmetricKeyParameter single => single,
+                _ => null,
+            };
+        }
+        catch (Exception ex)
+        {
+            throw new SshException($"这个私钥解不开(口令不对?): {ex.Message}", ex);
+        }
+
+        var key = new SshPrivateKey();
+        switch (parameters)
+        {
+            case RsaPrivateCrtKeyParameters rsa:
+            {
+                var rsaKey = RSA.Create();
+                rsaKey.ImportParameters(new RSAParameters
+                {
+                    Modulus = rsa.Modulus.ToByteArrayUnsigned(),
+                    Exponent = rsa.PublicExponent.ToByteArrayUnsigned(),
+                    D = rsa.Exponent.ToByteArrayUnsigned(),
+                    P = rsa.P.ToByteArrayUnsigned(),
+                    Q = rsa.Q.ToByteArrayUnsigned(),
+                    DP = rsa.DP.ToByteArrayUnsigned(),
+                    DQ = rsa.DQ.ToByteArrayUnsigned(),
+                    InverseQ = rsa.QInv.ToByteArrayUnsigned(),
+                });
+
+                key._rsa = rsaKey;
+                key.Algorithm = "rsa-sha2-256";
+                key.Summary = $"RSA {rsaKey.KeySize}";
+                key.PublicBlob = BuildRsaBlob(rsaKey);
+                return key;
+            }
+
+            case ECPrivateKeyParameters ec:
+            {
+                // BC 只给私钥,公钥点自己按 G*d 算。
+                var fieldSize = (ec.Parameters.Curve.FieldSize + 7) / 8;
+                var q = ec.Parameters.G.Multiply(ec.D).Normalize();
+                var point = new byte[1 + fieldSize * 2];
+                point[0] = 0x04;
+                LeftPad(q.AffineXCoord.GetEncoded(), fieldSize).CopyTo(point, 1);
+                LeftPad(q.AffineYCoord.GetEncoded(), fieldSize).CopyTo(point, 1 + fieldSize);
+
+                var curveName = fieldSize switch
+                {
+                    32 => "nistp256",
+                    48 => "nistp384",
+                    _ => "nistp521",
+                };
+
+                var (ecdsa, size, hash) = ImportEc(curveName, point);
+                var explicitParams = ecdsa.ExportParameters(false);
+                explicitParams.D = LeftPad(ec.D.ToByteArrayUnsigned(), fieldSize);
+
+                key._ecdsa = ECDsa.Create(explicitParams);
+                key._ecFieldSize = size;
+                key._ecHash = hash;
+                return key.FromEc(ecIsPrimary: true);
+            }
+
+            case Ed25519PrivateKeyParameters ed:
+            {
+                key._ed25519Seed = ed.GetEncoded();
+                key.PublicBlob = new SshWriter()
+                    .String("ssh-ed25519")
+                    .String(ed.GeneratePublicKey().GetEncoded())
+                    .ToArray();
+                key.Algorithm = "ssh-ed25519";
+                key.Summary = "ED25519";
+                return key;
+            }
+
+            default:
+                throw new SshException("这个加密 PEM 里的密钥类型不支持(只支持 RSA / ECDSA / ED25519)");
+        }
+    }
+
+    private sealed class FixedPassword(string value) : IPasswordFinder
+    {
+        public char[] GetPassword() => value.ToCharArray();
+    }
+
+    private SshPrivateKey FromEc(bool ecIsPrimary)
+    {
+        _ = ecIsPrimary;
+        if (_ecdsa is null)
+            throw new SshException("EC 私钥导入后为空");
+
+        var curve = _ecdsa.KeySize switch
+        {
+            256 => "nistp256",
+            384 => "nistp384",
+            521 => "nistp521",
+            _ => throw new SshException($"不支持的 EC 曲线 {_ecdsa.KeySize} 位"),
+        };
+
+        (_ecFieldSize, _ecHash) = curve switch
+        {
+            "nistp256" => (32, HashAlgorithmName.SHA256),
+            "nistp384" => (48, HashAlgorithmName.SHA384),
+            _ => (66, HashAlgorithmName.SHA512),
+        };
+
+        var p = _ecdsa.ExportParameters(false);
+        var point = new byte[1 + _ecFieldSize * 2];
+        point[0] = 0x04;
+        LeftPad(p.Q.X!, _ecFieldSize).CopyTo(point, 1);
+        LeftPad(p.Q.Y!, _ecFieldSize).CopyTo(point, 1 + _ecFieldSize);
+
+        PublicBlob = new SshWriter()
+            .String($"ecdsa-sha2-{curve}")
+            .String(curve)
+            .String(point)
+            .ToArray();
+
+        Algorithm = $"ecdsa-sha2-{curve}";
+        Summary = $"ECDSA {curve}";
+        return this;
+    }
+
+    private static T? TryImport<T>(Func<T> factory) where T : class
+    {
+        try
+        {
+            return factory();
+        }
+        catch (Exception ex) when (ex is CryptographicException or IOException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    // ---- 签名 ----
+
+    /// <summary>签 authentication 请求要签的那段字节,返回 SSH 线格式的 signature blob。</summary>
+    public byte[] Sign(byte[] data)
+    {
+        if (_ed25519Seed is not null)
+        {
+            var signer = new Ed25519Signer();
+            signer.Init(true, new Ed25519PrivateKeyParameters(_ed25519Seed, 0));
+            signer.BlockUpdate(data, 0, data.Length);
+            return new SshWriter().String("ssh-ed25519").String(signer.GenerateSignature()).ToArray();
+        }
+
+        if (_rsa is not null)
+        {
+            var signature = _rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            return new SshWriter().String("rsa-sha2-256").String(signature).ToArray();
+        }
+
+        if (_ecdsa is not null)
+        {
+            var raw = _ecdsa.SignData(data, _ecHash, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+            var r = raw[.._ecFieldSize];
+            var s = raw[_ecFieldSize..];
+
+            var inner = new SshWriter()
+                .Mpint(new System.Numerics.BigInteger(r, isUnsigned: true, isBigEndian: true))
+                .Mpint(new System.Numerics.BigInteger(s, isUnsigned: true, isBigEndian: true))
+                .ToArray();
+
+            return new SshWriter().String(Algorithm).String(inner).ToArray();
+        }
+
+        throw new SshException("私钥没有可用的签名实现");
+    }
+
+    // ---- 工具 ----
+
+    private static byte[] BuildRsaBlob(RSA rsa)
+    {
+        var p = rsa.ExportParameters(false);
+
+        // 这两个是线格式的 mpint,不是裸字节:最高位为 1 时要补 0x00,
+        // 否则服务端按有符号读成负数,公钥对不上 authorized_keys。
+        return new SshWriter()
+            .String("ssh-rsa")
+            .Mpint(new System.Numerics.BigInteger(p.Exponent!, isUnsigned: true, isBigEndian: true))
+            .Mpint(new System.Numerics.BigInteger(p.Modulus!, isUnsigned: true, isBigEndian: true))
+            .ToArray();
+    }
+
+    private static (ECDsa Key, int FieldSize, HashAlgorithmName Hash) ImportEc(string curve, byte[] point)
+    {
+        var fieldSize = curve switch
+        {
+            "nistp256" => 32,
+            "nistp384" => 48,
+            "nistp521" => 66,
+            _ => throw new SshException($"不支持的曲线: {curve}"),
+        };
+
+        if (point.Length != 1 + fieldSize * 2 || point[0] != 0x04)
+            throw new SshException("EC 公钥点格式不对");
+
+        var parameters = new ECParameters
+        {
+            Curve = curve switch
+            {
+                "nistp256" => ECCurve.NamedCurves.nistP256,
+                "nistp384" => ECCurve.NamedCurves.nistP384,
+                _ => ECCurve.NamedCurves.nistP521,
+            },
+            Q = new ECPoint
+            {
+                X = point[1..(1 + fieldSize)],
+                Y = point[(1 + fieldSize)..],
+            },
+        };
+
+        var hash = curve switch
+        {
+            "nistp256" => HashAlgorithmName.SHA256,
+            "nistp384" => HashAlgorithmName.SHA384,
+            _ => HashAlgorithmName.SHA512,
+        };
+
+        return (ECDsa.Create(parameters), fieldSize, hash);
+    }
+
+    private static byte[] LeftPad(byte[] value, int size)
+    {
+        if (value.Length == size)
+            return value;
+
+        var padded = new byte[size];
+        Buffer.BlockCopy(value, 0, padded, size - value.Length, value.Length);
+        return padded;
+    }
+
+    /// <summary>RSA 的 CRT 参数缺 iqmp,这里按 q^-1 mod p 自己算。</summary>
+    private static System.Numerics.BigInteger ModInverse(System.Numerics.BigInteger value, System.Numerics.BigInteger modulus)
+    {
+        var m0 = modulus;
+        var (x0, x1) = (System.Numerics.BigInteger.Zero, System.Numerics.BigInteger.One);
+        var a = value % modulus;
+        if (modulus == 1)
+            return 0;
+
+        while (a > 1)
+        {
+            var q = a / modulus;
+            (a, modulus) = (modulus, a % modulus);
+            (x0, x1) = (x1 - q * x0, x0);
+        }
+
+        return x1 < 0 ? x1 + m0 : x1;
+    }
+
+    private static string ExtractBody(string pem, string label)
+    {
+        var begin = pem.IndexOf("-----BEGIN " + label + "-----", StringComparison.Ordinal);
+        var end = pem.IndexOf("-----END " + label + "-----", StringComparison.Ordinal);
+        if (begin < 0 || end < 0 || end <= begin)
+            throw new SshException($"PEM 里找不到 {label} 段");
+
+        begin += ("-----BEGIN " + label + "-----").Length;
+        var base64 = pem[begin..end];
+        return new string(base64.Where(c => !char.IsWhiteSpace(c)).ToArray());
+    }
+
+    private static byte[]? TryDecodeBody(string pem, string label)
+    {
+        try
+        {
+            return Convert.FromBase64String(ExtractBody(pem, label));
+        }
+        catch (Exception ex) when (ex is SshException or FormatException)
+        {
+            return null;
+        }
+    }
+}

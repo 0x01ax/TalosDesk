@@ -1,0 +1,747 @@
+using System.Globalization;
+using System.Text;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+
+namespace TalosDesk.Terminal;
+
+/// <summary>
+/// 终端渲染与交互。
+///
+/// 自己画而不是塞一个 TextBox:终端需要按固定网格定位光标、逐格覆盖,
+/// TextBox 的换行与光标模型对不上,硬套会在 shell 重绘提示符时串行。
+///
+/// 颜色:格子自带前景/背景色(来自 SGR),0 表示跟随主题。
+/// 主题色由外部通过依赖属性注入,XAML 里从资源取,这里不写死色值。
+/// </summary>
+public sealed class TerminalControl : FrameworkElement
+{
+    private readonly VtScreen _screen;
+    private readonly DispatcherTimer _renderTimer;
+    private readonly DispatcherTimer _blinkTimer;
+    private readonly Dictionary<uint, SolidColorBrush> _brushes = new(64);
+
+    private Typeface _typeface;
+    private double _fontSize = 13;
+    private double _cellWidth = 8;
+    private double _cellHeight = 17;
+    private bool _dirty = true;
+    private bool _metricsReady;
+
+    /// <summary>视口相对屏幕底部的回滚行数:0 = 跟随输出。</summary>
+    private int _scrollOffset;
+
+    private bool _blinkOn = true;
+    private bool _hasSelection;
+    private bool _dragging;
+    private int _anchorRow;
+    private int _anchorCol;
+    private int _focusRow;
+    private int _focusCol;
+
+    /// <summary>用户按键产生的输入(已转成终端序列,如 "\r"、"\x1b[A")。</summary>
+    public event Action<string>? Input;
+
+    /// <summary>可用网格变了,上层据此调 ConPTY 的 resize。</summary>
+    public event Action<int, int>? GridResized;
+
+    public TerminalControl()
+    {
+        Focusable = true;
+        FocusVisualStyle = null;
+        ClipToBounds = true;
+        Cursor = Cursors.IBeam;
+        SnapsToDevicePixels = true;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
+
+        _typeface = BuildTypeface(MonoFont);
+        _screen = new VtScreen(80, 24);
+
+        // 高频重绘会让 CPU 打满:合并到 ~25fps,人眼已经看不出卡顿。
+        _renderTimer = new DispatcherTimer(DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(40),
+        };
+        _renderTimer.Tick += (_, _) =>
+        {
+            if (!_dirty)
+                return;
+            _dirty = false;
+            InvalidateVisual();
+        };
+        _renderTimer.Start();
+
+        // 光标闪烁与重绘分开计时:闪烁不该触发整屏重画。
+        _blinkTimer = new DispatcherTimer(DispatcherPriority.Input)
+        {
+            Interval = TimeSpan.FromMilliseconds(530),
+        };
+        _blinkTimer.Tick += (_, _) =>
+        {
+            if (!IsKeyboardFocusWithin || _scrollOffset != 0)
+            {
+                _blinkOn = true;
+                return;
+            }
+            _blinkOn = !_blinkOn;
+            _dirty = true;
+        };
+        _blinkTimer.Start();
+    }
+
+    public (int Cols, int Rows) GridSize => (_screen.Cols, _screen.Rows);
+
+    public void Feed(byte[] data)
+    {
+        var before = _screen.HistoryCount;
+        _screen.Feed(data);
+
+        // 用户正往回翻时,新输出不应该把视口推走:历史增长多少就补多少偏移。
+        var added = _screen.HistoryCount - before;
+        if (added > 0 && _scrollOffset > 0)
+            _scrollOffset = Math.Min(_scrollOffset + added, _screen.HistoryCount);
+
+        _dirty = true;
+    }
+
+    public void Reset()
+    {
+        _screen.Reset();
+        _scrollOffset = 0;
+        _hasSelection = false;
+        _dragging = false;
+        _dirty = true;
+    }
+
+    /// <summary>取屏幕最后几行的纯文本。给智能体看输出,行尾空白已裁掉。</summary>
+    public string GetText(int lines)
+    {
+        var count = Math.Clamp(lines, 1, _screen.Rows);
+        var sb = new StringBuilder();
+        for (var i = _screen.Rows - count; i < _screen.Rows; i++)
+            sb.AppendLine(_screen.RowText(_screen.HistoryCount + i));
+        return sb.ToString().TrimEnd();
+    }
+
+    // ---- 依赖属性:颜色与字体从主题注入 ----
+
+    public static readonly DependencyProperty BackgroundProperty =
+        DependencyProperty.Register(nameof(Background), typeof(Brush), typeof(TerminalControl),
+            new FrameworkPropertyMetadata(Brushes.Black, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty ForegroundProperty =
+        DependencyProperty.Register(nameof(Foreground), typeof(Brush), typeof(TerminalControl),
+            new FrameworkPropertyMetadata(Brushes.WhiteSmoke, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty CursorBrushProperty =
+        DependencyProperty.Register(nameof(CursorBrush), typeof(Brush), typeof(TerminalControl),
+            new FrameworkPropertyMetadata(Brushes.DodgerBlue, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty SelectionBrushProperty =
+        DependencyProperty.Register(nameof(SelectionBrush), typeof(Brush), typeof(TerminalControl),
+            new FrameworkPropertyMetadata(new SolidColorBrush(Color.FromArgb(0x40, 0x5B, 0x8C, 0xFF)),
+                FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty MonoFontProperty =
+        DependencyProperty.Register(nameof(MonoFont), typeof(FontFamily), typeof(TerminalControl),
+            new FrameworkPropertyMetadata(new FontFamily("Cascadia Mono, Consolas, Courier New"),
+                FrameworkPropertyMetadataOptions.AffectsRender, OnFontChanged));
+
+    public Brush Background
+    {
+        get => (Brush)GetValue(BackgroundProperty);
+        set => SetValue(BackgroundProperty, value);
+    }
+
+    public Brush Foreground
+    {
+        get => (Brush)GetValue(ForegroundProperty);
+        set => SetValue(ForegroundProperty, value);
+    }
+
+    public Brush CursorBrush
+    {
+        get => (Brush)GetValue(CursorBrushProperty);
+        set => SetValue(CursorBrushProperty, value);
+    }
+
+    public Brush SelectionBrush
+    {
+        get => (Brush)GetValue(SelectionBrushProperty);
+        set => SetValue(SelectionBrushProperty, value);
+    }
+
+    public FontFamily MonoFont
+    {
+        get => (FontFamily)GetValue(MonoFontProperty);
+        set => SetValue(MonoFontProperty, value);
+    }
+
+    public double TerminalFontSize
+    {
+        get => _fontSize;
+        set
+        {
+            if (value <= 0 || Math.Abs(value - _fontSize) < 0.01)
+                return;
+            _fontSize = value;
+            _metricsReady = false;
+            UpdateGrid();
+            InvalidateVisual();
+        }
+    }
+
+    private static void OnFontChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is not TerminalControl term)
+            return;
+        term._typeface = BuildTypeface(term.MonoFont);
+        term._metricsReady = false;
+        term.UpdateGrid();
+        term.InvalidateVisual();
+    }
+
+    private static Typeface BuildTypeface(FontFamily family) =>
+        new(family, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+
+    private Color ThemeForeground =>
+        (Foreground as SolidColorBrush)?.Color ?? Colors.Gainsboro;
+
+    private Color ThemeBackground =>
+        (Background as SolidColorBrush)?.Color ?? Colors.Black;
+
+    private static Color ColorOf(uint rgb) =>
+        Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb);
+
+    /// <summary>同色画刷缓存:一屏上千个格子,不能每格都 new 一个画刷。</summary>
+    private SolidColorBrush BrushOf(Color color)
+    {
+        var key = (uint)((color.R << 16) | (color.G << 8) | color.B);
+        if (_brushes.TryGetValue(key, out var brush) && brush.Color == color)
+            return brush;
+
+        brush = new SolidColorBrush(color);
+        brush.Freeze();
+        _brushes[key] = brush;
+        return brush;
+    }
+
+    protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
+    {
+        base.OnRenderSizeChanged(sizeInfo);
+        UpdateGrid();
+    }
+
+    protected override void OnGotKeyboardFocus(KeyboardFocusChangedEventArgs e)
+    {
+        base.OnGotKeyboardFocus(e);
+        _blinkOn = true;
+        _dirty = true;
+    }
+
+    protected override void OnLostKeyboardFocus(KeyboardFocusChangedEventArgs e)
+    {
+        base.OnLostKeyboardFocus(e);
+        _dirty = true;
+    }
+
+    private void EnsureMetrics(double dpi)
+    {
+        if (_metricsReady)
+            return;
+        var probe = new FormattedText("M", CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+            _typeface, _fontSize, Brushes.White, dpi);
+        _cellWidth = Math.Max(4, probe.WidthIncludingTrailingWhitespace);
+        _cellHeight = Math.Max(10, probe.Height * 1.04);
+        _metricsReady = true;
+    }
+
+    private void UpdateGrid()
+    {
+        if (ActualWidth <= 0 || ActualHeight <= 0)
+            return;
+
+        EnsureMetrics(VisualTreeHelper.GetDpi(this).PixelsPerDip);
+
+        var cols = Math.Max(20, (int)Math.Floor(ActualWidth / _cellWidth));
+        var rows = Math.Max(5, (int)Math.Floor(ActualHeight / _cellHeight));
+        if (cols == _screen.Cols && rows == _screen.Rows)
+            return;
+
+        _screen.Resize(cols, rows);
+        GridResized?.Invoke(cols, rows);
+        _dirty = true;
+    }
+
+    // ---- 绘制 ----
+
+    protected override void OnRender(DrawingContext dc)
+    {
+        var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        EnsureMetrics(dpi);
+
+        dc.DrawRectangle(Background, null, new Rect(RenderSize));
+
+        if (_scrollOffset > _screen.HistoryCount)
+            _scrollOffset = _screen.HistoryCount;
+
+        var cols = _screen.Cols;
+        var rows = _screen.Rows;
+        var top = _screen.HistoryCount - _scrollOffset;
+        var defFg = ThemeForeground;
+        var defBg = ThemeBackground;
+
+        for (var y = 0; y < rows; y++)
+        {
+            var absolute = top + y;
+            var row = _screen.RowAt(absolute);
+            if (!row.IsEmpty)
+                DrawCells(dc, row, y, dpi, defFg, defBg);
+        }
+
+        DrawSelection(dc, top, cols, rows);
+
+        // 回滚指示条:贴在右边缘,半透明,不去挤网格列数。
+        if (_screen.HistoryCount > 0)
+            DrawScrollIndicator(dc, top);
+
+        DrawCursor(dc);
+    }
+
+    private void DrawCells(DrawingContext dc, ReadOnlySpan<Cell> row, int screenRow,
+        double dpi, Color defFg, Color defBg)
+    {
+        var cols = _screen.Cols;
+        var top = screenRow * _cellHeight;
+
+        // 背景先铺:同色相邻格合成一条矩形。
+        var runStart = -1;
+        var runColor = default(Color);
+        for (var x = 0; x < cols; x++)
+        {
+            var cell = x < row.Length ? row[x] : Cell.Blank;
+            var has = cell.Inverse || cell.Bg != 0;
+            var color = cell.Inverse
+                ? (cell.Fg != 0 ? ColorOf(cell.Fg) : defFg)
+                : ColorOf(cell.Bg);
+            if (has && color == defBg)
+                has = false;
+
+            if (has && runStart >= 0 && color == runColor)
+                continue;
+
+            if (runStart >= 0)
+            {
+                dc.DrawRectangle(BrushOf(runColor), null,
+                    new Rect(runStart * _cellWidth, top, (x - runStart) * _cellWidth, _cellHeight));
+                runStart = -1;
+            }
+
+            if (has)
+            {
+                runStart = x;
+                runColor = color;
+            }
+        }
+
+        if (runStart >= 0)
+        {
+            dc.DrawRectangle(BrushOf(runColor), null,
+                new Rect(runStart * _cellWidth, top, (cols - runStart) * _cellWidth, _cellHeight));
+        }
+
+        // 再画字:同色连续段拼成一个 FormattedText,宽字符单独画。
+        var sb = new StringBuilder(96);
+        var textStart = 0;
+        var textColor = defFg;
+        var pending = false;
+
+        void Flush(int endX)
+        {
+            if (pending && sb.Length > 0)
+            {
+                var ft = new FormattedText(sb.ToString(), CultureInfo.CurrentUICulture,
+                    FlowDirection.LeftToRight, _typeface, _fontSize, BrushOf(textColor), dpi);
+                dc.DrawText(ft, new Point(textStart * _cellWidth, top));
+            }
+            sb.Clear();
+            pending = false;
+        }
+
+        for (var x = 0; x < cols; x++)
+        {
+            var cell = x < row.Length ? row[x] : Cell.Blank;
+            if (cell.IsContinuation)
+                continue;
+
+            if (cell.Ch == ' ')
+            {
+                Flush(x);
+                continue;
+            }
+
+            var color = cell.Inverse
+                ? (cell.Bg != 0 ? ColorOf(cell.Bg) : defBg)
+                : (cell.Fg != 0 ? ColorOf(cell.Fg) : defFg);
+
+            var wide = x + 1 < row.Length && row[x + 1].IsContinuation;
+            if (wide)
+            {
+                // 中日韩字符在等宽字体里的实际宽度不一定正好两格,单独定位更稳。
+                Flush(x);
+                var glyph = new FormattedText(cell.Ch.ToString(), CultureInfo.CurrentUICulture,
+                    FlowDirection.LeftToRight, _typeface, _fontSize, BrushOf(color), dpi);
+                dc.DrawText(glyph, new Point(x * _cellWidth, top));
+                continue;
+            }
+
+            if (pending && color != textColor)
+                Flush(x);
+
+            if (!pending)
+            {
+                pending = true;
+                textColor = color;
+                textStart = x;
+            }
+
+            sb.Append(cell.Ch);
+        }
+
+        Flush(cols);
+    }
+
+    private void DrawSelection(DrawingContext dc, int top, int cols, int rows)
+    {
+        if (!_hasSelection)
+            return;
+
+        NormalizeSelection(out var startRow, out var startCol, out var endRow, out var endCol);
+
+        for (var y = 0; y < rows; y++)
+        {
+            var absolute = top + y;
+            if (absolute < startRow || absolute > endRow)
+                continue;
+
+            var from = absolute == startRow ? startCol : 0;
+            var to = absolute == endRow ? Math.Min(endCol, cols - 1) : cols - 1;
+            if (to < from)
+                continue;
+
+            dc.DrawRectangle(SelectionBrush, null, new Rect(
+                from * _cellWidth, y * _cellHeight,
+                (to - from + 1) * _cellWidth, _cellHeight));
+        }
+    }
+
+    private void DrawScrollIndicator(DrawingContext dc, int top)
+    {
+        var total = _screen.TotalRows;
+        if (total <= _screen.Rows)
+            return;
+
+        var trackHeight = ActualHeight;
+        var thumbHeight = Math.Max(24.0, trackHeight * _screen.Rows / total);
+        var travel = trackHeight - thumbHeight;
+        var ratio = total <= _screen.Rows ? 0.0 : (double)top / (total - _screen.Rows);
+        var y = Math.Clamp(ratio * travel, 0, travel);
+
+        var color = ThemeForeground;
+        var brush = new SolidColorBrush(Color.FromArgb(0x30, color.R, color.G, color.B));
+        brush.Freeze();
+        dc.DrawRoundedRectangle(brush, null,
+            new Rect(ActualWidth - 3.5, y, 3, thumbHeight), 1.5, 1.5);
+    }
+
+    private void DrawCursor(DrawingContext dc)
+    {
+        // 往回翻的时候不显示光标,否则会以为光标停在了历史里。
+        if (_scrollOffset != 0 || !IsKeyboardFocusWithin)
+            return;
+
+        var cx = _screen.CursorX * _cellWidth;
+        var cy = _screen.CursorY * _cellHeight;
+        var rect = new Rect(cx, cy, _cellWidth, Math.Max(2, _cellHeight - 1));
+
+        if (_blinkOn)
+            dc.DrawRectangle(CursorBrush, null, rect);
+        else
+            dc.DrawRectangle(null, new Pen(CursorBrush, 1), rect);
+    }
+
+    // ---- 选区 ----
+
+    private void NormalizeSelection(out int startRow, out int startCol, out int endRow, out int endCol)
+    {
+        var forward = _anchorRow < _focusRow
+                      || (_anchorRow == _focusRow && _anchorCol <= _focusCol);
+        if (forward)
+        {
+            startRow = _anchorRow;
+            startCol = _anchorCol;
+            endRow = _focusRow;
+            endCol = _focusCol;
+        }
+        else
+        {
+            startRow = _focusRow;
+            startCol = _focusCol;
+            endRow = _anchorRow;
+            endCol = _anchorCol;
+        }
+    }
+
+    private (int Row, int Col) PointToCell(Point p)
+    {
+        var cols = _screen.Cols;
+        var rows = _screen.Rows;
+        var col = Math.Clamp((int)(p.X / _cellWidth), 0, cols - 1);
+        var row = Math.Clamp((int)(p.Y / _cellHeight), 0, rows - 1);
+        return (_screen.HistoryCount - _scrollOffset + row, col);
+    }
+
+    protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
+    {
+        base.OnMouseLeftButtonDown(e);
+        Focus();
+
+        var (row, col) = PointToCell(e.GetPosition(this));
+        _anchorRow = row;
+        _anchorCol = col;
+        _focusRow = row;
+        _focusCol = col;
+        _hasSelection = false;
+        _dragging = true;
+        CaptureMouse();
+        _dirty = true;
+        e.Handled = true;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!_dragging)
+            return;
+
+        var (row, col) = PointToCell(e.GetPosition(this));
+        if (row == _focusRow && col == _focusCol)
+            return;
+
+        _focusRow = row;
+        _focusCol = col;
+        _hasSelection = true;
+        _dirty = true;
+    }
+
+    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseLeftButtonUp(e);
+        if (!_dragging)
+            return;
+
+        _dragging = false;
+        ReleaseMouseCapture();
+        _hasSelection = _anchorRow != _focusRow || _anchorCol != _focusCol;
+        _dirty = true;
+        e.Handled = true;
+    }
+
+    protected override void OnMouseWheel(MouseWheelEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        ScrollBy(e.Delta > 0 ? 3 : -3);
+        e.Handled = true;
+    }
+
+    private void ScrollBy(int lines)
+    {
+        var next = Math.Clamp(_scrollOffset + lines, 0, _screen.HistoryCount);
+        if (next == _scrollOffset)
+            return;
+        _scrollOffset = next;
+        _dirty = true;
+    }
+
+    /// <summary>选中区域的纯文本,行尾空白裁掉,行间用 CRLF。</summary>
+    private string SelectedText()
+    {
+        if (!_hasSelection)
+            return string.Empty;
+
+        NormalizeSelection(out var startRow, out var startCol, out var endRow, out var endCol);
+
+        var cols = _screen.Cols;
+        var sb = new StringBuilder();
+        for (var r = startRow; r <= endRow; r++)
+        {
+            var row = _screen.RowAt(r);
+            if (!row.IsEmpty)
+            {
+                var from = r == startRow ? Math.Min(startCol, cols - 1) : 0;
+                var to = r == endRow ? Math.Min(endCol, cols - 1) : cols - 1;
+                var line = new StringBuilder();
+                for (var c = from; c <= to && c < row.Length; c++)
+                {
+                    if (!row[c].IsContinuation)
+                        line.Append(row[c].Ch);
+                }
+                while (line.Length > 0 && line[^1] == ' ')
+                    line.Length--;
+                sb.Append(line);
+            }
+
+            if (r != endRow)
+                sb.Append("\r\n");
+        }
+
+        return sb.ToString();
+    }
+
+    private void CopySelection()
+    {
+        var text = SelectedText();
+        if (text.Length == 0)
+            return;
+
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch
+        {
+            // 剪贴板被别的进程占用时不该中断输入。
+        }
+    }
+
+    // ---- 键盘 ----
+
+    protected override void OnTextInput(TextCompositionEventArgs e)
+    {
+        base.OnTextInput(e);
+        var text = e.Text;
+        if (string.IsNullOrEmpty(text))
+            return;
+        if (char.IsControl(text[0]))
+            return;
+        Send(text);
+        e.Handled = true;
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+
+        var ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+        var shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+
+        // Ctrl+C:有选中就复制,没选中才是中断 —— 与常见终端一致。
+        if (ctrl && e.Key == Key.C)
+        {
+            if (_hasSelection)
+                CopySelection();
+            else
+                Send("\x03");
+            e.Handled = true;
+            return;
+        }
+
+        if (ctrl && e.Key == Key.V)
+        {
+            PasteFromClipboard();
+            e.Handled = true;
+            return;
+        }
+
+        if (ctrl && e.Key == Key.Home)
+        {
+            ScrollBy(_screen.HistoryCount);
+            e.Handled = true;
+            return;
+        }
+
+        if (ctrl && e.Key == Key.End)
+        {
+            ScrollBy(-_scrollOffset);
+            e.Handled = true;
+            return;
+        }
+
+        if (shift && e.Key == Key.PageUp)
+        {
+            ScrollBy(_screen.Rows - 1);
+            e.Handled = true;
+            return;
+        }
+
+        if (shift && e.Key == Key.PageDown)
+        {
+            ScrollBy(-(_screen.Rows - 1));
+            e.Handled = true;
+            return;
+        }
+
+        string? seq = e.Key switch
+        {
+            Key.Enter => "\r",
+            Key.Back => "\x7f",
+            Key.Tab => "\t",
+            Key.Escape => "\x1b",
+            Key.Up => "\x1b[A",
+            Key.Down => "\x1b[B",
+            Key.Right => "\x1b[C",
+            Key.Left => "\x1b[D",
+            Key.Home => "\x1b[H",
+            Key.End => "\x1b[F",
+            Key.Delete => "\x1b[3~",
+            Key.PageUp => "\x1b[5~",
+            Key.PageDown => "\x1b[6~",
+            // 只有按住 Ctrl 才是控制字符。漏掉 ctrl 判断会把普通字母 d/z 当成 Ctrl+D/Ctrl+Z 吃掉,
+            // 结果就是键入里打不出 d(连 display 都敲不完)。
+            Key.D when ctrl => "\x04",
+            Key.Z when ctrl => "\x1a",
+            _ => null,
+        };
+
+        if (seq is null)
+            return;
+
+        Send(seq);
+        e.Handled = true;
+    }
+
+    /// <summary>输入即回到底部:用户打字时不该还停在历史里。</summary>
+    private void Send(string seq)
+    {
+        if (_scrollOffset != 0)
+        {
+            _scrollOffset = 0;
+            _dirty = true;
+        }
+        _blinkOn = true;
+        Input?.Invoke(seq);
+    }
+
+    private void PasteFromClipboard()
+    {
+        string text;
+        try
+        {
+            text = Clipboard.GetText();
+        }
+        catch
+        {
+            return;
+        }
+
+        if (string.IsNullOrEmpty(text))
+            return;
+
+        // 终端里的换行是 CR;成段的 \r\n 原样送进去会被 shell 当成两行空命令。
+        text = text.Replace("\r\n", "\r").Replace('\n', '\r');
+        Send(text);
+    }
+}

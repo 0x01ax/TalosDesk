@@ -1,0 +1,34 @@
+# ---- 构建产物 ----
+bin/
+obj/
+[Tt]est[Rr]esults/
+*.user
+*.suo
+.vs/
+
+# ---- 发布与打包产物(体积大,不入库) ----
+artifacts/
+build.log
+rdpcheck.png
+
+# ---- 本机调试脚本与探针输出 ----
+# tools/ 下的一次性 ps1 脚本里写死了测试环境地址与口令,不随仓库发布;
+# 探针工程源码(.cs/.csproj)保留,它们的构建产物与抓包日志忽略。
+tools/**/*.ps1
+tools/**/*.cmd
+!tools/build.ps1
+!tools/make-setup.ps1
+!tools/capture-window.ps1
+tools/artifacts/
+tools/**/bin/
+tools/**/obj/
+tools/**/*.txt
+!tools/*.txt
+tools/**/*.png
+tools/**/*.log
+
+# ---- 编辑器 / OS ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

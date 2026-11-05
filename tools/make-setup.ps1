@@ -1,0 +1,69 @@
+﻿# 打安装包 exe。
+#
+# 本机没有 Inno Setup / WiX,也没法联网装,所以用系统自带的 .NET Framework
+# 编译器把 tools\installer\Setup.cs 编成一个小小的安装器,再把免安装目录压成
+# zip 拼到它末尾。产物是单个 exe:双击就装,不需要预装 .NET 10。
+#
+#   .\tools\build.ps1 -Setup        先出免安装目录再打安装包(推荐)
+#   .\tools\make-setup.ps1          假设免安装目录已经存在
+param(
+    [string]$Version = '1.0.0',
+    [string]$SourceDir = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+$desk = Split-Path $PSScriptRoot
+$artifacts = Join-Path $desk 'artifacts'
+$work = Join-Path $artifacts '_setup'
+$stub = Join-Path $work 'TalosDeskSetup.exe'
+$payload = Join-Path $work 'payload.zip'
+$stage = Join-Path $work 'stage'
+$target = Join-Path $artifacts "TalosDesk-$Version-setup.exe"
+$csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+
+if (-not $SourceDir) { $SourceDir = Join-Path $artifacts "TalosDesk-$Version-win-x64" }
+if (-not (Test-Path (Join-Path $SourceDir 'TalosDesk.exe'))) { throw "没找到 $SourceDir\TalosDesk.exe,先跑 tools\build.ps1" }
+if (-not (Test-Path $csc)) { throw "没找到 csc.exe: $csc" }
+
+if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+New-Item -ItemType Directory -Path $work | Out-Null
+
+Write-Host "== 编译安装器" -ForegroundColor Cyan
+# 版本号写进源码,编译完就把临时源码删掉
+$source = Join-Path $work 'Setup.cs'
+(Get-Content (Join-Path $PSScriptRoot 'installer\Setup.cs') -Raw -Encoding UTF8).Replace('__VERSION__', $Version) |
+    Set-Content $source -Encoding UTF8
+
+& $csc /nologo /target:winexe /platform:anycpu /optimize+ /out:$stub `
+    /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll `
+    /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll `
+    /reference:System.IO.Compression.FileSystem.dll $source
+if ($LASTEXITCODE -ne 0) { throw "csc 编译失败,退出码 $LASTEXITCODE" }
+
+Write-Host "== 打载荷" -ForegroundColor Cyan
+New-Item -ItemType Directory -Path $stage | Out-Null
+Copy-Item (Join-Path $SourceDir '*') $stage -Force
+# 卸载脚本随安装目录落地,注册表里的 UninstallString 指向它
+Copy-Item (Join-Path $PSScriptRoot 'installer\uninstall.cmd') $stage -Force
+Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $payload -CompressionLevel Optimal
+
+Write-Host "== 拼装 $([IO.Path]::GetFileName($target))" -ForegroundColor Cyan
+$mark = [Text.Encoding]::ASCII.GetBytes('TALOSDESKPAYLOAD')
+$zipBytes = [IO.File]::ReadAllBytes($payload)
+$stubBytes = [IO.File]::ReadAllBytes($stub)
+
+$out = [IO.File]::Create($target)
+try {
+    $out.Write($stubBytes, 0, $stubBytes.Length)
+    $out.Write($mark, 0, $mark.Length)
+    $out.Write($zipBytes, 0, $zipBytes.Length)
+    $len = [BitConverter]::GetBytes([int64]$zipBytes.Length)
+    $out.Write($len, 0, 8)
+} finally {
+    $out.Close()
+}
+
+Remove-Item $work -Recurse -Force
+$size = (Get-Item $target).Length / 1MB
+Write-Host ("完成: {0} ({1:N1} MB)" -f $target, $size) -ForegroundColor Green

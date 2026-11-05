@@ -1,0 +1,300 @@
+using System.ComponentModel;
+using System.IO;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+namespace TalosDesk.Rdp;
+
+/// <summary>连 RDP 时能调的参数。</summary>
+public sealed class RdpConnectOptions
+{
+    public required string Host { get; init; }
+
+    public int Port { get; init; } = 3389;
+
+    /// <summary>我们能接受的安全层。服务端会在其中挑一个。</summary>
+    public RdpProtocol RequestedProtocols { get; init; } = RdpProtocol.Tls | RdpProtocol.Hybrid | RdpProtocol.HybridEx;
+
+    /// <summary>上次记住的服务端证书 SHA-256(大写十六进制)。留空表示首次连接,只记录不拦。</summary>
+    public string? ExpectedFingerprint { get; init; }
+
+    public int TimeoutSeconds { get; init; } = 10;
+
+    public Action<string>? Log { get; init; }
+}
+
+/// <summary>
+/// RDP 链路的第一段:TCP → X.224 协商 → TLS。
+/// 后面的 MCS / CredSSP / 图形都跑在这个 <see cref="Stream"/> 上。
+/// </summary>
+public sealed class RdpConnection : IDisposable
+{
+    private readonly TcpClient _client;
+    private bool _disposed;
+
+    private RdpConnection(TcpClient client, Stream stream, SslStream? tls, RdpConnectResult result)
+    {
+        _client = client;
+        Stream = stream;
+        Tls = tls;
+        Result = result;
+    }
+
+    /// <summary>后续阶段读写用这个流:选中的协议不是标准安全层时它是 TLS。</summary>
+    public Stream Stream { get; }
+
+    /// <summary>连接时用的主机名或地址。CredSSP 要拿它拼 TERMSRV/... 服务名。</summary>
+    public string Host { get; private set; } = "";
+
+    public SslStream? Tls { get; }
+
+    public RdpConnectResult Result { get; }
+
+    /// <summary>服务端证书的 SHA-256(大写十六进制,不带分隔符)。</summary>
+    public string CertificateSha256 { get; private set; } = "";
+
+    public X509Certificate2? ServerCertificate { get; private set; }
+
+    public static RdpConnection Connect(RdpConnectOptions options)
+    {
+        var log = options.Log ?? (_ => { });
+        var client = new TcpClient();
+        try
+        {
+            var connect = client.ConnectAsync(options.Host, options.Port);
+            if (!connect.Wait(TimeSpan.FromSeconds(options.TimeoutSeconds)))
+                throw new RdpException($"连接 {options.Host}:{options.Port} 超时");
+
+            log($"TCP 已连上 {options.Host}:{options.Port}");
+
+            var stream = client.GetStream();
+            stream.ReadTimeout = options.TimeoutSeconds * 1000;
+            stream.WriteTimeout = options.TimeoutSeconds * 1000;
+
+            var request = RdpNegotiation.BuildConnectionRequest(options.RequestedProtocols);
+            stream.Write(request, 0, request.Length);
+            log($"发出 X.224 连接请求({request.Length} 字节),请求协议 0x{(int)options.RequestedProtocols:X}");
+
+            byte[] confirm;
+            try
+            {
+                confirm = ReadTpkt(stream);
+            }
+            catch (IOException ex)
+            {
+                // 包格式不对、或者对面根本不是 RDP,服务端会直接关连接而不回确认包。
+                throw new RdpException("服务端在协商阶段直接断开了连接,没有回 X.224 确认包。", ex);
+            }
+
+            var result = RdpNegotiation.ParseConnectionConfirm(confirm);
+            if (result.Failure is { } failure)
+                throw new RdpException($"服务端拒绝了协商:{RdpNegotiation.Describe(failure)}(失败码 {(int)failure})");
+
+            log($"服务端选择:{RdpNegotiation.Describe(result.Protocol)}");
+
+            if (result.Protocol == RdpProtocol.Standard)
+                throw new RdpException(
+                    "服务端要求标准 RDP 安全层(RC4 自协商密钥),这一层目前没有实现。\n" +
+                    "请在服务端开启「要求使用网络级别身份验证」或用 TLS/Hybrid 的策略。");
+
+            var (tls, certificate, fingerprint) = StartTls(stream, options.Host, log);
+
+            // 和 SSH 的主机密钥一样:记了指纹就要求一致,没记就只报不拦。
+            if (!string.IsNullOrEmpty(options.ExpectedFingerprint) &&
+                !string.Equals(options.ExpectedFingerprint, fingerprint, StringComparison.OrdinalIgnoreCase))
+            {
+                tls.Dispose();
+                throw new RdpException(
+                    $"服务端证书和上次不一样(当前 {fingerprint},记录中 {options.ExpectedFingerprint})。\n" +
+                    "如果确实换过证书,把记录里的指纹改掉再连。");
+            }
+
+            return new RdpConnection(client, tls, tls, result)
+            {
+                Host = options.Host,
+                CertificateSha256 = fingerprint,
+                ServerCertificate = certificate,
+            };
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>把异常链里最后一句有用的描述挑出来:外层通常只是「认证失败」。</summary>
+    private static string Describe(Exception ex)
+    {
+        var last = ex;
+        while (last.InnerException is { } inner)
+            last = inner;
+
+        return last is Win32Exception ? $"{last.Message}(Win32 0x{last.HResult:X8})" : last.Message;
+    }
+
+    private static (SslStream Tls, X509Certificate2 Certificate, string Fingerprint) StartTls(Stream inner, string host, Action<string> log)
+    {
+        // 诊断:RDP_TAP=1 时在裸网络流外贴一层字节旁路,按 TLS 记录成帧打印 RX/TX。
+        // 用于钉死 CredSSP→MCS 在同一 TLS 上的交接点(亚因 a 我方 MCS 封装 vs b 服务端 auth 后再发 TLS 报文)。
+        // 默认不设该环境变量时完全不参与数据路径,产品行为不变。
+        if (Environment.GetEnvironmentVariable("RDP_TAP") == "1")
+        {
+            log("RDP_TAP=1:已挂裸流 TLS 记录旁路");
+            inner = new RdpTap(inner, log);
+        }
+
+        X509Certificate2? captured = null;
+        var tls = new SslStream(
+            inner,
+            leaveInnerStreamOpen: true,
+            (_, certificate, _, _) =>
+            {
+                // RDP 服务端用的是机器自签名的证书,系统信任链本来就过不了。
+                // 和 SSH 的主机密钥一样处理:先记下来,下次连同一个指纹才算同机。
+                if (certificate is not null)
+                    captured = X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
+                return true;
+            });
+
+        var protocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+        try
+        {
+            tls.AuthenticateAsClient(new SslClientAuthenticationOptions
+            {
+                TargetHost = host,
+                EnabledSslProtocols = protocols,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                // 关掉 TLS 会话恢复(.NET 10 的 AllowTlsResume)。Schannel 按进程缓存
+                // 会话票据,同进程里「连上→关掉→再连同一台」时第二次握手会带上票据
+                // 试图恢复,但 RDP 服务端每条连接都建全新密钥上下文、并不认这份缓存:
+                // 双方密钥流错位,服务端回的 CredSSP Type2 直接解不开,表现为偶发的
+                // "The decryption operation failed"(0x80090304)。mstsc 也是每次全新握手。
+                AllowTlsResume = false,
+            });
+        }
+        catch (Exception ex) when (ex is AuthenticationException or IOException)
+        {
+            tls.Dispose();
+            // 外层永远只有一句 Authentication failed,根因(Win32 码、安全包没有凭据之类)在内层。
+            // 不把最内层那句带出来,用户只能看到「失败」而拿不到任何线索。
+            throw new RdpException($"TLS 握手失败:{Describe(ex)}", ex);
+        }
+
+        var certificate = captured;
+        if (certificate is null && tls.RemoteCertificate is { } remote)
+            certificate = X509CertificateLoader.LoadCertificate(remote.GetRawCertData());
+
+        if (certificate is null)
+        {
+            tls.Dispose();
+            throw new RdpException("TLS 握完了但服务端没给证书");
+        }
+
+        var fingerprint = Convert.ToHexString(SHA256.HashData(certificate.RawData));
+        log($"TLS 已建立({tls.SslProtocol}),服务端证书 {certificate.Subject}");
+        log($"证书 SHA-256 {fingerprint}");
+        return (tls, certificate, fingerprint);
+    }
+
+    /// <summary>按 TPKT 读一整包(头是 03 00 + 大端长度)。log 给了就把跳过的 MF_RR 报一声。</summary>
+    public static byte[] ReadTpkt(Stream stream, Action<string>? log = null)
+    {
+        while (true)
+        {
+            var header = ReadExactly(stream, 4);
+
+            // T.125 的 Multi Fragment Restart(MF_RR)编码就四个 0 字节,不带 TPKT 头。
+            // NLA 走完时 Windows 服务端会先发它一下复位分段状态,再等客户端的 MCS Connect Initial;
+            // 把它当坏包报出去,就会把「身份验证其实已经过了」误读成连接被断。
+            if (header is [0x00, 0x00, 0x00, 0x00])
+            {
+                log?.Invoke("读到 T.125 MF_RR(00 00 00 00),跳过,继续读下一包");
+                continue;
+            }
+
+            if (header[0] != 0x03)
+            {
+                // 对端在这里发过来的多半不是 TPKT,而是上一阶段没被接走的字节。
+                // 只报一个版本号看不出名堂,顺手再读一截原文贴进异常里。
+                var extra = "";
+                try
+                {
+                    extra = " 后续 " + Convert.ToHexString(ReadExactly(stream, 28));
+                }
+                catch
+                {
+                    // 读不到就算了,不影响原来的结论。
+                }
+
+                throw new RdpException($"TPKT 版本不对:0x{header[0]:X2}({Convert.ToHexString(header)}){extra}");
+            }
+
+            var length = (header[2] << 8) | header[3];
+            if (length < 7)
+                throw new RdpException($"TPKT 长度不合理:{length}");
+
+            var body = ReadExactly(stream, length - 4);
+            var packet = new byte[length];
+            header.CopyTo(packet, 0);
+            body.CopyTo(packet, 4);
+            return packet;
+        }
+    }
+
+    /// <summary>把数据按 TPKT 包一封写出去。</summary>
+    public void WriteTpkt(ReadOnlySpan<byte> payload)
+    {
+        var total = 4 + payload.Length;
+        // 头 + 正文合成一个缓冲一次性写:SslStream 每次 Write 会切成独立 TLS 记录。
+        // 若把 4 字节 TPKT 头和正文分两次写,就会发出「一条只有头的记录 + 一条正文记录」,
+        // Windows RDS 的 MCS 读取要求每个 TPKT PDU 完整落在单条 TLS 记录里,拆开会导致它
+        // 在解析 Connect Initial 时立即断连。参照 FreeRDP/mstsc:整包一次发。
+        var packet = new byte[total];
+        packet[0] = 0x03;
+        packet[1] = 0x00;
+        packet[2] = (byte)(total >> 8);
+        packet[3] = (byte)total;
+        payload.CopyTo(packet.AsSpan(4));
+        Stream.Write(packet, 0, total);
+        Stream.Flush();
+    }
+
+    /// <summary>
+    /// 不做任何封装，把字节原样写到流上。
+    /// FastPath 输入 PDU 只能这样发:它自己就是最外层，取代了 TPKT/X.224/MCS 三层。
+    /// </summary>
+    public void WriteRaw(ReadOnlySpan<byte> payload)
+    {
+        Stream.Write(payload);
+        Stream.Flush();
+    }
+
+    private static byte[] ReadExactly(Stream stream, int count)
+    {
+        var buffer = new byte[count];
+        var offset = 0;
+        while (offset < count)
+        {
+            var read = stream.Read(buffer, offset, count - offset);
+            if (read <= 0)
+                throw new RdpException("服务端提前关闭了连接");
+            offset += read;
+        }
+
+        return buffer;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        Tls?.Dispose();
+        _client.Dispose();
+    }
+}
