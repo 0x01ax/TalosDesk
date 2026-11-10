@@ -90,6 +90,9 @@
     <Compile Include="OrderVariants.cs" />
     <Compile Include="SegmentWalk.cs" />
     <Compile Include="FrameStats.cs" />
+    <Compile Include="GfxParse.cs" />
+    <Compile Include="GfxRebuild.cs" />
+    <Compile Include="GfxRender.cs" />
     <Compile Include="AsciiView.cs" />
     <Compile Include="Crop.cs" />
     <Compile Include="VerifyPng.cs" />

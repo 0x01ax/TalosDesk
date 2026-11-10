@@ -80,6 +80,42 @@ public static class RdpDiagnostics
     /// </summary>
     public static bool CliprdrRdpdrOptions { get; set; }
 
+    // ---- GFX 探针 ----
+
+    /// <summary>
+    /// 诊断开关:声明支持 MS-RDPEGFX,并在服务端建 Graphics 通道时接受它。
+    ///
+    /// 打开后只做能力协商(CAPS_ADVERTISE → CAPS_CONFIRM),不接绘图命令 ——
+    /// 真正的解码由 <see cref="RdpGfxRenderer"/> 做,产品路径默认就走它。
+    /// 这里留着是因为 <see cref="RdpGfxProbe.DumpDirectory"/> 的日志路径还挂在它上面。
+    /// </summary>
+    public static bool GfxProbe { get; set; }
+
+    /// <summary>
+    /// 逃生开关:环境变量 TALOS_GFX_OFF=1 时退回 RDPEGDI 位图 ——
+    /// 不声明 CP_SUPPORT_DYNVC_GFX_PROTOCOL、也不接受 Graphics 通道。
+    ///
+    /// 接上 GFX 后画面完全靠 CA_PROGRESSIVE 解出来,万一那台服务端的编码不走寻常路,
+    /// 用这个开关能一步退回到旧的慢路径,不用改代码重发版。
+    /// </summary>
+    public static bool GfxDisabled { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_GFX_OFF"));
+
+    /// <summary>
+    /// 诊断开关:环境变量 TALOS_GFX_TRACE=1 时,把 GFX 通道每条入站报文的命令序列
+    /// 和本端回的 FRAME_ACKNOWLEDGE 字节都打进日志。
+    ///
+    /// 只在查「服务端为什么断链」这种问题时开:正常一帧几十条命令,日志会涨得很快。
+    /// </summary>
+    public static bool GfxTrace { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_GFX_TRACE"));
+
+    /// <summary>
+    /// 诊断开关:环境变量 TALOS_GFX_NOACK=1 时不回 FRAME_ACKNOWLEDGE。
+    ///
+    /// 用来做单变量对照 —— 如果「不回 ack」也照样断链,那断链就不是 ack 引起的,
+    /// 嫌疑要转到别的地方去。
+    /// </summary>
+    public static bool GfxNoAck { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_GFX_NOACK"));
+
     // ---- 环境变量口径 ----
 
     /// <summary>
@@ -88,6 +124,17 @@ public static class RdpDiagnostics
     /// </summary>
     public static ushort? InputFlagsOverride { get; } =
         ParseInputFlags(Environment.GetEnvironmentVariable("TALOS_INPUT_FLAGS"));
+
+    /// <summary>
+    /// 探针用的覆盖开关:环境变量 TALOS_CS_EARLY_FLAGS(十六进制)非空时替代
+    /// CS_CORE 里的 earlyCapabilityFlags。
+    ///
+    /// 产品默认 0x0043 = ERRINFO(0x01) | WANT_32BPP(0x02) | MONITOR_LAYOUT(0x40),
+    /// 里头**没有** RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL(0x0100) —— 所以服务端
+    /// 从来不建 Graphics 通道。探针置 0x0143 就是为了把这一位补上再看一遍。
+    /// </summary>
+    public static ushort? EarlyCapabilityFlagsOverride { get; } =
+        ParseInputFlags(Environment.GetEnvironmentVariable("TALOS_CS_EARLY_FLAGS"));
 
     /// <summary>
     /// length 字段是否只算事件字节(不含 fpInputHeader/length1)。
@@ -104,4 +151,11 @@ public static class RdpDiagnostics
     /// <summary>解析 TALOS_FP_LEN:只认 excl(不分大小写)。</summary>
     internal static bool ParseFastPathLength(string? raw) =>
         string.Equals(raw, "excl", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>解析开关型环境变量:1/true/on/yes 算打开。</summary>
+    internal static bool ParseSwitch(string? raw) =>
+        raw is not null &&
+        (raw == "1" || raw.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+            raw.Equals("on", StringComparison.OrdinalIgnoreCase) ||
+            raw.Equals("yes", StringComparison.OrdinalIgnoreCase));
 }

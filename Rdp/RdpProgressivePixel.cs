@@ -1,0 +1,463 @@
+using System;
+
+namespace TalosDesk.Rdp;
+
+/// <summary>
+/// CA_PROGRESSIVE **首遍**(WBT_TILE_PROGRESSIVE_FIRST)的像素重建:
+/// RLGR1 系数 → 逆量化 → 三级逆 DWT → YCbCr→BGRA。
+///
+/// 口径逐条对着 FreeRDP 的实现抄,不靠猜:
+///   libfreerdp/codec/progressive.c  progressive_rfx_decode_component /
+///                                   progressive_rfx_dwt_2d_decode_block / idwt_x / idwt_y
+///   libfreerdp/codec/rfx_quantization.c  rfx_quantization_decode
+///
+/// 子带布局(region flags 含 RFX_DWT_REDUCE_EXTRAPOLATE 时低带比高带多一个系数,
+/// 是 33/31 而不是 32/32,整块仍然正好 4096):
+/// <code>
+///   HL1    0     31×33  1023
+///   LH1    1023  33×31  1023
+///   HH1    2046  31×31   961
+///   HL2    3007  16×17   272
+///   LH2    3279  17×16   272
+///   HH2    3551  16×16   256
+///   HL3    3807   8×9     72
+///   LH3    3879   9×8     72
+///   HH3    3951   8×8     64
+///   LL3    4015   9×9     81   ← 先做一维差分累加,再一起逆量化
+/// </code>
+///
+/// 逆量化是左移:coefficient &lt;&lt;= (分量量化表[子带] + 渐进量化表[子带] − 1)。
+/// 经典 RFX 没有渐进表(当 0 看),等价于「quant − 1」;渐进表多给的那几位是**精度余量**,
+/// 编码端也多移了同样多,两边抵消,解出来的系数始终是 11.5 定点(×32)。
+/// 真机实测(quality 50 那张表):分量 LL3=6、渐进 LL3=1 → 移 6 位。
+///
+/// 真机验证:把 gfxdump 里三帧的首遍完整解出来拼成 1024×768,192/192 个 tile 铺满全屏,
+/// 画面就是那台机器的锁屏(Administrator / 欢迎),无错位无色偏。
+/// </summary>
+public static class RdpProgressivePixel
+{
+    public const int TileSize = 64;
+
+    /// <summary>一个 64×64 tile、单个分量的系数个数 = 像素数。</summary>
+    public const int CoefficientCount = TileSize * TileSize;
+
+    /// <summary>子带,顺序就是系数在缓冲区里的先后顺序。</summary>
+    public enum Band
+    {
+        HL1,
+        LH1,
+        HH1,
+        HL2,
+        LH2,
+        HH2,
+        HL3,
+        LH3,
+        HH3,
+        LL3,
+    }
+
+    private static readonly int[] BandOffsets =
+    [
+        0, 1023, 2046, 3007, 3279, 3551, 3807, 3879, 3951, 4015,
+    ];
+
+    private static readonly int[] BandLengths =
+    [
+        1023, 1023, 961, 272, 272, 256, 72, 72, 64, 81,
+    ];
+
+    /// <summary>LL3 的起点与长度 —— 只有这一个子带要先做差分累加。</summary>
+    private const int Ll3Offset = 4015;
+    private const int Ll3Length = 81;
+
+    /// <summary>
+    /// RFX_COMPONENT_CODEC_QUANT:十个子带的量化值各 4 位,共 5 字节。
+    /// 位序是**低半字节在前**:b0 低=LL3、b0 高=HL3、b1 低=LH3 …… b4 高=HH1。
+    /// </summary>
+    public readonly record struct QuantTable(
+        int Ll3, int Hl3, int Lh3, int Hh3,
+        int Hl2, int Lh2, int Hh2,
+        int Hl1, int Lh1, int Hh1)
+    {
+        public int this[Band band] => band switch
+        {
+            Band.HL1 => Hl1,
+            Band.LH1 => Lh1,
+            Band.HH1 => Hh1,
+            Band.HL2 => Hl2,
+            Band.LH2 => Lh2,
+            Band.HH2 => Hh2,
+            Band.HL3 => Hl3,
+            Band.LH3 => Lh3,
+            Band.HH3 => Hh3,
+            _ => Ll3,
+        };
+
+        /// <summary>从 5 字节量化表里读一张分量表。</summary>
+        public static bool TryRead(ReadOnlySpan<byte> data, out QuantTable table)
+        {
+            table = default;
+            if (data.Length < 5)
+                return false;
+
+            table = new QuantTable(
+                data[0] & 0x0F,     // LL3
+                data[0] >> 4,       // HL3
+                data[1] & 0x0F,     // LH3
+                data[1] >> 4,       // HH3
+                data[2] & 0x0F,     // HL2
+                data[2] >> 4,       // LH2
+                data[3] & 0x0F,     // HH2
+                data[3] >> 4,       // HL1 —— 注意这一对跨在字节 3、4 之间
+                data[4] & 0x0F,     // LH1
+                data[4] >> 4);      // HH1
+            return true;
+        }
+
+        /// <summary>调试用:十个子带一行打印出来。</summary>
+        public override string ToString() =>
+            $"LL3={Ll3} HL3={Hl3} LH3={Lh3} HH3={Hh3} HL2={Hl2} LH2={Lh2} HH2={Hh2} " +
+            $"HL1={Hl1} LH1={Lh1} HH1={Hh1}";
+    }
+
+    /// <summary>
+    /// tile 头里的 RFX_TILE_DIFFERENCE:置位表示这一份系数是**增量**,
+    /// 要加上该 tile 上一帧留在屏幕上的系数,而不是直接覆盖。
+    /// 参考实现里叫 coeffDiff,累加发生在逆 DWT **之前**,累加的是已逆量化的系数。
+    /// </summary>
+    public const int TileDifferenceFlag = 0x01;
+
+    /// <summary>
+    /// 一个 tile 分量解码器。内部缓冲区复用 —— 一屏 1024×768 就是 192 个 tile,
+    /// 每 tile 三个分量都要过一遍,别在这些地方反复分配。
+    /// </summary>
+    public sealed class Decoder
+    {
+        private readonly short[] _y = new short[CoefficientCount];
+        private readonly short[] _cb = new short[CoefficientCount];
+        private readonly short[] _cr = new short[CoefficientCount];
+        private readonly short[] _temp = new short[CoefficientCount];
+
+        /// <summary>
+        /// 解一个 64×64 tile,输出 BGRA(每像素 4 字节,行距 <paramref name="stride"/> 字节)。
+        /// 三个分量的量化表都要给:分量表按 tile 头里的 quantIdx 选,渐进表按 progressiveQuality 选。
+        /// </summary>
+        public bool TryDecodeTile(
+            ReadOnlySpan<byte> yData,
+            ReadOnlySpan<byte> cbData,
+            ReadOnlySpan<byte> crData,
+            QuantTable quantY,
+            QuantTable quantCb,
+            QuantTable quantCr,
+            QuantTable progY,
+            QuantTable progCb,
+            QuantTable progCr,
+            Span<byte> bgra,
+            int stride)
+        {
+            if (bgra.Length < (TileSize - 1) * stride + TileSize * 4)
+                return false;
+
+            if (!TryReadCoefficients(yData, quantY, progY, _y) ||
+                !TryReadCoefficients(cbData, quantCb, progCb, _cb) ||
+                !TryReadCoefficients(crData, quantCr, progCr, _cr))
+                return false;
+
+            RenderCoefficients(_y, _cb, _cr, bgra, stride);
+            return true;
+        }
+
+        /// <summary>
+        /// 只解系数,不重建像素:熵解码 → LL3 差分还原 → 逆量化。
+        /// 跨帧累加(<see cref="TileDifferenceFlag"/>)要由调用方在这之后做,
+        /// 所以这里不碰 DWT —— 逆 DWT 会把系数就地改掉。
+        /// </summary>
+        public static bool TryReadCoefficients(
+            ReadOnlySpan<byte> data, QuantTable quant, QuantTable progressive, Span<short> coefficients)
+        {
+            if (coefficients.Length < CoefficientCount)
+                return false;
+
+            RdpRlgr1.Decode(data, coefficients[..CoefficientCount], out _, out _);
+
+            if (!TryDifferentialDecode(coefficients[..CoefficientCount]))
+                return false;
+
+            return TryDequantize(coefficients[..CoefficientCount], quant, progressive);
+        }
+
+        /// <summary>系数 → 64×64 BGRA。内部先拷贝,调用方的系数不受影响(下一帧还要拿它做累加)。</summary>
+        public void RenderCoefficients(
+            ReadOnlySpan<short> y, ReadOnlySpan<short> cb, ReadOnlySpan<short> cr,
+            Span<byte> bgra, int stride)
+        {
+            y[..CoefficientCount].CopyTo(_y);
+            cb[..CoefficientCount].CopyTo(_cb);
+            cr[..CoefficientCount].CopyTo(_cr);
+            RenderInPlace(bgra, stride);
+        }
+
+        /// <summary>已经在内部缓冲区里的三个分量 → BGRA。三级逆 DWT 就地进行。</summary>
+        private void RenderInPlace(Span<byte> bgra, int stride)
+        {
+            // 从最粗的第三级往第一级重建:3 → 2 → 1,每级把四带合成一块更大的空间域。
+            InverseDwtBlock(_y, 3807, 3, _temp);
+            InverseDwtBlock(_y, 3007, 2, _temp);
+            InverseDwtBlock(_y, 0, 1, _temp);
+
+            InverseDwtBlock(_cb, 3807, 3, _temp);
+            InverseDwtBlock(_cb, 3007, 2, _temp);
+            InverseDwtBlock(_cb, 0, 1, _temp);
+
+            InverseDwtBlock(_cr, 3807, 3, _temp);
+            InverseDwtBlock(_cr, 3007, 2, _temp);
+            InverseDwtBlock(_cr, 0, 1, _temp);
+
+            ToBgra(_y, _cb, _cr, bgra, stride);
+        }
+    }
+
+    /// <summary>
+    /// LL3 的一维差分累加(MS-RDPRFX 3.1.8.1.5)。整段 81 个系数**不分行**地累加,
+    /// 参考实现就是一根直线扫到底,分行做反而对不上。
+    /// </summary>
+    public static bool TryDifferentialDecode(Span<short> coeffs)
+    {
+        for (var i = 1; i < Ll3Length; i++)
+        {
+            var index = Ll3Offset + i;
+            var sum = coeffs[index] + coeffs[index - 1];
+            if (sum > short.MaxValue || sum < short.MinValue)
+                return false;
+            coeffs[index] = (short)sum;
+        }
+
+        return true;
+    }
+
+    /// <summary>逐子带左移还原量级。shift 为 0 就是没量化,直接跳过。</summary>
+    public static bool TryDequantize(Span<short> coeffs, QuantTable quant, QuantTable progressive)
+    {
+        for (var i = 0; i < BandOffsets.Length; i++)
+        {
+            var band = (Band)i;
+            var shift = quant[band] + progressive[band] - 1;
+            if (shift < 0)
+                return false;
+            if (shift == 0)
+                continue;
+
+            var offset = BandOffsets[i];
+            var length = BandLengths[i];
+            for (var j = 0; j < length; j++)
+            {
+                var index = offset + j;
+                var value = (long)coeffs[index] << shift;
+                coeffs[index] = value > short.MaxValue ? short.MaxValue
+                    : value < short.MinValue ? short.MinValue
+                    : (short)value;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 一级二维逆小波:把 baseOffset 处的 HL/LH/HH/LL 四带合成
+    /// (低带数 + 高带数)² 的空间域,结果就地写回 baseOffset 起。
+    ///
+    /// 低带数 = (64 &gt;&gt; level) + 1,高带数 = level==1 ? 31 : (64 + 2^(level−1)) &gt;&gt; level
+    /// —— 这两个 +1 就是「extrapolate」的痕迹,写成 32/32 会整体错位。
+    /// </summary>
+    public static void InverseDwtBlock(short[] buffer, int baseOffset, int level, short[] temp)
+    {
+        var bandL = (TileSize >> level) + 1;
+        var bandH = level == 1 ? (TileSize >> 1) - 1 : (TileSize + (1 << (level - 1))) >> level;
+        var width = bandL + bandH;
+
+        var hl = baseOffset;
+        var lh = hl + bandH * bandL;
+        var hh = lh + bandL * bandH;
+        var ll = hh + bandH * bandH;
+
+        var lOffset = 0;
+        var hOffset = bandL * width;
+
+        // 横向:LL+HL → L,LH+HH → H
+        IdwtX(buffer, ll, bandL, buffer, hl, bandH, temp, lOffset, width, bandL, bandH, bandL);
+        IdwtX(buffer, lh, bandL, buffer, hh, bandH, temp, hOffset, width, bandL, bandH, bandH);
+
+        // 纵向:L+H → 整块
+        IdwtY(temp, lOffset, width, temp, hOffset, width, buffer, baseOffset, width, bandL, bandH, width);
+    }
+
+    /// <summary>横向逆变换:每次处理一行,输出 2×高带数 个样本。</summary>
+    private static void IdwtX(
+        short[] low, int lowStart, int lowStep,
+        short[] high, int highStart, int highStep,
+        short[] dst, int dstStart, int dstStep,
+        int lowCount, int highCount, int dstCount)
+    {
+        for (var i = 0; i < dstCount; i++)
+        {
+            var pL = lowStart + i * lowStep;
+            var pH = highStart + i * highStep;
+            var pX = dstStart + i * dstStep;
+
+            var h0 = high[pH++];
+            var l0 = low[pL++];
+            var x0 = Clamp(l0 - h0);
+            var x2 = Clamp(l0 - h0);
+
+            for (var j = 0; j < highCount - 1; j++)
+            {
+                var h1 = high[pH++];
+                l0 = low[pL++];
+                x2 = Clamp(l0 - (h0 + h1) / 2);
+                var x1 = Clamp((x0 + x2) / 2 + 2 * h0);
+                dst[pX++] = x0;
+                dst[pX++] = x1;
+                x0 = x2;
+                h0 = h1;
+            }
+
+            if (lowCount <= highCount + 1)
+            {
+                if (lowCount <= highCount)
+                {
+                    dst[pX++] = x2;
+                    dst[pX] = Clamp(x2 + 2 * h0);
+                }
+                else
+                {
+                    l0 = low[pL++];
+                    x0 = Clamp(l0 - h0);
+                    dst[pX++] = x2;
+                    dst[pX++] = Clamp((x0 + x2) / 2 + 2 * h0);
+                    dst[pX] = x0;
+                }
+            }
+            else
+            {
+                l0 = low[pL++];
+                x0 = Clamp(l0 - h0 / 2);
+                dst[pX++] = x2;
+                dst[pX++] = Clamp((x0 + x2) / 2 + 2 * h0);
+                dst[pX++] = x0;
+                l0 = low[pL++];
+                dst[pX] = Clamp((x0 + l0) / 2);
+            }
+        }
+    }
+
+    /// <summary>纵向逆变换:每次处理一列,输入是已经横向重建过的 L、H 两片。</summary>
+    private static void IdwtY(
+        short[] low, int lowStart, int lowStep,
+        short[] high, int highStart, int highStep,
+        short[] dst, int dstStart, int dstStep,
+        int lowCount, int highCount, int dstCount)
+    {
+        for (var i = 0; i < dstCount; i++)
+        {
+            var pL = lowStart + i;
+            var pH = highStart + i;
+            var pX = dstStart + i;
+
+            var h0 = high[pH];
+            pH += highStep;
+            var l0 = low[pL];
+            pL += lowStep;
+            var x0 = Clamp(l0 - h0);
+            var x2 = Clamp(l0 - h0);
+
+            for (var j = 0; j < highCount - 1; j++)
+            {
+                var h1 = high[pH];
+                pH += highStep;
+                l0 = low[pL];
+                pL += lowStep;
+                x2 = Clamp(l0 - (h0 + h1) / 2);
+                var x1 = Clamp((x0 + x2) / 2 + 2 * h0);
+                dst[pX] = x0;
+                pX += dstStep;
+                dst[pX] = x1;
+                pX += dstStep;
+                x0 = x2;
+                h0 = h1;
+            }
+
+            if (lowCount <= highCount + 1)
+            {
+                if (lowCount <= highCount)
+                {
+                    dst[pX] = x2;
+                    pX += dstStep;
+                    dst[pX] = Clamp(x2 + 2 * h0);
+                }
+                else
+                {
+                    l0 = low[pL];
+                    x0 = Clamp(l0 - h0);
+                    dst[pX] = x2;
+                    pX += dstStep;
+                    dst[pX] = Clamp((x0 + x2) / 2 + 2 * h0);
+                    pX += dstStep;
+                    dst[pX] = x0;
+                }
+            }
+            else
+            {
+                l0 = low[pL];
+                pL += lowStep;
+                x0 = Clamp(l0 - h0 / 2);
+                dst[pX] = x2;
+                pX += dstStep;
+                dst[pX] = Clamp((x0 + x2) / 2 + 2 * h0);
+                pX += dstStep;
+                dst[pX] = x0;
+                pX += dstStep;
+                l0 = low[pL];
+                dst[pX] = Clamp((x0 + l0) / 2);
+            }
+        }
+    }
+
+    // YCbCr→RGB 的定点系数:参考实现是 1.402525 / 0.714401 / 0.343730 / 1.769905
+    // 各乘 2^16 取整,最后整体 >>11(2^16 × 2^5,其中 2^5 是系数的 5 位小数)。
+    private const long CrToR = 91919;
+    private const long CrToG = 46829;
+    private const long CbToG = 22527;
+    private const long CbToB = 116012;
+
+    /// <summary>
+    /// 三分量拼成 BGRA。系数是 11.5 定点,所以 Y 先补 128&lt;&lt;5 = 4096 再整体放大 2^16,
+    /// 最后一次 >>21 把 2^16 和 2^5 一起去掉。Cb/Cr 以 0 为中心,不用加偏移。
+    /// </summary>
+    private static void ToBgra(short[] y, short[] cb, short[] cr, Span<byte> bgra, int stride)
+    {
+        for (var row = 0; row < TileSize; row++)
+        {
+            for (var col = 0; col < TileSize; col++)
+            {
+                var i = row * TileSize + col;
+                var luminance = ((long)y[i] + 4096) << 16;
+                var r = (luminance + cr[i] * CrToR) >> 21;
+                var g = (luminance - cb[i] * CbToG - cr[i] * CrToG) >> 21;
+                var b = (luminance + cb[i] * CbToB) >> 21;
+
+                var o = row * stride + col * 4;
+                bgra[o] = ClipByte(b);
+                bgra[o + 1] = ClipByte(g);
+                bgra[o + 2] = ClipByte(r);
+                bgra[o + 3] = 255;
+            }
+        }
+    }
+
+    /// <summary>和 C 的 clampi16 一致:夹到 int16 范围后再截断。</summary>
+    private static short Clamp(int value) =>
+        value < short.MinValue ? short.MinValue : value > short.MaxValue ? short.MaxValue : (short)value;
+
+    private static byte ClipByte(long value) =>
+        value < 0 ? (byte)0 : value > 255 ? (byte)255 : (byte)value;
+}

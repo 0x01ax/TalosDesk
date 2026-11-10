@@ -17,6 +17,50 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
+        // --gfxparse <目录>:离线把一个 gfxdump 目录里落盘的 CA_PROGRESSIVE 报文拆开,
+        // 不联网。用来验证 RdpGfxProgressive 的容器解析认不认得全服务端的字节。
+        if (args.Length >= 2 && args[0] == "--gfxparse")
+            return GfxParse.Run(args[1]);
+
+        // --gfxrender <目录> [输出目录]:把首遍 tile 真的解成像素拼成 PNG。
+        // 容器 → RLGR1 → 逆量化 → 逆 DWT → YCbCr→RGB 整条链路的终检。
+        if (args.Length >= 2 && args[0] == "--gfxrender")
+            return GfxRender.Run(args[1], args.Length >= 3 ? args[2] : null);
+
+        // gfx:声明 DYNVC_GFX,接受 Graphics 通道,回一遭能力集,再把服务端发来的
+        // RDP8 压缩报文解开、逐条报出 GFX 命令和 codecID —— 回答「到底发不发 H.264」。
+        //
+        // 必须排在任何 RdpDiagnostics 访问之前:earlyCapabilityFlags 的覆盖值是
+        // 静态初始化时从环境变量读的,而下面的 nopers 那批就会触发初始化。
+        if (Array.IndexOf(args, "gfx") > 0 || Array.IndexOf(args, "gfxavc") > 0 ||
+            Array.IndexOf(args, "gfxavc0") > 0 || Array.IndexOf(args, "gfxdump") > 0)
+        {
+            Environment.SetEnvironmentVariable("TALOS_CS_EARLY_FLAGS", "0143");
+            RdpDiagnostics.GfxProbe = true;
+
+            // gfxavc / gfxavc0:单变量对照 —— 只报 8.1 + 10.2 两档,
+            // 前者声明 AVC420_ENABLED,后者 flags=0(看「服务端装死」到底因为哪一个)。
+            RdpGfxProbe.AdvertiseAvc = Array.IndexOf(args, "gfxavc") > 0 ||
+                Array.IndexOf(args, "gfxavc0") > 0;
+            if (Array.IndexOf(args, "gfxavc0") > 0)
+                RdpGfxProbe.AvcFlags = 0;
+
+            // gfxdump:能力集走默认那两档(8.0 + 10.3),但把服务端发来的每条 GFX 报文
+            // 拆完信封、解完 RDP8 之后原样写成 gfxdump\msg-NNNN.bin,
+            // 给 CA_PROGRESSIVE 解码器的离线实验当 golden 数据。
+            if (Array.IndexOf(args, "gfxdump") > 0)
+            {
+                RdpGfxProbe.DumpDirectory = Path.Combine(Directory.GetCurrentDirectory(), "gfxdump");
+                Console.WriteLine($"gfxdump:明文报文落盘到 {RdpGfxProbe.DumpDirectory}");
+            }
+
+            Console.WriteLine("gfx:earlyCapabilityFlags=0x0143(加 DYNVC_GFX)," +
+                "接受 Graphics 通道,报" +
+                (RdpGfxProbe.AdvertiseAvc
+                    ? $"8.1 + 10.2 两档能力,flags=0x{RdpGfxProbe.AvcFlags:X}。"
+                    : "8.0 + 10.3 两档能力,flags=0。"));
+        }
+
         // 全局诊断标记:nopers = 抹掉 PERSISTENT,noenc = 抹掉 ENCRYPT_RDP。
         // 放最前面是因为 --desk 和 --clipidle 两条路都要能用同一个标记做 A/B。
         if (Array.IndexOf(args, "nopers") > 0)

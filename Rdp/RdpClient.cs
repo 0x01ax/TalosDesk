@@ -63,6 +63,39 @@ public sealed class RdpClient : IRemoteSession
 
     private ushort? _drdynvcChannel;
     private ushort? _displayChannel;
+
+    /// <summary>
+    /// GFX 通道号。服务端建了 <c>Microsoft::Windows::RDS::Graphics</c> 才有值 ——
+    /// 有它的时候画面全走 GFX(CA_PROGRESSIVE),慢路径位图就成了后备。
+    /// </summary>
+    private ushort? _gfxChannel;
+
+    /// <summary>GFX 报文的分片缓冲。一条报文可能被拆成 DATA_FIRST + 若干 DATA。</summary>
+    private List<byte>? _gfxPending;
+
+    /// <summary>DATA_FIRST 声明的整条报文长度,没声明(0)时按「不拆片」处理。</summary>
+    private int _gfxExpected;
+
+    /// <summary>GFX 的拆包器(拆信封 + RDP8 解压)。RDP8 的历史跨报文连续,必须全通道共用一个。</summary>
+    private readonly RdpGfxWire _gfxWire = new();
+
+    /// <summary>GFX 绘图命令分派器。画布换掉(改分辨率)时重建,所以不是 readonly。</summary>
+    private RdpGfxRenderer? _gfx;
+
+    /// <summary>原始 GFX 报文落盘的序号(TALOS_GFX_RAWDIR 打开时用)。</summary>
+    private int _gfxRawCount;
+
+    /// <summary>GFX 的第几帧、上一次打统计日志时的帧号、能力集是否已打过日志。</summary>
+    private int _gfxLoggedFrame;
+
+    private bool _gfxCapsLogged;
+
+    /// <summary>
+    /// 诊断用的时钟:给每条 GFX 报文打个到达时刻。帧率不对时靠相邻两条的时间差
+    /// 分辨「服务端在憋」还是「我们在拖」—— 二者调优方向完全不同。
+    /// </summary>
+    private static readonly System.Diagnostics.Stopwatch GfxClock = System.Diagnostics.Stopwatch.StartNew();
+
     private ushort? _cliprdrChannel;
     private ushort? _rdpdrChannel;
 
@@ -861,24 +894,193 @@ public sealed class RdpClient : IRemoteSession
 
             case RdpDynamicChannel.CmdCreate:
             {
-                // 只认显示器布局通道:其它通道答应了也用不上,明确拒绝比干挂着好。
-                var supported = pdu.ChannelName == RdpDynamicChannel.DisplayControlChannelName;
-                if (supported)
+                // 默认只认显示器布局通道和 GFX:其它通道答应了也用不上,明确拒绝比干挂着好。
+                // GFX 不在时(TALOS_GFX_OFF=1)只认显示器布局。
+                var display = pdu.ChannelName == RdpDynamicChannel.DisplayControlChannelName;
+                var gfx = !display && !RdpDiagnostics.GfxDisabled && pdu.ChannelName == RdpGfxProbe.ChannelName;
+                var supported = display || gfx;
+
+                if (display)
                     _displayChannel = pdu.ChannelId;
+                else if (gfx)
+                    _gfxChannel = pdu.ChannelId;
 
                 SendChannelData(drdynvc, RdpDynamicChannel.BuildCreateResponse(
                     pdu.ChannelId, supported ? 0 : RdpDynamicChannel.StatusNotFound));
                 _log($"RDP 动态通道 {pdu.ChannelName ?? "(未命名)"}" +
                     (supported ? $" 已接受(通道 {pdu.ChannelId})" : " 不受支持,已拒绝"));
+
+                // 通道建好后服务端不会主动发东西,它在等客户端的能力集 —— 不发就永远静默。
+                if (gfx)
+                {
+                    var caps = RdpGfxProbe.BuildCapsAdvertise();
+                    SendChannelData(drdynvc, RdpDynamicChannel.BuildData(pdu.ChannelId, caps));
+                    _log($"RDP gfx 已回能力集({caps.Length} 字节){Convert.ToHexString(caps)}");
+                }
+
                 break;
             }
 
             case RdpDynamicChannel.CmdData:
             case RdpDynamicChannel.CmdDataFirst:
+                if (_gfxChannel == pdu.ChannelId)
+                {
+                    OnGfxData(pdu);
+                    break;
+                }
+
                 // 显示器布局通道上服务端也可能回数据(比如它自己的能力通告),先只记录下来。
                 _log($"RDP 动态通道 {pdu.ChannelId} 回数据 {pdu.Payload.Length} 字节: " +
                     Convert.ToHexString(pdu.Payload.AsSpan(0, Math.Min(24, pdu.Payload.Length))));
                 break;
+        }
+    }
+
+    /// <summary>
+    /// 收 GFX 通道的数据。一条 GFX 报文可能被拆成 DATA_FIRST + 若干 DATA,
+    /// 只解首片的话读到的永远是半截压缩流 —— 所以先拼齐再拆信封。
+    /// </summary>
+    private void OnGfxData(RdpDynamicChannel.Pdu pdu)
+    {
+        if (RdpDiagnostics.GfxTrace)
+            _log($"RDP gfx 入站片 {(pdu.Cmd == RdpDynamicChannel.CmdDataFirst ? "DATA_FIRST" : "DATA")} " +
+                $"头 0x{pdu.Header:X2} 通道 {pdu.ChannelId} {pdu.Payload.Length} 字节 " +
+                $"声明总长 {pdu.TotalLength} 已拼 {_gfxPending?.Count ?? 0}");
+
+        if (pdu.Cmd == RdpDynamicChannel.CmdDataFirst)
+        {
+            // 上一条报文如果还没拼完就来了新的首片,那份半截数据没救了 —— 但必须记下来:
+            // 漏掉它会让 RDP8 的解压历史错位,后面整条链都是错的。
+            if (_gfxPending is not null && _gfxPending.Count < _gfxExpected)
+                _log($"RDP gfx 半截报文被新首片顶掉:已拼 {_gfxPending.Count} / 声明 {_gfxExpected} 字节");
+
+            _gfxPending = new List<byte>(Math.Max(pdu.TotalLength, pdu.Payload.Length));
+            _gfxExpected = pdu.TotalLength;
+            _gfxPending.AddRange(pdu.Payload);
+        }
+        else if (_gfxPending is null)
+        {
+            // 没有首片的独立报文:整条就是一条完整报文。
+            ProcessGfx(pdu.Payload);
+            return;
+        }
+        else
+        {
+            _gfxPending.AddRange(pdu.Payload);
+        }
+
+        if (_gfxPending.Count < _gfxExpected)
+            return;
+
+        var message = _gfxPending.ToArray();
+        _gfxPending = null;
+        _gfxExpected = 0;
+        ProcessGfx(message);
+    }
+
+    /// <summary>
+    /// 解一条 GFX 报文并上屏。
+    ///
+    /// 一条报文里可能装着好几条命令:surface 生命周期、WIRE_TO_SURFACE(CA_PROGRESSIVE)、
+    /// 纯色填、缓存,最后还可能带着 END_FRAME。END_FRAME 一到就把脏区贴进帧缓冲,
+    /// 按一个矩形推给窗格,并回一条 FRAME_ACKNOWLEDGE —— 不回的话服务端的待确认帧
+    /// 窗口很快就满,它会把帧积在队列里、越烤越慢。
+    /// </summary>
+    private void ProcessGfx(byte[] message)
+    {
+        if (_gfx is null || !ReferenceEquals(_gfx.Canvas, _frame.Pixels))
+        {
+            // 改分辨率会换掉整个帧缓冲;旧 surface 的尺寸也随之作废,服务端会重发 CREATE_SURFACE。
+            _gfx = new RdpGfxRenderer(_frame.Pixels, _frame.Width, _frame.Height);
+            _gfxLoggedFrame = 0;
+            _gfxCapsLogged = false;
+        }
+
+        if (!_gfxWire.TryUnwrap(message, out var plain, out var note))
+        {
+            _log($"RDP gfx 拆包失败({_gfxWire.LastError}) {message.Length} 字节: " +
+                Convert.ToHexString(message.AsSpan(0, Math.Min(24, message.Length))));
+            return;
+        }
+
+        // 探针的落盘开关开着时把明文留一份 —— 离线实验要的就是「拆完信封、解完 RDP8」这一段。
+        if (RdpGfxProbe.DumpDirectory is not null)
+            RdpGfxProbe.Dump(plain, $"len={plain.Length}");
+
+        // 拆信封前的原始报文也留一份(TALOS_GFX_RAWDIR):多段信封的段边界只能在原始字节上看。
+        DumpRawGfx(message);
+
+        // 查「服务端为什么断链」时开:把每条报文的命令序列打出来,能看到断链前最后一条是什么。
+        if (RdpDiagnostics.GfxTrace)
+            _log($"RDP gfx 报文 {_gfx.Stats.Messages} t={GfxClock.ElapsedMilliseconds}ms " +
+                $"{message.Length}→{plain.Length} 字节 " +
+                $"信封 {Convert.ToHexString(message.AsSpan(0, Math.Min(24, message.Length)))} {note} " +
+                $"{RdpGfxProbe.DescribePlain(plain)}");
+
+        if (!_gfxCapsLogged && plain.Length >= 16 && BitConverter.ToUInt16(plain, 0) == RdpGfxWire.CmdCapsConfirm)
+        {
+            _gfxCapsLogged = true;
+            _log($"RDP gfx 能力集已确认 version=0x{BitConverter.ToUInt32(plain, 8):X8} {note}");
+        }
+
+        // 只在看得见的探针里计时,免得每报都造一个 Stopwatch。
+        var started = RdpDiagnostics.GfxTrace ? GfxClock.Elapsed.TotalMilliseconds : 0;
+        var completed = _gfx.Process(plain, out var dirty, out var ackFrame);
+
+        // 查「为什么这条报文没回 ack」时看这行:没成帧只能是半帧、或者命令走岔了。
+        // 耗时一列用来分清帧率低是「服务端不发」还是「我们解得慢」—— 累加值接近总时长就是后者。
+        if (RdpDiagnostics.GfxTrace)
+            _log($"RDP gfx 成帧 {_gfx.Stats.Messages - 1}: " + (completed
+                ? $"是 帧号 {ackFrame} 脏区 {dirty} 解出 {_gfx.FramesDecoded}"
+                : $"否 坏报文累计 {_gfx.Stats.BrokenMessages} 未知命令 {_gfx.Stats.UnknownCommands}") +
+                $" 解码 {GfxClock.Elapsed.TotalMilliseconds - started:F1}ms");
+
+        if (!completed)
+            return;
+
+        if (!RdpDiagnostics.GfxNoAck && _drdynvcChannel is { } drdynvc && _gfxChannel is { } gfx)
+        {
+            // totalFramesDecoded 用「解出多少帧」(END_FRAME 计数),不是「上屏多少次」——
+            // 空帧不上屏但算解过,漏算它会和服务端的预期越跑越偏。
+            var ack = RdpGfxWire.BuildFrameAcknowledge(ackFrame, (uint)_gfx.FramesDecoded);
+            if (RdpDiagnostics.GfxTrace)
+                _log($"RDP gfx 回 FRAME_ACKNOWLEDGE {Convert.ToHexString(ack)}");
+
+            SendChannelData(drdynvc, RdpDynamicChannel.BuildData(gfx, ack));
+        }
+
+        if (dirty.IsEmpty)
+            return;
+
+        if (_gfxLoggedFrame == 0)
+            _log($"RDP gfx 首帧 {_frame.Width}x{_frame.Height} 脏区 {dirty} {note} 统计 {_gfx.Stats}");
+        else if (_gfx.Frames - _gfxLoggedFrame >= 300)
+            _log($"RDP gfx 已渲染 {_gfx.Frames} 帧,统计 {_gfx.Stats}");
+
+        _gfxLoggedFrame = _gfx.Frames;
+
+        Emit(dirty.X, dirty.Y, dirty.Width, dirty.Height);
+    }
+
+    /// <summary>
+    /// 原始(未拆信封)GFX 报文落盘。只有环境变量 TALOS_GFX_RAWDIR 指了目录才动作,
+    /// 写失败一律吞掉 —— 留样本不该影响会话。
+    /// </summary>
+    private void DumpRawGfx(byte[] message)
+    {
+        var dir = Environment.GetEnvironmentVariable("TALOS_GFX_RAWDIR");
+        if (string.IsNullOrEmpty(dir))
+            return;
+
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var index = Interlocked.Increment(ref _gfxRawCount) - 1;
+            File.WriteAllBytes(Path.Combine(dir, $"raw-{index:D4}.bin"), message);
+        }
+        catch
+        {
+            // 留样本失败不影响画面。
         }
     }
 

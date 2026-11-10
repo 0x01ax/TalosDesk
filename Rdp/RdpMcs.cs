@@ -205,7 +205,13 @@ public static class RdpMcs
             .UInt32(0x00000000)        // serialNumber
             .UInt16(highColorDepth)    // highColorDepth = 32bpp(服务端按它定会话位深)
             .UInt16(0x000F)            // supportedColorDepths = 15/16/24/32
-            .UInt16(0x0043);           // earlyCapabilityFlags = ERRINFO | WANT_32BPP | MONITOR_LAYOUT
+            // earlyCapabilityFlags。默认 0x0143 = ERRINFO(0x01) | WANT_32BPP(0x02) |
+            // MONITOR_LAYOUT(0x40) | RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL(0x0100)。
+            // 最后这一位不开,服务端根本就不建 Graphics 通道,画面只能走 RDPEGDI 位图 ——
+            // 同机实测:老位图 12 秒 1428 条 PDU / 11 MB,GFX 约 20 条 / 80 KB。
+            // TALOS_CS_EARLY_FLAGS 可整体覆盖;TALOS_GFX_OFF=1 时退回不带 GFX 的 0x0043。
+            .UInt16(RdpDiagnostics.EarlyCapabilityFlagsOverride ??
+                (RdpDiagnostics.GfxDisabled ? (ushort)0x0043 : (ushort)0x0143));
         WriteFixedWide(writer, "", 32);            // clientDigProductId:固定 64 字节(32 个 WCHAR)
         writer
             .Byte(0x00)                // connectionType

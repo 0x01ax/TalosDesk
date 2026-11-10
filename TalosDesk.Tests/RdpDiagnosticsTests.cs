@@ -22,6 +22,7 @@ public class RdpDiagnosticsTests
         Assert.False(RdpDiagnostics.CliprdrDropEncrypt);
         Assert.False(RdpDiagnostics.CliprdrDropShowProtocol);
         Assert.False(RdpDiagnostics.CliprdrRdpdrOptions);
+        Assert.False(RdpDiagnostics.GfxProbe);
     }
 
     [Fact]
@@ -76,5 +77,8 @@ public class RdpDiagnosticsTests
         Assert.Equal(
             RdpDiagnostics.ParseFastPathLength(Environment.GetEnvironmentVariable("TALOS_FP_LEN")),
             RdpDiagnostics.FastPathLengthExcludesHeader);
+        Assert.Equal(
+            RdpDiagnostics.ParseInputFlags(Environment.GetEnvironmentVariable("TALOS_CS_EARLY_FLAGS")),
+            RdpDiagnostics.EarlyCapabilityFlagsOverride);
     }
 }

@@ -44,8 +44,13 @@ public static class RdpDynamicChannel
     /// </summary>
     public const int ChannelPduHeaderLength = RdpChannelChunker.HeaderLength;
 
-    /// <summary>解析出来的一条动态通道报文。<see cref="ChannelName"/> 只在创建请求里有。</summary>
-    public readonly record struct Pdu(byte Cmd, ushort ChannelId, byte[] Payload, string? ChannelName);
+    /// <summary>
+    /// 解析出来的一条动态通道报文。<see cref="ChannelName"/> 只在创建请求里有。
+    /// <see cref="TotalLength"/> 只在 DATA_FIRST 上有意义:整条数据被拆片时它给出总长,
+    /// 后续 DATA 片要拼到它为止。
+    /// </summary>
+    public readonly record struct Pdu(
+        byte Cmd, ushort ChannelId, byte[] Payload, string? ChannelName, int TotalLength = 0, byte Header = 0);
 
     /// <summary>应服务端能力协商:版本跟它保持一致(2 或 3),不认这一条它就不往下建通道。</summary>
     public static byte[] BuildCapabilityResponse(ushort version) =>
@@ -144,15 +149,28 @@ public static class RdpDynamicChannel
             if (end < 0)
                 return false;
 
-            pdu = new Pdu(cmd, (ushort)channel, [], Encoding.ASCII.GetString(data, offset, end - offset));
+            pdu = new Pdu(cmd, (ushort)channel, [], Encoding.ASCII.GetString(data, offset, end - offset), 0, header);
             return true;
         }
 
-        // 分片数据的长度字段占 Sp+1 字节,先跳过;显示器布局的报文都很短,走不到这里。
+        // 分片数据的首片带一个总长字段,长度字段本身按 Sp 取 1、2 或 4 字节。
+        // 注意是 1/2/4,不是 1/2/3 —— 写成 sp+1 时 Sp=2 会少读 1 字节,
+        // 那 1 字节(通常是 0x00)就混进载荷开头,GFX 的信封从而认不出,
+        // 后续整条链全错位(实测总长 116859 的大报文就是这样跑飞的)。
+        var totalLength = 0;
         if (cmd == CmdDataFirst)
-            offset += sp + 1;
+        {
+            var lengthBytes = sp switch { 0 => 1, 1 => 2, _ => 4 };
+            if (data.Length < offset + lengthBytes)
+                return false;
 
-        pdu = new Pdu(cmd, (ushort)channel, data[offset..], null);
+            for (var i = 0; i < lengthBytes; i++)
+                totalLength |= data[offset + i] << (8 * i);
+
+            offset += lengthBytes;
+        }
+
+        pdu = new Pdu(cmd, (ushort)channel, data[offset..], null, totalLength, header);
         return true;
     }
 
