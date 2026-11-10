@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
@@ -75,6 +76,9 @@ public partial class VaultView : UserControl
         InitializeComponent();
         BuildNav();
         Select(VaultSection.Hosts);
+
+        // 转发隧道在后台建连/断开,状态回来说不准用户正停在这一页,统一由它重画。
+        ForwardRunner.Instance.Changed += OnForwardStateChanged;
     }
 
     // ---- 导航 ----
@@ -100,6 +104,8 @@ public partial class VaultView : UserControl
             row.Children.Add(label);
 
             var button = new Button { Style = (Style)FindResource("NavItem"), Content = row };
+            // 内容本身是「图标 + 文本」的组合,不给名字的话 UIA(以及屏幕阅读器)读到的是空字符串。
+            AutomationProperties.SetName(button, entry.Label);
             button.Click += (_, _) => Select(entry.Section);
 
             // 图标跟着按钮前景色走:选中时按钮前景变亮,图标也跟着亮。
@@ -141,12 +147,10 @@ public partial class VaultView : UserControl
                 RenderMonitorPage();
                 break;
             case VaultSection.Keys:
-                RenderPlaceholder("密钥",
-                    "私钥认证还没做,现在只能靠口令登录。密钥条目做出来之前这里不摆假开关。", pending: true);
+                RenderKeysPage();
                 break;
             case VaultSection.Proxies:
-                RenderPlaceholder("代理档",
-                    "连路目前只走直连。跳板机和 HTTP/SOCKS 代理要另写一层转发,还没开始。", pending: true);
+                RenderProxiesPage();
                 break;
             case VaultSection.Snippets:
                 RenderPlaceholder("代码片段",
@@ -157,8 +161,7 @@ public partial class VaultView : UserControl
                     "设备笔记现在放在设备详情的“备注”里;独立的笔记面板还没做。", pending: true);
                 break;
             case VaultSection.PortForwarding:
-                RenderPlaceholder("端口转发",
-                    "SSH 本地/远程转发还没做:要先把通道层从“只会开一条 shell”改成“多通道分发”。", pending: true);
+                RenderForwardsPage();
                 break;
         }
     }
@@ -230,9 +233,41 @@ public partial class VaultView : UserControl
         {
             right.Children.Add(BuildPrimaryButton("采集全部", "IconBolt", () => _ = CollectAllAsync()));
         }
+        else if (CurrentSection == VaultSection.Keys)
+        {
+            AddCountPill(left, KeyStore.Instance.Keys.Count);
+            right.Children.Add(BuildPrimaryButton("登记私钥", "IconKey", AddKey));
+        }
+        else if (CurrentSection == VaultSection.PortForwarding)
+        {
+            AddCountPill(left, ForwardStore.Instance.Rules.Count);
+            right.Children.Add(BuildPrimaryButton("新建规则", "IconPlus", () =>
+            {
+                var owner = Window.GetWindow(this);
+                if (ForwardDialog.TryAsk(owner, null, out _))
+                    RefreshForwards();
+            }));
+        }
+        else if (CurrentSection == VaultSection.Proxies)
+        {
+            AddCountPill(left, ProxyStore.Instance.Proxies.Count);
+            right.Children.Add(BuildPrimaryButton("新建代理档", "IconPlus", AddProxy));
+        }
 
         ToolbarHost.Children.Add(left);
         ToolbarHost.Children.Add(right);
+    }
+
+    /// <summary>标题后面的数量胶囊:它是标题的注解,不是正文。</summary>
+    private void AddCountPill(StackPanel left, int count)
+    {
+        var pill = new Border { Style = (Style)FindResource("CountPill") };
+        pill.Child = new TextBlock
+        {
+            Text = count.ToString(),
+            Style = (Style)FindResource("CountPillText"),
+        };
+        left.Children.Add(pill);
     }
 
     private static string SectionTitle(VaultSection section) => section switch
@@ -458,6 +493,7 @@ public partial class VaultView : UserControl
             Margin = new Thickness(0, 0, 6, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
+        AutomationProperties.SetName(button, text);
         button.Click += (_, _) => onClick();
         return button;
     }
@@ -476,6 +512,7 @@ public partial class VaultView : UserControl
             Content = label,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        AutomationProperties.SetName(button, text);
         button.Click += (_, _) => onClick();
         return button;
     }

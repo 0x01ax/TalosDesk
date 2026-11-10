@@ -158,6 +158,7 @@ public partial class SftpView : UserControl
                 KeyPassphrase = password,
                 VerifyHostKey = device.VerifyHostKey,
                 KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
+                Proxy = ProxyStore.Instance.Find(device.ProxyId),
             };
             label = DisplayName(device);
         }
@@ -270,6 +271,17 @@ public partial class SftpView : UserControl
 
             SelectLocalRow(row, isDirectory ? null : fullPath);
         };
+
+        // ".." 是导航项,不是文件,没有可重命名的东西。
+        if (!up)
+        {
+            var menu = new ContextMenu { Style = (Style)FindResource("MenuDark") };
+            var rename = new MenuItem { Header = "重命名", Style = (Style)FindResource("MenuItemDark") };
+            rename.Click += (_, _) => RenameLocal(fullPath, isDirectory);
+            menu.Items.Add(rename);
+            row.ContextMenu = menu;
+        }
+
         return row;
     }
 
@@ -305,6 +317,50 @@ public partial class SftpView : UserControl
             NavigateLocal(typed);
         else
             SetStatus($"本机没有这个目录: {typed}");
+    }
+
+    private void OnNewLocalFolder(object sender, RoutedEventArgs e)
+    {
+        var name = PromptDialog.Ask(Owner, "新建文件夹", $"在 {_localPath} 下新建文件夹:", "", "创建");
+        if (name is null)
+            return;
+
+        try
+        {
+            var target = System.IO.Path.Combine(_localPath, name);
+            Directory.CreateDirectory(target);
+            LoadLocal();
+            SetStatus($"已创建 {target}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            SetStatus($"新建文件夹失败: {ex.Message}");
+        }
+    }
+
+    private void RenameLocal(string fullPath, bool isDirectory)
+    {
+        var current = System.IO.Path.GetFileName(fullPath);
+        var name = PromptDialog.Ask(Owner, "重命名", $"重命名「{current}」为:", current, "重命名");
+        if (name is null || name == current)
+            return;
+
+        try
+        {
+            var directory = System.IO.Path.GetDirectoryName(fullPath)!;
+            var target = System.IO.Path.Combine(directory, name);
+            if (isDirectory)
+                Directory.Move(fullPath, target);
+            else
+                File.Move(fullPath, target);
+
+            LoadLocal();
+            SetStatus($"已重命名为 {name}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            SetStatus($"重命名失败: {ex.Message}");
+        }
     }
 
     // ---- 远端 ----
@@ -367,6 +423,16 @@ public partial class SftpView : UserControl
         if (entry is not null && _client is not null)
         {
             var menu = new ContextMenu { Style = (Style)FindResource("MenuDark") };
+
+            var rename = new MenuItem { Header = "重命名", Style = (Style)FindResource("MenuItemDark") };
+            rename.Click += (_, _) => _ = RenameRemoteAsync(entry);
+            menu.Items.Add(rename);
+
+            // 建在当前目录里,不是建在选中项里面 —— 选中的是文件时后者根本说不通。
+            var folder = new MenuItem { Header = "在此新建目录", Style = (Style)FindResource("MenuItemDark") };
+            folder.Click += (_, _) => _ = NewRemoteFolderAsync();
+            menu.Items.Add(folder);
+
             if (!entry.IsDirectory)
             {
                 var download = new MenuItem { Header = "下载到本机", Style = (Style)FindResource("MenuItemDark") };
@@ -406,6 +472,58 @@ public partial class SftpView : UserControl
     }
 
     private async void OnRemoteRefresh(object sender, RoutedEventArgs e) => await ReloadRemoteAsync();
+
+    private async void OnNewRemoteFolder(object sender, RoutedEventArgs e) => await NewRemoteFolderAsync();
+
+    private async Task NewRemoteFolderAsync()
+    {
+        var client = _client;
+        if (client is null)
+        {
+            SetStatus("先连一台主机");
+            return;
+        }
+
+        var name = PromptDialog.Ask(Owner, "新建目录", $"在 {_remotePath} 下新建目录:", "", "创建");
+        if (name is null)
+            return;
+
+        var target = RemoteJoin(_remotePath, name);
+        try
+        {
+            // SFTP 是一次往返一条请求的同步 API,别在 UI 线程上调,网络一慢窗口就白。
+            await Task.Run(() => client.CreateDirectory(target));
+            SetStatus($"已创建目录 {target}");
+            await ReloadRemoteAsync();
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"新建目录失败: {ex.Message}");
+        }
+    }
+
+    private async Task RenameRemoteAsync(SftpEntry entry)
+    {
+        var client = _client;
+        if (client is null)
+            return;
+
+        var name = PromptDialog.Ask(Owner, "重命名", $"重命名「{entry.Name}」为:", entry.Name, "重命名");
+        if (name is null || name == entry.Name)
+            return;
+
+        var target = RemoteJoin(RemoteParent(entry.FullPath), name);
+        try
+        {
+            await Task.Run(() => client.Rename(entry.FullPath, target));
+            SetStatus($"已重命名为 {target}");
+            await ReloadRemoteAsync();
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"重命名失败: {ex.Message}");
+        }
+    }
 
     private void RenderRemotePlaceholder(string message)
     {

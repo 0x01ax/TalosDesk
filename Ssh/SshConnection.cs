@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
 using System.Text;
+using TalosDesk.Hosts;
 
 namespace TalosDesk.Ssh;
 
@@ -12,6 +13,9 @@ public sealed class SshConnectOptions
     public int Port { get; init; } = 22;
     public string User { get; init; } = "";
     public string Password { get; init; } = "";
+
+    /// <summary>连路要经过的代理档。空就是直连。</summary>
+    public ProxyRecord? Proxy { get; init; }
 
     /// <summary>私钥文件路径。给了就先试公钥认证,失败再退回口令。</summary>
     public string? KeyPath { get; init; }
@@ -88,7 +92,7 @@ public sealed class SshConnection : IDisposable
     /// <summary>连接 → 握手 → 认证 → 开通道起 shell。全部同步,调用方自己在后台线程跑。</summary>
     public static SshConnection Open(SshConnectOptions options, Action<byte[]> output, Action<string>? log = null)
     {
-        var (client, transport) = ConnectAuthenticated(options, output, log);
+        var (link, transport) = ConnectAuthenticated(options, output, log);
         SshConnection? connection = null;
 
         try
@@ -106,7 +110,7 @@ public sealed class SshConnection : IDisposable
             if (connection is null)
             {
                 transport.Dispose();
-                client.Dispose();
+                link.Dispose();
             }
             throw;
         }
@@ -116,7 +120,7 @@ public sealed class SshConnection : IDisposable
     /// 建 TCP、握手、认主机密钥、认证 —— 到“可以开通道”为止。
     /// SFTP 用的是另一条独立连接(一个传输层只能有一个读循环),所以这段抽出来共用。
     /// </summary>
-    internal static (TcpClient Client, SshTransport Transport) ConnectAuthenticated(
+    internal static (HostLink Link, SshTransport Transport) ConnectAuthenticated(
         SshConnectOptions options, Action<byte[]> output, Action<string>? log)
     {
         var attempts = KexAttempts();
@@ -224,26 +228,15 @@ public sealed class SshConnection : IDisposable
             ? Math.Min(extra, 4) + 1
             : 2;
 
-    private static (TcpClient Client, SshTransport Transport) ConnectOnce(
+    private static (HostLink Link, SshTransport Transport) ConnectOnce(
         SshConnectOptions options, Action<byte[]> output, Action<string>? log)
     {
-        var client = new TcpClient { NoDelay = true };
-        try
-        {
-            var connect = client.ConnectAsync(options.Host, options.Port);
-            if (!connect.Wait(options.Timeout))
-                throw new SshException($"连接 {options.Host}:{options.Port} 超时");
+        // 建连本身交给 ProxyConnector:直连、SOCKS5、HTTP CONNECT、跳板机都是从这里拿到一条流。
+        var link = ProxyConnector.Connect(options, log);
+        if (link.Route != "直连")
+            log?.Invoke($"[proxy] {link.Route}");
 
-            client.ReceiveTimeout = 0;
-            client.SendTimeout = 0;
-        }
-        catch (Exception ex) when (ex is SocketException or AggregateException)
-        {
-            client.Dispose();
-            throw new SshException($"连不上 {options.Host}:{options.Port} —— {Describe(ex)}", ex);
-        }
-
-        var transport = new SshTransport(client.GetStream()) { Log = log };
+        var transport = new SshTransport(link.Stream) { Log = log };
         try
         {
             transport.Handshake();
@@ -259,22 +252,14 @@ public sealed class SshConnection : IDisposable
             }
 
             Authenticate(transport, options, output, log);
-            return (client, transport);
+            return (link, transport);
         }
         catch
         {
             transport.Dispose();
-            client.Dispose();
+            link.Dispose();
             throw;
         }
-    }
-
-    private static string Describe(Exception ex)
-    {
-        var inner = ex is AggregateException aggregate && aggregate.InnerException is not null
-            ? aggregate.InnerException
-            : ex;
-        return inner is SocketException socket ? socket.Message : inner.Message;
     }
 
     // ---- 认证 ----

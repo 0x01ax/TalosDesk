@@ -35,12 +35,24 @@ public sealed class SessionTab
     public bool IsSplit => _split;
     public bool IsAlive => _remote is not null ? _remote.IsAlive : _panes.Exists(p => p.IsAlive);
 
+    /// <summary>
+    /// 会话是不是「断开过」。断开的标签要在标签条上显出来(红点),
+    /// 不能和「还没连上」混为一谈 —— 后者是正常状态,前者要用户去处理。
+    /// </summary>
+    public bool IsDisconnected { get; private set; }
+
+    /// <summary>会话断开的原因(给提示条用)。没断开过就是 null。</summary>
+    public string? DisconnectReason { get; private set; }
+
     public event Action<SessionTab, TerminalPane>? PaneActivated;
     public event Action<SessionTab, TerminalPane, int>? PaneExited;
     public event Action<SessionTab, TerminalPane>? PaneGridChanged;
 
     /// <summary>远程图形会话断开,参数是退出码。</summary>
     public event Action<SessionTab, int>? RemoteClosed;
+
+    /// <summary>远程图形会话重连成功,画面回来了。</summary>
+    public event Action<SessionTab>? RemoteRestored;
 
     /// <summary>远程画面尺寸变了。</summary>
     public event Action<SessionTab>? RemoteGridChanged;
@@ -66,8 +78,33 @@ public sealed class SessionTab
         _root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         _root.Children.Add(remote);
 
-        remote.Closed += (_, code) => RemoteClosed?.Invoke(this, code);
+        remote.Closed += (_, code) =>
+        {
+            IsDisconnected = true;
+            DisconnectReason = RemotePane.DescribeDisconnect(code);
+            RemoteClosed?.Invoke(this, code);
+        };
+        remote.Restored += _ =>
+        {
+            // 画面回来了,「已断开」的状态要撤掉。
+            IsDisconnected = false;
+            DisconnectReason = null;
+            RemoteRestored?.Invoke(this);
+        };
         remote.GridChanged += _ => RemoteGridChanged?.Invoke(this);
+    }
+
+    /// <summary>
+    /// 重新连一次远程会话。断开之后用户常常就是想接着用,不该逼他关标签重开。
+    /// </summary>
+    public void ReconnectRemote()
+    {
+        if (_remote is null)
+            return;
+
+        IsDisconnected = false;
+        DisconnectReason = null;
+        _remote.Reconnect();
     }
 
     /// <summary>左右分成两格。已经分过、或是远程图形会话就不再动作。</summary>

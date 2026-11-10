@@ -79,10 +79,14 @@
                                      AcceptsReturn="False" TextWrapping="NoWrap"
                                      KeyDown="OnLocalPathKeyDown" />
                         </StackPanel>
-                        <Button Style="{StaticResource ChromeButton}" HorizontalAlignment="Right"
-                                Click="OnLocalUp" ToolTip="上一级">
-                            <Path Style="{StaticResource Glyph}" Data="{StaticResource IconUp}" Width="14" Height="14" />
-                        </Button>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <Button Style="{StaticResource ChromeButton}" FontSize="11.5" Click="OnNewLocalFolder"
+                                    Foreground="{StaticResource TextDimBrush}" Content="新建文件夹" Margin="0,0,2,0" />
+                            <Button Style="{StaticResource ChromeButton}"
+                                    Click="OnLocalUp" ToolTip="上一级">
+                                <Path Style="{StaticResource Glyph}" Data="{StaticResource IconUp}" Width="14" Height="14" />
+                            </Button>
+                        </StackPanel>
                     </Grid>
                 </Border>
 
@@ -110,6 +114,8 @@
                                        Foreground="{StaticResource TextDimBrush}" />
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <Button Style="{StaticResource ChromeButton}" FontSize="11.5" Click="OnNewRemoteFolder"
+                                    Foreground="{StaticResource TextDimBrush}" Content="新建目录" Margin="0,0,2,0" />
                             <Button Style="{StaticResource ChromeButton}" Click="OnRemoteUp" ToolTip="上一级">
                                 <Path Style="{StaticResource Glyph}" Data="{StaticResource IconUp}" Width="14" Height="14" />
                             </Button>

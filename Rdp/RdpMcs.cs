@@ -23,17 +23,27 @@ public static class RdpMcs
     /// <summary>动态虚拟通道管理器的通道名。显示器布局(改分辨率)挂在它下面。</summary>
     public const string DrdynvcChannelName = "drdynvc";
 
+    /// <summary>剪贴板通道名。文本的来回复制粘贴走它(MS-RDPECLIP)。</summary>
+    public const string CliprdrChannelName = "cliprdr";
+
+    /// <summary>设备重定向通道名。驱动器/打印机/串口映射走它(MS-RDPEFS)。</summary>
+    public const string RdpdrChannelName = "rdpdr";
+
     /// <summary>
     /// CS_NET 里按顺序声明的静态通道。
     /// 服务端 Connect Response 只回一串通道号,顺序与这里的声明顺序一致 ——
     /// 所以「名字 → 通道号」靠下标对:StaticChannels 的下标就是 VirtualChannels 的下标。
+    ///
+    /// 四个选项值都照真 mstsc 的 CS_NET 抄:rdpdr 0x80800000、cliprdr 0xC0A00000、
+    /// rdpsnd 0xC0000000、drdynvc 0xC0800000。只有 cliprdr 含 CHANNEL_OPTION_SHOW_PROTOCOL
+    /// (0x00200000),它的通道帧 flags 也就只有它带 0x10。
     /// </summary>
     public static readonly (string Name, uint Options)[] StaticChannels =
     [
         ("rdpdr", 0x80800000),
-        ("cliprdr", 0xC0A00000),
+        (CliprdrChannelName, 0xC0A00000),
         ("rdpsnd", 0xC0000000),
-        (DrdynvcChannelName, 0xC0A00000),
+        (DrdynvcChannelName, 0xC0800000),
     ];
 
     /// <summary>
@@ -230,10 +240,83 @@ public static class RdpMcs
     private static byte[] BuildClientNetworkData()
     {
         var writer = new RdpWriter().UInt32((uint)StaticChannels.Length);   // channelCount
-        foreach (var (name, options) in StaticChannels)
-            AppendChannel(writer, name, options);
+        foreach (var (name, _) in StaticChannels)
+            AppendChannel(writer, name, DeclaredChannelOptions(name));
         return writer.ToArray();
     }
+
+    /// <summary>CHANNEL_OPTION_SHOW_PROTOCOL:声明了它,之后每一片通道帧的 flags 也要带 0x10。</summary>
+    public const uint ChannelOptionShowProtocol = 0x00200000;
+
+    /// <summary>
+    /// CS_NET 里某个静态通道**实际**声明出去的选项(把诊断开关算进去)。
+    /// 发帧那一侧按它决定要不要在 CHANNEL_PDU_HEADER 上打 SHOW_PROTOCOL ——
+    /// 声明与帧上的位必须一致,否则对端会把 8 字节通道头当正文读。
+    /// </summary>
+    public static uint DeclaredChannelOptions(string name)
+    {
+        var options = 0xC0000000u;
+        foreach (var (declaredName, declared) in StaticChannels)
+        {
+            if (declaredName == name)
+            {
+                options = declared;
+                break;
+            }
+        }
+
+        if (name != CliprdrChannelName)
+            return options;
+
+        // 诊断开关:抹掉 cliprdr 声明里的某一位再报,用来做逐位 A/B。
+        //
+        // SHOW_PROTOCOL(0x00200000):真 mstsc 对 cliprdr 声明了它,而且每一片出站帧都带 0x10;
+        //   它没有声明这一位的 rdpdr/drdynvc 发的就是 0x03。以前这里把它误记成 PERSISTENT。
+        // ENCRYPT_RDP(0x40000000):要求这条通道的数据用 RDP 安全层加密。我们走的是
+        //   TLS/NLA,所有通道数据都是明文发出去的;而唯一双向可用的 rdpdr 恰好是
+        //   0x80800000(不含这一位),cliprdr/drdynvc/rdpsnd 全都含。如果服务端对
+        //   标了加密的通道硬要去解密,拿到的就是垃圾,直接丢掉 —— 那正好是
+        //   「服务端能写给我们、我们发的它一条都不读」这个半通状态。
+        // 整条换掉:不是抹某一位,而是照抄 rdpdr 的摆法。
+        if (CliprdrRdpdrOptions)
+            return 0x80800000;
+
+        if (CliprdrDropPersistent)
+            options &= ~ChannelOptionShowProtocol;
+        if (CliprdrDropEncrypt)
+            options &= ~0x40000000u;
+        if (CliprdrDropShowProtocol)
+            options &= ~ChannelOptionShowProtocol;
+        return options;
+    }
+
+    /// <summary>
+    /// 诊断开关:声明 cliprdr 时抹掉 CHANNEL_OPTION_PERSISTENT(0x00200000)。默认 false。
+    /// </summary>
+    public static bool CliprdrDropPersistent;
+
+    /// <summary>
+    /// 诊断开关:声明 cliprdr 时抹掉 CHANNEL_OPTION_ENCRYPT_RDP(0x40000000),
+    /// 即按 rdpdr 那种「不要求 RDP 安全层加密」的摆法报 0x80A00000。默认 false。
+    /// </summary>
+    public static bool CliprdrDropEncrypt;
+
+    /// <summary>
+    /// 诊断开关:抹掉 CHANNEL_OPTION_SHOW_PROTOCOL(0x00200000)。名字和上面那条不同,
+    /// 但这一位就是 SHOW_PROTOCOL —— 上一轮把它误记成 PERSISTENT 试过一次,症状不变。
+    /// 留着是因为「抹一位」和「整条换掉」是两种试法,后面还要用。
+    /// </summary>
+    public static bool CliprdrDropShowProtocol;
+
+    /// <summary>
+    /// 诊断开关:cliprdr 整条通道选项照抄 rdpdr 的 0x80800000(INITIALIZED + PRI_HIGH,
+    /// 不带 ENCRYPT_RDP、不带 COMPRESS、不带 SHOW_PROTOCOL)。默认 false。
+    ///
+    /// 到目前为止唯一双向可用的静态通道就是 rdpdr,而它是这批声明里唯一
+    /// 「连 ENCRYPT_RDP 都没带」的一条。前两轮只抹过单独一位,没试过完整照抄,
+    /// 剩下的差别位(COMPRESS_RDP 0x00C00000 那一族)只有整条换掉才能一次排除干净。
+    /// </summary>
+    public static bool CliprdrRdpdrOptions;
 
     private static void AppendChannel(RdpWriter writer, string name, uint options)
     {
@@ -252,10 +335,15 @@ public static class RdpMcs
     }
 
     /// <summary>MCS Connect Response 里客户端后续要用到的信息。</summary>
-    public sealed record McsConnectInfo(uint Result, ushort MaxMcspduSize, ushort IoChannelId, ushort[] VirtualChannels)
+    /// <param name="ChannelChunkSize">SC_NET 的 channelChunkSize:客户端往服务端发通道数据时按它拆片。
+    /// 服务端没写(或读不出来)就按规范默认的 1600。</param>
+    public sealed record McsConnectInfo(
+        uint Result, ushort MaxMcspduSize, ushort IoChannelId, ushort[] VirtualChannels,
+        uint ChannelChunkSize = RdpChannelChunker.DefaultChunkSize)
     {
         public override string ToString() =>
-            $"result={Result} maxMCSPDU={MaxMcspduSize} IO通道={IoChannelId} 虚拟通道=[{string.Join(",", VirtualChannels)}]";
+            $"result={Result} maxMCSPDU={MaxMcspduSize} IO通道={IoChannelId} 虚拟通道=[{string.Join(",", VirtualChannels)}] " +
+            $"分块={ChannelChunkSize}";
     }
 
     /// <summary>X.224 Data + MCS Erect Domain Request,字节取自 MS-RDPBCGR 2.2.1.5 官方样板。</summary>
@@ -370,6 +458,7 @@ public static class RdpMcs
         }
 
         ushort ioChannel = 0;
+        var chunkSize = RdpChannelChunker.DefaultChunkSize;
         var channels = new List<ushort>();
         if (i < end && pdu[i] == 0x04)                // userData(GCC)
         {
@@ -391,11 +480,19 @@ public static class RdpMcs
                     if (off + 1 >= dataEnd) break;
                     channels.Add((ushort)(pdu[off] | (pdu[off + 1] << 8)));
                 }
+
+                // 通道号后面才是 channelChunkSize(4 字节)。个数是奇数时中间多 2 字节 PADDING ——
+                // 漏掉这 2 字节会把 PADDING 当长度读成一个很小的数,客户端发出去的分片就全是错的尺寸。
+                var at = data + 4 + count * 2;
+                if ((count & 1) == 1)
+                    at += 2;
+                if (at + 3 < dataEnd)
+                    chunkSize = (uint)(pdu[at] | (pdu[at + 1] << 8) | (pdu[at + 2] << 16) | (pdu[at + 3] << 24));
                 break;
             }
         }
 
-        return new McsConnectInfo(result, maxMcspdu, ioChannel, channels.ToArray());
+        return new McsConnectInfo(result, maxMcspdu, ioChannel, channels.ToArray(), chunkSize);
     }
 
     /// <summary>

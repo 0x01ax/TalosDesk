@@ -8,14 +8,23 @@
   -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <RootNamespace>RdpCheck</RootNamespace>
     <AssemblyName>rdpcheck</AssemblyName>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- present 探针要跑真实的 WPF 渲染路径。 -->
+    <UseWPF>true</UseWPF>
   </PropertyGroup>
+
+  <!-- net10.0-windows 的隐式 using 不含 System.IO,补上。 -->
+  <ItemGroup>
+    <Using Include="System.IO" />
+    <Using Include="System.Linq" />
+    <Using Include="System.Collections.Generic" />
+  </ItemGroup>
 
   <ItemGroup>
     <Compile Include="..\..\Rdp\RdpWire.cs" Link="Rdp\RdpWire.cs" />
@@ -30,11 +39,17 @@
     <Compile Include="..\..\Rdp\RdpCapabilities.cs" Link="Rdp\RdpCapabilities.cs" />
     <Compile Include="..\..\Rdp\RdpSharePdus.cs" Link="Rdp\RdpSharePdus.cs" />
     <Compile Include="..\..\Rdp\RdpDynamicChannel.cs" Link="Rdp\RdpDynamicChannel.cs" />
+    <Compile Include="..\..\Rdp\RdpChannelChunker.cs" Link="Rdp\RdpChannelChunker.cs" />
+    <Compile Include="..\..\Rdp\RdpCliprdr.cs" Link="Rdp\RdpCliprdr.cs" />
+    <Compile Include="..\..\Rdp\RdpClipFiles.cs" Link="Rdp\RdpClipFiles.cs" />
+    <Compile Include="..\..\Rdp\RdpRdpdr.cs" Link="Rdp\RdpRdpdr.cs" />
+    <Compile Include="..\..\Rdp\RdpRdpdrDrive.cs" Link="Rdp\RdpRdpdrDrive.cs" />
     <Compile Include="..\..\Rdp\RdpFrameReader.cs" Link="Rdp\RdpFrameReader.cs" />
     <Compile Include="..\..\Rdp\RdpFastPath.cs" Link="Rdp\RdpFastPath.cs" />
     <Compile Include="..\..\Rdp\RdpBitmapUpdate.cs" Link="Rdp\RdpBitmapUpdate.cs" />
     <Compile Include="..\..\Rdp\RdpRleDecoder.cs" Link="Rdp\RdpRleDecoder.cs" />
     <Compile Include="..\..\Rdp\RdpPlanarDecoder.cs" Link="Rdp\RdpPlanarDecoder.cs" />
+    <Compile Include="..\..\Rdp\RdpScreenCoverage.cs" Link="Rdp\RdpScreenCoverage.cs" />
     <Compile Include="..\..\Rdp\RdpInput.cs" Link="Rdp\RdpInput.cs" />
     <Compile Include="..\..\Rdp\RdpPointer.cs" Link="Rdp\RdpPointer.cs" />
     <Compile Include="..\..\Rdp\RdpKeymap.cs" Link="Rdp\RdpKeymap.cs" />
@@ -47,7 +62,21 @@
     <Compile Include="SelfCheck.cs" />
     <Compile Include="InputLoop.cs" />
     <Compile Include="LockWorkstation.cs" />
+    <Compile Include="ProbeCanvas.cs" />
+    <Compile Include="ClipboardProbe.cs" />
+    <Compile Include="FileClipProbe.cs" />
+    <Compile Include="RemoteDesk.cs" />
     <Compile Include="ResizeRepro.cs" />
+    <Compile Include="TileProbe.cs" />
+    <Compile Include="BurstProbe.cs" />
+    <Compile Include="AlphaCheck.cs" />
+    <Compile Include="FrameSnap.cs" />
+    <Compile Include="TileAudit.cs" />
+    <Compile Include="PlanarProbe.cs" />
+    <Compile Include="TileTimeline.cs" />
+    <Compile Include="AlphaTile.cs" />
+    <Compile Include="UpdateTimeline.cs" />
+    <Compile Include="PresentProbe.cs" />
     <Compile Include="TileDump.cs" />
     <Compile Include="Twice.cs" />
     <Compile Include="PointerDump.cs" />
@@ -83,6 +112,18 @@
     <Compile Include="Crop.cs" />
     <Compile Include="VerifyPng.cs" />
     <Compile Include="Program.cs" />
+  </ItemGroup>
+
+  <!--
+    present 探针要跑真实的 RemotePane 渲染路径(离屏 WPF 窗口),
+    所以这个工具得能引用 WPF。RemotePane 本身也从主项目链接过来。
+  -->
+  <ItemGroup>
+    <Compile Include="..\..\Remote\RemotePane.cs" Link="Remote\RemotePane.cs" />
+    <Compile Include="..\..\Remote\RemoteFit.cs" Link="Remote\RemoteFit.cs" />
+    <Compile Include="..\..\Remote\HostClipboard.cs" Link="Remote\HostClipboard.cs" />
+    <Compile Include="..\..\Remote\KeyMap.cs" Link="Remote\KeyMap.cs" />
+    <Compile Include="..\..\AppLog.cs" Link="AppLog.cs" />
   </ItemGroup>
 
 </Project>

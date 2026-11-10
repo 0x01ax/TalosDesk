@@ -571,13 +571,16 @@
         <Setter Property="FontSize" Value="12" />
         <Setter Property="Foreground" Value="{StaticResource TextDimBrush}" />
         <Setter Property="Cursor" Value="Hand" />
+        <!-- 默认仍居中;需要整行铺满的场合(比如下拉式选择框)由使用方改成本地 Left。 -->
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
                     <Border x:Name="Bd" CornerRadius="6" BorderThickness="1"
                             BorderBrush="{StaticResource LineBrush}" Background="Transparent"
                             Padding="11,4">
-                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
@@ -609,6 +612,46 @@
         <Setter Property="FontSize" Value="11" />
         <Setter Property="Foreground" Value="{StaticResource TextFaintBrush}" />
         <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <!-- ================= 提示条 ================= -->
+
+    <!--
+        右上角弹出的那一条。实色底 + 1px 描边,左侧一条 3px 的竖条表示性质
+        (红=断开/失败,琥珀=警告,绿=成功),不用图标,一眼能分。
+    -->
+    <Style x:Key="Toast" TargetType="Border">
+        <Setter Property="Background" Value="{StaticResource BgElevBrush}" />
+        <Setter Property="BorderBrush" Value="{StaticResource LineStrongBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="7" />
+        <Setter Property="Padding" Value="13,10,13,10" />
+        <Setter Property="Margin" Value="0,0,0,8" />
+        <Setter Property="MaxWidth" Value="380" />
+        <Setter Property="Cursor" Value="Hand" />
+    </Style>
+
+    <Style x:Key="ToastTitle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
+        <Setter Property="FontSize" Value="12.5" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
+    </Style>
+
+    <Style x:Key="ToastBody" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
+        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="Foreground" Value="{StaticResource TextDimBrush}" />
+        <Setter Property="TextWrapping" Value="Wrap" />
+        <Setter Property="Margin" Value="0,3,0,0" />
+    </Style>
+
+    <!-- 提示条左侧那根竖条,颜色按性质换。 -->
+    <Style x:Key="ToastBar" TargetType="Border">
+        <Setter Property="Width" Value="3" />
+        <Setter Property="CornerRadius" Value="2" />
+        <Setter Property="Margin" Value="0,1,0,1" />
+        <Setter Property="VerticalAlignment" Value="Stretch" />
     </Style>
 
 </ResourceDictionary>

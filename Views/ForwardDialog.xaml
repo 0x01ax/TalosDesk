@@ -1,0 +1,81 @@
+<Window x:Class="TalosDesk.Views.ForwardDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="452" SizeToContent="Height"
+        Icon="pack://application:,,,/Assets/TalosDesk.ico"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Background="{StaticResource BgBrush}"
+        FontFamily="{StaticResource UiFont}">
+
+    <StackPanel Margin="20,18,20,16">
+        <TextBlock Text="名称" Foreground="{StaticResource TextDimBrush}"
+                   FontSize="11.5" Margin="0,0,0,6" />
+        <TextBox x:Name="NameBox" Style="{StaticResource FieldBox}" />
+
+        <TextBlock Text="经由设备(SSH)" Foreground="{StaticResource TextDimBrush}"
+                   FontSize="11.5" Margin="0,14,0,6" />
+        <Button x:Name="DeviceButton" Style="{StaticResource OutlineButton}" Height="32"
+                HorizontalContentAlignment="Left" HorizontalAlignment="Stretch"
+                Click="OnPickDevice" Content="选择设备" />
+
+        <TextBlock Text="方向" Foreground="{StaticResource TextDimBrush}"
+                   FontSize="11.5" Margin="0,14,0,6" />
+        <StackPanel Orientation="Horizontal">
+            <Button x:Name="LocalButton" Style="{StaticResource ViewTab}" Content="-L 本地转发"
+                    Click="OnPickLocal" Tag="active" />
+            <Button x:Name="RemoteButton" Style="{StaticResource ViewTab}" Content="-R 远端转发"
+                    Click="OnPickRemote" Margin="4,0,0,0" />
+        </StackPanel>
+
+        <Grid Margin="0,14,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="110" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel>
+                <TextBlock x:Name="ListenHostLabel" Text="监听地址" Foreground="{StaticResource TextDimBrush}"
+                           FontSize="11.5" Margin="0,0,0,6" />
+                <TextBox x:Name="ListenHostBox" Style="{StaticResource FieldBox}" Text="127.0.0.1" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Margin="10,0,0,0">
+                <TextBlock Text="监听端口" Foreground="{StaticResource TextDimBrush}"
+                           FontSize="11.5" Margin="0,0,0,6" />
+                <TextBox x:Name="ListenPortBox" Style="{StaticResource FieldBox}" Text="0" />
+            </StackPanel>
+        </Grid>
+
+        <Grid Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="110" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel>
+                <TextBlock x:Name="TargetHostLabel" Text="目标地址" Foreground="{StaticResource TextDimBrush}"
+                           FontSize="11.5" Margin="0,0,0,6" />
+                <TextBox x:Name="TargetHostBox" Style="{StaticResource FieldBox}" Text="127.0.0.1" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Margin="10,0,0,0">
+                <TextBlock Text="目标端口" Foreground="{StaticResource TextDimBrush}"
+                           FontSize="11.5" Margin="0,0,0,6" />
+                <TextBox x:Name="TargetPortBox" Style="{StaticResource FieldBox}" Text="80" />
+            </StackPanel>
+        </Grid>
+
+        <TextBlock x:Name="HintText" FontSize="11" Margin="0,12,0,0"
+                   TextWrapping="Wrap" Foreground="{StaticResource TextFaintBrush}" />
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+            <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"
+                    Foreground="{StaticResource TextDimBrush}" Margin="0,0,6,0" />
+            <Button x:Name="SaveButton" Style="{StaticResource FlatButton}" Content="保存"
+                    IsDefault="True" Click="OnSave"
+                    Background="{StaticResource AccentFillBrush}"
+                    Foreground="{StaticResource TextBrush}" />
+        </StackPanel>
+    </StackPanel>
+</Window>

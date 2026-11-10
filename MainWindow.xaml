@@ -169,12 +169,24 @@
             <agent:AgentPanel Grid.Column="1" x:Name="AgentHost" Visibility="Collapsed" />
         </Grid>
 
+        <!--
+            提示条:右上角浮着的一层,用来告诉用户「刚才那件事出结果了」。
+            断开连接这种必须主动提示的事走这里 —— 之前只写进日志,界面上一点动静都没有,
+            用户只看到画面停在断前那一帧,像是卡死了。
+            这一层本身不吃鼠标(背景留空),只有真正弹出来的那一条能点。
+        -->
+        <Border x:Name="ToastLayer" Grid.Row="1" VerticalAlignment="Top" HorizontalAlignment="Right"
+                Margin="0,14,18,0" Background="Transparent">
+            <StackPanel x:Name="ToastStack" Orientation="Vertical" HorizontalAlignment="Right" />
+        </Border>
+
         <!-- 状态栏:左侧一个状态点 + 会话,右侧等宽数字。 -->
         <Border Grid.Row="2" Background="{StaticResource BgElevBrush}"
                 BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0">
             <Grid Margin="14,0,14,0">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse Style="{StaticResource StatusDot}" Fill="{StaticResource TextFaintBrush}" />
+                    <Ellipse x:Name="StatusDot" Style="{StaticResource StatusDot}"
+                             Fill="{StaticResource TextFaintBrush}" />
                     <TextBlock x:Name="StatusSession" Text="就绪" Margin="7,0,0,0"
                                Foreground="{StaticResource TextFaintBrush}" FontSize="11" />
                 </StackPanel>

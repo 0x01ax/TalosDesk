@@ -40,33 +40,9 @@ public static class RdpDynamicChannel
     /// <summary>
     /// 静态虚拟通道自己还有一层 8 字节头(CHANNEL_PDU_HEADER):长度 + 标志。
     /// 收发都得算上 —— 漏了的话服务端会把首字节当长度,解析全错位。
+    /// 这一层的拆片/重组在 <see cref="RdpChannelChunker"/>,所有静态通道共用。
     /// </summary>
-    public const int ChannelPduHeaderLength = 8;
-
-    /// <summary>标志 = FIRST | LAST(0x1|0x2):整包一条,不分片。</summary>
-    private const uint ChannelFlagFirstLast = 0x00000003;
-
-    public static byte[] WrapChannelData(byte[] payload) =>
-        new RdpWriter()
-            .UInt32((uint)payload.Length)
-            .UInt32(ChannelFlagFirstLast)
-            .Raw(payload)
-            .ToArray();
-
-    public static bool TryUnwrapChannelData(byte[] data, out byte[] payload)
-    {
-        payload = [];
-        if (data.Length <= ChannelPduHeaderLength)
-            return false;
-
-        var declared = (uint)(data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24));
-        var available = (uint)(data.Length - ChannelPduHeaderLength);
-        if (declared == 0 || declared > available)
-            return false;
-
-        payload = data[ChannelPduHeaderLength..(ChannelPduHeaderLength + (int)declared)];
-        return true;
-    }
+    public const int ChannelPduHeaderLength = RdpChannelChunker.HeaderLength;
 
     /// <summary>解析出来的一条动态通道报文。<see cref="ChannelName"/> 只在创建请求里有。</summary>
     public readonly record struct Pdu(byte Cmd, ushort ChannelId, byte[] Payload, string? ChannelName);

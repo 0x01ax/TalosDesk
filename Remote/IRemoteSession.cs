@@ -46,6 +46,28 @@ public interface IRemoteSession : IDisposable
 
     /// <summary>服务端主动报告的光标位置(键盘推动光标那种场景)。缺省同样为空。</summary>
     event Action<int, int>? PointerPosition { add { } remove { } }
+
+    /// <summary>
+    /// 远端复制了文本,内容已经取回来(RDP 走 cliprdr;缺省为空 —— VNC 没有剪贴板通道)。
+    /// 可能在任意线程触发,接收方自己回 UI 线程。
+    /// </summary>
+    event Action<string>? ClipboardFromRemote { add { } remove { } }
+
+    /// <summary>
+    /// 远端复制了文件,内容已经取回到本机临时目录(RDP 走 cliprdr;缺省为空)。
+    /// 同样可能在任意线程触发,接收方自己回 UI 线程。
+    /// </summary>
+    event Action<IReadOnlyList<string>>? ClipboardFilesFromRemote { add { } remove { } }
+
+    /// <summary>
+    /// 本机剪贴板里的文本变了,交给远端(实现方自己决定什么时候报格式表)。缺省为空。
+    /// </summary>
+    void OfferClipboardText(string text) { }
+
+    /// <summary>
+    /// 本机剪贴板的文本与文件清单一起交给远端;files 为空表示此刻只有文本。缺省为空。
+    /// </summary>
+    void OfferClipboard(string text, IReadOnlyList<string>? files) { }
 }
 
 /// <summary>远端光标的一块形状:BGRA32、行主序、自上而下,带热点。</summary>

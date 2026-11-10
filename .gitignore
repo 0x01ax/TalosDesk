@@ -27,6 +27,16 @@ tools/**/*.txt
 tools/**/*.png
 tools/**/*.log
 
+# ---- 根目录本机取证产物(截图 / 抓包日志 / 位图转储) ----
+/*.png
+/*.txt
+/*.log
+/8/
+
+# ---- Python 缓存 ----
+__pycache__/
+*.pyc
+
 # ---- 编辑器 / OS ----
 .idea/
 .vscode/

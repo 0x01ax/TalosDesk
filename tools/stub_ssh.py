@@ -1,0 +1,290 @@
+"""本机假 SSH 服务端,给转发探活和断线重连做验证用。
+
+不连外网、不要真口令:主机密钥现场生成,口令写死在 --password 里。
+
+拓扑:
+    被测端 --(:gateway)--> 可冻结的网关 --> paramiko sshd
+
+网关单独一层的意义在于复现"死连接":真机上中间设备把会话表清掉时,两端都收不到
+任何东西,也不会关机。把网关冻住就能精确造出这个状态,而掐断网关则相当于网络真的断了。
+用 --control 指向一个 JSON 文件(examples: {"mode": "freeze"}),脚本每秒读一次:
+    ok      正常转发
+    freeze  停止转发但不断开连接 —— 链路看起来还在,字节不再流动
+    drop    掐断所有已建立的连接
+
+启动后会把实际网关端口写进 --ready,供调用方读。
+"""
+
+import argparse
+import json
+import os
+import socket
+import sys
+import threading
+import time
+
+import paramiko
+
+_running = True
+_mode = "ok"
+_connections = []
+_lock = threading.Lock()
+
+
+class Gate:
+    """把阀门状态和活动连接收在一起,控制线程和转发线程共用。"""
+
+    def __init__(self):
+        self.mode = "ok"
+        self.closed = False
+
+    def freeze(self):
+        with _lock:
+            self.mode = "freeze"
+
+    def resume(self):
+        with _lock:
+            self.mode = "ok"
+
+    def drop(self):
+        with _lock:
+            self.closed = True
+        for client, upstream in list(_connections):
+            for sock in (client, upstream):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+# 控制线程要能在 accept 阻塞时把网关关掉,所以用带超时的 accept 轮询。
+def accept_loop(listener, upstream_port, gate):
+    listener.settimeout(0.5)
+    while not gate.closed:
+        try:
+            client, _ = listener.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            return
+
+        try:
+            upstream = socket.create_connection(("127.0.0.1", upstream_port), timeout=10)
+        except OSError:
+            client.close()
+            continue
+
+        client.settimeout(None)
+        upstream.settimeout(None)
+        with _lock:
+            _connections.append((client, upstream))
+
+        threading.Thread(target=pump, args=(client, upstream, gate), daemon=True).start()
+        threading.Thread(target=pump, args=(upstream, client, gate), daemon=True).start()
+
+
+def pump(src, dst, gate):
+    """一个方向。冻结期间收到的字节先攥在手里,不发出去 —— 这就是丢表的样子。"""
+    try:
+        while not gate.closed:
+            data = src.recv(65536)
+            if not data:
+                return
+            # 收到之后再看一眼阀门:冻结是在"数据已经在路上"的瞬间才生效的,
+            # 这里必须拦住,否则冻结之后还会漏几包过去。
+            while gate.mode == "freeze" and not gate.closed:
+                time.sleep(0.02)
+            if gate.closed:
+                return
+            dst.sendall(data)
+    except OSError:
+        pass
+
+
+class StubServer(paramiko.ServerInterface):
+    def __init__(self, password):
+        self._password = password
+        # direct-tcpip 的目标要从这里带出去:paramiko 只负责把请求交给我们裁决,
+        # 真正"连到目标再搬字节"是服务端自己的事。按通道号存,免得两条通道串味。
+        self.destinations = {}
+
+    def check_auth_password(self, username, password):
+        if password == self._password:
+            return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_FAILED
+
+    def check_auth_publickey(self, username, key):
+        # 任何公钥都收:UI 演练时设备记录里只挂一个私钥文件,免掉口令弹窗这一步。
+        return paramiko.AUTH_SUCCESSFUL
+
+    def get_allowed_auths(self, username):
+        return "password,publickey"
+
+    def check_channel_request(self, kind, chanid):
+        if kind in ("session", "direct-tcpip"):
+            return paramiko.OPEN_SUCCEEDED
+        return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+    def check_channel_direct_tcpip_request(self, chanid, origin, destination):
+        self.destinations[chanid] = destination
+        return paramiko.OPEN_SUCCEEDED
+
+
+def serve(sshd_port, password, host_key, stop):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", sshd_port))
+    listener.listen(8)
+    listener.settimeout(0.5)
+
+    while not stop.is_set():
+        try:
+            client, _ = listener.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            return
+        threading.Thread(target=handle, args=(client, password, host_key), daemon=True).start()
+
+    listener.close()
+
+
+def handle(client, password, host_key):
+    try:
+        transport = paramiko.Transport(client)
+        transport.add_server_key(host_key)
+        server = StubServer(password)
+        transport.start_server(server=server)
+
+        while transport.is_active():
+            channel = transport.accept(0.2)
+            if channel is None:
+                continue
+            destination = server.destinations.pop(channel.get_id(), None)
+            if destination is None:
+                # 会话通道这里不处理:验证转发用不到它。
+                channel.close()
+                continue
+            threading.Thread(target=bridge, args=(channel, destination), daemon=True).start()
+    except Exception as ex:  # 连接断了是常态,不当作错误
+        print(f"session ended: {ex}", flush=True)
+
+
+def bridge(channel, destination):
+    """把一条 direct-tcpip 通道接到本机的目标端口上。
+
+    没有这一段,服务端只是"答应了开通道"却什么都不做:客户端写进来的字节石沉大海,
+    -L 转发看起来通了,实际转发不了任何东西。
+    """
+    try:
+        sock = socket.create_connection(destination, timeout=5)
+    except OSError as ex:
+        print(f"bridge: cannot reach {destination}: {ex}", flush=True)
+        channel.close()
+        return
+
+    print(f"bridge -> {destination}", flush=True)
+
+    def channel_to_socket():
+        try:
+            while True:
+                data = channel.recv(65536)
+                if not data:
+                    break
+                sock.sendall(data)
+        except Exception:
+            pass
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    threading.Thread(target=channel_to_socket, daemon=True).start()
+
+    try:
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            channel.sendall(data)
+    except Exception:
+        pass
+
+    channel.close()
+    sock.close()
+
+
+def watch_control(path, gate):
+    """控制文件是外部改的,读失败(正在被写)就下一轮再来。"""
+    while not gate.closed:
+        time.sleep(0.2)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                mode = (json.load(handle) or {}).get("mode", "ok")
+        except (OSError, ValueError):
+            continue
+
+        if mode == "freeze":
+            gate.freeze()
+        elif mode == "ok":
+            gate.resume()
+        elif mode == "drop":
+            gate.drop()
+            return
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--gateway", type=int, default=0, help="对外端口,0 = 自动分配")
+    parser.add_argument("--sshd", type=int, default=0, help="内部 sshd 端口,0 = 自动分配")
+    parser.add_argument("--password", default="talos-stub")
+    parser.add_argument("--control", help="模式控制文件")
+    parser.add_argument("--ready", help="启动完成后把网关端口写进这个文件")
+    args = parser.parse_args()
+
+    sshd = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sshd.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sshd.bind(("127.0.0.1", args.sshd))
+    sshd_port = sshd.getsockname()[1]
+    sshd.close()
+
+    # 2048 位 RSA 生成要几秒,但只在启动时一次。
+    host_key = paramiko.RSAKey.generate(2048)
+    stop = threading.Event()
+    threading.Thread(target=serve, args=(sshd_port, args.password, host_key, stop), daemon=True).start()
+
+    # 等 sshd 真的开始监听再对外开网关,否则第一个连接会撞空。
+    for _ in range(100):
+        try:
+            probe = socket.create_connection(("127.0.0.1", sshd_port), timeout=1)
+            probe.close()
+            break
+        except OSError:
+            time.sleep(0.1)
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", args.gateway))
+    listener.listen(8)
+    port = listener.getsockname()[1]
+
+    if args.ready:
+        with open(args.ready, "w", encoding="utf-8") as handle:
+            handle.write(str(port))
+
+    print(f"stub ssh ready: gateway=127.0.0.1:{port} sshd=127.0.0.1:{sshd_port}", flush=True)
+
+    gate = Gate()
+    if args.control:
+        threading.Thread(target=watch_control, args=(args.control, gate), daemon=True).start()
+
+    try:
+        accept_loop(listener, sshd_port, gate)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

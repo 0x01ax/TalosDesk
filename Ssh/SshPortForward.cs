@@ -26,9 +26,28 @@ public sealed class SshPortForwarder : IDisposable
     /// <summary>补窗口的批量阈值:攒够这么多再发 WINDOW_ADJUST,避免小包把连接刷满。</summary>
     private const int AdjustBatch = 64 * 1024;
 
+    /// <summary>默认探活间隔。超过三倍没收到任何消息就认定链路已死。</summary>
+    public static readonly TimeSpan DefaultHeartbeat = TimeSpan.FromSeconds(30);
+
     private readonly SshTransport _transport;
+    private readonly HostLink _link;
     private readonly Action<string>? _log;
     private readonly Thread _reader;
+    private Thread? _heartbeat;
+
+    /// <summary>最近一次从对端收到消息的时刻(Environment.TickCount64)。</summary>
+    private long _lastReceivedTicks = Environment.TickCount64;
+
+    /// <summary>已经发了一次探活还没回:这期间不重复发,免得请求在途越堆越多。</summary>
+    private int _probePending;
+
+    /// <summary>主动关(用户点停止、进程退出)。主动关不报断开,否则界面会白闪一次重连。</summary>
+    private volatile bool _userClosing;
+
+    /// <summary>外部判定的死因(心跳超时),优先于读循环抓到的异常显示。</summary>
+    private volatile string? _deathReason;
+
+    private volatile string? _lastError;
 
     private readonly object _idLock = new();
     private uint _nextChannelId = 1;
@@ -56,27 +75,52 @@ public sealed class SshPortForwarder : IDisposable
 
     public string? HostKeyFingerprint => _transport.HostKey?.FingerprintSha256;
 
-    private SshPortForwarder(SshTransport transport, Action<string>? log)
+    /// <summary>
+    /// 链路意外断开时触发,参数是可以直接展示给用户的原因。
+    ///
+    /// 主动 Dispose(用户点停止、退出程序)不触发:那是预期内的关闭,上层不该据此重连。
+    /// 回调在后台线程发出。
+    /// </summary>
+    public event Action<string>? Disconnected;
+
+    private SshPortForwarder(HostLink link, SshTransport transport, Action<string>? log)
     {
+        _link = link;
         _transport = transport;
         _log = log;
         _reader = new Thread(ReadLoop) { IsBackground = true, Name = "ssh-fwd-reader" };
     }
 
     /// <summary>建一条独立的已认证连接专门跑转发。调用方自己在后台线程跑(会阻塞到认证完成)。</summary>
-    public static SshPortForwarder Open(SshConnectOptions options, Action<string>? log = null)
+    /// <param name="keepAlive">
+    /// 探活间隔。不给就用默认 30 秒;传 <see cref="Timeout.InfiniteTimeSpan"/> 关掉探活(测试用)。
+    /// </param>
+    public static SshPortForwarder Open(SshConnectOptions options, Action<string>? log = null,
+        TimeSpan? keepAlive = null)
     {
-        var (client, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, log);
+        var (link, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, log);
         try
         {
-            var forwarder = new SshPortForwarder(transport, log);
+            var forwarder = new SshPortForwarder(link, transport, log);
+
+            var interval = keepAlive ?? DefaultHeartbeat;
+            if (interval > TimeSpan.Zero)
+            {
+                forwarder._heartbeat = new Thread(() => forwarder.HeartbeatLoop(interval))
+                {
+                    IsBackground = true,
+                    Name = "ssh-fwd-heartbeat",
+                };
+                forwarder._heartbeat.Start();
+            }
+
             forwarder._reader.Start();
             return forwarder;
         }
         catch
         {
             transport.Dispose();
-            client.Dispose();
+            link.Dispose();
             throw;
         }
     }
@@ -142,7 +186,7 @@ public sealed class SshPortForwarder : IDisposable
             client.NoDelay = true;
             var origin = client.Client.RemoteEndPoint as IPEndPoint;
             var channel = OpenDirectTcpip(forward.TargetHost, forward.TargetPort,
-                origin?.Address.ToString() ?? "127.0.0.1", origin?.Port ?? 0, client);
+                origin?.Address.ToString() ?? "127.0.0.1", origin?.Port ?? 0, client, client.GetStream());
             StartPumps(channel);
         }
         catch (Exception ex)
@@ -152,15 +196,37 @@ public sealed class SshPortForwarder : IDisposable
         }
     }
 
+    /// <summary>
+    /// 开一条到 targetHost:targetPort 的 direct-tcpip 通道,把对端当成本地的一个普通 Stream 交给调用方。
+    ///
+    /// 跳板机用这个:上层 SSH 以为自己在对一条 TCP 连接说话,实际上每个字节都被塞进了另一条 SSH 的通道。
+    /// origin 只进服务端日志,写 127.0.0.1:0 就够。
+    /// </summary>
+    public Stream OpenTunnel(string targetHost, int targetPort)
+    {
+        var tunnel = new TunnelStream(this);
+        ForwardChannel channel = OpenDirectTcpip(targetHost, targetPort, "127.0.0.1", 0, null, tunnel);
+
+        // 通道确认之后才能挂:确认前失败由 OpenDirectTcpip 自己清理。
+        tunnel.Attach(channel);
+        StartPumps(channel);
+        _log?.Invoke($"跳板通道已打通 → {targetHost}:{targetPort}");
+        return tunnel;
+    }
+
+    /// <summary>TunnelStream 被上层关掉时,把通道也收掉(RFC 4254 §5.3)。</summary>
+    private void CloseTunnel(ForwardChannel channel) => CloseChannel(channel, sendEof: true);
+
     /// <summary>direct-tcpip:目标地址是"服务端视角"的地址,源地址只用于服务端日志。</summary>
-    private ForwardChannel OpenDirectTcpip(string targetHost, int targetPort, string originHost, int originPort, TcpClient socket)
+    private ForwardChannel OpenDirectTcpip(string targetHost, int targetPort, string originHost, int originPort,
+        TcpClient? socket, Stream stream)
     {
         var channelId = NextChannelId();
         var channel = new ForwardChannel
         {
             LocalId = channelId,
             Socket = socket,
-            Stream = socket.GetStream(),
+            Stream = stream,
         };
 
         // 先登记再发 OPEN:服务端可能把确认和数据连在一起发,读线程必须先能按通道号找到它。
@@ -203,7 +269,8 @@ public sealed class SshPortForwarder : IDisposable
             lock (_channelsLock)
                 _channels.Remove(channelId);
             channel.Closed = true;
-            try { socket.Dispose(); } catch { /* 已经在拆了 */ }
+            try { stream.Dispose(); } catch { /* 已经在拆了 */ }
+            try { socket?.Dispose(); } catch { /* 已经在拆了 */ }
             throw;
         }
         finally
@@ -224,11 +291,14 @@ public sealed class SshPortForwarder : IDisposable
         if (listenPort is < 0 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(listenPort));
 
+        // 服务端拒绝 tcpip-forward,几乎都是"这个地址端口绑不上":端口被占、低于 1024 没权限,
+        // 或者 GatewayPorts=no 时不允许监听 0.0.0.0。把这条路说出来,别让用户只看到协议名。
+        var where = listenPort == 0 ? $"{listenHost} 上的任意端口" : $"{listenHost}:{listenPort}";
         var payload = SendGlobalRequest("tcpip-forward", writer =>
         {
             writer.String(listenHost);
             writer.UInt32((uint)listenPort);
-        });
+        }, $"服务端无法监听 {where}(端口已被占用、没有权限,或 GatewayPorts 不允许监听这个地址)");
 
         var boundPort = listenPort;
         if (listenPort == 0)
@@ -268,7 +338,7 @@ public sealed class SshPortForwarder : IDisposable
             {
                 writer.String(rule.BindHost);
                 writer.UInt32((uint)rule.BoundPort);
-            });
+            }, $"服务端没有 {rule.BindHost}:{rule.BoundPort} 这条转发规则(可能已经被回收)");
             _log?.Invoke($"远端转发已撤销 {rule.BindHost}:{rule.BoundPort}");
         }
         catch (Exception ex)
@@ -371,7 +441,11 @@ public sealed class SshPortForwarder : IDisposable
 
     // ---- 全局请求 ----
 
-    private byte[] SendGlobalRequest(string name, Action<SshWriter> body)
+    /// <param name="failureHint">
+    /// 服务端回 REQUEST_FAILURE 时用的说明。协议层只说"失败了",不说是为什么,
+    /// 而调用方知道这条请求在图什么(监听某个端口 / 撤销某条规则),由它给出一句能直接照做的提示。
+    /// </param>
+    private byte[] SendGlobalRequest(string name, Action<SshWriter> body, string? failureHint = null)
     {
         lock (_globalGate)
         {
@@ -390,7 +464,7 @@ public sealed class SshPortForwarder : IDisposable
                     throw new SshException($"等待全局请求 {name} 的应答超时");
 
                 if (!reply.Success)
-                    throw new SshException($"服务端拒绝了全局请求 {name}");
+                    throw new SshException(failureHint ?? $"服务端拒绝了全局请求 {name}");
 
                 return reply.Payload;
             }
@@ -409,6 +483,27 @@ public sealed class SshPortForwarder : IDisposable
         new Thread(() => PumpRemoteToSocket(channel)) { IsBackground = true, Name = "ssh-fwd-down" }.Start();
     }
 
+    /// <summary>
+    /// 通道两端可能是 socket,也可能是隧道(跳板机)。两者的「流」方向是反的:
+    /// 对 socket 来说 Read 就是从本地对端收数据;对隧道来说,本地 SSH 写进来的字节才是要发往远端的。
+    /// 所以泵里不直接调 Stream.Read/Write,而是走这两个入口,让方向语义留在隧道自己手里。
+    /// </summary>
+    private static int PumpRead(Stream stream, byte[] buffer) => stream is TunnelStream tunnel
+        ? tunnel.ReadUp(buffer)
+        : stream.Read(buffer, 0, buffer.Length);
+
+    private static void PumpWrite(Stream stream, byte[] data)
+    {
+        if (stream is TunnelStream tunnel)
+        {
+            tunnel.WriteDown(data);
+            return;
+        }
+
+        stream.Write(data, 0, data.Length);
+        stream.Flush();
+    }
+
     /// <summary>本地 → 远端:按对端窗口切块,窗口不够就等 WINDOW_ADJUST(和终端发送同一套流控)。</summary>
     private void PumpSocketToRemote(ForwardChannel channel)
     {
@@ -417,7 +512,7 @@ public sealed class SshPortForwarder : IDisposable
         {
             while (!channel.Closed && !_closed)
             {
-                var read = channel.Stream.Read(buffer, 0, buffer.Length);
+                var read = PumpRead(channel.Stream, buffer);
                 if (read <= 0)
                 {
                     SendChannelEof(channel);
@@ -463,13 +558,20 @@ public sealed class SshPortForwarder : IDisposable
                 {
                     while (channel.Pending.Count == 0 && !channel.Closed)
                         Monitor.Wait(channel.QueueLock, 250);
+
+                    // 这里以前是直接 return:250ms 没下行数据就把泵线程收了,
+                    // 之后远端再来的数据只入队没人消化,窗口也不补 —— 长连接空闲一次就永久卡死。
                     if (channel.Pending.Count == 0)
-                        return;
+                    {
+                        if (channel.Closed)
+                            return;
+                        continue;
+                    }
+
                     data = channel.Pending.Dequeue();
                 }
 
-                channel.Stream.Write(data, 0, data.Length);
-                channel.Stream.Flush();
+                PumpWrite(channel.Stream, data);
 
                 batch += data.Length;
                 if (batch >= AdjustBatch || channel.Pending.Count == 0)
@@ -568,7 +670,7 @@ public sealed class SshPortForwarder : IDisposable
         TryWrite(new SshWriter().Byte(97).UInt32(channel.RemoteId).ToArray());
 
         try { channel.Stream.Dispose(); } catch { /* 已经在拆了 */ }
-        try { channel.Socket.Dispose(); } catch { /* 已经在拆了 */ }
+        try { channel.Socket?.Dispose(); } catch { /* 已经在拆了 */ }
 
         lock (_channelsLock)
             _channels.Remove(channel.LocalId);
@@ -592,6 +694,92 @@ public sealed class SshPortForwarder : IDisposable
             return _nextChannelId++;
     }
 
+    // ---- 探活 ----
+
+    /// <summary>
+    /// 定期发一个 keepalive@openssh.com 全局请求,靠"服务端必须回一条"来证明链路还活着。
+    ///
+    /// 为什么非要有它:转发连接空闲时两个方向都没有数据,NAT / 防火墙 / 安全组的会话表
+    /// 会把这条流悄悄清掉,而两端都不知道。没有主动发包的话,读循环会永远卡在 ReadMessage 上 ——
+    /// 连异常都没有,界面就一直显示"运行中",直到用户发现连不通。
+    /// </summary>
+    private void HeartbeatLoop(TimeSpan interval)
+    {
+        var limit = HeartbeatWatch.Limit(interval);
+
+        while (!_closed)
+        {
+            Thread.Sleep(interval);
+            if (_closed)
+                return;
+
+            var idle = TimeSpan.FromMilliseconds(Environment.TickCount64 - Volatile.Read(ref _lastReceivedTicks));
+            if (HeartbeatWatch.ShouldDrop(idle, limit))
+            {
+                _deathReason = $"心跳超时:{idle.TotalSeconds:F0} 秒没有收到任何数据";
+                _log?.Invoke($"[hba] {_deathReason},断开连接");
+                Abort();
+                return;
+            }
+
+            if (HeartbeatWatch.ShouldProbe(idle, interval))
+                SendKeepAlive();
+        }
+    }
+
+    private void SendKeepAlive()
+    {
+        // 上一次探活还没有回音,就不再发:堆积在途请求对判定没有任何帮助。
+        if (Interlocked.Exchange(ref _probePending, 1) == 1)
+            return;
+
+        // 全局请求必须串行。拿不到锁说明这一瞬间正好有人在发请求(那本身就是活着的证据),
+        // 这一轮跳过,下一轮再说。
+        if (!Monitor.TryEnter(_globalGate))
+        {
+            Volatile.Write(ref _probePending, 0);
+            return;
+        }
+
+        try
+        {
+            // want_reply = true:要的就是那条 81/82 回包。这里不等回应 —— 回包到了由读循环
+            // 更新"最后收到消息的时刻",探活和普通数据走同一条判定。
+            TryWrite(new SshWriter().Byte(80).String("keepalive@openssh.com").Bool(true).ToArray());
+        }
+        finally
+        {
+            Monitor.Exit(_globalGate);
+        }
+    }
+
+    /// <summary>
+    /// 外部判定链路已死时收尾:把底层流关掉,让卡在 ReadMessage 的读循环抛出来。
+    ///
+    /// 只设标记不关流是不行的 —— 死连接上的 ReadMessage 永远不会自己返回,那才是原来的问题。
+    /// </summary>
+    private void Abort()
+    {
+        _closed = true;
+        try
+        {
+            _transport.Dispose();
+        }
+        catch
+        {
+            // 已经在拆了
+        }
+
+        try
+        {
+            _link.Dispose();
+        }
+        catch
+        {
+            // 同上
+        }
+    }
+
     // ---- 读循环 ----
 
     private void ReadLoop()
@@ -603,6 +791,11 @@ public sealed class SshPortForwarder : IDisposable
                 var message = _transport.ReadMessage();
                 if (message.Length == 0)
                     continue;
+
+                // 任何一条消息都算"链路活着" —— 包括我们自己探活请求的回包,
+                // 所以探活结果和普通数据走的是同一条判定,不用单独维护状态。
+                Volatile.Write(ref _lastReceivedTicks, Environment.TickCount64);
+                Volatile.Write(ref _probePending, 0);
 
                 switch (message[0])
                 {
@@ -651,16 +844,18 @@ public sealed class SshPortForwarder : IDisposable
         }
         catch (SshKexIntegrityException ex)
         {
-            // 运行期服务端发起重协商时握手被改写。这里刻意不自动重连:重连会换掉整条传输层,
-            // 已建立的转发通道和窗口状态全部作废,用户看到的是"转发时好时坏"。宁可断开并说清楚。
+            // 运行期服务端发起重协商时握手被改写(链路上有东西在动字节)。
+            // 这里只负责如实报出去;要不要重连、重连几次由 ForwardRunner 决定 ——
+            // 它建的是全新连接,不存在"通道状态错乱"的问题。
+            _lastError = "重协商时握手被链路改写,请检查本机代理或中间设备";
             if (!_closed)
-                _log?.Invoke(
-                    "[kex] 重协商时握手被链路改写,转发连接已断开(不做自动重连,以免通道状态错乱)。" +
-                    $"请检查本机代理/直连规则后重新连接。{ex.Message}");
+                _log?.Invoke($"[kex] 重协商时握手被链路改写:{ex.Message}");
         }
         catch (Exception ex) when (ex is IOException or SshException or ObjectDisposedException or SocketException
                                        or InvalidDataException)
         {
+            _lastError = ex.Message;
+            // 心跳判定死亡时底层流是被我们自己关掉的,这条异常只是收尾的动静,不必再记一遍。
             if (!_closed)
                 _log?.Invoke($"转发连接读循环结束:{ex.Message}");
         }
@@ -668,6 +863,10 @@ public sealed class SshPortForwarder : IDisposable
         {
             _closed = true;
             CloseEverything();
+
+            // 主动关(用户点停止、退出程序)不报:上层拿这个信号去重连,预期内的关闭不该触发。
+            if (!_userClosing)
+                Disconnected?.Invoke(_deathReason ?? _lastError ?? "连接已断开");
         }
     }
 
@@ -781,7 +980,18 @@ public sealed class SshPortForwarder : IDisposable
         if (!TryGetChannel(channelId, out var channel))
             return;
 
-        try { channel.Socket.Client.Shutdown(SocketShutdown.Send); } catch { /* 本地对端可能已经关了 */ }
+        // 半关闭:告诉本端「上行不会再有数据」。socket 直接 shutdown,隧道就是让 Read 归零。
+        try
+        {
+            if (channel.Socket is null)
+                (channel.Stream as TunnelStream)?.SendEof();
+            else
+                channel.Socket.Client.Shutdown(SocketShutdown.Send);
+        }
+        catch (Exception)
+        {
+            // 本地对端可能已经关了
+        }
 
         lock (channel.StateLock)
         {
@@ -857,15 +1067,20 @@ public sealed class SshPortForwarder : IDisposable
 
     public void Dispose()
     {
+        // 先立这个标记再关:读循环收尾时会看它决定要不要报"断开"。
+        _userClosing = true;
+
         if (_closed)
         {
             _transport.Dispose();
+            _link.Dispose();
             return;
         }
 
         _closed = true;
         CloseEverything();
         _transport.Dispose();
+        _link.Dispose();
 
         // 读线程会因流关闭抛异常退出,这里只等一小会儿,不阻塞调用方。
         _reader.Join(TimeSpan.FromSeconds(2));
@@ -886,13 +1101,221 @@ public sealed class SshPortForwarder : IDisposable
         public readonly object StateLock = new();
         public readonly Queue<byte[]> Pending = new();
 
-        public TcpClient Socket = null!;
-        public NetworkStream Stream = null!;
+        public TcpClient? Socket;
+        public Stream Stream = null!;
 
         public volatile bool Closed;
         public bool EofSent;
         public bool EofReceived;
         public bool CloseSent;
+    }
+
+    /// <summary>
+    /// 一条 direct-tcpip 通道的「本端」,表现成一个普通的双向 Stream。
+    ///
+    /// 方向约定(和 socket 相反,所以泵里要分开调):
+    ///   ReadUp  —— 上层写进来、要发往远端的数据(由 PumpSocketToRemote 取走)
+    ///   WriteDown —— 远端送来、要交给上层读的数据(由 PumpRemoteToSocket 放入)
+    /// Stream.Read/Write 只服务上层,内部就是这两条队列的搬运。
+    /// </summary>
+    private sealed class TunnelStream : Stream
+    {
+        private readonly SshPortForwarder _owner;
+        private readonly object _lock = new();
+        private readonly Queue<byte[]> _up = new();
+        private readonly Queue<byte[]> _down = new();
+
+        private byte[]? _current;
+        private int _offset;
+        private byte[]? _upRest;
+        private int _upRestOffset;
+        private int _readTimeout = Timeout.Infinite;
+        private bool _closed;
+        private bool _eof;
+        private ForwardChannel? _channel;
+
+        public TunnelStream(SshPortForwarder owner) => _owner = owner;
+
+        public void Attach(ForwardChannel channel)
+        {
+            lock (_lock)
+                _channel = channel;
+        }
+
+        /// <summary>上行:上层(本地 SSH)写进来的字节。</summary>
+        public int ReadUp(byte[] buffer)
+        {
+            lock (_lock)
+            {
+                while (true)
+                {
+                    if (_upRest is not null)
+                    {
+                        var taken = Math.Min(buffer.Length, _upRest.Length - _upRestOffset);
+                        Buffer.BlockCopy(_upRest, _upRestOffset, buffer, 0, taken);
+                        _upRestOffset += taken;
+                        if (_upRestOffset >= _upRest.Length)
+                        {
+                            _upRest = null;
+                            _upRestOffset = 0;
+                        }
+
+                        return taken;
+                    }
+
+                    if (_up.Count > 0)
+                    {
+                        _upRest = _up.Dequeue();
+                        _upRestOffset = 0;
+                        continue;
+                    }
+
+                    if (_closed)
+                        return 0;
+
+                    Monitor.Wait(_lock);
+                }
+            }
+        }
+
+        /// <summary>下行:远端送来的字节,等上层读。</summary>
+        public void WriteDown(byte[] data)
+        {
+            lock (_lock)
+            {
+                if (_closed)
+                    return;
+                _down.Enqueue(data);
+                Monitor.PulseAll(_lock);
+            }
+        }
+
+        /// <summary>对端发了 CHANNEL_EOF:读到这里就返回 0,写方向还活着。</summary>
+        public void SendEof()
+        {
+            lock (_lock)
+            {
+                _eof = true;
+                Monitor.PulseAll(_lock);
+            }
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (count == 0)
+                return 0;
+
+            lock (_lock)
+            {
+                // 上层(一次性的 exec 通道)会设读超时,这里照着算,别让它无限等。
+                var deadline = _readTimeout == Timeout.Infinite
+                    ? 0
+                    : Environment.TickCount64 + _readTimeout;
+
+                while (true)
+                {
+                    if (_current is not null)
+                    {
+                        var available = Math.Min(count, _current.Length - _offset);
+                        Buffer.BlockCopy(_current, _offset, buffer, offset, available);
+                        _offset += available;
+                        if (_offset >= _current.Length)
+                        {
+                            _current = null;
+                            _offset = 0;
+                        }
+
+                        return available;
+                    }
+
+                    if (_down.Count > 0)
+                    {
+                        _current = _down.Dequeue();
+                        _offset = 0;
+                        continue;
+                    }
+
+                    // 关掉和 EOF 都让上层看到「读完了」:SSH 传输层据此结束握手读循环。
+                    if (_closed || _eof)
+                        return 0;
+
+                    if (_readTimeout == Timeout.Infinite)
+                    {
+                        Monitor.Wait(_lock);
+                        continue;
+                    }
+
+                    var left = deadline - Environment.TickCount64;
+                    if (left <= 0)
+                        throw new IOException("从跳板通道读取超时");
+                    Monitor.Wait(_lock, (int)left);
+                }
+            }
+        }
+
+        /// <summary>读超时(毫秒)。Infinite 表示一直等。</summary>
+        public override int ReadTimeout
+        {
+            get => _readTimeout;
+            set => _readTimeout = value <= 0 ? Timeout.Infinite : value;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (count <= 0)
+                return;
+
+            var copy = new byte[count];
+            Buffer.BlockCopy(buffer, offset, copy, 0, count);
+
+            lock (_lock)
+            {
+                if (_closed)
+                    throw new ObjectDisposedException(nameof(TunnelStream));
+                _up.Enqueue(copy);
+                Monitor.PulseAll(_lock);
+            }
+        }
+
+        public override void Flush()
+        {
+            // 没有自己的缓冲要刷:数据入队后由泵线程立刻发走。
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            ForwardChannel? channel;
+            bool first;
+            lock (_lock)
+            {
+                first = !_closed;
+                _closed = true;
+                channel = _channel;
+                _up.Clear();
+                _down.Clear();
+                _current = null;
+                Monitor.PulseAll(_lock);
+            }
+
+            // CloseLocked 也会 Dispose 这条流,所以只允许第一个调用者去收通道,否则递归。
+            if (disposing && first && channel is not null)
+                _owner.CloseTunnel(channel);
+
+            base.Dispose(disposing);
+        }
+
+        public override bool CanRead => true;
+        public override bool CanWrite => true;
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 
     private sealed class PendingOpen

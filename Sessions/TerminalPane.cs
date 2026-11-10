@@ -2,9 +2,12 @@ using System.IO;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using TalosDesk.Hosts;
 using TalosDesk.Ssh;
 using TalosDesk.Terminal;
+using ShapePath = System.Windows.Shapes.Path;
 
 namespace TalosDesk.Sessions;
 
@@ -22,11 +25,21 @@ public sealed class TerminalPane : Grid, IDisposable
     private ITerminalSession? _session;
     private bool _disposed;
 
+    private readonly Border _searchBar;
+    private readonly TextBox _searchBox;
+    private readonly TextBlock _searchCount;
+
     public TerminalControl Terminal { get; }
     public string Title { get; }
 
     /// <summary>状态栏里跟在标题后面的那一小段:本机 / admin@10.0.0.1。</summary>
     public string Subtitle { get; }
+
+    /// <summary>
+    /// 是不是本机 shell。本机 shell 退出是用户自己敲了 exit,属正常收工,不用提示;
+    /// SSH/Telnet/串口这些连着别人的会话,断开就是意外,得主动告诉用户。
+    /// </summary>
+    public bool IsLocal { get; init; }
 
     public int ProcessId => _session?.ProcessId ?? 0;
     public bool IsAlive => !_disposed && _session is { IsAlive: true };
@@ -59,19 +72,25 @@ public sealed class TerminalPane : Grid, IDisposable
         Terminal.Input += seq => _session?.Write(seq);
         Terminal.GridResized += OnGridResized;
         Terminal.GotKeyboardFocus += (_, _) => Activated?.Invoke(this);
+        Terminal.SearchRequested += ShowSearch;
 
         Children.Add(Terminal);
+
+        (_searchBar, _searchBox, _searchCount) = BuildSearchBar();
+        Children.Add(_searchBar);
+
         Start(open);
     }
 
     /// <summary>本机 shell 窗格。</summary>
     public static TerminalPane Local(string kind, string title) =>
-        new(title, "本机", (cols, rows) => CreateLocalSession(kind, cols, rows));
+        new(title, "本机", (cols, rows) => CreateLocalSession(kind, cols, rows)) { IsLocal = true };
 
     /// <summary>SSH 设备窗格。分屏时这个工厂会被再调一次,等于重开一条连接。</summary>
     public static TerminalPane Ssh(DeviceRecord device, string title, string password) =>
         new(title, $"{device.Target}:{device.Port}",
-            (cols, rows) => OpenSsh(device.Host, device.Port, device.User, password, device.KeyPath, device.VerifyHostKey, cols, rows));
+            (cols, rows) => OpenSsh(device.Host, device.Port, device.User, password, device.KeyPath,
+                device.VerifyHostKey, cols, rows, ProxyStore.Instance.Find(device.ProxyId)));
 
     /// <summary>临时会话:不依赖设备清单,参数由「手动连接」对话框给。指纹校验照开。</summary>
     public static TerminalPane Ssh(string host, int port, string user, string password, string title,
@@ -97,6 +116,135 @@ public sealed class TerminalPane : Grid, IDisposable
 
     /// <summary>屏幕最后几行的文本。</summary>
     public string ScreenText(int lines) => Terminal.GetText(lines);
+
+    // ---- 查找 ----
+
+    /// <summary>
+    /// 查找条:浮在右上角,不占网格。
+    ///
+    /// 不能让它把 Terminal 的边距顶下来 —— 那块一改网格尺寸就变,会话跟着 resize,
+    /// 光标和正在跑的命令会被重排一次。所以是浮层,盖住右上角几个字也无妨。
+    /// </summary>
+    private (Border Bar, TextBox Box, TextBlock Count) BuildSearchBar()
+    {
+        var magnifier = new ShapePath
+        {
+            Data = (Geometry)FindResource("IconSearch"),
+            Stroke = (Brush)FindResource("TextFaintBrush"),
+            StrokeThickness = 1.3,
+            Width = 14,
+            Height = 14,
+            Stretch = Stretch.Uniform,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+        };
+
+        var box = new TextBox
+        {
+            Width = 190,
+            Style = (Style)FindResource("FieldBox"),
+            Padding = new Thickness(6, 3, 6, 3),
+        };
+        box.TextChanged += (_, _) => ApplySearch(box.Text);
+        box.PreviewKeyDown += OnSearchKeyDown;
+
+        var count = new TextBlock
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            MinWidth = 36,
+            Margin = new Thickness(10, 0, 4, 0),
+            TextAlignment = TextAlignment.Center,
+            FontSize = 11.5,
+            Foreground = (Brush)FindResource("TextDimBrush"),
+        };
+
+        Button GlyphButton(string data, string tip, Action onClick)
+        {
+            var button = new Button
+            {
+                Style = (Style)FindResource("ChromeButton"),
+                ToolTip = tip,
+                Content = new ShapePath
+                {
+                    Data = Geometry.Parse(data),
+                    Stroke = (Brush)FindResource("TextDimBrush"),
+                    StrokeThickness = 1.3,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    Width = 16,
+                    Height = 16,
+                },
+            };
+            button.Click += (_, _) => onClick();
+            return button;
+        }
+
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        row.Children.Add(magnifier);
+        row.Children.Add(box);
+        row.Children.Add(count);
+        row.Children.Add(GlyphButton("M4.6,9.4 L8,6 L11.4,9.4", "上一个 (Shift+Enter)", () => StepSearch(-1)));
+        row.Children.Add(GlyphButton("M4.6,6.6 L8,10 L11.4,6.6", "下一个 (Enter)", () => StepSearch(1)));
+        row.Children.Add(GlyphButton("M4.5,4.5 L11.5,11.5 M11.5,4.5 L4.5,11.5", "关闭 (Esc)", HideSearch));
+
+        var bar = new Border
+        {
+            Background = (Brush)FindResource("BgElevBrush"),
+            BorderBrush = (Brush)FindResource("LineStrongBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(9, 5, 4, 5),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 10, 16, 0),
+            Visibility = Visibility.Collapsed,
+            Child = row,
+        };
+
+        return (bar, box, count);
+    }
+
+    private void ShowSearch()
+    {
+        // 选中的单行文本直接带进来:选一个 IP 或错号按 Ctrl+F 是最常见的用法。
+        var selected = Terminal.GetSelectedText().Trim();
+        if (selected.Length > 0 && !selected.Contains('\n'))
+            _searchBox.Text = selected;
+
+        _searchBar.Visibility = Visibility.Visible;
+        _searchBox.Focus();
+        _searchBox.SelectAll();
+        ApplySearch(_searchBox.Text);
+    }
+
+    private void HideSearch()
+    {
+        _searchBar.Visibility = Visibility.Collapsed;
+        Terminal.ClearSearch();
+        Terminal.Focus();
+    }
+
+    private void ApplySearch(string query) => _searchCount.Text = FormatCount(Terminal.Search(query));
+
+    private void StepSearch(int delta) => _searchCount.Text = FormatCount(Terminal.StepSearch(delta));
+
+    private static string FormatCount((int Index, int Total) status) =>
+        status.Total == 0 ? "-" : $"{status.Index + 1}/{status.Total}";
+
+    private void OnSearchKeyDown(object sender, KeyEventArgs e)
+    {
+        switch (e.Key)
+        {
+            case Key.Escape:
+                HideSearch();
+                e.Handled = true;
+                break;
+            case Key.Enter:
+                StepSearch((Keyboard.Modifiers & ModifierKeys.Shift) != 0 ? -1 : 1);
+                e.Handled = true;
+                break;
+        }
+    }
 
     private void Start(Func<int, int, ITerminalSession> open)
     {
@@ -132,7 +280,7 @@ public sealed class TerminalPane : Grid, IDisposable
     }
 
     private static ITerminalSession OpenSsh(string host, int port, string user, string password,
-        string? keyPath, bool verifyHostKey, int cols, int rows)
+        string? keyPath, bool verifyHostKey, int cols, int rows, ProxyRecord? proxy = null)
     {
         var options = new SshConnectOptions
         {
@@ -145,6 +293,7 @@ public sealed class TerminalPane : Grid, IDisposable
             KeyPassphrase = password,
             VerifyHostKey = verifyHostKey,
             KnownFingerprint = KnownHosts.Get(host, port),
+            Proxy = proxy,
             Cols = cols,
             Rows = rows,
         };

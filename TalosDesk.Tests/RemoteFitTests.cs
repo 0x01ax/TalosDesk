@@ -1,0 +1,143 @@
+using TalosDesk.Remote;
+using Xunit;
+
+namespace TalosDesk.Tests;
+
+/// <summary>
+/// 画面摆放和鼠标坐标换算的口径测试。
+///
+/// 这两件事必须严格互逆 —— 画面按哪个比例摆上去,鼠标就得按同一个比例换算回去,
+/// 否则「点哪儿偏哪儿」。所以这里重点测互逆性和边界。
+/// </summary>
+public class RemoteFitTests
+{
+    [Fact]
+    public void ExactFitHasNoLetterbox()
+    {
+        Assert.True(RemoteFit.TryCompute(1024, 768, 1024, 768, out var s, out var ox, out var oy));
+
+        Assert.Equal(1.0, s, 6);
+        Assert.Equal(0.0, ox, 6);
+        Assert.Equal(0.0, oy, 6);
+    }
+
+    [Fact]
+    public void WiderHostGetsSideLetterbox()
+    {
+        // 2000x768 的窗格放 1024x768 的画面:上下刚好,左右留白。
+        Assert.True(RemoteFit.TryCompute(2000, 768, 1024, 768, out var s, out var ox, out var oy));
+
+        Assert.Equal(1.0, s, 6);
+        Assert.Equal((2000 - 1024) / 2.0, ox, 6);
+        Assert.Equal(0.0, oy, 6);
+    }
+
+    [Fact]
+    public void TallerHostGetsTopBottomLetterbox()
+    {
+        Assert.True(RemoteFit.TryCompute(1024, 1000, 1024, 768, out var s, out var ox, out var oy));
+
+        Assert.Equal(1.0, s, 6);
+        Assert.Equal(0.0, ox, 6);
+        Assert.Equal((1000 - 768) / 2.0, oy, 6);
+    }
+
+    [Fact]
+    public void ScaleIsLimitedByTheTighterAxis()
+    {
+        // 窗格是画面的两倍宽、但只有一半高 —— 高是瓶颈,不能按宽放大。
+        Assert.True(RemoteFit.TryCompute(2048, 384, 1024, 768, out var s, out _, out _));
+
+        Assert.Equal(0.5, s, 6);
+    }
+
+    [Fact]
+    public void ZeroSizedHostIsRejected()
+    {
+        Assert.False(RemoteFit.TryCompute(0, 768, 1024, 768, out _, out _, out _));
+        Assert.False(RemoteFit.TryCompute(1024, 0, 1024, 768, out _, out _, out _));
+    }
+
+    [Fact]
+    public void ZeroSizedContentIsRejected()
+    {
+        // 画面还没来(远端尺寸是 0)的时候不该算出缩放比。
+        Assert.False(RemoteFit.TryCompute(1024, 768, 0, 768, out _, out _, out _));
+        Assert.False(RemoteFit.TryCompute(1024, 768, 1024, 0, out _, out _, out _));
+    }
+
+    [Fact]
+    public void TopLeftCornerMapsToOrigin()
+    {
+        Assert.True(RemoteFit.TryToRemote(1024, 768, 1024, 768, 0, 0, out var x, out var y));
+
+        Assert.Equal(0, x);
+        Assert.Equal(0, y);
+    }
+
+    [Fact]
+    public void PointInLetterboxIsNotForwarded()
+    {
+        // 2000 宽的窗格里,画面只占中间 1024 —— 留白区点的位置不该发给远端。
+        Assert.False(RemoteFit.TryToRemote(2000, 768, 1024, 768, 10, 100, out _, out _));
+        Assert.False(RemoteFit.TryToRemote(2000, 768, 1024, 768, 1990, 100, out _, out _));
+    }
+
+    [Fact]
+    public void PointJustPastEdgeIsOutside()
+    {
+        // 正好在右边界外一个像素。
+        Assert.False(RemoteFit.TryToRemote(1024, 768, 1024, 768, 1024, 100, out _, out _));
+        Assert.True(RemoteFit.TryToRemote(1024, 768, 1024, 768, 1023.5, 100, out var x, out _));
+        Assert.Equal(1023, x);
+    }
+
+    [Fact]
+    public void LocalAndRemoteAreInverses()
+    {
+        const double hostW = 1600, hostH = 900;
+        const int cw = 1024, ch = 768;
+
+        foreach (var (rx, ry) in new[] { (0, 0), (1, 1), (512, 384), (1023, 767) })
+        {
+            Assert.True(RemoteFit.TryToLocal(hostW, hostH, cw, ch, rx, ry, out var lx, out var ly));
+            Assert.True(RemoteFit.TryToRemote(hostW, hostH, cw, ch, lx, ly, out var bx, out var by));
+
+            Assert.Equal(rx, bx);
+            Assert.Equal(ry, by);
+        }
+    }
+
+    [Fact]
+    public void RemoteAndLocalAreInverses()
+    {
+        const double hostW = 1600, hostH = 900;
+        const int cw = 1024, ch = 768;
+
+        Assert.True(RemoteFit.TryCompute(hostW, hostH, cw, ch, out var scale, out _, out _));
+
+        // 只取画面范围内的点 —— 留白区本来就不该有远端坐标。
+        foreach (var (px, py) in new[] { (200.5d, 0d), (300.5, 200.25), (799.5, 449.5), (1399d, 674d) })
+        {
+            Assert.True(RemoteFit.TryToRemote(hostW, hostH, cw, ch, px, py, out var rx, out var ry));
+            Assert.True(RemoteFit.TryToLocal(hostW, hostH, cw, ch, rx, ry, out var bx, out var by));
+
+            // 反算回去允许差一个远端像素 —— 取整本来就丢掉了不足一像素的那部分,
+            // 而一个远端像素在窗格里是 scale 个 DIP。
+            var tol = scale + 0.001;
+            Assert.InRange(bx, px - tol, px + tol);
+            Assert.InRange(by, py - tol, py + tol);
+        }
+    }
+
+    [Fact]
+    public void ScaledScreenMapsPointToCorrectRemotePixel()
+    {
+        // 窗格 800x600,画面 1600x1200 —— 缩放 0.5。
+        // 窗格上的 (400,300) 对应远端 (800,600)。
+        Assert.True(RemoteFit.TryToRemote(800, 600, 1600, 1200, 400, 300, out var x, out var y));
+
+        Assert.Equal(800, x);
+        Assert.Equal(600, y);
+    }
+}

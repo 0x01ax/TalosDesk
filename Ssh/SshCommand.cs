@@ -19,11 +19,11 @@ public static class SshCommand
 
     public static string Run(SshConnectOptions options, string command, int timeoutMs = 15000)
     {
-        var (client, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, line => AppLog.Write($"[exec] {line}"));
+        var (link, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, line => AppLog.Write($"[exec] {line}"));
         try
         {
-            // 超时靠底层套接字:读不到东西就先抛,免得界面一直等。
-            client.Client.ReceiveTimeout = timeoutMs;
+            // 超时挂在流上:直连是 NetworkStream,经跳板是隧道流,两边都认 ReadTimeout。
+            link.Stream.ReadTimeout = timeoutMs;
 
             var channel = new ExecChannel(transport);
             channel.Open(command);
@@ -32,7 +32,7 @@ public static class SshCommand
         finally
         {
             transport.Dispose();
-            client.Dispose();
+            link.Dispose();
         }
     }
 

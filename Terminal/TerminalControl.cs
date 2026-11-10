@@ -33,6 +33,14 @@ public sealed class TerminalControl : FrameworkElement
     /// <summary>视口相对屏幕底部的回滚行数:0 = 跟随输出。</summary>
     private int _scrollOffset;
 
+    /// <summary>查找串;null 表示没在查。</summary>
+    private string? _query;
+    private List<SearchHit> _hits = new();
+    private int _hitIndex = -1;
+
+    /// <summary>查找期间屏幕又变了:等下一帧再重算,不在输出洪水里逐批扫全屏。</summary>
+    private bool _searchStale;
+
     private bool _blinkOn = true;
     private bool _hasSelection;
     private bool _dragging;
@@ -46,6 +54,9 @@ public sealed class TerminalControl : FrameworkElement
 
     /// <summary>可用网格变了,上层据此调 ConPTY 的 resize。</summary>
     public event Action<int, int>? GridResized;
+
+    /// <summary>用户按了 Ctrl+F。查找条长什么样、画在哪由宿主决定,这里只报一声。</summary>
+    public event Action? SearchRequested;
 
     public TerminalControl()
     {
@@ -67,6 +78,12 @@ public sealed class TerminalControl : FrameworkElement
         };
         _renderTimer.Tick += (_, _) =>
         {
+            // 重算跟着渲染节拍走:输出再密,一帧最多扫一遍整屏。
+            if (_searchStale)
+            {
+                _searchStale = false;
+                RecomputeHits(keepRow: CurrentHitRow);
+            }
             if (!_dirty)
                 return;
             _dirty = false;
@@ -104,6 +121,7 @@ public sealed class TerminalControl : FrameworkElement
         if (added > 0 && _scrollOffset > 0)
             _scrollOffset = Math.Min(_scrollOffset + added, _screen.HistoryCount);
 
+        _searchStale = _query is not null;
         _dirty = true;
     }
 
@@ -113,6 +131,7 @@ public sealed class TerminalControl : FrameworkElement
         _scrollOffset = 0;
         _hasSelection = false;
         _dragging = false;
+        _searchStale = _query is not null;
         _dirty = true;
     }
 
@@ -145,6 +164,17 @@ public sealed class TerminalControl : FrameworkElement
             new FrameworkPropertyMetadata(new SolidColorBrush(Color.FromArgb(0x40, 0x5B, 0x8C, 0xFF)),
                 FrameworkPropertyMetadataOptions.AffectsRender));
 
+    /// <summary>查找命中的底色;当前那一处另用 ActiveSearchHitBrush,翻的时候才看得出走到哪了。</summary>
+    public static readonly DependencyProperty SearchHitBrushProperty =
+        DependencyProperty.Register(nameof(SearchHitBrush), typeof(Brush), typeof(TerminalControl),
+            new FrameworkPropertyMetadata(new SolidColorBrush(Color.FromArgb(0x46, 0xE8, 0xB3, 0x39)),
+                FrameworkPropertyMetadataOptions.AffectsRender));
+
+    public static readonly DependencyProperty ActiveSearchHitBrushProperty =
+        DependencyProperty.Register(nameof(ActiveSearchHitBrush), typeof(Brush), typeof(TerminalControl),
+            new FrameworkPropertyMetadata(new SolidColorBrush(Color.FromArgb(0xB8, 0xE8, 0xA8, 0x1F)),
+                FrameworkPropertyMetadataOptions.AffectsRender));
+
     public static readonly DependencyProperty MonoFontProperty =
         DependencyProperty.Register(nameof(MonoFont), typeof(FontFamily), typeof(TerminalControl),
             new FrameworkPropertyMetadata(new FontFamily("Cascadia Mono, Consolas, Courier New"),
@@ -172,6 +202,18 @@ public sealed class TerminalControl : FrameworkElement
     {
         get => (Brush)GetValue(SelectionBrushProperty);
         set => SetValue(SelectionBrushProperty, value);
+    }
+
+    public Brush SearchHitBrush
+    {
+        get => (Brush)GetValue(SearchHitBrushProperty);
+        set => SetValue(SearchHitBrushProperty, value);
+    }
+
+    public Brush ActiveSearchHitBrush
+    {
+        get => (Brush)GetValue(ActiveSearchHitBrushProperty);
+        set => SetValue(ActiveSearchHitBrushProperty, value);
     }
 
     public FontFamily MonoFont
@@ -303,6 +345,7 @@ public sealed class TerminalControl : FrameworkElement
         }
 
         DrawSelection(dc, top, cols, rows);
+        DrawSearchHits(dc, top, rows);
 
         // 回滚指示条:贴在右边缘,半透明,不去挤网格列数。
         if (_screen.HistoryCount > 0)
@@ -473,6 +516,117 @@ public sealed class TerminalControl : FrameworkElement
             dc.DrawRectangle(null, new Pen(CursorBrush, 1), rect);
     }
 
+    /// <summary>选中区域的纯文本,没选中时是空串。</summary>
+    public string GetSelectedText() => SelectedText();
+
+    // ---- 查找 ----
+
+    private int CurrentHitRow => _hitIndex >= 0 && _hitIndex < _hits.Count ? _hits[_hitIndex].Row : -1;
+
+    /// <summary>
+    /// 换一个查找串,重扫一遍并跳到第一处。返回 (命中序号, 总数),序号从 0 起;没命中时是 (-1, 0)。
+    /// </summary>
+    public (int Index, int Total) Search(string? query)
+    {
+        _query = string.IsNullOrEmpty(query) ? null : query;
+        _searchStale = false;
+        RecomputeHits(keepRow: -1);
+
+        if (_hits.Count == 0)
+            return (-1, 0);
+
+        _hitIndex = 0;
+        ScrollToHit(_hits[0]);
+        _dirty = true;
+        return (0, _hits.Count);
+    }
+
+    /// <summary>在命中之间翻:delta 为 +1 下一个、-1 上一个,过头绕回另一端。</summary>
+    public (int Index, int Total) StepSearch(int delta)
+    {
+        if (_searchStale)
+        {
+            _searchStale = false;
+            RecomputeHits(keepRow: CurrentHitRow);
+        }
+
+        if (_hits.Count == 0)
+            return (-1, 0);
+
+        _hitIndex = ((_hitIndex + delta) % _hits.Count + _hits.Count) % _hits.Count;
+        ScrollToHit(_hits[_hitIndex]);
+        _dirty = true;
+        return (_hitIndex, _hits.Count);
+    }
+
+    /// <summary>收起查找:高亮跟着一起去掉,查找串也算作废。</summary>
+    public void ClearSearch()
+    {
+        _query = null;
+        _searchStale = false;
+        _hits = new List<SearchHit>();
+        _hitIndex = -1;
+        _dirty = true;
+    }
+
+    private void RecomputeHits(int keepRow)
+    {
+        if (_query is null)
+        {
+            _hits = new List<SearchHit>();
+            _hitIndex = -1;
+            _dirty = true;
+            return;
+        }
+
+        _hits = TerminalSearch.Find(_screen, _query);
+        _hitIndex = _hits.Count == 0 ? -1 : 0;
+
+        // 屏幕还在往下刷的时候,尽量停在原来那一行附近,别让高亮自己满屏跑。
+        if (keepRow >= 0)
+        {
+            for (var i = 0; i < _hits.Count; i++)
+            {
+                if (_hits[i].Row < keepRow)
+                    continue;
+                _hitIndex = i;
+                break;
+            }
+        }
+
+        _dirty = true;
+    }
+
+    /// <summary>把命中行摆到视口靠上三分之一,上下文都留得下。</summary>
+    private void ScrollToHit(SearchHit hit)
+    {
+        var desiredTop = Math.Clamp(hit.Row - _screen.Rows / 3, 0, _screen.HistoryCount);
+        _scrollOffset = Math.Clamp(_screen.HistoryCount - desiredTop, 0, _screen.HistoryCount);
+    }
+
+    private void DrawSearchHits(DrawingContext dc, int top, int rows)
+    {
+        if (_hits.Count == 0)
+            return;
+
+        var cols = _screen.Cols;
+        for (var i = 0; i < _hits.Count; i++)
+        {
+            var hit = _hits[i];
+            var y = hit.Row - top;
+            // 命中按行升序排列,越过视口底部后面就都不用看了。
+            if (y >= rows)
+                break;
+            if (y < 0)
+                continue;
+
+            var from = Math.Clamp(hit.StartCol, 0, cols - 1);
+            var to = Math.Clamp(hit.EndCol, from, cols - 1);
+            dc.DrawRectangle(i == _hitIndex ? ActiveSearchHitBrush : SearchHitBrush, null,
+                new Rect(from * _cellWidth, y * _cellHeight, (to - from + 1) * _cellWidth, _cellHeight));
+        }
+    }
+
     // ---- 选区 ----
 
     private void NormalizeSelection(out int startRow, out int startCol, out int endRow, out int endCol)
@@ -637,6 +791,14 @@ public sealed class TerminalControl : FrameworkElement
 
         var ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
         var shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+
+        // Ctrl+F:在回滚里找东西。查找条归宿主画,这里只发个信号。
+        if (ctrl && e.Key == Key.F)
+        {
+            SearchRequested?.Invoke();
+            e.Handled = true;
+            return;
+        }
 
         // Ctrl+C:有选中就复制,没选中才是中断 —— 与常见终端一致。
         if (ctrl && e.Key == Key.C)

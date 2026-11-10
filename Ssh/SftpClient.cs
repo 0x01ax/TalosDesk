@@ -81,7 +81,7 @@ public sealed class SftpClient : IDisposable
     private const uint OpenCreate = 0x08;
     private const uint OpenTruncate = 0x10;
 
-    private readonly TcpClient _tcp;
+    private readonly HostLink _link;
     private readonly SshTransport _transport;
     private readonly Action<string>? _log;
     private readonly object _gate = new();
@@ -99,9 +99,9 @@ public sealed class SftpClient : IDisposable
 
     public string Negotiated => _transport.ServerVersion;
 
-    private SftpClient(TcpClient tcp, SshTransport transport, Action<string>? log)
+    private SftpClient(HostLink link, SshTransport transport, Action<string>? log)
     {
-        _tcp = tcp;
+        _link = link;
         _transport = transport;
         _log = log;
     }
@@ -109,8 +109,8 @@ public sealed class SftpClient : IDisposable
     /// <summary>连接 → 认证 → 开通道 → sftp 子系统 → 版本协商。同步,调用方放后台线程。</summary>
     public static SftpClient Open(SshConnectOptions options, Action<string>? log = null)
     {
-        var (tcp, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, log);
-        var client = new SftpClient(tcp, transport, log);
+        var (link, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, log);
+        var client = new SftpClient(link, transport, log);
         try
         {
             client.OpenSubsystem();
@@ -366,7 +366,11 @@ public sealed class SftpClient : IDisposable
     // ---- 请求 ----
 
     /// <summary>发一条请求并等到同 id 的应答。STATUS 出错在这里统一抛。</summary>
-    private byte[] Call(uint id, byte[] request)
+    /// <param name="allowStatus">
+    /// 读到 STATUS 就原样返回、不按错误处理。READDIR 读到头时正是用 STATUS(EOF) 收尾,
+    /// 那是正常结束而不是失败。
+    /// </param>
+    private byte[] Call(uint id, byte[] request, bool allowStatus = false)
     {
         lock (_gate)
         {
@@ -385,7 +389,7 @@ public sealed class SftpClient : IDisposable
                 if (replyId != id)
                     continue;
 
-                if (type != FxpStatus)
+                if (type != FxpStatus || allowStatus)
                     return packet;
 
                 if (packet.Length < 9)
@@ -420,7 +424,8 @@ public sealed class SftpClient : IDisposable
         var count = reader.UInt32();
         if (count == 0)
             throw new SshException("REALPATH 没有返回路径");
-        return ReadEntry(reader, path).FullPath;
+        // REALPATH 回来的是完整路径,不能再和入参 "." 拼一遍,否则起始目录成了 ".//root"。
+        return ReadEntry(reader, "").FullPath;
     }
 
     /// <summary>列目录。顺序按名字排,目录在前。</summary>
@@ -439,7 +444,8 @@ public sealed class SftpClient : IDisposable
             while (true)
             {
                 var readId = ++_id;
-                var packet = Call(readId, new SshWriter().Byte(FxpReaddir).UInt32(readId).String(handleBlob).ToArray());
+                var packet = Call(readId, new SshWriter().Byte(FxpReaddir).UInt32(readId).String(handleBlob).ToArray(),
+                    allowStatus: true);
                 if (packet[0] == FxpStatus)
                     break;   // 读到头:服务端用 EOF 收尾
 
@@ -681,7 +687,7 @@ public sealed class SftpClient : IDisposable
 
         try
         {
-            _tcp.Dispose();
+            _link.Dispose();
         }
         catch (ObjectDisposedException)
         {

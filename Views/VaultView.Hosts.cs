@@ -551,6 +551,11 @@ public partial class VaultView
 
         content.Children.Add(GroupLabel("连接"));
         content.Children.Add(BuildField("协议", device.ProtocolName));
+
+        // 挂了代理档才单独占一行:直连是默认,不必每台都提醒一遍。
+        if (device.Protocol == HostProtocol.Ssh && ProxyStore.Instance.Find(device.ProxyId) is { } route)
+            content.Children.Add(BuildField("连路", $"经{route.KindName} {route.Endpoint}"));
+
         content.Children.Add(BuildField("主机", device.Host, mono: true));
         content.Children.Add(device.Protocol == HostProtocol.Serial
             ? BuildField("波特率", device.BaudRate.ToString(), mono: true)
@@ -568,8 +573,24 @@ public partial class VaultView
         content.Children.Add(GroupLabel("安全"));
         content.Children.Add(BuildField("校验指纹", device.VerifyHostKey ? "开" : "关"));
 
+        // 密钥只对 SSH 有意义。登记过的显示名字,没登记的退回文件名 —— 两者都比裸路径好认。
+        if (device.Protocol == HostProtocol.Ssh)
+        {
+            var keyText = string.IsNullOrWhiteSpace(device.KeyPath)
+                ? "—"
+                : KeyStore.Instance.FindByPath(device.KeyPath)?.DisplayName
+                  ?? System.IO.Path.GetFileName(device.KeyPath);
+            content.Children.Add(BuildField("密钥", keyText, mono: true));
+        }
+
+        // known_hosts 里存的就是 "SHA256:..." 全称(和 OpenSSH 的显示一致),别再拼一遍。
         var fingerprint = KnownHosts.Get(device.Host, device.Port);
-        content.Children.Add(BuildField("指纹", string.IsNullOrEmpty(fingerprint) ? "—" : $"SHA256:{fingerprint}", mono: true));
+        var shown = fingerprint switch
+        {
+            null or "" => "—",
+            _ => fingerprint.StartsWith("SHA256:", StringComparison.OrdinalIgnoreCase) ? fingerprint : $"SHA256:{fingerprint}",
+        };
+        content.Children.Add(BuildField("指纹", shown, mono: true));
 
         var scroll = new ScrollViewer
         {

@@ -47,6 +47,7 @@ public static class MonitorProbe
             Password = password,
             VerifyHostKey = device.VerifyHostKey,
             KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
+            Proxy = ProxyStore.Instance.Find(device.ProxyId),
         };
 
         string output;

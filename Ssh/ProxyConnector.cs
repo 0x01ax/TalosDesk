@@ -1,0 +1,428 @@
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using TalosDesk.Hosts;
+
+namespace TalosDesk.Ssh;
+
+/// <summary>
+/// 一条到目标的「连路」:可能是一根直接的 TCP,也可能是从跳板机里伸出来的隧道。
+///
+/// 上层(SshTransport)只认 Stream,不关心脚底下是什么,所以这里统一成 Stream + 一个
+/// 给人看的 Route,出问题时日志里能说清"是直连失败还是跳板失败"。
+/// </summary>
+public sealed class HostLink : IDisposable
+{
+    private readonly IDisposable[] _owners;
+
+    internal HostLink(Stream stream, string route, params IDisposable[] owners)
+    {
+        Stream = stream;
+        Route = route;
+        _owners = owners;
+    }
+
+    public Stream Stream { get; }
+
+    /// <summary>"直连" / "经 SOCKS5 1.2.3.4:1080" / "经跳板机 堡垒-1"。</summary>
+    public string Route { get; }
+
+    public void Dispose()
+    {
+        // 反序:先拆隧道再关它下面那条连接,否则下面的连接一断,拆隧道的报文就发不出去了。
+        for (var i = _owners.Length - 1; i >= 0; i--)
+        {
+            try { _owners[i].Dispose(); }
+            catch (Exception) { /* 已经在拆了 */ }
+        }
+    }
+}
+
+/// <summary>
+/// 按代理档把连接铺到目标跟前。
+///
+/// 跳板机是拿另一台设备的 SSH 连接开一条 direct-tcpip 通道,而那条设备自己也可以挂代理档,
+/// 于是多跳是递归出来的,不需要"第几跳"这种字段。成环在建立时检测。
+/// </summary>
+public static class ProxyConnector
+{
+    public static HostLink Connect(SshConnectOptions options, Action<string>? log = null)
+    {
+        // 成环、跳板设备被删,这些光看引用关系就知道,没必要先连上第一跳再报 ——
+        // A→B→A 要是等连上才发现,用户已经白等了两轮超时。
+        CheckChain(options.Proxy);
+
+        return Connect(options.Proxy, options.Host, options.Port, options.Timeout, log,
+            new HashSet<string>(StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// 顺着 ProxyId / DeviceId 把整条链走一遍,只读数据,不建连接。
+    /// 每跳都要落到一台设备上,所以设备一旦重复就是环,不用另外记代理档。
+    /// </summary>
+    private static void CheckChain(ProxyRecord? start)
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var proxy = start;
+
+        while (proxy is not null && proxy.Kind == ProxyKind.Jump)
+        {
+            var device = FindJumpDevice(proxy);
+            if (!visited.Add(device.Id))
+                throw new SshException($"跳板链成环了:又回到了「{device.Name}」,请检查代理档之间的引用");
+
+            proxy = ProxyStore.Instance.Find(device.ProxyId);
+        }
+    }
+
+    private static HostLink Connect(ProxyRecord? proxy, string host, int port, TimeSpan timeout, Action<string>? log,
+        HashSet<string> chain)
+    {
+        if (proxy is null)
+            return Direct(host, port, timeout);
+
+        return proxy.Kind switch
+        {
+            ProxyKind.Jump => ViaJump(proxy, host, port, timeout, log, chain),
+            ProxyKind.Socks5 => ViaSocks5(proxy, host, port, timeout),
+            ProxyKind.Http => ViaHttpProxy(proxy, host, port, timeout),
+            _ => throw new SshException($"不认识的代理类型 {proxy.Kind}"),
+        };
+    }
+
+    // ---- 直连 ----
+
+    private static HostLink Direct(string host, int port, TimeSpan timeout)
+    {
+        var client = new TcpClient { NoDelay = true };
+        try
+        {
+            ConnectOrThrow(client, host, port, timeout, $"{host}:{port}");
+            return new HostLink(client.GetStream(), "直连", client);
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+    }
+
+    // ---- SOCKS5 ----
+
+    private static HostLink ViaSocks5(ProxyRecord proxy, string host, int port, TimeSpan timeout)
+    {
+        var where = $"{proxy.Host}:{proxy.Port}";
+        var client = new TcpClient { NoDelay = true };
+        try
+        {
+            ConnectOrThrow(client, proxy.Host, proxy.Port, timeout, $"SOCKS5 代理 {where}");
+
+            var stream = client.GetStream();
+            stream.ReadTimeout = TimeoutMs(timeout);
+            stream.WriteTimeout = TimeoutMs(timeout);
+
+            var user = proxy.User;
+            var hasUser = !string.IsNullOrEmpty(user);
+            var password = hasUser ? proxy.ReadPassword() ?? "" : "";
+
+            // 方法协商:只提供「无认证」和「用户名口令」两种,其它方法(SOCKS4/GSSAPI)不支持。
+            stream.Write(hasUser ? new byte[] { 5, 2, 0, 2 } : new byte[] { 5, 1, 0 });
+            var greeting = ReadExactly(stream, 2);
+            if (greeting[0] != 5)
+                throw new SshException($"SOCKS5 代理 {where} 回的版本是 {greeting[0]},不是 5");
+
+            switch (greeting[1])
+            {
+                case 0x00:
+                    break;
+
+                case 0x02 when hasUser:
+                    SocksAuth(stream, where, user, password);
+                    break;
+
+                case 0xFF:
+                    throw new SshException(hasUser
+                        ? $"SOCKS5 代理 {where} 不接受无认证,也不接受用户名口令"
+                        : $"SOCKS5 代理 {where} 要求认证,请在这条代理档里填用户名和口令");
+
+                default:
+                    throw new SshException($"SOCKS5 代理 {where} 选了不支持的认证方法 0x{greeting[1]:X2}");
+            }
+
+            // CONNECT:地址按 IP 还是域名分三种写法,RFC 1928 §4
+            var address = SocksAddress(host);
+            var request = new byte[3 + address.Length + 2];
+            request[0] = 5;
+            request[1] = 1; // CONNECT
+            request[2] = 0; // 保留位
+            Buffer.BlockCopy(address, 0, request, 3, address.Length);
+            request[^2] = (byte)(port >> 8);
+            request[^1] = (byte)port;
+            stream.Write(request);
+
+            var head = ReadExactly(stream, 4);
+            if (head[0] != 5)
+                throw new SshException($"SOCKS5 代理 {where} 的 CONNECT 应答版本异常({head[0]})");
+            if (head[1] != 0)
+                throw new SshException($"SOCKS5 代理 {where} 拒绝连接到 {host}:{port}:{SocksReplyText(head[1])}");
+
+            // 应答里带着它自己绑定的地址,长度随类型变化,必须读干净,否则隧道第一个字节就错位。
+            var skip = head[3] switch
+            {
+                1 => 4 + 2,
+                3 => 1 + ReadExactly(stream, 1)[0] + 2,
+                4 => 16 + 2,
+                _ => throw new SshException($"SOCKS5 代理 {where} 回了不认识的地址类型 {head[3]}"),
+            };
+            ReadExactly(stream, skip);
+
+            // 握手结束就把超时撤掉:之后这条流跑的是 SSH 的长连接,不能带着握手的那点时限。
+            // 复位是 Timeout.Infinite(-1),写 0 会被 NetworkStream 直接拒掉。
+            stream.ReadTimeout = Timeout.Infinite;
+            stream.WriteTimeout = Timeout.Infinite;
+            return new HostLink(stream, $"经 SOCKS5 {where}", client);
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+    }
+
+    private static void SocksAuth(Stream stream, string where, string user, string password)
+    {
+        var userBytes = Encoding.UTF8.GetBytes(user);
+        var passBytes = Encoding.UTF8.GetBytes(password);
+        if (userBytes.Length > 255 || passBytes.Length > 255)
+            throw new SshException("SOCKS5 的用户名或口令超过 255 字节,代理装不下");
+
+        var auth = new byte[3 + userBytes.Length + passBytes.Length];
+        auth[0] = 1;
+        auth[1] = (byte)userBytes.Length;
+        Buffer.BlockCopy(userBytes, 0, auth, 2, userBytes.Length);
+        auth[2 + userBytes.Length] = (byte)passBytes.Length;
+        Buffer.BlockCopy(passBytes, 0, auth, 3 + userBytes.Length, passBytes.Length);
+        stream.Write(auth);
+
+        var reply = ReadExactly(stream, 2);
+        if (reply[1] != 0)
+            throw new SshException($"SOCKS5 代理 {where} 不接受这组用户名口令");
+    }
+
+    private static byte[] SocksAddress(string host)
+    {
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            var bytes = ip.GetAddressBytes();
+            var buffer = new byte[1 + bytes.Length];
+            buffer[0] = (byte)(ip.AddressFamily == AddressFamily.InterNetworkV6 ? 4 : 1);
+            Buffer.BlockCopy(bytes, 0, buffer, 1, bytes.Length);
+            return buffer;
+        }
+
+        var name = Encoding.ASCII.GetBytes(host);
+        if (name.Length > 255)
+            throw new SshException($"主机名太长({name.Length} 字节),SOCKS5 装不下");
+
+        var result = new byte[2 + name.Length];
+        result[0] = 3;
+        result[1] = (byte)name.Length;
+        Buffer.BlockCopy(name, 0, result, 2, name.Length);
+        return result;
+    }
+
+    private static string SocksReplyText(byte code) => code switch
+    {
+        1 => "代理内部故障",
+        2 => "代理的规则不允许连这个地址",
+        3 => "网络不可达",
+        4 => "主机不可达",
+        5 => "目标拒绝连接",
+        6 => "TTL 超时",
+        7 => "代理不支持 CONNECT",
+        8 => "代理不支持这种地址类型",
+        _ => $"未知原因({code})",
+    };
+
+    // ---- HTTP CONNECT ----
+
+    private static HostLink ViaHttpProxy(ProxyRecord proxy, string host, int port, TimeSpan timeout)
+    {
+        var where = $"{proxy.Host}:{proxy.Port}";
+        var client = new TcpClient { NoDelay = true };
+        try
+        {
+            ConnectOrThrow(client, proxy.Host, proxy.Port, timeout, $"HTTP 代理 {where}");
+
+            var stream = client.GetStream();
+            stream.ReadTimeout = TimeoutMs(timeout);
+            stream.WriteTimeout = TimeoutMs(timeout);
+
+            var request = new StringBuilder();
+            request.Append($"CONNECT {host}:{port} HTTP/1.1\r\n");
+            request.Append($"Host: {host}:{port}\r\n");
+            if (!string.IsNullOrEmpty(proxy.User))
+            {
+                var token = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{proxy.User}:{proxy.ReadPassword() ?? ""}"));
+                request.Append($"Proxy-Authorization: Basic {token}\r\n");
+            }
+            request.Append("\r\n");
+
+            var bytes = Encoding.ASCII.GetBytes(request.ToString());
+            stream.Write(bytes, 0, bytes.Length);
+
+            // 逐字节读到空行为止:代理可能回 407 带一堆头,也可能直接回 200。
+            var header = new StringBuilder();
+            while (header.Length < 8192)
+            {
+                var one = stream.ReadByte();
+                if (one < 0)
+                    throw new SshException($"HTTP 代理 {where} 在应答中途断开");
+                header.Append((char)one);
+                if (header.Length >= 4 &&
+                    header[^1] == '\n' && header[^2] == '\r' && header[^3] == '\n' && header[^4] == '\r')
+                    break;
+            }
+
+            var firstLine = header.ToString().Split("\r\n", 2)[0];
+            if (!IsHttpSuccess(firstLine))
+            {
+                var hint = firstLine.Contains(" 407", StringComparison.Ordinal)
+                    ? "(代理要求认证,填上用户名与口令)"
+                    : "";
+                throw new SshException($"HTTP 代理 {where} 拒绝连接到 {host}:{port}:{firstLine}{hint}");
+            }
+
+            stream.ReadTimeout = Timeout.Infinite;
+            stream.WriteTimeout = Timeout.Infinite;
+            return new HostLink(stream, $"经 HTTP 代理 {where}", client);
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+    }
+
+    private static bool IsHttpSuccess(string statusLine)
+    {
+        // "HTTP/1.1 200 Connection established"
+        var parts = statusLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length >= 2 && parts[1].StartsWith("2", StringComparison.Ordinal);
+    }
+
+    // ---- 跳板机 ----
+
+    private static DeviceRecord FindJumpDevice(ProxyRecord proxy) =>
+        DeviceStore.Instance.Devices.FirstOrDefault(d => d.Id == proxy.DeviceId)
+        ?? throw new SshException($"代理档「{proxy.DisplayName}」的跳板设备已经不在主机清单里了,请重新选一台");
+
+    private static HostLink ViaJump(ProxyRecord proxy, string host, int port, TimeSpan timeout, Action<string>? log,
+        HashSet<string> chain)
+    {
+        var device = FindJumpDevice(proxy);
+
+        // CheckChain 已经读过一遍了,这里是运行时护栏:设备清单在长命进程里会被改,
+        // 真递归下去时再挡一次,免得两条路有一头漏掉。
+        if (!chain.Add(device.Id))
+            throw new SshException($"跳板链成环了:又回到了「{device.Name}」,请检查代理档之间的引用");
+
+        try
+        {
+            log?.Invoke($"[proxy] 经跳板机「{device.Name}」{device.Host}:{device.Port}");
+
+            var options = new SshConnectOptions
+            {
+                Host = device.Host,
+                Port = device.Port,
+                User = device.User,
+                Password = DeviceStore.ReadPassword(device) ?? "",
+                KeyPath = string.IsNullOrWhiteSpace(device.KeyPath) ? null : device.KeyPath,
+                VerifyHostKey = device.VerifyHostKey,
+                KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
+                // 跳板机自己也能挂代理档 —— 多跳就是这里递归出来的
+                Proxy = ProxyStore.Instance.Find(device.ProxyId),
+                Timeout = timeout,
+            };
+
+            var forwarder = SshPortForwarder.Open(options, log);
+            try
+            {
+                // 跳板机这条连接没经过主流程,指纹在这里自己记,否则下次连跳板仍然没有记录可比。
+                if (!string.IsNullOrEmpty(forwarder.HostKeyFingerprint))
+                    KnownHosts.Set(device.Host, device.Port, forwarder.HostKeyFingerprint);
+
+                var tunnel = forwarder.OpenTunnel(host, port);
+                return new HostLink(tunnel, $"经跳板机 {device.Name}", tunnel, forwarder);
+            }
+            catch
+            {
+                forwarder.Dispose();
+                throw;
+            }
+        }
+        finally
+        {
+            chain.Remove(device.Id);
+        }
+    }
+
+    // ---- 小工具 ----
+
+    /// <summary>
+    /// Stream 的超时只认 Timeout.Infinite(-1) 或正数,给 0 会当场抛;
+    /// 而调用方表达「不设超时」时用的是 TimeSpan.Zero,所以在这里统一翻译。
+    /// </summary>
+    private static int TimeoutMs(TimeSpan timeout) => timeout <= TimeSpan.Zero
+        ? Timeout.Infinite
+        : (int)Math.Min(timeout.TotalMilliseconds, int.MaxValue);
+
+    private static void ConnectOrThrow(TcpClient client, string host, int port, TimeSpan timeout, string what)
+    {
+        // 没设超时的调用方(TimeSpan.Zero)不能变成"立刻算超时",给一份够用的默认值。
+        if (timeout <= TimeSpan.Zero)
+            timeout = TimeSpan.FromSeconds(15);
+
+        var task = client.ConnectAsync(host, port);
+        bool finished;
+        try
+        {
+            finished = task.Wait(timeout);
+        }
+        catch (AggregateException ex)
+        {
+            throw new SshException($"连不上 {what} —— {Describe(ex)}", ex);
+        }
+
+        if (finished)
+            return;
+
+        // 超时后连接任务还在后台跑,不关掉客户端它会一直挂着
+        client.Dispose();
+        throw new SshException($"连接 {what} 超时({timeout.TotalSeconds:0} 秒)");
+    }
+
+    private static string Describe(Exception ex)
+    {
+        var inner = ex is AggregateException aggregate && aggregate.InnerException is not null
+            ? aggregate.InnerException
+            : ex;
+        return inner is SocketException socket ? socket.Message : inner.Message;
+    }
+
+    private static byte[] ReadExactly(Stream stream, int count)
+    {
+        var buffer = new byte[count];
+        var read = 0;
+        while (read < count)
+        {
+            var n = stream.Read(buffer, read, count - read);
+            if (n <= 0)
+                throw new SshException("代理在握手应答中途断开");
+            read += n;
+        }
+
+        return buffer;
+    }
+}

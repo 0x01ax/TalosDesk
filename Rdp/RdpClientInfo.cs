@@ -61,6 +61,12 @@ public static class RdpClientInfo
             .Raw(workingDirBytes).UInt16(0)
             // extraInfo = TS_EXTENDED_INFO_PACKET
             .Raw(ExtendedInfo(clientAddress, performanceFlags))
+            // optionalData 到这里还没走完:后面跟 clientBuild(4) + clusterInfo(4)。
+            // 服务端拿 clientBuild 给客户端分档,位图格式、驱动器映射、剪贴板重定向这些行为
+            // 都按它挑。一个都不发就等于 0,自报"远古客户端" —— 真机上整条 cliprdr 发出去
+            // 服务端一句不回,嫌疑正落在这两个从没填过的字段上。
+            .UInt32(ClientBuild)
+            .UInt32(0)                // clusterInfo
             .ToArray();
 
         return new RdpWriter()
@@ -77,12 +83,17 @@ public static class RdpClientInfo
     private static byte[] ExtendedInfo(string clientAddress, uint performanceFlags)
     {
         var addressBytes = Unicode(clientAddress);
+        // clientDir 规范上是「客户端 Windows 目录(mstsc.exe 所在路径)」,mstsc 一定会填。
+        // 以前报空串:服务端拿它去拼驱动器映射的卷标路径(\\tsclient\<目录名>),
+        // 空串会让拼接结果退化成\\tsclient\,整条剪贴板/重定向初始化走进我们没测过的分支。
+        var dirBytes = Unicode(System.IO.Path.GetDirectoryName(Environment.GetFolderPath(
+            Environment.SpecialFolder.System)) ?? @"C:\Windows\system32");
         return new RdpWriter()
             .UInt16(2)                                  // clientAddressFamily = AF_INET
             .UInt16((ushort)(addressBytes.Length + 2))  // cbClientAddress(含结尾 0)
             .Raw(addressBytes).UInt16(0)
-            .UInt16(2)                                  // cbClientDir(空串 + null)
-            .UInt16(0)                                  // clientDir = ""
+            .UInt16((ushort)(dirBytes.Length + 2))         // cbClientDir(含结尾 0)
+            .Raw(dirBytes).UInt16(0)
             .Raw(new byte[172])                         // clientTimeZone = TS_TIME_ZONE_INFORMATION
             .UInt32(0)                                  // clientSessionId
             .UInt32(performanceFlags)                   // performanceFlags
@@ -92,6 +103,40 @@ public static class RdpClientInfo
             .UInt16(0)                                  // cbDynamicDSTTimeZoneKeyName
             .UInt16(0)                                  // dynamicDaylightTimeDisabled
             .ToArray();
+    }
+
+    /// <summary>
+    /// 客户端操作系统的构建号:mstsc 填的就是本机 build。注册表里那个才是真 build
+    /// (Environment.OSVersion 没清单时会停在 6.2.9200);都拿不到就按 19045 报,
+    /// 别报 0 —— 0 会被服务端当远古客户端。
+    /// </summary>
+    private static uint ClientBuild
+    {
+        get
+        {
+            try
+            {
+                var raw = Microsoft.Win32.Registry.LocalMachine
+                    .OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion")?
+                    .GetValue("CurrentBuildNumber") as string;
+                if (uint.TryParse(raw, out var build) && build >= 1024)
+                    return build;
+            }
+            catch
+            {
+                // 读不到注册表不算错,往下按 OSVersion 报。
+            }
+
+            try
+            {
+                var build = (uint)Environment.OSVersion.Version.Build;
+                return build >= 1024 ? build : 19045;
+            }
+            catch
+            {
+                return 19045;
+            }
+        }
     }
 
     /// <summary>UTF-16LE 内容(不含结尾 0,结尾由调用方补)。</summary>

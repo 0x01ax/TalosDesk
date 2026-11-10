@@ -56,6 +56,9 @@ public sealed class DeviceRecord
     /// <summary>分组名。空串就是未分组,树形视图据此建层级。</summary>
     public string Group { get; set; } = "";
 
+    /// <summary>连路要经过的代理档 Id。留空就是直连。</summary>
+    public string ProxyId { get; set; } = "";
+
     /// <summary>备注。只用于本地展示,不参与连接。</summary>
     public string Note { get; set; } = "";
 

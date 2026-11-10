@@ -36,11 +36,17 @@ public partial class MainWindow : Window
     private AppViewKind _view = AppViewKind.Vault;
     private bool _agentOpen;
 
+    /// <summary>本机剪贴板 ↔ 远端会话的桥。整个应用一个,挂在主窗口句柄上。</summary>
+    private HostClipboard? _clipboard;
+
     public MainWindow()
     {
         // 先读设备清单再建界面:VaultView 在构造时就会把主机画出来,
         // 放在 InitializeComponent 之后读会先闪一下空页。
         DeviceStore.Instance.Load();
+        KeyStore.Instance.Load();
+        ForwardStore.Instance.Load();
+        ProxyStore.Instance.Load();
 
         InitializeComponent();
 
@@ -57,7 +63,13 @@ public partial class MainWindow : Window
         VaultViewHost.SettingsRequested += () => AgentHost.ShowSettingsDialog();
 
         ShowView(AppViewKind.Vault);
-        Closed += (_, _) => CloseAllTabs();
+        Closed += (_, _) =>
+        {
+            CloseAllTabs();
+
+            // 转发连接要显式断:进程直接消失的话,服务端要等 TCP 超时才回收 -R 的监听端口。
+            ForwardRunner.Instance.StopAll();
+        };
 
         // 验收开关(--rdp-verify):等窗口画完再连,不然窗格量不到尺寸。
         if (App.RdpVerify is { } verify)
@@ -75,6 +87,12 @@ public partial class MainWindow : Window
     {
         base.OnSourceInitialized(e);
         DarkTitleBar.Apply(this);
+
+        // 剪贴板桥要窗口句柄,只能在这之后建。它只把内容交给「当前那一格远程会话」,
+        // 终端标签、SFTP 标签一概不碰远端剪贴板。
+        _clipboard = new HostClipboard(this);
+        _clipboard.LocalChanged += snap => _active?.Remote?.SendLocalClipboard(snap);
+        Closed += (_, _) => _clipboard?.Dispose();
     }
 
     // ---- 视图切换 ----
@@ -161,16 +179,39 @@ public partial class MainWindow : Window
     private void AddTab(SessionTab tab)
     {
         tab.PaneExited += OnPaneExited;
+
+        // 远端复制的文本/文件落到本机剪贴板。回环由 HostClipboard 挡(它认得刚写进去的那一份)。
+        if (tab.Remote is { } remote)
+        {
+            remote.ClipboardFromRemote += (_, text) => _clipboard?.WriteFromRemote(text);
+            remote.ClipboardFilesFromRemote += (_, files) => _clipboard?.WriteFromRemoteFiles(files);
+            // 连上就把本机现成的内容交出去。时机不用挑:协议层在服务端那句就绪通知之前
+            // 只记不发,就绪之后才把格式表报出去(初始化第 5 步,少这一步服务端两个方向都不推)。
+            if (_clipboard is { } bridge)
+                remote.SendLocalClipboard(bridge.CurrentSnapshot());
+        }
+
         tab.RemoteClosed += (t, code) =>
         {
             AppLog.Write($"{t.Title} 远程会话结束 code={code}");
             UpdateStatus();
             RebuildTabStrip();
+
+            // 断开必须主动告诉用户。之前这里只写日志,界面上一点动静都没有,
+            // 用户只看到画面停在断前那一帧,像是卡住了。
+            Notify($"「{t.Title}」连接已断开", t.DisconnectReason, ToastKind.Error,
+                "重新连接", () => ReconnectTab(t));
         };
         tab.RemoteGridChanged += t =>
         {
             if (ReferenceEquals(_active, t))
                 UpdateStatus();
+        };
+        tab.RemoteRestored += t =>
+        {
+            // 重连成功了,状态栏里那个「已断开」要撤掉。
+            UpdateStatus();
+            RebuildTabStrip();
         };
         tab.PaneActivated += (_, _) =>
         {
@@ -386,6 +427,141 @@ public partial class MainWindow : Window
         AppLog.Write($"{pane.Title} 退出 code={code}");
         UpdateStatus();
         RebuildTabStrip();
+
+        // 本机 shell 退出是用户自己敲 exit,正常收工,不用打扰。
+        // SSH/Telnet/串口这类连着远端的会话断开,是意外,要主动提示。
+        if (pane.IsLocal)
+            return;
+
+        Notify($"「{pane.Title}」连接已断开", DescribeSessionExit(code), ToastKind.Error);
+    }
+
+    /// <summary>把终端会话的退出码翻译成一句人话。</summary>
+    private static string DescribeSessionExit(int code) => code switch
+    {
+        0 => "远端会话已正常结束",
+        -1 => "远端会话被信号终止",
+        _ => $"连接已断开,退出码 {code}",
+    };
+
+    /// <summary>
+    /// 重新连一个断掉的远程标签。标签还在,只是连接没了 —— 重连比关掉重开省事。
+    /// </summary>
+    private void ReconnectTab(SessionTab tab)
+    {
+        if (!_tabs.Contains(tab))
+            return;
+
+        tab.ReconnectRemote();
+        UpdateStatus();
+        RebuildTabStrip();
+    }
+
+    // ---- 主动提示 ----
+
+    /// <summary>
+    /// 在右上角弹一条提示。
+    ///
+    /// 会话断开这类事必须让用户看见:以前只写日志,界面上一点变化都没有,
+    /// 用户盯着停在断前那一帧的画面,只当程序卡死了。
+    ///
+    /// 提示条自己会消失(默认 8 秒),也可以点掉。
+    /// </summary>
+    /// <param name="title">一行标题,例如「连接已断开」。</param>
+    /// <param name="body">可空的补充说明。</param>
+    /// <param name="kind">性质,决定竖条颜色。</param>
+    /// <param name="action">可空的按钮文字;给了就在提示条上加一个按钮。</param>
+    /// <param name="actionHandler">点了按钮之后做什么。</param>
+    private void Notify(string title, string? body = null, ToastKind kind = ToastKind.Info,
+        string? action = null, Action? actionHandler = null)
+    {
+        // 窗口已经关了还弹提示会抛异常,直接不管。
+        if (!IsLoaded)
+            return;
+
+        var bar = new Border { Style = (Style)FindResource("ToastBar") };
+        bar.SetResourceReference(Border.BackgroundProperty, kind switch
+        {
+            ToastKind.Error => "DangerBrush",
+            ToastKind.Warn => "WarnBrush",
+            ToastKind.Success => "OkBrush",
+            _ => "AccentBrush",
+        });
+
+        var toast = new Border { Style = (Style)FindResource("Toast") };
+        var text = new StackPanel();
+        var heading = new TextBlock { Text = title, Style = (Style)FindResource("ToastTitle") };
+        text.Children.Add(heading);
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            var detail = new TextBlock { Text = body, Style = (Style)FindResource("ToastBody") };
+            text.Children.Add(detail);
+        }
+
+        if (!string.IsNullOrEmpty(action) && actionHandler is not null)
+        {
+            var button = new Button
+            {
+                Content = action,
+                Style = (Style)FindResource("OutlineButton"),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 10, 0, 0),
+                Padding = new Thickness(11, 4, 11, 4),
+                Cursor = Cursors.Hand,
+            };
+            button.Click += (_, _) =>
+            {
+                actionHandler();
+                RemoveToast(toast);
+            };
+            text.Children.Add(button);
+        }
+
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(bar, 0);
+        Grid.SetColumn(text, 1);
+        row.Children.Add(bar);
+        row.Children.Add(text);
+        toast.Child = row;
+
+        // 点提示条本身也能关掉 —— 用户看到了就够了。
+        toast.MouseLeftButtonDown += (_, _) => RemoveToast(toast);
+        toast.ToolTip = "点击关闭";
+
+        ToastStack.Children.Add(toast);
+
+        // 太多条会糊住半屏,留最近 4 条,老的先撤。
+        while (ToastStack.Children.Count > 4)
+            ToastStack.Children.RemoveAt(0);
+
+        // 自己消失。断开这种要紧的事留久一点,12 秒。
+        var lifetime = kind == ToastKind.Error ? TimeSpan.FromSeconds(12) : TimeSpan.FromSeconds(8);
+        var timer = new DispatcherTimer { Interval = lifetime };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            RemoveToast(toast);
+        };
+        timer.Start();
+    }
+
+    private void RemoveToast(UIElement toast)
+    {
+        if (ToastStack is null)
+            return;
+
+        ToastStack.Children.Remove(toast);
+    }
+
+    /// <summary>提示条的性质,决定竖条颜色。</summary>
+    private enum ToastKind
+    {
+        Info,
+        Success,
+        Warn,
+        Error,
     }
 
     // ---- 标签条 ----
@@ -430,7 +606,9 @@ public partial class MainWindow : Window
         var active = ReferenceEquals(tab, _active);
 
         var dot = new Ellipse { Width = 6, Height = 6, Margin = new Thickness(0, 0, 7, 0) };
-        dot.SetResourceReference(Shape.FillProperty, tab.IsAlive ? "OkBrush" : "TextFaintBrush");
+        // 断开过的标签用红点标出来 —— 「还没连上」是灰点,「断了」是红点,两回事。
+        dot.SetResourceReference(Shape.FillProperty,
+            tab.IsDisconnected ? "DangerBrush" : tab.IsAlive ? "OkBrush" : "TextFaintBrush");
 
         var title = new TextBlock
         {
@@ -483,6 +661,10 @@ public partial class MainWindow : Window
     {
         SplitButton.IsEnabled = false;
 
+        // 状态点默认是灰的(就绪)。有会话断了就转红 —— 颜色是这条提示的一部分。
+        StatusDot.SetResourceReference(Shape.FillProperty, "TextFaintBrush");
+        StatusSession.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+
         if (_view != AppViewKind.Terminal)
         {
             StatusSession.Text = _view == AppViewKind.Vault ? "工作区" : "SFTP";
@@ -505,6 +687,15 @@ public partial class MainWindow : Window
             var (remoteWidth, remoteHeight) = remote?.ScreenSize ?? (0, 0);
             StatusSession.Text = remote is null ? _active.Title : $"{remote.Title} · {remote.Subtitle}";
             StatusSize.Text = remoteWidth > 0 ? $"{remoteWidth} × {remoteHeight}" : "— × —";
+
+            // 断开了:状态栏要点红,并且写明是断了,别只留一个红点让人猜。
+            if (_active.IsDisconnected)
+            {
+                StatusDot.SetResourceReference(Shape.FillProperty, "DangerBrush");
+                StatusSession.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+                StatusSession.Text += " · 已断开";
+            }
+
             return;
         }
 
@@ -513,6 +704,15 @@ public partial class MainWindow : Window
         StatusSession.Text = _active.IsSplit
             ? $"{pane.Title} · {pane.Subtitle} · 分屏"
             : $"{pane.Title} · {pane.Subtitle}";
+
+        // 本机 shell 退出是正常收工,不标红;远端会话断了才要标。
+        if (!pane.IsLocal && !pane.IsAlive)
+        {
+            StatusDot.SetResourceReference(Shape.FillProperty, "DangerBrush");
+            StatusSession.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+            StatusSession.Text += " · 已断开";
+        }
+
         // 远程图形会话不分屏。
         SplitButton.IsEnabled = !_active.IsSplit && _active.Remote is null;
     }

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Sockets;
@@ -40,8 +41,139 @@ public sealed class RdpClient : IRemoteSession
     /// <summary>虚拟通道号 → 通道名(靠 CS_NET 的声明顺序对号)。</summary>
     private readonly Dictionary<ushort, string> _channelNames = [];
 
+    /// <summary>声明里带 SHOW_PROTOCOL 的通道号:发帧时这些通道的 CHANNEL_PDU_HEADER 要带 0x10。</summary>
+    private readonly HashSet<ushort> _showProtocolChannels = [];
+
+    /// <summary>通道名 → 接收重组器。静态通道的数据可能被服务端拆成几片,一条通道攒一份。</summary>
+    private readonly Dictionary<string, RdpChannelChunker.Assembler> _channelIn = [];
+
     private ushort? _drdynvcChannel;
     private ushort? _displayChannel;
+    private ushort? _cliprdrChannel;
+    private ushort? _rdpdrChannel;
+
+    /// <summary>
+    /// rdpdr 握手进度:还没听到服务端宣告 → 已回 id 确认+计算机名、等能力请求 →
+    /// 已回能力应答(下一步才是设备宣告)。重激活或能力集重发时退回起点。
+    /// </summary>
+    private enum RdpdrState { WaitingAnnounce, Announced, Capable }
+    private RdpdrState _rdpdrState;
+
+    /// <summary>
+    /// 是否在能力协商后紧接着宣告本地磁盘(设备清单)。默认关:打开了会把本地固定盘以**只读**
+    /// 形式暴露给远端浏览,属于敏感的隐私面,所以只在探针/对照实验里显式打开。
+    /// </summary>
+    private bool _rdpdrDriveRedir;
+
+    /// <summary>
+    /// 驱动器映射的只读后端:宣告设备清单时按"设备 id→本地根"建好,之后每条 IRP 交它处理。
+    /// 只有 <see cref="_rdpdrDriveRedir"/> 打开才会实例化,生产端默认是 null。
+    /// </summary>
+    private RdpRdpdrDrive? _rdpdrDrive;
+
+    /// <summary>服务端在 SC_NET 里写的分块上限,往服务端发通道数据按它拆。</summary>
+    private uint _channelChunkSize = RdpChannelChunker.DefaultChunkSize;
+
+    // ---- cliprdr(剪贴板)状态 ----
+
+    /// <summary>
+    /// 诊断开关:本端能力集不在会话就绪时抢先报,回到「等 Monitor Ready 才报」的老摆法。
+    /// </summary>
+    public static bool CliprdrLateCaps;
+
+    /// <summary>
+    /// 诊断开关:把「能力交换收尾应答」那条**非规范**报文(0x0010)塞回通道。
+    /// MS-RDPECLIP 2.2.1 的 msgType 表止于 CB_UNLOCK_CLIPDATA(0x000B),3.1.4 的初始化序列
+    /// 也只有五步,没有这一步;历史上这个类型是照着一份误读文档加的,发给 rdpclip 之后
+    /// 整条通道再也不回话。留成开关只为在真机上做一次 A/B 复现。默认不发。
+    /// </summary>
+    public static bool CliprdrSendWildCapsResponse;
+
+    /// <summary>本端能力通告是否已发。服务端每报一次能力集就作废一次(重激活它会重来)。</summary>
+    private bool _clipCapsSent;
+
+    /// <summary>
+    /// 服务端的就绪通知(CB_MONITOR_READY)已到 —— 初始化第 3/4/5 步全在这之后才发。
+    /// 只收到能力集还不算:那时开口,服务端的 rdpclip 不认。
+    /// </summary>
+    private bool _clipReady;
+
+    /// <summary>服务端要长格式名(UTF-16)。它的能力集里没这一位,我们报过去的格式表就用 32 字节短名槽位。</summary>
+    private bool _clipServerLongNames;
+
+    /// <summary>服务端能力集里的 generalFlags 原值,给 <see cref="CliprdrMirrorServerCaps"/> 用。</summary>
+    private uint _clipServerGeneralFlags;
+
+    /// <summary>
+    /// 诊断开关:本端能力集的 generalFlags 不报自己的 0x0E,而是原样镜像服务端的 0x3E
+    /// (多 CB_CAN_LOCK_CLIPDATA + 0x20 大文件那两位)。默认 false。
+    ///
+    /// 为什么值得试:出站投递已经被 rdpdr 钉死是通的(服务端在收到我们的 id 确认之后才发
+    /// 能力请求、设备清单也是逐台 status 0),而 cliprdr 这边发了 2000 条零回应。剩下的差别
+    /// 只在报文语义 —— 能力协商没谈拢,rdpclip 就可能停在"还没初始化完",一条都不再读。
+    /// </summary>
+    public static bool CliprdrMirrorServerCaps;
+
+    /// <summary>本机最新的剪贴板文本,远端来要就从这里取(不在接收线程里回头问 UI)。</summary>
+    private string? _localClipText;
+
+    /// <summary>当前这份 <see cref="_localClipText"/> 是否已经报过格式表。</summary>
+    private bool _localClipOffered;
+
+    /// <summary>刚从远端取回来的文本。本机剪贴板因此变化时不再报回远端,免得两边来回弹。</summary>
+    private string? _lastRemoteClipText;
+
+    /// <summary>本机剪贴板里的文件清单(CF_HDROP)快照。有它时格式表里多报 FileGroupDescriptorW + FileContents。</summary>
+    private string[]? _localClipFiles;
+
+    /// <summary>刚从远端取回的文件路径。同 <see cref="_lastRemoteClipText"/>,只用来挡回环。</summary>
+    private string[]? _lastRemoteClipFiles;
+
+    /// <summary>
+    /// 最近一次报给远端的那份文件清单对应的本机路径(下标与清单条目一一对应)。
+    /// 远端按 lindex 回来取内容,拿的是**清单里的下标** —— 读不动的条目会被跳过,
+    /// 所以不能拿 <see cref="_localClipFiles"/> 直接对号,得留住当时报出去的那一份。
+    /// </summary>
+    private string[]? _clipServedPaths;
+
+    /// <summary>
+    /// 报给远端的那份 FILEGROUPDESCRIPTORW 原文,连同它对应的路径清单和条目数。
+    /// 远端对同一份清单会连问几十次(实测真机 1.7~4 次/秒),每次都去 stat 一遍既白费
+    /// 文件系统的力气,也把「描述符 = 复制那一刻的快照」这个语义弄丢了 ——
+    /// 复制之后文件再变,报出去的清单不该跟着变。所以算一次、留着、原样重发。
+    /// </summary>
+    private byte[]? _localClipDescriptor;
+    private string[]? _localClipDescriptorPaths;
+    private string[]? _localClipDescriptorFor;
+
+    /// <summary>这一份快照被远端要过几次(只用来把日志收成一条)。</summary>
+    private int _localClipDescriptorAsks;
+
+    private readonly object _clipLock = new();
+
+    // ---- cliprdr 文件取回状态(只在接收线程摸,不用锁)----
+
+    private enum ClipFetchPhase { Idle, AwaitingDescriptor, Running }
+
+    /// <summary>本轮文件取回走到哪一步了。</summary>
+    private ClipFetchPhase _clipFetchPhase;
+
+    /// <summary>解出来的远端文件清单,一条条按流号对序。</summary>
+    private RdpClipFiles.Descriptor[] _clipFetchItems = [];
+
+    /// <summary>短格式名模式下每条 FileContents 的格式 id(长名模式用分块报文,不走这张表)。</summary>
+    private uint[] _clipFetchContentIds = [];
+
+    /// <summary>落盘的临时目录和每条文件的目标路径(名字已消毒、去重)。</summary>
+    private string _clipFetchDir = "";
+    private string[] _clipFetchPaths = [];
+
+    /// <summary>当前在取第几条流、已写到哪。内容应答到达时按这两对号。</summary>
+    private int _clipFetchIndex;
+    private ulong _clipFetchPos;
+
+    /// <summary>当前流的写入句柄,流结束/异常时关掉。</summary>
+    private FileStream? _clipFetchStream;
 
     /// <summary>服务端已发 Deactivate All、新的 Demand Active 还没到 —— 这期间不收新的改尺寸请求。</summary>
     private bool _reactivating;
@@ -78,6 +210,19 @@ public sealed class RdpClient : IRemoteSession
     /// <summary>服务端报告的光标位置(实测这两台服务端不发,留着备用)。</summary>
     public event Action<int, int>? PointerPosition;
 
+    /// <summary>
+    /// 远端复制了文本、内容已经取回来。窗格据此写进本机剪贴板。
+    /// 可能在接收线程触发,UI 侧自己回主线程。
+    /// </summary>
+    public event Action<string>? ClipboardFromRemote;
+
+    /// <summary>
+    /// 远端复制了文件、内容已经取回到本机临时目录。
+    /// 窗格据此把它写成本机剪贴板的文件列表(CF_HDROP)。
+    /// 可能在接收线程触发,UI 侧自己回主线程。
+    /// </summary>
+    public event Action<IReadOnlyList<string>>? ClipboardFilesFromRemote;
+
     /// <summary>服务端指针缓存(0xB 装填,0xA 引用)。只在接收线程摸,不用加锁。</summary>
     private readonly Dictionary<ushort, RemotePointerShape> _pointerCache = new();
     private bool _notedBadPointer;
@@ -105,10 +250,14 @@ public sealed class RdpClient : IRemoteSession
     /// <param name="width">初始桌面宽。窗格会按自己的大小给,后续改尺寸走 <see cref="Resize"/>。</param>
     /// <param name="requestedProtocols">X.224 协商要请求的安全层。默认 TLS+Hybrid+HybridEx 全请求让服务端挑;
     /// 钉成 <see cref="RdpProtocol.Tls"/> 可强制纯 TLS 跳过 NLA(服务端允许 SSL-only 时用于验证整条 TLS 链)。</param>
+    /// <param name="driveRedirection">能力协商后是否宣告本地磁盘(设备清单)。默认关,只在探针/对照实验里开:
+    /// 打开后会建一个**只读**文件系统后端(<see cref="RdpRdpdrDrive"/>)应答 IRP——远端可浏览/读盘,
+    /// 任何写请求一律回写保护。生产路径保持关,避免默认把本地盘暴露给远端。</param>
     public static RdpClient Connect(
         string host, int port, string user, string password, Action<string> log,
         string? expectedFingerprint = null, int width = DefaultWidth, int height = DefaultHeight,
-        RdpProtocol requestedProtocols = RdpProtocol.Tls | RdpProtocol.Hybrid | RdpProtocol.HybridEx)
+        RdpProtocol requestedProtocols = RdpProtocol.Tls | RdpProtocol.Hybrid | RdpProtocol.HybridEx,
+        bool driveRedirection = false)
     {
         RdpConnection? conn = null;
         try
@@ -135,6 +284,7 @@ public sealed class RdpClient : IRemoteSession
             }
 
             var client = new RdpClient(conn, width, height, log);
+            client._rdpdrDriveRedir = driveRedirection;
             client.Handshake(user, password);
             client.Start();
             return client;
@@ -178,6 +328,7 @@ public sealed class RdpClient : IRemoteSession
             throw new RdpException($"MCS 连接被服务端拒绝(结果码 {info.Result})");
 
         _ioChannel = info.IoChannelId;
+        _channelChunkSize = info.ChannelChunkSize;
         BindChannelNames(info);
         _log($"RDP MCS 已建立: {info}");
 
@@ -195,8 +346,15 @@ public sealed class RdpClient : IRemoteSession
         {
             _conn.WriteTpkt(RdpMcs.BuildChannelJoinRequest(_userId, channel));
             var confirm = RdpConnection.ReadTpkt(_conn.Stream, _log);
-            if (confirm.Length < 8 || (ushort)((confirm[^2] << 8) | confirm[^1]) != channel)
-                _log($"RDP 通道 {channel} 的加入回执对不上({Convert.ToHexString(confirm)}),先继续");
+
+            // T.125 ChannelJoinConfirm:首字节 0x3E(APPLICATION 15)、紧跟 result(0=成功),
+            // 失败时末尾没有 channelId 字段、只剩 requested,所以只比末尾通道号会把失败当成功。
+            var isConfirm = confirm.Length >= 9 && (confirm[7] & 0xFC) == 0x3C;
+            var result = isConfirm ? confirm[8] : 0xFF;
+            if (!isConfirm || result != 0)
+                _log($"RDP 通道 {channel} 加入失败(result={result}, 原文 {Convert.ToHexString(confirm)})");
+            else if (((confirm[^2] << 8) | confirm[^1]) != channel)
+                _log($"RDP 通道 {channel} 的加入回执通道号对不上({Convert.ToHexString(confirm)}),先继续");
         }
         _log($"RDP 通道已加入 {targets.Count} 个(含虚拟通道 {string.Join(",", info.VirtualChannels)})");
 
@@ -210,6 +368,15 @@ public sealed class RdpClient : IRemoteSession
 
         _alive = true;
         _log($"RDP 会话就绪 shareId=0x{_shareId:X8} 桌面 {_frame.Width}x{_frame.Height}");
+
+        // 能力交换的第一步由客户端开头:通道一开就主动报本端能力集,而不是等服务端那句
+        // Monitor Ready(3 ms 前它的能力集刚到,回得再快也已经在人家后面了)。
+        // mstsc 和 FreeRDP 都是这个摆法:客户端 CAPS → 服务端 CAPS → 客户端 CAPS_RESPONSE →
+        // 服务端 Monitor Ready。服务端那两句几乎同时发出,说明它根本没等我们,
+        // 那么它的收包状态机多半是在「客户端 CAPS 应当已经在库里」的前提下跑的 ——
+        // 我们直到 Monitor Ready 才补第一句,前面那轮就没人认领。
+        if (!CliprdrLateCaps)
+            SendClipCapabilities(ownIntent: true);
     }
 
     /// <summary>读帧直到 Demand Active 处理完(此时会话才算建立),顺带把之前来的 PDU 都过一遍。</summary>
@@ -249,6 +416,14 @@ public sealed class RdpClient : IRemoteSession
         _loop.Start();
     }
 
+    /// <summary>
+    /// 诊断:累计收到的帧数(快慢路径都算)。用来判断「服务端到底有没有往回发字节」——
+    /// 某段时间里这个数一动不动,就说明对端一个字都没发,不是我们解错了。
+    /// </summary>
+    public long FramesReceived => Interlocked.Read(ref _framesReceived);
+
+    private long _framesReceived;
+
     private void Pump()
     {
         var graceUntil = DateTime.UtcNow.AddSeconds(2);
@@ -269,6 +444,7 @@ public sealed class RdpClient : IRemoteSession
                     continue;
                 }
 
+                Interlocked.Increment(ref _framesReceived);
                 HandleFrame(frame);
             }
         }
@@ -360,9 +536,18 @@ public sealed class RdpClient : IRemoteSession
             return;
         }
 
+        // 授权阶段的 STATUS 报文走 IO 通道、不带会话头,落到下面会被当成「无法识别的帧」丢掉。
+        // MS-BMPN 要求收到 STATUS_VALID_CLIENT 后回一条 CLIENT_FAILURE 把这轮握手关掉,先认它。
+        if (TryHandleLicenseStatus(rdp))
+            return;
+
         if (!RdpSharePdus.TryReadHeader(rdp, out var pduType, out var pduSource, out var pduType2, out var offset))
         {
-            _log($"RDP 收到无法识别的慢路径帧({rdp.Length} 字节),丢弃");
+            // 只报「读不出头部」不够:这条要么是被认错通道号的虚拟通道数据,要么是更麻烦的东西。
+            // 把 MCS 头的两个通道号字段和原文一起打出来,才看得清它到底是从哪条通道来的。
+            var head = Convert.ToHexString(frame.Payload.AsSpan(0, Math.Min(32, frame.Payload.Length)));
+            _log($"RDP 收到无法识别的慢路径帧({rdp.Length} 字节),丢弃:" +
+                (channel.HasValue ? $" 通道号 {channel.Value}" : " 无通道号") + $" 原文 {head}");
             return;
         }
 
@@ -574,28 +759,47 @@ public sealed class RdpClient : IRemoteSession
     // ---- 虚拟通道 ----
 
     /// <summary>
-    /// 静态虚拟通道数据。rdpdr/cliprdr/rdpsnd 本端没接,直接丢;
-    /// drdynvc 是通道管理器,显示器布局(自适应分辨率)就挂在它下面。
+    /// 静态虚拟通道数据。先按通道把可能被服务端拆开的分片攒回一整条,
+    /// 再分流:cliprdr 走剪贴板,rdpdr 走设备重定向,drdynvc 是通道管理器(自适应分辨率挂在它下面),
+    /// rdpsnd 本端还没接,直接丢。
     /// </summary>
     private void HandleChannelData(string channelName, byte[] data)
     {
+        // 诊断:攒片之前先把服务端落到通道上的原始数据记一行(见 DumpChannelData 的说明)。
+        if (DumpChannelData && channelName != RdpMcs.RdpdrChannelName)
+        {
+            var total = data.Length >= 4 ? BitConverter.ToUInt32(data, 0) : 0u;
+            var flags = data.Length >= 8 ? BitConverter.ToUInt32(data, 4) : 0u;
+            // 全量十六进制:截断到 24 字节时看不到报文正文,对照不了两边的描述符。
+            _log($"RDP 通道原始入站 {channelName} {data.Length} 字节 total {total} flags 0x{flags:X} " +
+                Convert.ToHexString(data));
+        }
+
+        if (!Reassemble(channelName, data, out var payload))
+            return;
+
+        if (channelName == RdpMcs.CliprdrChannelName)
+        {
+            HandleCliprdr(payload);
+            return;
+        }
+
+        if (channelName == RdpMcs.RdpdrChannelName)
+        {
+            HandleRdpdr(payload);
+            return;
+        }
+
         if (channelName != RdpMcs.DrdynvcChannelName)
             return;
 
         if (_drdynvcChannel is not { } drdynvc)
             return;
 
-        if (!RdpDynamicChannel.TryUnwrapChannelData(data, out var dvc))
-        {
-            _log($"RDP drdynvc 报文长度不对({data.Length} 字节),丢弃: " +
-                Convert.ToHexString(data.AsSpan(0, Math.Min(16, data.Length))));
-            return;
-        }
-
-        if (!RdpDynamicChannel.TryParse(dvc, out var pdu))
+        if (!RdpDynamicChannel.TryParse(payload, out var pdu))
         {
             _log($"RDP drdynvc 报文读不出命令,丢弃: " +
-                Convert.ToHexString(dvc.AsSpan(0, Math.Min(16, dvc.Length))));
+                Convert.ToHexString(payload.AsSpan(0, Math.Min(16, payload.Length))));
             return;
         }
 
@@ -634,32 +838,1270 @@ public sealed class RdpClient : IRemoteSession
     }
 
     /// <summary>
-    /// 往静态虚拟通道写数据:套 MCS Send Data Request 发到它自己的通道号上。
+    /// 认授权(licensing)阶段的 STATUS 报文,并按规范回 CLIENT_FAILURE。
+    ///
+    /// 服务端在 CredSSP/TLS 之后会用 SEC_LICENSE_PKT 包一条 STATUS(bMsgType 0xFF)发过来,
+    /// dwErrorcode 0x00000007 = STATUS_VALID_CLIENT,意思是「你这客户端授权没问题」。
+    /// MS-BMPN 3.2.5.2 要求客户端拿同错误码的 CLIENT_FAILURE PDU 把它关掉;我们以前整帧丢弃,
+    /// 于是日志里多一条「无法识别的慢路径帧」,服务端那边则多一个可以认为「握手没完成」的理由。
+    /// 剪贴板那路诡异的沉默到现在也没排除掉它,那就先把它补成和 mstsc 一致。
+    /// </summary>
+    private bool TryHandleLicenseStatus(byte[] rdp)
+    {
+        const uint SecLicensePkt = 0x00000080;     // 线上小端摆出来是 80 00 00 00
+        const uint StatusValidClient = 0x00000007;
+
+        // preamble 的前两个字节是 securityFlags(SEC_LICENSE_PKT = 0x0080),后两个是
+        // reservedVersion;整帧读成小端 UINT32 就是 0x00000080,不是 0x80000000。
+        if (rdp.Length < 16 || new RdpReader(rdp, 0).UInt32() != SecLicensePkt || rdp[4] != 0xFF)
+            return false;
+
+        var error = new RdpReader(rdp, 8).UInt32();
+        var transition = new RdpReader(rdp, 12).UInt32();
+        _log($"RDP 授权状态报文(错误码 0x{error:X8},状态转换 0x{transition:X8})," +
+            (error == StatusValidClient ? "按 MS-BMPN 回 CLIENT_FAILURE" : "不是有效客户端,不回"));
+        if (error != StatusValidClient)
+            return true;
+
+        var failure = new RdpWriter()
+            .UInt32(SecLicensePkt)      // securityHeader:整帧仍是 SEC_LICENSE_PKT
+            .Byte(0xFF)                 // bMsgType = LICENSE_ERROR_ALERT
+            .Byte(0x03)                 // flags:随机挑的,规范不校
+            .UInt16(16)                 // wMsgSize = license binary data 本身 16 字节
+            .UInt32(StatusValidClient)  // dwErrorCode:把服务端那句原样还回去
+            .UInt32(0x00000000)         // dwStateInformation:没有状态转换
+            .ToArray();
+        _conn.WriteTpkt(RdpMcs.BuildSendDataRequest(_userId, _ioChannel, failure));
+        return true;
+    }
+
+    /// <summary>
+    /// 往静态虚拟通道写数据:先按服务端给的分块上限拆片(不长就不拆,逐字节和以前一样),
+    /// 每片各自套一层 MCS Send Data Request 发到它自己的通道号上。
     /// 注意**没有**会话 PDU 头 —— 通道载荷就是它自己的协议。
+    ///
+    /// 声明里带 SHOW_PROTOCOL 的通道(本端是 cliprdr),每一片还得在 CHANNEL_PDU_HEADER 上
+    /// 打 0x10。真 mstsc 就是这么发的(0x13),而 rdpdr/drdynvc 声明里没这一位、发的是 0x03。
     /// </summary>
     private void SendChannelData(ushort channel, byte[] payload)
     {
+        var showProtocol = _showProtocolChannels.Contains(channel);
         lock (_sendLock)
         {
             if (_disposed)
                 return;
 
-            _conn.WriteTpkt(RdpMcs.BuildSendDataRequest(
-                _userId, channel, RdpDynamicChannel.WrapChannelData(payload)));
+            foreach (var chunk in RdpChannelChunker.Split(payload, _channelChunkSize, showProtocol))
+                _conn.WriteTpkt(RdpMcs.BuildSendDataRequest(_userId, channel, chunk));
         }
+    }
+
+    /// <summary>
+    /// 把一条通道数据攒回整条。服务端发的短报文(能力协商、格式表)本来就一片搞定,
+    /// 走到这里直接原样返回;长文本会被拆成 FIRST..LAST 几片,凑齐之前一律返回 false。
+    /// </summary>
+    private bool Reassemble(string channelName, byte[] data, out byte[] payload)
+    {
+        if (!_channelIn.TryGetValue(channelName, out var assembler))
+            _channelIn[channelName] = assembler = new RdpChannelChunker.Assembler();
+
+        if (assembler.Push(data, out payload))
+            return true;
+
+        // 头都读不出来的东西不会攒下去,记一次就行;只是还没到 LAST 的话不打日志(那是常态)。
+        if (data.Length < RdpChannelChunker.HeaderLength && !_notedBadChannelFrame)
+        {
+            _notedBadChannelFrame = true;
+            _log($"RDP 通道 {channelName} 收到不足 8 字节的数据({data.Length} 字节),丢弃");
+        }
+        return false;
+    }
+
+    private bool _notedBadChannelFrame;
+
+    // ---- cliprdr:文本剪贴板(MS-RDPECLIP)----
+
+    /// <summary>
+    /// 剪贴板通道的状态机。五条来路:
+    ///   · 服务端报能力集(CB_CLIP_CAPS 0x0007)→ 只记下它支持的摆法,一条都不回;
+    ///   · 服务端报就绪(CB_MONITOR_READY 0x0001)→ 按规范第 3/4/5 步依次回能力集、临时目录、
+    ///     本机格式表;这三条才是初始化收尾,服务端等最后那条等不到就再不出声;
+    ///   · 服务端报格式表 → 远端复制了东西:先应答 OK,再按文本去要内容;
+    ///   · 服务端给内容 → 交 <see cref="ClipboardFromRemote"/> 写进本机剪贴板;
+    ///   · 服务端来要内容 → 本机有文本就给,没有就如实回 FAIL。
+    /// </summary>
+    private void HandleCliprdr(byte[] pdu)
+    {
+        if (!RdpCliprdr.TryRead(pdu, out var msg))
+        {
+            _log($"RDP cliprdr 报文读不出头部({pdu.Length} 字节),丢弃: " +
+                Convert.ToHexString(pdu.AsSpan(0, Math.Min(16, pdu.Length))));
+            return;
+        }
+
+        switch (msg.MsgType)
+        {
+            case RdpCliprdr.MsgCapabilities:
+            {
+                // 初始化序列(MS-RDPECLIP 1.3.2.1)的第 1 步:服务端报能力集。
+                // 这里**只记不发** —— 客户端的能力通告必须等到 Monitor Ready 之后才摆出去(见下面那个分支)。
+                //
+                // 以前在这一步就立刻回了自己的能力集,理由是「mstsc/xfreerdp 都是逐条应答」。那是看错了:
+                // 规范 3.2.5.1.2 写得很清楚 —— 客户端在收到 Monitor Ready 之后才发 CAPS、临时目录、格式表,
+                // 4.1 的注解序列(4.1.3 客户端 CAPS → 4.1.4 临时目录 → 4.1.5 格式表)也是这个顺序。
+                // 抢在 Monitor Ready 之前发能力集,服务端的 rdpclip 读到顺序违例后就再不读这条通道了。
+                //
+                // 真机(Windows Server 2019,192.0.2.10)上的症状与这个推断完全吻合:
+                // 服务端发完 CAPS + Monitor Ready 之后,对本端**任何**报文零回应 ——
+                // 连「对端必有回应」的 FORMAT_DATA_REQUEST 都不回,8 秒内 0 帧回传;
+                // 同一会话里 rdpdr 的出站却被逐台接受(status 0),所以不是通道层坏了,是 rdpclip 那边不认。
+                var caps = RdpCliprdr.ReadCapabilities(msg.Data);
+                lock (_clipLock)
+                {
+                    _clipServerLongNames = (caps.GeneralFlags & RdpCliprdr.CapUseLongFormatNames) != 0;
+                    _clipServerGeneralFlags = caps.GeneralFlags;
+                    // 服务端重启了这路通道(重激活也会再来一次),能力集和格式表都得重新报。
+                    _clipCapsSent = false;
+                    _localClipOffered = false;
+                }
+                // 通道重来一轮,上一轮没取完的文件就作废了(半截文件留在临时目录,没人引用)。
+                AbortClipFileFetch();
+                _log($"RDP cliprdr 服务端能力集已到(能力集 version {caps.Version}," +
+                    $"flags 0x{caps.GeneralFlags:X8},{(_clipServerLongNames ? "长" : "短")}格式名," +
+                    $"本端{(UseLongFormatNames ? "跟随长名" : "用短名")})原文 {Convert.ToHexString(msg.Data)}");
+                // 规范里没有「能力集收尾应答」这一步:2.2.1 的 msgType 表止于 0x000B,3.1.4 的
+                // 初始化序列是「服务端 CAPS → 服务端 Monitor Ready → 本端 CAPS → 临时目录 → 格式表」。
+                // 以前在这里回了一条自造的 0x0010,rdpclip 收到未知类型就把整条通道判坏,
+                // 本端随后发的任何报文都不再被读(真机症状:一问三不回)。
+                if (CliprdrSendWildCapsResponse)
+                    SendCliprdr(RdpCliprdr.BuildCapsResponse(msg.Data));
+                break;
+            }
+
+            case RdpCliprdr.MsgMonitorReady:
+                // 第 2 步服务端报就绪;第 3 步本端回能力集;第 4 步本端回临时目录;第 5 步本端报格式表。
+                // 第 5 步最关键 —— 服务端在这一刻"模仿一次本机的复制操作",逼客户端发
+                // FORMAT_LIST,然后由**服务端**回 FORMAT_LIST_RESPONSE(第 6 步)。
+                //
+                // 这三条必须按规范 4.1.3/4.1.4/4.1.5 的顺序连着发:能力集 → 临时目录 → 格式表。
+                // 顺序错了 rdpclip 会把后面的当坏报文丢掉,整条通道从此静默。
+                _log("RDP cliprdr 服务端就绪通知(Monitor Ready),按规范回能力集 → 临时目录 → 格式表");
+                lock (_clipLock)
+                    _clipReady = true;
+                SendClipCapabilities();
+                SendTempDirectory();
+                SendLocalFormatList();
+                break;
+
+            case RdpCliprdr.MsgFormatList:
+            {
+                // 远端复制了东西。先答应下来,再看它报的格式里有没有文本。
+                SendCliprdr(RdpCliprdr.BuildFormatListResponse());
+                // 长短名是能力集协商出来的,不看这条 PDU 的 msgFlags —— 那一位在 msgFlags 里
+                // 是 CB_RESPONSE_FAIL,拿它判断会把长名表按短名读成垃圾。
+                bool longNames;
+                lock (_clipLock)
+                    longNames = _clipServerLongNames && !CliprdrShortNames;
+                var formats = RdpCliprdr.ReadFormats(msg.Data, longNames);
+                // 远端复制了文件:格式表里有 FileGroupDescriptorW 就先走文件流程。
+                // 文件复制的表里往往同时带 CF_HDROP/文本,清单才是文件流程的入口;
+                // 没有清单才按老路子拿文本。
+                if (TryStartClipFileFetch(formats))
+                    break;
+                if (RdpCliprdr.WantsText(formats))
+                {
+                    SendCliprdr(RdpCliprdr.BuildFormatDataRequest(RdpCliprdr.CfUnicodeText));
+                    _log($"RDP cliprdr 远端复制了 {formats.Length} 种格式,已按文本去要内容");
+                }
+                else
+                {
+                    _log($"RDP cliprdr 远端复制的不是文本(格式 id " +
+                        string.Join(",", formats.Select(f => $"0x{f.Id:X}")) + "),这次不取");
+                }
+                break;
+            }
+
+            case RdpCliprdr.MsgFormatListResponse:
+                // 本机报的格式表已被确认。远端要不要来取内容由它自己决定,这里没什么可做。
+                // 但这一条必须打日志:它是「服务端到底收不收我们那份格式表」唯一的凭据。
+                _log((msg.MsgFlags & RdpCliprdr.ResponseOk) != 0
+                    ? "RDP cliprdr 服务端已收下本机格式表(OK)"
+                    : $"RDP cliprdr 服务端拒了本机格式表(flags 0x{msg.MsgFlags:X})");
+                break;
+
+            case RdpCliprdr.MsgFormatDataRequest:
+            {
+                // 远端来取本机内容。先验文件那两种格式(清单/内容流),都不是才落到文本。
+                RdpCliprdr.TryReadRequestedFormat(msg.Data, out var requested, out var streamId);
+                if (TryServeClipFileRequest(requested, streamId))
+                    break;
+
+                // 文本在 UI 线程复制时就存了一份,这里直接回,不回头问 UI。
+                string? text;
+                lock (_clipLock)
+                    text = requested == RdpCliprdr.CfUnicodeText ? _localClipText : null;
+
+                if (text is null)
+                {
+                    SendCliprdr(RdpCliprdr.BuildFormatDataFailure());
+                    _log($"RDP cliprdr 远端要格式 0x{requested:X},本机没有可给的文本");
+                    break;
+                }
+
+                var content = RdpCliprdr.EncodeUnicodeText(text);
+                SendCliprdr(RdpCliprdr.BuildFormatDataResponse(content));
+                _log($"RDP cliprdr 已把本机文本交给远端({text.Length} 字 / {content.Length} 字节)");
+                break;
+            }
+
+            case RdpCliprdr.MsgFormatDataResponse:
+            {
+                // 本轮在等远端的文件清单或内容流(文件流程),这条应答归那边处置。
+                if (HandleClipFileDataResponse(msg))
+                    break;
+
+                // 内容段就是剪贴板数据本身:前面不接格式 id、也不接长度。
+                if ((msg.MsgFlags & RdpCliprdr.ResponseOk) == 0 || msg.Data.Length < 2)
+                {
+                    _log($"RDP cliprdr 远端没有给出可用的文本(flags 0x{msg.MsgFlags:X}, " +
+                        $"{msg.Data.Length} 字节)");
+                    break;
+                }
+
+                var text = RdpCliprdr.DecodeUnicodeText(msg.Data);
+                lock (_clipLock)
+                    _lastRemoteClipText = text;
+                _log($"RDP cliprdr 取回远端文本({text.Length} 字 / {msg.Data.Length} 字节)");
+                ClipboardFromRemote?.Invoke(text);
+                break;
+            }
+
+            case RdpCliprdr.MsgFileContentsRequest:
+                // 远端在按块取本机提供的文件(长格式名模式下的常规取法)。
+                HandleClipFileContentsRequest(msg);
+                break;
+
+            case RdpCliprdr.MsgFileContentsResponse:
+                // 本轮取回远端文件的一块内容。
+                HandleClipFileContentsResponse(msg);
+                break;
+
+            default:
+                _log($"RDP cliprdr 报文类型 0x{msg.MsgType:X4} 暂不支持({msg.Data.Length} 字节): " +
+                    Convert.ToHexString(msg.Data.AsSpan(0, Math.Min(32, msg.Data.Length))));
+                break;
+        }
+    }
+
+    /// <summary>本端能力通告。一条会话发一次;发不出去也不算错(通道没开就跳过)。</summary>
+    /// <param name="ownIntent">
+    /// true = 抢先报(服务端能力集还没到),这时只能按本端自己的意愿摆 —— mstsc 也是这么做的,
+    /// 它发能力集时同样不知道服务端开没开长名。false = 服务端报过了,按协商结果跟随。
+    /// </param>
+    private void SendClipCapabilities(bool ownIntent = false)
+    {
+        if (_clipCapsSent || _cliprdrChannel is null)
+            return;
+
+        _clipCapsSent = true;
+        // 长短名这一位必须和 SendLocalFormatList 的实际摆法一致:通告短名却发长名格式表,
+        // 服务端的 rdpclip 读不动那份表,连 FORMAT_LIST_RESPONSE 都不给(真机上栽在这儿)。
+        bool longNames;
+        lock (_clipLock)
+            longNames = ownIntent
+                ? !CliprdrShortNames
+                : _clipServerLongNames && !CliprdrShortNames;
+
+        _log($"RDP cliprdr 本端能力集已发出(文本 + 文件,{(longNames ? "长" : "短")}格式名)");
+        uint? mirrorFlags = null, mirrorVersion = null;
+        if (CliprdrMirrorServerCaps)
+        {
+            lock (_clipLock)
+            {
+                mirrorFlags = _clipServerGeneralFlags;
+                mirrorVersion = RdpCliprdr.CapsVersionLongNames;
+            }
+            _log($"RDP cliprdr 能力集按镜像服务端摆:version 0x{mirrorVersion:X8} flags 0x{mirrorFlags:X8}");
+        }
+
+        SendCliprdr(RdpCliprdr.BuildCapabilities(longNames, mirrorVersion, mirrorFlags));
+    }
+
+    /// <summary>
+    /// 报本机临时目录(初始化第 4 步,收到 Monitor Ready 之后)。纯文本用不上它,
+    /// 但文件剪贴板的初始化少不了 —— 而且少了这一条就不是一份完整的能力协商,
+    /// rdpclip 会一直挂在"还没初始化完"。
+    /// </summary>
+    private void SendTempDirectory()
+    {
+        if (_cliprdrChannel is null || SkipTempDirectory)
+            return;
+
+        _log($"RDP cliprdr 本机临时目录已报出({Path.GetTempPath()})");
+        SendCliprdr(RdpCliprdr.BuildTempDirectory(Path.GetTempPath()));
+    }
+
+    /// <summary>
+    /// 诊断开关:不发临时目录那条报文。它只服务文件剪贴板,纯文本用不上,但我们现在发的是
+    /// 定长 520 字节,而 FreeRDP 发的是变长字符串 —— 摆法有两种。它要是被 rdpclip 判成坏报文,
+    /// 紧随其后的格式表和数据请求会跟着一起被吞,看上去就像「整条通道哑了」。
+    /// </summary>
+    public bool SkipTempDirectory { get; set; }
+
+    /// <summary>
+    /// 诊断用:不经状态机,直接把一条 cliprdr 报文丢到通道上。
+    ///
+    /// 用来给"服务端到底收不收得到"做主动探测 —— FORMAT_DATA_REQUEST 是这套协议里唯一
+    /// **对端必有回应**的报文(有内容回 CB_RESPONSE_OK、没内容也得回 CB_RESPONSE_FAIL),
+    /// 拿它当 ping:收到 FAIL 就说明字节能到、rdpclip 活着,问题只在上层的格式表;
+    /// 连 FAIL 都没有才是通道层没通。别在产品路径上用。
+    /// </summary>
+    public void SendCliprdrProbe(byte[] pdu) => SendCliprdr(pdu);
+
+    /// <summary>
+    /// 诊断开关:把一条 cliprdr 报文投到**指定的任意通道号**上,不走状态机。
+    ///
+    /// 加它的原因很具体:往 1005 灌 800 条报文,服务端 rdpclip 的 CPU 一个字节没动
+    /// (0.546875 → 0.546875),而同一套发送函数在 1004(rdpdr)上是服务端会解析、会逐台
+    /// 回执的 —— 也就是说我们写到 1005 的字节没被投递给 rdpclip。剩下的唯一解释是
+    /// 服务端用来收 cliprdr 客户端数据的通道号不是 1005(它往 1005 发给我们,却从另一个
+    /// 号码收)。拿这个接口把候选号码逐个灌一遍,看 rdpclip 的 CPU 在哪一次跳,就能定位。
+    /// </summary>
+    public void SendChannelProbe(ushort channel, byte[] pdu) => SendChannelData(channel, pdu);
+
+    /// <summary>
+    /// 诊断开关:让本端对 cliprdr 通道彻底闭嘴(连能力集、临时目录、格式表都不发)。
+    /// 用来把「服务端会不会主动推 FORMAT_LIST」这一条单独拿出来验,别和我们的发送混在一起。
+    /// </summary>
+    public bool MuteCliprdr { get; set; }
+
+    /// <summary>
+    /// 诊断开关:把服务端落到静态虚拟通道上的每一段数据,在**攒分片之前**原样记一行
+    /// (通道名、字节数、CHANNEL_PDU_HEADER 的 total/flags、头 24 字节十六进制)。
+    ///
+    /// 加它的原因很具体:此前所有「服务端没回 cliprdr」的结论都建立在状态机日志上,
+    /// 而 <see cref="Reassemble"/> 没攒到 LAST 时是静默返回 false 的 —— 分片丢了一段、
+    /// 通道号认错、flags 不合,表现出来全都是「什么都没收到」。只有看到攒片之前的原始字节,
+    /// 才能把「服务端根本没发」和「发了但我们自己丢在入站路上」这两件事分开。
+    /// rdpdr 那条太吵(一次连接几十条 I/O 请求),不在转储范围里。
+    /// </summary>
+    public bool DumpChannelData { get; set; }
+
+    /// <summary>
+    /// 强制用短格式名(能力集里不报 CB_USE_LONG_FORMAT_NAMES、格式表按 36 字节定长槽)。
+    ///
+    /// 长名那份的每一条是「id(4) + UTF-16 名 + NUL」,标准格式没有名字,一条就只有 6 字节;
+    /// 短名那份是定长 36 字节。两种摆法 rdpclip 读法不同 —— 通告长名却按变长发,只要有一处
+    /// 对不上,它把后面几条读错位就当坏表,连 FORMAT_LIST_RESPONSE 都不回。短名是这套协议
+    /// 最老也最经打的摆法(Windows 2003 时代的老客户端就这么发),所以留个开关做对照。
+    /// </summary>
+    public bool CliprdrShortNames { get; set; }
+
+    /// <summary>
+    /// 本端实际采用的格式名摆法。服务端报长名才跟着用长名,强制短名的开关一开就一律短名 ——
+    /// 能力集、格式表、读对端格式表三处必须用同一个值,否则又会一边长一边短。
+    /// </summary>
+    private bool UseLongFormatNames
+    {
+        get
+        {
+            lock (_clipLock)
+                return _clipServerLongNames && !CliprdrShortNames;
+        }
+    }
+
+    /// <summary>把本机剪贴板里的文本交给远端。老路子,等价于只报文本不报文件。</summary>
+    public void OfferClipboardText(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return;
+        OfferClipboard(text, null);
+    }
+    
+    /// <summary>
+    /// 把本机剪贴板的文本与文件清单(CF_HDROP)一起交给远端。UI 在剪贴板变更通知里调用,线程不定。
+    /// 文件和文本同时存在时两种都报进格式表,远端挑哪种用哪种;清单以这次快照为准。
+    /// </summary>
+    public void OfferClipboard(string text, IReadOnlyList<string>? files)
+    {
+        if (_disposed)
+            return;
+    
+        string[]? fileArr = files is { Count: > 0 } ? files.ToArray() : null;
+        if (string.IsNullOrEmpty(text) && fileArr is null)
+            return;
+    
+        lock (_clipLock)
+        {
+            // 刚从远端取回的内容又回到本机剪贴板(写本机剪贴板必然触发一次变更通知),
+            // 再报给远端就成了两边来回弹,这里直接认了不报。
+            if (fileArr is null && text == _lastRemoteClipText)
+                return;
+            if (fileArr is not null && SameFiles(fileArr, _lastRemoteClipFiles))
+                return;
+    
+            if (string.Equals(text ?? "", _localClipText ?? "", StringComparison.Ordinal) &&
+                SameFiles(fileArr, _localClipFiles) && _localClipOffered)
+                return;
+    
+            _localClipText = string.IsNullOrEmpty(text) ? null : text;
+            _localClipFiles = fileArr;
+            _localClipOffered = false;
+        }
+    
+        SendLocalFormatList();
+    }
+    
+    /// <summary>两份路径清单是否一模一样(回环判断用,大小写不敏感)。</summary>
+    private static bool SameFiles(string[]? a, string[]? b)
+    {
+        if (ReferenceEquals(a, b))
+            return true;
+        if (a is null || b is null || a.Length != b.Length)
+            return false;
+        for (var i = 0; i < a.Length; i++)
+            if (!string.Equals(a[i], b[i], StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
+    }
+
+    /// <summary>
+    /// 把本机格式表报出去(初始化第 5 步,也是本机剪贴板变了之后的那一次通告)。
+    ///
+    /// 服务端能力集还没落地、或者还没收到就绪通知,一律不发 —— 早发它不认。
+    /// 本机没有内容也要发,发一份空表:这一步是初始化收尾的那句话,憋着不说,
+    /// 服务端的 rdpclip 就一直停在"还没初始化完",此后远端再怎么复制都不发格式表。
+    /// 文本报 CF_UNICODETEXT;文件报 FileGroupDescriptorW + FileContents ——
+    /// 长名下一条 FileContents 靠流号分文件,短名下每个文件各占一条 id 递增的条目。
+    /// </summary>
+    private void SendLocalFormatList()
+    {
+        if (_cliprdrChannel is null)
+            return;
+
+        string? text;
+        string[]? files;
+        var longNames = false;
+        lock (_clipLock)
+        {
+            if (!_clipReady || _localClipOffered)
+                return;
+            _localClipOffered = true;
+            text = _localClipText;
+            files = _localClipFiles;
+            longNames = _clipServerLongNames && !CliprdrShortNames;
+        }
+
+        var formats = new List<RdpCliprdr.Format>();
+        if (!string.IsNullOrEmpty(text))
+            formats.Add(new RdpCliprdr.Format(RdpCliprdr.CfUnicodeText, null));
+        if (files is { Length: > 0 })
+        {
+            formats.Add(new RdpCliprdr.Format(RdpClipFiles.IdFileGroupDescriptor,
+                RdpClipFiles.FormatFileGroupDescriptor));
+            if (longNames)
+            {
+                formats.Add(new RdpCliprdr.Format(RdpClipFiles.IdFileContentsBase,
+                    RdpClipFiles.FormatFileContents));
+            }
+            else
+            {
+                var n = Math.Min(files.Length, MaxClipOfferedFiles);
+                for (var i = 0; i < n; i++)
+                    formats.Add(new RdpCliprdr.Format(RdpClipFiles.IdFileContentsBase + (uint)i,
+                        RdpClipFiles.FormatFileContents));
+            }
+
+            // 一并报「首选放置效果」,和 Windows rdpclip 的做法一致:对方的资源管理器
+            // 靠它判断这次粘贴是「复制」还是「移动」。只报 COPY,绝不报 MOVE ——
+            // 报 MOVE 的话远端会把原文件挪走,用户复制一次就变成了移动。
+            if (ClipOfferDropEffect)
+                formats.Add(new RdpCliprdr.Format(RdpClipFiles.IdPreferredDropEffect,
+                    RdpClipFiles.FormatPreferredDropEffect));
+        }
+
+        _log($"RDP cliprdr 本机格式表已报出({(formats.Count == 0 ? "本机无内容,空表" : string.Join("+", formats.Select(f => f.Name ?? $"0x{f.Id:X}")))}," +
+            $"{(longNames ? "长" : "短")}格式名)");
+        SendCliprdr(RdpCliprdr.BuildFormatList(longNames, formats.ToArray()));
+    }
+
+    private void SendCliprdr(byte[] pdu)
+    {
+        // 诊断开关:静默客户端。用来做基线对照 —— 本端一个字都不发,只看服务端会不会主动
+        // 推格式表。它推,说明收的方向本来是通的、问题出在我们发的东西上;它不推,问题在更底层。
+        if (MuteCliprdr)
+        {
+            _log($"RDP cliprdr(静默模式)本应发出 {RdpCliprdr.Describe(pdu)}");
+            return;
+        }
+
+        if (_cliprdrChannel is not { } channel)
+        {
+            _log("RDP cliprdr 通道没开,这条报文发不出去");
+            return;
+        }
+
+        // 出口原文必须看得见:「对端收了但不回话」这种半通状态,只有拿实际字节才能分清
+        // 是我们摆错了、还是通道号/分帧不对。
+        try
+        {
+            _log($"RDP cliprdr → 通道 {channel} {RdpCliprdr.Describe(pdu)} 全文 {Convert.ToHexString(pdu)}");
+            SendChannelData(channel, pdu);
+        }
+        catch (Exception ex)
+        {
+            _log($"RDP cliprdr 发送失败: {ex.Message}");
+        }
+    }
+
+    // ---- cliprdr:剪贴板文件(MS-RDPECLIP 2.2.5)----
+
+    /// <summary>取远端文件时一次要多少字节。通道层分片是另一回事,这只是协议层"一问一答"的节奏。</summary>
+    private const int ClipFetchChunk = 64 * 1024;
+
+    /// <summary>"整个文件一把给"这类应答的上限。超了如实回 FAIL,不试图一口吞下几 GB。</summary>
+    private const long ClipWholeFileLimit = 64L * 1024 * 1024;
+
+    /// <summary>诊断开关:本端格式表里要不要报「首选放置效果」。默认报。</summary>
+    public static bool ClipOfferDropEffect = true;
+
+    /// <summary>短名模式下一条 FileContents 占一格格式表,能报出去的文件条数上限。</summary>
+    private const int MaxClipOfferedFiles = 1024;
+
+    /// <summary>
+    /// 远端格式表里若有 FileGroupDescriptorW,记下内容流的对号关系、先去要清单本体;
+    /// 没有就返回 false 让文本流程继续。上一轮没取完的文件直接作废(用户又复制了一次)。
+    /// 格式名大小写不敏感地对,老实现的 CFSample* 别名也认。
+    /// </summary>
+    private bool TryStartClipFileFetch(RdpCliprdr.Format[] formats)
+    {
+        uint descId = 0;
+        var contentIds = new List<uint>();
+        foreach (var f in formats)
+        {
+            var name = f.Name;
+            if (name is null)
+                continue;
+            if (name.Equals(RdpClipFiles.FormatFileGroupDescriptor, StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("FileGroupDescriptor", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("CFSampleFileDescriptor", StringComparison.OrdinalIgnoreCase))
+                descId = f.Id;
+            else if (name.Equals(RdpClipFiles.FormatFileContents, StringComparison.OrdinalIgnoreCase) ||
+                     name.Equals("CFSampleFileContents", StringComparison.OrdinalIgnoreCase))
+                contentIds.Add(f.Id);
+        }
+
+        if (descId == 0)
+            return false;
+
+        AbortClipFileFetch();
+        _clipFetchContentIds = contentIds.ToArray();
+        _clipFetchPhase = ClipFetchPhase.AwaitingDescriptor;
+        SendCliprdr(RdpCliprdr.BuildFormatDataRequest(descId));
+        _log($"RDP cliprdr 远端复制了文件(内容流格式 {contentIds.Count} 条),先要文件清单");
+        return true;
+    }
+
+    /// <summary>
+    /// 文件流程占用的 FORMAT_DATA_RESPONSE:要么是在等清单,要么(短名模式)是在等
+    /// 整个文件的内容。都不归它管时返回 false,让文本流程照旧处置。
+    /// </summary>
+    private bool HandleClipFileDataResponse(RdpCliprdr.Pdu msg)
+    {
+        if (_clipFetchPhase == ClipFetchPhase.AwaitingDescriptor)
+        {
+            _clipFetchPhase = ClipFetchPhase.Idle;
+            if ((msg.MsgFlags & RdpCliprdr.ResponseOk) == 0)
+            {
+                _log("RDP cliprdr 远端没给文件清单(FAIL),这次文件取回作废");
+                return true;
+            }
+
+            var items = RdpClipFiles.ParseFileGroupDescriptor(msg.Data);
+            if (items.Length == 0)
+            {
+                _log($"RDP cliprdr 文件清单解不出来({msg.Data.Length} 字节,不是 cItems+n×588 的摆法),这次文件取回作废");
+                return true;
+            }
+
+            BeginClipFileFetch(items);
+            return true;
+        }
+
+        if (_clipFetchPhase == ClipFetchPhase.Running && !UseLongFormatNames)
+        {
+            // 短名模式:一条 FORMAT_DATA_RESPONSE 的正文就是整个流。
+            if ((msg.MsgFlags & RdpCliprdr.ResponseOk) == 0)
+                _log($"RDP cliprdr 远端没给流 {_clipFetchIndex} 的内容(FAIL),跳过");
+            else
+            {
+                WriteClipFetchChunk(0, msg.Data);
+                _clipFetchPos = (ulong)msg.Data.Length;
+            }
+            CompleteClipFetchStream();
+            return true;
+        }
+
+        // 长名模式下取内容走 FILECONTENTS_REQUEST(0x0009 应答),这里不该再见到文本以外的东西。
+        return _clipFetchPhase == ClipFetchPhase.Running;
+    }
+
+    /// <summary>清单落地:建临时目录、把名字消毒去重,然后从第一条流开始取。</summary>
+    private void BeginClipFileFetch(RdpClipFiles.Descriptor[] items)
+    {
+        _clipFetchItems = items;
+        _clipFetchDir = Path.Combine(Path.GetTempPath(), "TalosRdpClip",
+            DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            Directory.CreateDirectory(_clipFetchDir);
+        }
+        catch (Exception ex)
+        {
+            _log($"RDP cliprdr 文件取回临时目录建不起来({_clipFetchDir}):{ex.Message},这次文件取回作废");
+            return;
+        }
+
+        _clipFetchPaths = new string[items.Length];
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < items.Length; i++)
+        {
+            var baseName = RdpClipFiles.SafeFileName(items[i].FileName);
+            var safe = baseName;
+            for (var n = 2; !used.Add(safe); n++)
+                safe = $"{baseName}-{n}";
+            _clipFetchPaths[i] = Path.Combine(_clipFetchDir, safe);
+        }
+
+        _log($"RDP cliprdr 远端文件 {items.Length} 条,开始取回 {_clipFetchDir}");
+        _clipFetchPhase = ClipFetchPhase.Running;
+        _clipFetchIndex = -1;
+        _clipFetchPos = 0;
+        AdvanceClipFetch();
+    }
+
+    /// <summary>推进到下一条流:目录建好就过,文件开句柄发内容请求。取完了就收口交给本机剪贴板。</summary>
+    private void AdvanceClipFetch()
+    {
+        CloseClipFetchStream();
+
+        while (true)
+        {
+            _clipFetchIndex++;
+            _clipFetchPos = 0;
+            if (_clipFetchIndex >= _clipFetchItems.Length)
+            {
+                FinishClipFileFetch();
+                return;
+            }
+
+            var item = _clipFetchItems[_clipFetchIndex];
+            var path = _clipFetchPaths[_clipFetchIndex];
+            if ((item.Attributes & RdpClipFiles.FileAttributeDirectory) != 0)
+            {
+                // 目录只建这一层:它的内容不在清单里,协议没有顺带递归取回的路子。
+                try
+                {
+                    Directory.CreateDirectory(path);
+                    _log($"RDP cliprdr 已建目录(内容不随清单报,取不到):{Path.GetFileName(path)}");
+                }
+                catch (Exception ex)
+                {
+                    _log($"RDP cliprdr 建目录 {Path.GetFileName(path)} 失败:{ex.Message}");
+                }
+                continue;
+            }
+
+            // 短名模式先在格式表里对好号;对不上的直接记缺,不开干等的句柄。
+            if (!UseLongFormatNames &&
+                (_clipFetchIndex >= _clipFetchContentIds.Length || _clipFetchContentIds[_clipFetchIndex] == 0))
+            {
+                _log($"RDP cliprdr 流 {_clipFetchIndex}({item.FileName})在格式表里没有对应的 FileContents,跳过");
+                continue;
+            }
+
+            try
+            {
+                _clipFetchStream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+            }
+            catch (Exception ex)
+            {
+                _log($"RDP cliprdr 建不出文件 {Path.GetFileName(path)}:{ex.Message},跳过");
+                continue;
+            }
+
+            RequestClipFetchChunk();
+            return;
+        }
+    }
+
+    /// <summary>对当前流发一次内容请求:长名走分块 FILECONTENTS,短名按格式 id 要整个文件。</summary>
+    private void RequestClipFetchChunk()
+    {
+        if (UseLongFormatNames)
+        {
+            // 流号用下标兼做对号(应答只回这一个字段),lindex 才是"第几个文件"。
+            SendCliprdr(RdpClipFiles.BuildFileContentsRangeRequest(
+                (uint)_clipFetchIndex, _clipFetchIndex, _clipFetchPos, ClipFetchChunk));
+            return;
+        }
+
+        SendCliprdr(RdpCliprdr.BuildFormatDataRequest(_clipFetchContentIds[_clipFetchIndex]));
+    }
+
+    /// <summary>当前流取完(成功或记缺),写一笔流水账再推进。由接收线程调用。</summary>
+    private void CompleteClipFetchStream()
+    {
+        if (_clipFetchIndex >= 0 && _clipFetchIndex < _clipFetchItems.Length && _clipFetchStream is not null)
+            _log($"RDP cliprdr 流 {_clipFetchIndex}({_clipFetchItems[_clipFetchIndex].FileName})已写入 {_clipFetchPos} 字节");
+        AdvanceClipFetch();
+    }
+
+    private void WriteClipFetchChunk(ulong position, byte[] data)
+    {
+        if (_clipFetchStream is not { } fs || data.Length == 0)
+            return;
+        try
+        {
+            fs.Seek((long)position, SeekOrigin.Begin);
+            fs.Write(data, 0, data.Length);
+        }
+        catch (Exception ex)
+        {
+            _log($"RDP cliprdr 写文件块失败(偏移 {position}):{ex.Message}");
+        }
+    }
+
+    /// <summary>全部流收口:把落盘成功的清单交给本机剪贴板,回环标记同步存下。</summary>
+    private void FinishClipFileFetch()
+    {
+        _clipFetchPhase = ClipFetchPhase.Idle;
+        CloseClipFetchStream();
+
+        var all = _clipFetchPaths
+            .Where(p => File.Exists(p) || Directory.Exists(p))
+            .ToArray();
+        if (all.Length == 0)
+        {
+            _log("RDP cliprdr 文件取回结束,但一个都没落盘成功,本机剪贴板不动");
+            return;
+        }
+
+        lock (_clipLock)
+            _lastRemoteClipFiles = all;
+        _log($"RDP cliprdr 已取回 {all.Length} 条文件({(_clipFetchItems.Length > all.Length ? $"清单共 {_clipFetchItems.Length} 条" : "全数")}),写入本机剪贴板");
+        ClipboardFilesFromRemote?.Invoke(all);
+    }
+
+    /// <summary>中断本轮取回(新一轮复制、通道重初始化、会话关闭都会走到)。半截文件留在临时目录,交给系统清理。</summary>
+    private void AbortClipFileFetch()
+    {
+        if (_clipFetchPhase == ClipFetchPhase.Idle)
+            return;
+        _log("RDP cliprdr 上一轮文件取回被打断,作废");
+        _clipFetchPhase = ClipFetchPhase.Idle;
+        CloseClipFetchStream();
+    }
+
+    private void CloseClipFetchStream()
+    {
+        try
+        {
+            _clipFetchStream?.Dispose();
+        }
+        catch
+        {
+            // 关句柄失败不影响后续
+        }
+        _clipFetchStream = null;
+    }
+
+    /// <summary>
+    /// 应答远端对我们报过的文件格式的 FORMAT_DATA_REQUEST。认出是文件流程返回 true
+    /// (给不给得出内容都算 —— 给不出时内部已经如实回了 FAIL);确定不是才返回 false 走文本。
+    /// </summary>
+    private bool TryServeClipFileRequest(uint requested, uint streamId)
+    {
+        string[]? files;
+        lock (_clipLock)
+            files = _localClipFiles;
+
+        // 文件报出时这两条格式 id 固定是 0xC001 / 0xC002+,本机快照清掉了也不能让请求落进文本分支。
+        if (requested == RdpClipFiles.IdFileGroupDescriptor)
+        {
+            if (files is not { Length: > 0 })
+            {
+                SendCliprdr(RdpCliprdr.BuildFormatDataFailure());
+                _log("RDP cliprdr 远端要文件清单,但本机此刻没有报出的文件,回 FAIL");
+                return true;
+            }
+
+            var (descriptor, paths, fresh) = EnsureLocalClipDescriptor(files);
+            lock (_clipLock)
+                _clipServedPaths = paths;
+            SendCliprdr(descriptor);
+            // 远端会反复来要同一份清单,只把第一回报上来,免得日志被同一个动作刷满。
+            if (fresh)
+                _log($"RDP cliprdr 已把本机文件清单交给远端({paths.Length} 条)");
+            return true;
+        }
+
+        if (requested >= RdpClipFiles.IdFileContentsBase &&
+            requested < RdpClipFiles.IdFileContentsBase + MaxClipOfferedFiles)
+        {
+            // 长名一条 FileContents 靠流号分文件;短名每文件一条,靠 id 对号。
+            var index = UseLongFormatNames ? (int)streamId : (int)(requested - RdpClipFiles.IdFileContentsBase);
+            ServeWholeClipFile(files, index);
+            return true;
+        }
+
+        // 「首选放置效果」:内容是一个 4 字节 DWORD。只回 COPY —— 回 MOVE 的话
+        // 远端会把原文件挪走,用户复制一次就变成了移动。
+        if (requested == RdpClipFiles.IdPreferredDropEffect)
+        {
+            var effect = new byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(effect, RdpClipFiles.DropEffectCopy);
+            SendCliprdr(RdpCliprdr.BuildFormatDataResponse(effect));
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 取当前这份文件清单对应的 FILEGROUPDESCRIPTORW 应答。已经算过就原样给回去 ——
+    /// 远端对同一份清单会来回要很多次,每次重算既慢又会随文件变动漂移。
+    /// 第三个返回值表示这次是不是新算的(日志只在新算时打一条)。
+    /// </summary>
+    private (byte[] Descriptor, string[] Paths, bool Fresh) EnsureLocalClipDescriptor(string[] files)
+    {
+        lock (_clipLock)
+        {
+            if (_localClipDescriptor is not null && SameFiles(files, _localClipDescriptorFor))
+            {
+                _localClipDescriptorAsks++;
+                return (_localClipDescriptor, _localClipDescriptorPaths!, false);
+            }
+        }
+
+        // 算的过程不占锁:目录里条数多的时候要把每个都 stat 一遍。
+        var paths = new List<string>(files.Length);
+        var items = DescribeLocalClipFiles(files, paths);
+        var descriptor = RdpClipFiles.BuildFileGroupDescriptorResponse(items);
+        var pathArr = paths.ToArray();
+        var staleAsks = 0;
+
+        lock (_clipLock)
+        {
+            // 另一个线程可能刚算完同一份,认它的。
+            if (_localClipDescriptor is not null && SameFiles(files, _localClipDescriptorFor))
+            {
+                _localClipDescriptorAsks++;
+                return (_localClipDescriptor, _localClipDescriptorPaths!, false);
+            }
+
+            staleAsks = _localClipDescriptorFor is null ? 0 : _localClipDescriptorAsks;
+            _localClipDescriptor = descriptor;
+            _localClipDescriptorPaths = pathArr;
+            _localClipDescriptorFor = files;
+            _localClipDescriptorAsks = 1;
+        }
+
+        // 日志放到锁外卖(它往下走到 UI 回调,不能带着 _clipLock)。
+        if (staleAsks > 1)
+            _log($"RDP cliprdr 上一份文件清单被远端要了 {staleAsks} 次(已按快照原样重发)");
+
+        return (descriptor, pathArr, true);
+    }
+
+    /// <summary>
+    /// 把本机快照的路径装成 FILEDESCRIPTORW 清单。读不动(已删/没权限)的条目跳过并记一句。
+    /// <paramref name="paths"/> 收下同一份清单里每个条目对应的本机路径 ——
+    /// 远端之后按 lindex(清单下标)来取内容,两边必须同长同序。
+    /// </summary>
+    private RdpClipFiles.Descriptor[] DescribeLocalClipFiles(string[] files, List<string> paths)
+    {
+        var items = new List<RdpClipFiles.Descriptor>(files.Length);
+        foreach (var path in files)
+        {
+            try
+            {
+                var name = Path.GetFileName(path.TrimEnd('\\', '/'));
+                if (Directory.Exists(path))
+                {
+                    items.Add(new RdpClipFiles.Descriptor(name,
+                        RdpClipFiles.FileAttributeDirectory, 0, new DirectoryInfo(path).LastWriteTime.ToFileTime()));
+                    paths.Add(path);
+                    continue;
+                }
+
+                var fi = new FileInfo(path);
+                if (!fi.Exists)
+                {
+                    _log($"RDP cliprdr 本机文件已不在清单里,不报进清单:{path}");
+                    continue;
+                }
+
+                items.Add(new RdpClipFiles.Descriptor(name, (uint)fi.Attributes, (ulong)fi.Length, fi.LastWriteTime.ToFileTime()));
+                paths.Add(path);
+            }
+            catch (Exception ex)
+            {
+                _log($"RDP cliprdr 读本机文件属性失败,不报进清单:{path}({ex.Message})");
+            }
+        }
+        return items.ToArray();
+    }
+
+    /// <summary>整个文件一把给(老式 FORMAT_DATA_REQUEST)。太大不给:宁远端改走分块,也不一口吞。</summary>
+    private void ServeWholeClipFile(string[]? files, int index)
+    {
+        if (files is null || index < 0 || index >= files.Length)
+        {
+            SendCliprdr(RdpCliprdr.BuildFormatDataFailure());
+            _log($"RDP cliprdr 远端要文件流 {index},超出本机清单范围({files?.Length ?? 0} 条),回 FAIL");
+            return;
+        }
+
+        var path = files[index];
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                SendCliprdr(RdpCliprdr.BuildFormatDataResponse([]));
+                return;
+            }
+
+            var len = new FileInfo(path).Length;
+            if (len > ClipWholeFileLimit)
+            {
+                SendCliprdr(RdpCliprdr.BuildFormatDataFailure());
+                _log($"RDP cliprdr 远端要整个 {Path.GetFileName(path)},但有 {len / 1024 / 1024}MB,超过 {ClipWholeFileLimit / 1024 / 1024}MB 上限,回 FAIL");
+                return;
+            }
+
+            var content = File.ReadAllBytes(path);
+            SendCliprdr(RdpCliprdr.BuildFormatDataResponse(content));
+            _log($"RDP cliprdr 已把整个 {Path.GetFileName(path)} 交给远端({content.Length} 字节)");
+        }
+        catch (Exception ex)
+        {
+            SendCliprdr(RdpCliprdr.BuildFormatDataFailure());
+            _log($"RDP cliprdr 读不出 {Path.GetFileName(path)}:{ex.Message},回 FAIL");
+        }
+    }
+
+    /// <summary>
+    /// 远端按块取本机文件。请求里的 lindex 是**文件清单里的下标**(不是流号),
+    /// 每次只碰一个请求块,大文件不吃内存。
+    /// </summary>
+    private void HandleClipFileContentsRequest(RdpCliprdr.Pdu msg)
+    {
+        if (!RdpClipFiles.TryReadFileContentsRequest(
+                msg.Data, out var streamId, out var index, out var flags, out var position, out var count))
+        {
+            _log($"RDP cliprdr 文件内容请求正文不够({msg.Data.Length} 字节),丢弃");
+            return;
+        }
+
+        string[]? paths;
+        lock (_clipLock)
+            paths = _clipServedPaths;
+        if (paths is null || index < 0 || index >= paths.Length)
+        {
+            SendCliprdr(RdpClipFiles.BuildFileContentsFailure(streamId));
+            _log($"RDP cliprdr 远端要第 {index} 个文件(标志 0x{flags:X},流 {streamId}),本机没有报出这一条,回 FAIL");
+            return;
+        }
+
+        var path = paths[index];
+        try
+        {
+            // 问大小:回 64 位大小。目录按空处理,协议里目录内容本来就是空的。
+            if ((flags & RdpClipFiles.FileContentsSize) != 0)
+            {
+                var size = Directory.Exists(path) ? 0UL : (ulong)new FileInfo(path).Length;
+                SendCliprdr(RdpClipFiles.BuildFileContentsSizeResponse(streamId, size));
+                _log($"RDP cliprdr 远端问本机文件大小 {Path.GetFileName(path)} = {size} 字节");
+                return;
+            }
+
+            if ((flags & RdpClipFiles.FileContentsRange) == 0)
+            {
+                SendCliprdr(RdpClipFiles.BuildFileContentsFailure(streamId));
+                _log($"RDP cliprdr 远端要文件内容的标志 0x{flags:X} 不认识,回 FAIL");
+                return;
+            }
+
+            // 对端要多少都行,本端一次最多给 1MB,免得一条应答把内存顶爆。
+            count = Math.Min(count, 1024u * 1024);
+
+            if (Directory.Exists(path))
+            {
+                SendCliprdr(RdpClipFiles.BuildFileContentsResponse(streamId, []));
+                return;
+            }
+
+            if (position == 0)
+                _log($"RDP cliprdr 远端开始分块取本机文件 {Path.GetFileName(path)}({new FileInfo(path).Length} 字节)");
+
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            fs.Seek((long)position, SeekOrigin.Begin);
+            var buffer = new byte[count];
+            var got = 0;
+            while (got < buffer.Length)
+            {
+                var n = fs.Read(buffer, got, buffer.Length - got);
+                if (n <= 0)
+                    break;
+                got += n;
+            }
+            SendCliprdr(RdpClipFiles.BuildFileContentsResponse(streamId,
+                got == buffer.Length ? buffer : buffer[..got]));
+        }
+        catch (Exception ex)
+        {
+            SendCliprdr(RdpClipFiles.BuildFileContentsFailure(streamId));
+            _log($"RDP cliprdr 分块读 {Path.GetFileName(path)} 偏移 {position} 失败:{ex.Message},回 FAIL");
+        }
+    }
+
+    /// <summary>远端回的一块文件内容:写盘、推进偏移,取完一条流再换下一条。</summary>
+    private void HandleClipFileContentsResponse(RdpCliprdr.Pdu msg)
+    {
+        if (_clipFetchPhase != ClipFetchPhase.Running || !UseLongFormatNames)
+        {
+            _log($"RDP cliprdr 收到文件内容应答但没有对应的在途取回(flags 0x{msg.MsgFlags:X}),丢弃");
+            return;
+        }
+
+        if (!RdpClipFiles.TryReadFileContentsResponse(msg.Data, out var streamId, out var payload))
+        {
+            _log($"RDP cliprdr 文件内容应答读不出({msg.Data.Length} 字节),丢弃");
+            return;
+        }
+
+        if (streamId != (uint)_clipFetchIndex)
+        {
+            _log($"RDP cliprdr 内容应答的流号 {streamId} 与在途的 {_clipFetchIndex} 对不上,丢弃");
+            return;
+        }
+
+        if ((msg.MsgFlags & RdpCliprdr.ResponseOk) == 0)
+        {
+            _log($"RDP cliprdr 远端没给流 {streamId} 的内容(FAIL),跳过这条文件");
+            CompleteClipFetchStream();
+            return;
+        }
+
+        // 应答里不带偏移(只有流号 + 数据),给的就是我们上一次要的那一段。
+        WriteClipFetchChunk(_clipFetchPos, payload);
+        _clipFetchPos += (ulong)payload.Length;
+
+        var size = _clipFetchItems[_clipFetchIndex].Size;
+        if (payload.Length == 0 || payload.Length < ClipFetchChunk || (size > 0 && _clipFetchPos >= size))
+            CompleteClipFetchStream();   // 短块 = 到头,规范允许服务端少给
+        else
+            RequestClipFetchChunk();
+    }
+
+    /// <summary>
+    /// 设备重定向通道 rdpdr 的握手(MS-RDPEFS)。这一版只走通"门票"那几步:
+    /// 服务端宣告 → 本端回 id 确认 + 计算机名 → 服务端要能力 → 本端答能力。
+    ///
+    /// 它同时是**静态通道出站方向的对照实验**:规范上服务端是在收到本端的 id 确认之后
+    /// 才发能力请求的。所以"我们发完 id 确认、服务端有没有接着发能力请求"这一条,
+    /// 直接回答 cliprdr 卡了很久的那个悬案 —— 本端往静态通道发的字节到底到没到服务端。
+    /// 到 cliprdr 那边,对端是 rdpclip(不等本端开口就自报就绪);到 rdpdr 这边,对端是 termdd
+    /// (严格按握手顺序走)。两条通道各证一头。
+    /// </summary>
+    private void HandleRdpdr(byte[] payload)
+    {
+        if (_rdpdrChannel is not { } rdpdr)
+            return;
+
+        if (!RdpRdpdr.TryRead(payload, out var msg))
+        {
+            _log("RDP rdpdr 报文头部读不出,丢弃: " +
+                Convert.ToHexString(payload.AsSpan(0, Math.Min(16, payload.Length))));
+            return;
+        }
+
+        switch (msg.Id)
+        {
+            case RdpRdpdr.PktServerAnnounce:
+            {
+                if (!RdpRdpdr.TryReadAnnounce(msg.Data, out var major, out var minor, out var clientId))
+                {
+                    _log($"RDP rdpdr 服务端宣告正文不够({msg.Data.Length} 字节)");
+                    return;
+                }
+
+                _log($"RDP rdpdr 服务端宣告(版本 {major}.{minor},客户端 id 0x{clientId:X8})");
+                if (_rdpdrState != RdpdrState.WaitingAnnounce)
+                {
+                    // 会话重激活后服务端会重来一次。回过一次就不必再回,免得两边握手状态错开。
+                    _log("RDP rdpdr 已握过手,这条宣告不再重回应答");
+                    break;
+                }
+                SendChannelData(rdpdr, RdpRdpdr.BuildAnnounceReply(major, minor, clientId));
+                SendChannelData(rdpdr, RdpRdpdr.BuildNameRequest(Environment.MachineName));
+                _rdpdrState = RdpdrState.Announced;
+                _log($"RDP rdpdr 本端已回 id 确认 + 计算机名({Environment.MachineName}),等能力请求");
+                break;
+            }
+
+            case RdpRdpdr.PktServerCapability:
+            {
+                // 走到这里,说明上面那条 id 确认服务端确实收到了 —— 出站方向的铁证。
+                var caps = RdpRdpdr.ReadCapabilities(msg.Data);
+                RdpRdpdr.General server = default;
+                foreach (var cap in caps)
+                    if (cap.Type == RdpRdpdr.CapGeneral && RdpRdpdr.TryReadGeneral(cap, out var g))
+                        server = g;
+
+                _log($"RDP rdpdr 服务端能力请求已到(能力集 {caps.Count} 条," +
+                    $"通用版本 {server.Version},协议 {server.Major}.{server.Minor})—— 本端 id 确认已被收下");
+                SendChannelData(rdpdr, RdpRdpdr.BuildCapabilityResponse(server));
+                _rdpdrState = RdpdrState.Capable;
+
+                // 门票过了才轮到设备清单。默认关:打开即把本地盘只读暴露给远端,只在探针里显式开。
+                // 宣告同时建好只读后端,之后服务端逐台回 Device Reply(出站铁证)并下发 IRP,交后端应答。
+                if (_rdpdrDriveRedir)
+                {
+                    var drives = EnumerateLocalDrives(out var roots);
+                    if (drives.Count == 0)
+                    {
+                        _log("RDP rdpdr 没找到可宣告的本地磁盘,设备清单跳过");
+                    }
+                    else
+                    {
+                        // 先按"设备 id→本地根"建好只读后端,再宣告 —— 服务端逐台回接收后
+                        // 会立刻下发 CREATE/VOLUME 等 IRP,后端必须在第一条 IRP 到达前就位。
+                        _rdpdrDrive?.Dispose();
+                        _rdpdrDrive = new RdpRdpdrDrive(roots);
+                        SendChannelData(rdpdr, RdpRdpdr.BuildDeviceListAnnounce(drives));
+                        var names = string.Join(",", System.Linq.Enumerable.Select(drives, d => d.Name));
+                        _log($"RDP rdpdr 本端已宣告设备清单({drives.Count} 台:{names}),只读后端已就位,等服务端逐台应答");
+                    }
+                }
+                break;
+            }
+
+            case RdpRdpdr.PktDeviceReply:
+            {
+                if (!RdpRdpdr.TryReadDeviceReply(msg.Data, out var reply))
+                {
+                    _log($"RDP rdpdr 设备应答正文不够({msg.Data.Length} 字节)");
+                    break;
+                }
+
+                // status 是 NTSTATUS,0 才算这台盘服务端收下了。收到任何应答,都证明本端
+                // 发出去的设备清单确实抵达了服务端 —— cliprdr "发了没人收"的通道层嫌疑到此排除。
+                _log(reply.Status == 0
+                    ? $"RDP rdpdr 服务端已接收设备 id {reply.DeviceId}(status 0x{reply.Status:X8})—— 出站铁证"
+                    : $"RDP rdpdr 服务端拒绝设备 id {reply.DeviceId}(status 0x{reply.Status:X8})");
+                break;
+            }
+
+            case RdpRdpdr.PktClientIdConfirm:
+                // 服务端把我们那条 id 确认原样回显回来(pakid 同值 0x4343)。握手已按此推进,这里只记一笔。
+                _log("RDP rdpdr 服务端回显本端的客户端 id 确认(握手已收到,无需再动)");
+                break;
+
+            case RdpRdpdr.PktIoRequest:
+            {
+                // 服务端认了盘就同步等完成:不回 IRP,远端点开映射盘会一直转圈。
+                // 有只读后端就整条交给它(CREATE/卷信息/目录枚举/读文件…),拿回 (status, output)
+                // 包成完成响应发回;没开重定向(后端为 null)时退回统一回 STATUS_UNSUCCESSFUL,
+                // 让盘显示但点开给出干净错误,而不是把会话拖死。
+                if (!RdpRdpdr.TryReadIoRequest(msg.Data, out var irp))
+                {
+                    _log($"RDP rdpdr I/O 请求正文不够({msg.Data.Length} 字节),对不上完成 id,不回");
+                    break;
+                }
+
+                if (_rdpdrDrive is null)
+                {
+                    SendChannelData(rdpdr, RdpRdpdr.BuildIoCompletion(
+                        irp.DeviceId, irp.CompletionId, RdpRdpdr.StatusUnsuccessful));
+                    break;
+                }
+
+                if (!_rdpdrDrive.TryHandle(irp, out var ioStatus, out var output))
+                {
+                    _log($"RDP rdpdr I/O 请求 设备{irp.DeviceId} 完成{irp.CompletionId} " +
+                        $"Major 0x{irp.Major:X8} 解析失败,回 STATUS_UNSUCCESSFUL");
+                    SendChannelData(rdpdr, RdpRdpdr.BuildIoCompletion(
+                        irp.DeviceId, irp.CompletionId, RdpRdpdr.StatusUnsuccessful));
+                    break;
+                }
+
+                SendChannelData(rdpdr, RdpRdpdr.BuildIoCompletion(
+                    irp.DeviceId, irp.CompletionId, ioStatus, 0, output));
+                _log($"RDP rdpdr I/O 请求 设备{irp.DeviceId} 文件{irp.FileId} 完成{irp.CompletionId} " +
+                    $"Major 0x{irp.Major:X8} Minor 0x{irp.Minor:X8} → 0x{ioStatus:X8}(输出 {output.Length} 字节)");
+                break;
+            }
+
+            default:
+                _log($"RDP rdpdr {RdpRdpdr.Name(msg.Type, msg.Id)},本端这一条还没实现处理");
+                break;
+        }
+    }
+
+    /// <summary>把本地固定盘列成待宣告的设备表:一台文件系统设备,盘符当 8 字节 DOS 名,设备数据留空。
+    /// 同时产出"设备 id→本地根路径"映射,交给只读后端 <see cref="RdpRdpdrDrive"/> 做 IRP 落地。</summary>
+    private static List<RdpRdpdr.Device> EnumerateLocalDrives(out Dictionary<uint, string> roots)
+    {
+        var list = new List<RdpRdpdr.Device>();
+        roots = new Dictionary<uint, string>();
+        uint id = 1;
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            try
+            {
+                if (drive.DriveType != DriveType.Fixed)
+                    continue;
+                // 盘符取根路径首字母("C:\" → "C"),这是服务端认设备的 DOS 名。
+                var letter = drive.Name.Length > 0 ? drive.Name[..1] : drive.Name;
+                list.Add(new RdpRdpdr.Device(RdpRdpdr.DtypFilesystem, id, letter, System.Array.Empty<byte>()));
+                roots[id] = drive.Name;   // 根路径(如 "C:\")交给后端做路径映射
+                id++;
+            }
+            catch
+            {
+                // 可移动/网络盘枚举时偶发抛异常,跳过这一台就是,不影响其余设备。
+            }
+        }
+        return list;
     }
 
     /// <summary>把 SC_NET 回来的通道号与 CS_NET 的声明顺序对上号。</summary>
     private void BindChannelNames(RdpMcs.McsConnectInfo info)
     {
         for (var i = 0; i < info.VirtualChannels.Length && i < RdpMcs.StaticChannels.Length; i++)
-            _channelNames[info.VirtualChannels[i]] = RdpMcs.StaticChannels[i].Name;
+        {
+            var name = RdpMcs.StaticChannels[i].Name;
+            _channelNames[info.VirtualChannels[i]] = name;
+            if ((RdpMcs.DeclaredChannelOptions(name) & RdpMcs.ChannelOptionShowProtocol) != 0)
+                _showProtocolChannels.Add(info.VirtualChannels[i]);
+        }
 
         foreach (var (id, name) in _channelNames)
         {
             if (name == RdpMcs.DrdynvcChannelName)
                 _drdynvcChannel = id;
+            else if (name == RdpMcs.CliprdrChannelName)
+                _cliprdrChannel = id;
+            else if (name == RdpMcs.RdpdrChannelName)
+                _rdpdrChannel = id;
         }
+
+        // 收发都按这张表走,但它必须看得见:通道号绑错时「 inbound 能读懂、outbound 对端不认」
+        // 这种半通状态只能靠这行和真机对得上号。
+        _log("RDP 静态通道号绑定: " + string.Join(" ",
+            _channelNames.OrderBy(kv => kv.Key).Select(kv => $"{kv.Value}={kv.Key}")));
     }
 
     // ---- 发 PDU ----
@@ -716,6 +2158,11 @@ public sealed class RdpClient : IRemoteSession
         SendSharePdu(RdpSharePdus.BuildFontList(_userId, _shareId));
         SendRefreshRect(0, 0, (ushort)(width - 1), (ushort)(height - 1));
         _log("RDP Confirm Active + 同步/协作/控制权/字体表 + 全屏重绘请求已发");
+
+        // 剪贴板这路按规范是服务端先开口,而且它开两句:CB_CLIP_CAPS(0x0007)紧接着
+        // CB_MONITOR_READY(0x0001),中间不等本端 —— 真机上这两条只差 2ms。本端的能力集、
+        // 临时目录、格式表全都在就绪通知之后才发(见 HandleCliprdr)。抢在就绪之前发,
+        // 服务端的 rdpclip 不认,初始化收不了尾,此后远端复制什么都不推过来。
 
         // 改过尺寸时窗格还按旧画布画着:先推一帧新尺寸的空画面,让它重建位图。
         if (resized)
@@ -911,5 +2358,19 @@ public sealed class RdpClient : IRemoteSession
 
         if (_loop is { IsAlive: true } && _loop != Thread.CurrentThread)
             _loop.Join(500);
+
+        // 接收线程停了再收尾在途的文件取回,免得两边同时碰 _clipFetchStream。
+        AbortClipFileFetch();
+
+        // 接收线程停了之后再关只读后端,免得两边同时动句柄表里的 FileStream。
+        try
+        {
+            _rdpdrDrive?.Dispose();
+        }
+        catch
+        {
+            // 释放文件句柄失败不影响关闭流程
+        }
+        _rdpdrDrive = null;
     }
 }

@@ -55,6 +55,14 @@ public sealed class RdpWriter
         return this;
     }
 
+    public RdpWriter UInt64(ulong value)
+    {
+        Span<byte> raw = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(raw, value);
+        _buffer.Write(raw);
+        return this;
+    }
+
     public RdpWriter Raw(ReadOnlySpan<byte> data)
     {
         _buffer.Write(data);

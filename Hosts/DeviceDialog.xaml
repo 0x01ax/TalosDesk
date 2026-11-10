@@ -98,14 +98,23 @@
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="70" />
+                    <ColumnDefinition Width="74" />
                 </Grid.ColumnDefinitions>
                 <TextBox x:Name="KeyBox" Style="{StaticResource FieldBox}" />
                 <Button Grid.Column="1" Style="{StaticResource OutlineButton}" Content="浏览"
                         Margin="8,0,0,0" Click="OnBrowseKey" />
+                <Button Grid.Column="2" Style="{StaticResource OutlineButton}" Content="密钥库"
+                        Margin="6,0,0,0" Click="OnPickFromKeyStore" ToolTip="从已登记的私钥里选" />
             </Grid>
 
             <CheckBox x:Name="VerifyBox" Content="校验主机指纹" Style="{StaticResource CheckBoxItem}"
                       Margin="0,12,0,0" />
+
+            <TextBlock Text="经由代理(可选)" Foreground="{StaticResource TextDimBrush}"
+                       FontSize="11.5" Margin="0,14,0,6" />
+            <Button x:Name="ProxyButton" Style="{StaticResource OutlineButton}" Height="32"
+                    HorizontalContentAlignment="Left" HorizontalAlignment="Stretch"
+                    Click="OnPickProxy" Content="直连" />
         </StackPanel>
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">

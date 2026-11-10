@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -6,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using TalosDesk.Rdp;
 
 namespace TalosDesk.Remote;
 
@@ -24,10 +26,31 @@ public sealed class RemotePane : Grid, IDisposable
     private const int MinRemoteWidth = 320;
     private const int MinRemoteHeight = 240;
 
+    /// <summary>
+    /// 画布宿主。画面按远端原始像素尺寸摆在里面,再靠 <see cref="_view"/> 上的
+    /// RenderTransform 缩放显示 —— 见 <see cref="UpdateViewTransform"/> 的说明。
+    /// </summary>
+    private readonly Canvas _host = new()
+    {
+        HorizontalAlignment = HorizontalAlignment.Stretch,
+        VerticalAlignment = VerticalAlignment.Stretch,
+    };
+
     private readonly Image _view = new()
     {
-        Stretch = Stretch.Uniform,
+        // 关键:不用 Stretch.Uniform。
+        //
+        // Stretch.Uniform 会让 WPF 在**每次**上屏时都用 CPU 的 HighQuality 滤镜
+        // 把整幅远端位图重新缩放重采样一遍 —— 1024x768 就是每帧重算一遍百万像素,
+        // 而且缩放结果没有缓存,下一帧又重算。服务端一块块发 390 张贴片时,
+        // 就是每 16ms 重采样一次全屏,这就是「顿」的真正来源。
+        //
+        // 改成 Stretch.None + RenderTransform:位图按原始像素画一次,缩放交给
+        // 合成器(GPU 的双线性),WPF 只在源位图那一小块被改过时重传那部分纹理。
+        // 文字清晰度用 Linear 足够,速度是数量级的差别。
+        Stretch = Stretch.None,
         SnapsToDevicePixels = true,
+        RenderTransformOrigin = new Point(0, 0),
     };
 
     /// <summary>
@@ -52,6 +75,12 @@ public sealed class RemotePane : Grid, IDisposable
     private readonly Border _overlay;
     private readonly TextBlock _status;
 
+    /// <summary>断连后盖在画面上的那层。收起时就是「正在连接…」,展开时是断开提示。</summary>
+    private readonly StackPanel _overlayContent;
+
+    /// <summary>断开时点一下能重连的按钮。隐藏时为 null。</summary>
+    private Button? _reconnectButton;
+
     /// <summary>建会话。参数是「想要多大的桌面」,空的可忽略(VNC 就忽略)。</summary>
     private readonly Func<int, int, IRemoteSession> _open;
 
@@ -66,6 +95,39 @@ public sealed class RemotePane : Grid, IDisposable
     private bool _started;
     private bool _disposed;
     private bool _sawFrame;
+
+    // ---- 首屏闸门的诊断计数 ----
+    //
+    // 这两个数是排查用的:首屏闸门如果没在拦,FramesBlocked 会是 0,
+    // 而 FramesPassed 会等于收到的帧数 —— 一眼就能看出闸门失效了。
+    // 实测正常的首屏是「拦 600~900 帧、放 1 帧」。
+    // 它们只累加,不参与任何逻辑判断,开销可以忽略。
+    private int _framesBlocked;
+    private int _framesPassed;
+
+    /// <summary>被首屏闸门拦下、没上屏的帧数。</summary>
+    public int FramesBlocked => _framesBlocked;
+
+    /// <summary>通过了首屏闸门的帧数。</summary>
+    public int FramesPassed => _framesPassed;
+
+    /// <summary>
+    /// 上一次上屏的来源。用来定位「谁把闸门绕过去了」。
+    ///
+    /// 闸门在 OnFrame 里,只拦「贴片驱动的上屏」。但上屏还有别的入口:
+    /// 守望者计时器(静默检测)、Present() 内部的续排。哪条路先到,这里就记哪个。
+    /// 正常首屏应该是 "watcher" —— 说明是守望者判定画面静止后才上屏的。
+    /// </summary>
+    public string LastPresentSource { get; private set; } = "-";
+
+    /// <summary>这一轮上屏是从哪儿排出来的。</summary>
+    private string _presentSource = "-";
+
+    /// <summary>
+    /// 会话已经断开。断开之后还在排队的帧(收帧线程里已经进来的)不能再拿来上屏,
+    /// 否则它们会把遮罩层重新收掉,用户看到的还是断前那一帧,像是没断开。
+    /// </summary>
+    private bool _closed;
 
     // 远端光标状态。位置优先用服务端报的(键盘推光标那种),本端鼠标一动就收回主导权。
     private RemotePointerState? _pointer;
@@ -84,6 +146,101 @@ public sealed class RemotePane : Grid, IDisposable
     private int _dirtyL = int.MaxValue, _dirtyT = int.MaxValue, _dirtyR = -1, _dirtyB = -1;
     private bool _drainScheduled;
 
+    /// <summary>
+    /// 上屏的节流时钟。
+    ///
+    /// 为什么要节流:实测 198.51.100.59 首屏时,服务端是**一块 64x64 贴一块**
+    /// 发过来的(390 条位图更新、192 个格子),而且 356 次帧间隔在 5ms 以内 ——
+    /// 几乎是一口气倒完的。原来每来一块就 Dispatcher.InvokeAsync 一次 Drain,
+    /// 于是 UI 线程在两秒里被要求做 390 次「快照脏区 + WritePixels + 重新合成」,
+    /// 而每次合成都要把整幅位图按 Stretch.Uniform 重新缩放绘制一遍。
+    /// 表现就是:画面一块一块往上爬(因为脏区每次只有一块,中间是空的),
+    /// 而且鼠标一动就顿(合成队列排不上,输入被渲染挤掉)。
+    ///
+    /// 改成按固定节奏上屏(默认 60fps,上限 16ms 一帧):一次爆发里的几百块
+    /// 贴片会先全部并进后备缓冲,再合成一次上屏 —— 屏幕是整块的,不再一块块爬;
+    /// 渲染次数也从 390 次降到实际刷新率那么多。
+    /// </summary>
+    private static readonly TimeSpan FrameInterval = TimeSpan.FromMilliseconds(16);
+
+    /// <summary>上次上屏的时刻,用来算这一轮该等多久。</summary>
+    private long _lastPresentTicks;
+
+    /// <summary>这一轮上屏要等到的时刻(0 = 不设限)。</summary>
+    private long _presentDueTicks;
+
+    /// <summary>上屏用的计时器。空闲时停着,不空转。</summary>
+    private readonly DispatcherTimer _presentTimer;
+
+    /// <summary>
+    /// 首屏还差多少没画到,以及每块最后一次被画是什么时候。
+    ///
+    /// 服务端把整屏拆成 64x64 的小块一块块发过来(实测 198.51.100.59 首屏
+    /// 是 390 条位图更新、192 个格子,356 次间隔在 5ms 以内 —— 几乎一口气倒完)。
+    /// 每来一块就上屏一次,用户看到的就是「黑屏上东一块西一块慢慢长满」。
+    /// mstsc 是等首屏齐了再整块呈现,所以人家连上直接出全屏。
+    ///
+    /// 【判据为什么不能只看几何覆盖 —— 这是踩过的坑】
+    ///
+    /// 实测 .59 的服务端会**先把整屏铺成纯色块**(黑色、Windows accent 蓝),
+    /// 再把真实内容一块块盖回来。逐贴片时间线(tools/rdp-check --tiletimeline):
+    ///   t=2319ms  598 块纯色占位一瞬间铺满全屏
+    ///   t=2399ms  真实内容开始盖回来
+    ///   t=3600ms  才真正画完
+    ///
+    /// 纯色块也是合法贴片,几何上把整屏盖得严严实实 ——
+    /// 所以「几何覆盖到 100%」会在 t=2319ms 就成立,首屏被误判成「已完成」。
+    /// 用户看到的就是一整片纯色底 + 内容往上爬(实测 74% 的像素是同一个颜色)。
+    ///
+    /// 纯色块用任何几何办法都区分不出来,但**时间**能区分:真实内容是后到的,
+    /// 盖完之后画面就静止了。所以判据是「所有格子都 N 毫秒没被碰过了」。
+    /// 这对任何占位色都自动成立 —— 不管服务端铺的是黑是蓝是灰。
+    /// </summary>
+    private RdpScreenCoverage? _coverage;
+
+    /// <summary>
+    /// 首屏的「静默期」基础值:这么久之内没有任何一格被更新过,就认为画面画完了。
+    ///
+    /// 【为什么基础值要 400ms,而不是拍脑袋定 150ms】
+    ///
+    /// 服务端画整屏是**分批**的,而且批次之间会有空档。实测 198.51.100.59:
+    ///   t=2319ms  598 块纯色占位铺满全屏
+    ///   t=2365ms  第二轮纯色占位
+    ///   t=2399ms  第一轮真内容(粗略版)
+    ///   t=3179ms  第二轮真内容(精细版,才是最终画面)
+    ///
+    /// 纯色占位批次和真内容批次之间的空档,实测有 170ms、178ms、280ms 等多种长度
+    /// (取决于服务端当时的调度)。静默期比这个空档短,就会在空档刚过时
+    /// 误判成「画面静止了」,把纯色底放给用户 —— 也就是原来那个「一块一块往上爬」。
+    ///
+    /// 400ms 是实测空档最大值(280ms)的余量。宁可多等 0.4 秒,也不漏放一次中间态。
+    ///
+    /// 这个值还会被 <see cref="RdpScreenCoverage.AdaptiveQuietTicks"/> 按实际
+    /// 观测到的节奏往上抬 —— 基础值只是「第一次刷新时还没学到节奏」的底线。
+    /// </summary>
+    private static readonly TimeSpan FirstScreenQuiet = TimeSpan.FromMilliseconds(400);
+
+    /// <summary>
+    /// 首屏等待的兜底上限。超过这个时间还没静止就强制上屏,不能让用户干等。
+    ///
+    /// 实测 .59 从握手完到画面画完约 1.2 秒;WAN 上慢一点可能到 3~4 秒。
+    /// 给 8 秒的余量 —— 反正中途一直有「正在连接…」盖着,不像黑屏。
+    /// </summary>
+    private static readonly TimeSpan FirstFrameTimeout = TimeSpan.FromSeconds(8);
+
+    /// <summary>首屏开始等的时刻。</summary>
+    private DateTime _firstFrameSince;
+
+    /// <summary>
+    /// 首屏等待的兜底计时器。
+    ///
+    /// 覆盖没齐的时候,画面是压着不上的(等齐了整屏一次呈现,和 mstsc 一样)。
+    /// 但「等齐」这个条件不能只靠下一帧来触发 —— 服务端要是发到一半就不发了
+    /// (锁屏、分辨率变化、连接抖动),那就永远等不齐,用户盯着黑屏。
+    /// 所以另起一个计时器,到点就强制上屏,哪怕只有半屏。
+    /// </summary>
+    private readonly DispatcherTimer _firstScreenTimer;
+
     /// <summary>标签与状态栏上的标题。</summary>
     public string Title { get; }
 
@@ -95,6 +252,15 @@ public sealed class RemotePane : Grid, IDisposable
     /// <summary>远端桌面尺寸;还没连上时是 0×0。</summary>
     public (int Width, int Height) ScreenSize => (_width, _height);
 
+    /// <summary>
+    /// 累计上屏次数(诊断用)。
+    ///
+    /// 「上屏」= 真正往屏幕上贴一次。服务端发了几百块贴片不代表上屏了几百次 ——
+    /// 贴片会先并进后备缓冲,再按节奏合并上屏。这个计数能直接看出
+    /// 合并得够不够:数值接近 1 就说明贴片被有效合并了。
+    /// </summary>
+    public long Presents { get; private set; }
+
     /// <summary>会话断开,参数是退出码。</summary>
     public event Action<RemotePane, int>? Closed;
 
@@ -103,6 +269,18 @@ public sealed class RemotePane : Grid, IDisposable
 
     /// <summary>用户点进这个窗格。</summary>
     public event Action<RemotePane>? Activated;
+
+    /// <summary>远端复制了文本,内容已经取回来;上层据此写进本机剪贴板(只有 RDP 会走到这)。</summary>
+    public event Action<RemotePane, string>? ClipboardFromRemote;
+
+    /// <summary>远端复制了文件,内容已取回到本机临时目录;上层据此写成本机剪贴板的文件列表。</summary>
+    public event Action<RemotePane, IReadOnlyList<string>>? ClipboardFilesFromRemote;
+
+    /// <summary>
+    /// 断开的会话重新连上了。上层据此把「已断开」的标记撤掉 ——
+    /// 不然画面回来了,状态栏还挂着「已断开」,自己打自己的脸。
+    /// </summary>
+    public event Action<RemotePane>? Restored;
 
     /// <param name="open">建会话,参数是想要的桌面尺寸。失败自己抛,窗格把错误画在中间。</param>
     public RemotePane(string title, string subtitle, Func<int, int, IRemoteSession> open)
@@ -126,28 +304,38 @@ public sealed class RemotePane : Grid, IDisposable
         _status.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
         _status.SetResourceReference(TextBlock.FontFamilyProperty, "UiFont");
 
+        // 遮罩层里除了状态文字,断开时还会多一个重连按钮,所以内容是个竖排容器。
+        _overlayContent = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        _overlayContent.Children.Add(_status);
+
         _overlay = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             Padding = new Thickness(18, 12, 18, 12),
             CornerRadius = new CornerRadius(6),
-            Child = _status,
+            Child = _overlayContent,
         };
         _overlay.SetResourceReference(Border.BackgroundProperty, "BgElevBrush");
         _overlay.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
         _overlay.BorderThickness = new Thickness(1);
 
-        Children.Add(_view);
+        Children.Add(_host);
+        _host.Children.Add(_view);
         Children.Add(_cursorLayer);
         _cursorLayer.Children.Add(_cursorImage);
         Children.Add(_overlay);
 
         _status.Text = "正在连接…";
 
-        // 缩放用高质量:拖动窗口的那一下远端还没跟上新尺寸,这段时间只能靠缩放,
-        // 低质量(Fant 之外的最快档)会把文字拉成一块一块的。
-        RenderOptions.SetBitmapScalingMode(_view, BitmapScalingMode.HighQuality);
+        // 画面缩放交给合成器(见 _view 的说明和 UpdateViewTransform)。
+        // 这里不用设 BitmapScalingMode —— Stretch.None 不做重采样,
+        // 缩放是 RenderTransform 在 GPU 上做的,CPU 那条路根本不参与。
+        //
         // 光标叠加层按远端像素的分数尺寸摆放,别跟着取整 ——
         // 125%/150% 缩放下取整会让光标热点差半格,点按钮总偏。
         _cursorLayer.UseLayoutRounding = false;
@@ -158,6 +346,100 @@ public sealed class RemotePane : Grid, IDisposable
         {
             _resizeTimer.Stop();
             RequestResize();
+        };
+
+        // 上屏节流用的计时器。空闲时它是停的,只有真有脏区才走。
+        _presentTimer = new DispatcherTimer(DispatcherPriority.Render)
+        {
+            Interval = FrameInterval,
+        };
+        _presentTimer.Tick += (_, _) => Present();
+
+        // 宿主画布尺寸变了要重摆画面。
+        //
+        // 光靠窗格自己的 SizeChanged 不够:画面是在连接之后才到的,
+        // 那时宿主可能早就量好了,窗格的 SizeChanged 不会再触发,
+        // 画面就会停在 1:1 顶在左上角,不缩放也不居中。
+        _host.SizeChanged += (_, _) => UpdateViewTransform();
+
+        // 首屏的守望者:周期性地问一句「画面静止了吗」。
+        //
+        // 它有两个职责:
+        //   1. 静默检测 —— 画面静止了(所有格子都 N 毫秒没被碰过)就上屏。
+        //      这一条不能只在 OnFrame 里做:服务端铺完纯色块就停手的话,
+        //      就没有「下一帧」来触发检查了,画面会一直压在「正在连接…」下面。
+        //   2. 超时兜底 —— 太久还没静止就强制上屏,不能让用户干等。
+        //
+        // 间隔取基础静默期的一半(75ms):静默期 150ms、轮询 75ms,
+        // 意味着「画面静止」最多晚 75ms 被发现 —— 察觉得足够快,又不会空转太勤。
+        // 自适应静默期变长时,轮询也跟着放宽,免得空转太勤。
+        _firstScreenTimer = new DispatcherTimer(DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(75),
+        };
+        _firstScreenTimer.Tick += (_, _) =>
+        {
+            if (_sawFrame || _disposed || _closed)
+            {
+                _firstScreenTimer.Stop();
+                return;
+            }
+
+            var quietTicks = (long)(FirstScreenQuiet.TotalSeconds * Stopwatch.Frequency);
+            var tick = Stopwatch.GetTimestamp();
+            var expired = DateTime.UtcNow - _firstFrameSince >= FirstFrameTimeout;
+
+            bool ready;
+            int covered = 0, total = 0, touched = 0;
+            long newest = 0;
+            long need = quietTicks;
+            double dominant = 0;
+            lock (_gate)
+            {
+                covered = _coverage?.CoveredBlocks ?? 0;
+                total = _coverage?.TotalBlocks ?? 0;
+                need = _coverage?.AdaptiveQuietTicks(quietTicks) ?? quietTicks;
+                touched = _coverage?.CountTouchedSince(tick - need) ?? 0;
+                newest = _coverage?.NewestTouchTicks ?? 0;
+                dominant = DominantColorRatio();
+                ready = _coverage is not null
+                    && (_coverage.IsQuiet(tick, need) || expired)
+                    && dominant < PlaceholderColorRatio;
+            }
+
+            if (!ready)
+                return;
+
+            // 诊断:把判定依据打出来,好知道是「真的静止」还是「判据有漏洞」。
+            AppLog.Write($"RDP 首屏就绪: 覆盖 {covered}/{total}  静默期内被碰 {touched}  " +
+                $"最新一块距今 {(tick - newest) * 1000.0 / Stopwatch.Frequency:F0} ms  " +
+                $"静默期 {need * 1000.0 / Stopwatch.Frequency:F0} ms  " +
+                $"主色占比 {dominant * 100:F1}%  超时={expired}");
+
+            // 【关键】不要在这里停守望者。
+            //
+            // 以前是「先 Stop 再排上屏」,结果排上屏那一步可能被下面的
+            // _drainScheduled 判断挡掉(那一帧已经有人在排队了),
+            // 于是:守望者停了 → 没人再上屏 → 遮罩永远不收 → 用户只看到「正在连接…」。
+            //
+            // 改成:先确认上屏真的排上了,再停守望者。
+            // 万一上屏没排上,守望者下一拍(75ms 后)会再来 —— 它本来就是干这个的。
+
+            // 排一次上屏,把已经攒到的画面一次贴出来。
+            //
+            // _drainScheduled 为 true 表示「已经有一轮上屏在排队/进行中」。
+            // 这种情况下**不能**放弃 —— 那一轮可能是闸门放行时排的,
+            // 而闸门放行恰恰是我们要等的那一刻。放弃就等于首屏永远出不来。
+            // 照常再排一轮就是了:Present() 会自己看脏区,没脏区就直接结束,不会多画。
+            lock (_gate)
+            {
+                _drainScheduled = true;
+            }
+
+            SchedulePresent("watcher");
+
+            // 上屏真的排上了,才停守望者。
+            _firstScreenTimer.Stop();
         };
 
         // 尺寸要等布局出来才知道,所以连接推到 Loaded,免得先按 1024x768 连一遍再改。
@@ -253,40 +535,209 @@ public sealed class RemotePane : Grid, IDisposable
         Start(width, height);
     }
 
+    /// <summary>
+    /// 建立远端会话。
+    ///
+    /// 【连接要放到后台线程】—— 这一步是 RDP 握手:协商、TLS、CredSSP(NTLM 校验),
+    /// 实测要 2.3 秒左右。放在 UI 线程上,整个 WPF Dispatcher 就卡住 2.3 秒:
+    ///   · 窗口画不出来(白屏),连「正在连接…」这几个字都是死的那一瞬间才显示的;
+    ///   · 计时器不转,布局不更新,鼠标事件排队;
+    ///   · 解除阻塞的瞬间,积压的帧和计时器一起爆出来,画面像「炸开」一样。
+    ///
+    /// 放在后台线程之后,UI 线程全程通畅:遮罩转圈、窗口能拖、日志能写。
+    /// 握手的 2.3 秒本来也只是一段等待,没什么可看的。
+    /// </summary>
     private void Start(int width, int height)
     {
-        for (var attempt = 1; ; attempt++)
+        ThreadPool.QueueUserWorkItem(_ =>
         {
-            try
+            IRemoteSession? session = null;
+            Exception? failure = null;
+
+            for (var attempt = 1; ; attempt++)
             {
-                _session = _open(width, height);
-                break;
+                try
+                {
+                    session = _open(width, height);
+                    break;
+                }
+                catch (Exception ex) when (attempt <= 2 && IsTransient(ex))
+                {
+                    // 服务端「没顾上」的偶发毛病,断开重连基本就好,和 mstsc 的内置重试一致。
+                    AppLog.Write($"打开远程会话 {Title} 偶发失败(第 {attempt} 次,自动重试):{ex.Message}");
+                    Dispatcher.InvokeAsync(() => _status.Text = $"连接被服务端打断,正在重试(第 {attempt + 1} 次)…");
+                    Thread.Sleep(700);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                    break;
+                }
             }
-            catch (Exception ex) when (attempt <= 2 && IsTransient(ex))
-            {
-                // 服务端「没顾上」的偶发毛病,断开重连基本就好,和 mstsc 的内置重试一致。
-                AppLog.Write($"打开远程会话 {Title} 偶发失败(第 {attempt} 次,自动重试):{ex.Message}");
-                _status.Text = $"连接被服务端打断,正在重试(第 {attempt + 1} 次)…";
-                Thread.Sleep(700);
-            }
-            catch (Exception ex)
-            {
-                AppLog.Write($"打开远程会话 {Title} 失败: {ex}");
-                _status.Text = "连接失败: " + ex.Message;
-                return;
-            }
+
+            // 会话对象是后台线程建的,后面所有操作都得回 UI 线程做。
+            Dispatcher.InvokeAsync(() => AttachSession(session, failure));
+        });
+    }
+
+    /// <summary>把建好的会话接到窗格上,或者把失败原因显示出来。</summary>
+    private void AttachSession(IRemoteSession? session, Exception? failure)
+    {
+        if (_disposed || _closed)
+        {
+            session?.Dispose();
+            return;
         }
+
+        if (session is null)
+        {
+            var ex = failure!;
+            AppLog.Write($"打开远程会话 {Title} 失败: {ex}");
+            // 连不上也得让人看见,还得给人一个再试一次的机会。
+            ShowDisconnectOverlay(-1);
+            _status.Text = "连接失败: " + ex.Message;
+            return;
+        }
+
+        _session = session;
 
         _session.Frame += OnFrame;
         _session.Status += text => Dispatcher.InvokeAsync(() => _status.Text = text);
-        _session.Closed += code => Dispatcher.InvokeAsync(() => Closed?.Invoke(this, code));
+        _session.Closed += code => Dispatcher.InvokeAsync(() => OnSessionClosed(code));
         _session.Pointer += state => Dispatcher.InvokeAsync(() => ApplyPointer(state));
         _session.PointerPosition += (x, y) => Dispatcher.InvokeAsync(() =>
         {
             _serverPointer = (x, y);
             UpdateCursorOverlay();
         });
+        _session.ClipboardFromRemote += text => Dispatcher.InvokeAsync(() => ClipboardFromRemote?.Invoke(this, text));
+        _session.ClipboardFilesFromRemote += files => Dispatcher.InvokeAsync(() => ClipboardFilesFromRemote?.Invoke(this, files));
     }
+
+    /// <summary>
+    /// 本机剪贴板的内容(文本和/或文件清单)变了,交给这个窗格的远端。
+    /// 会话不支持剪贴板(VNC)时接口给的是空实现,调了也没副作用。
+    /// </summary>
+    public void SendLocalClipboard(HostClipboard.Snapshot snapshot) =>
+        _session?.OfferClipboard(snapshot.Text, snapshot.Files);
+
+    /// <summary>
+    /// 会话断了。把画面重新盖上,并写清楚为什么断、能不能重连 ——
+    /// 之前这里只把事件抛给上层,画面上留着断前那一帧,用户看着像「卡住了」。
+    /// </summary>
+    private void OnSessionClosed(int code)
+    {
+        if (_disposed)
+            return;
+
+        // 会话没了,先把旧的收掉,免得重连时旧会话还挂着。
+        try
+        {
+            _session?.Dispose();
+        }
+        catch
+        {
+            // 旧会话关不掉没什么可做的,反正已经断了。
+        }
+
+        _session = null;
+        _closed = true;
+
+        // 断开后别再有排队中的上屏把遮罩收掉 —— 用户看到的应该是明确的断开提示,
+        // 而不是断前那一帧又闪回来(像是没断开)。
+        _presentTimer.Stop();
+        _firstScreenTimer.Stop();
+        lock (_gate)
+        {
+            _drainScheduled = false;
+        }
+
+        ShowDisconnectOverlay(code);
+        Closed?.Invoke(this, code);
+    }
+
+    /// <summary>盖上遮罩层,写明断开原因,并给一个重连入口。</summary>
+    private void ShowDisconnectOverlay(int code)
+    {
+        _status.Text = DisconnectMessage(code);
+        _status.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+
+        // 重连按钮每次重建:上一次那个已经跟着旧会话一起没意义了。
+        if (_reconnectButton is not null)
+            _overlayContent.Children.Remove(_reconnectButton);
+
+        var button = new Button
+        {
+            Content = "重新连接",
+            Margin = new Thickness(0, 12, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Padding = new Thickness(14, 5, 14, 5),
+            Cursor = System.Windows.Input.Cursors.Hand,
+        };
+        button.SetResourceReference(FrameworkElement.StyleProperty, "OutlineButton");
+        button.SetResourceReference(Control.ForegroundProperty, "TextBrush");
+        button.Click += (_, _) => Reconnect();
+        _reconnectButton = button;
+        _overlayContent.Children.Add(button);
+
+        _overlay.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>把断开原因翻译成一句人话(画面遮罩上用,完整一句)。</summary>
+    private static string DisconnectMessage(int code) => code switch
+    {
+        0 => "远程主机已正常关闭会话",
+        -1 => "远程会话被中断",
+        _ => $"与远程主机的连接已断开(退出码 {code})",
+    };
+
+    /// <summary>把断开原因翻译成一句人话(提示条正文用,短一点)。</summary>
+    public static string DescribeDisconnect(int code) => code switch
+    {
+        0 => "远程主机已正常关闭会话",
+        -1 => "远程会话被中断",
+        _ => $"退出码 {code}",
+    };
+
+    /// <summary>
+    /// 重新连一次。断开不等于会话没了 —— 用户常常就是想接着用。
+    /// 重连成功就把遮罩层收起来,回到正常画面。
+    /// </summary>
+    public void Reconnect()
+    {
+        if (_disposed)
+            return;
+
+        // 正在重连的时候别让人连点。
+        if (_reconnectButton is not null)
+            _reconnectButton.IsEnabled = false;
+
+        _status.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        _status.Text = "正在重新连接…";
+        _overlay.Visibility = Visibility.Visible;
+
+        // 新会话接手,旧会话留下的东西不算数了。
+        _closed = false;
+        _sawFrame = false;
+
+        // 首屏覆盖图也要重置:新会话的画面得重新攒齐才能整屏呈现,
+        // 不然会拿旧会话的覆盖进度直接放行,首屏只出半张。
+        lock (_gate)
+        {
+            _coverage = null;
+            _drainScheduled = false;
+        }
+
+        _firstScreenTimer.Stop();
+
+        var (width, height) = MeasureTarget();
+        Start(width, height);
+    }
+
+    /// <summary>
+    /// 本机剪贴板的文本变了,交给这个窗格的远端(老路子,不带文件)。
+    /// </summary>
+    public void SendLocalClipboardText(string text) => _session?.OfferClipboardText(text);
 
     /// <summary>
     /// 判断是不是「偶发、重试有意义」的错误。典型症状:刚建好的 TLS 连接上服务端回了
@@ -339,6 +790,10 @@ public sealed class RemotePane : Grid, IDisposable
         // 画面缩放比变了,光标叠加层跟着重摆一次。
         UpdateCursorOverlay();
 
+        // 窗口尺寸变了,画面要重新按新比例摆(Canvas.SetLeft/Top + ScaleTransform)。
+        // 远端分辨率还没跟上的时候,这一步保证画面是缩放显示而不是被裁掉。
+        UpdateViewTransform();
+
         _resizeTimer.Stop();
         _resizeTimer.Start();
     }
@@ -359,9 +814,10 @@ public sealed class RemotePane : Grid, IDisposable
 
     private void OnFrame(RemoteFrame frame)
     {
-        if (_disposed)
+        if (_disposed || _closed)
             return;
 
+        bool needPresent;
         lock (_gate)
         {
             // 尺寸变了(或首帧):重建后备缓冲并整屏标脏,保证重画一遍。
@@ -378,14 +834,294 @@ public sealed class RemotePane : Grid, IDisposable
 
             Blit(frame);
 
-            if (_drainScheduled)
-                return;
+            // 首屏覆盖图:记下这块贴片覆盖了哪些格子,以及它什么时候到的。
+            //
+            // tick 用 Stopwatch 而不是 DateTime —— 判据要和贴片到达时刻做比较,
+            // 用同一把钟才准(DateTime.Now 精度和时钟跳变都靠不住)。
+            var tick = Stopwatch.GetTimestamp();
+            var quietTicks = (long)(FirstScreenQuiet.TotalSeconds * Stopwatch.Frequency);
 
-            _drainScheduled = true;
+            if (_coverage is null)
+            {
+                _coverage = new RdpScreenCoverage(frame.ScreenWidth, frame.ScreenHeight);
+                _firstFrameSince = DateTime.UtcNow;
+
+                // 首帧到了,开始计时:万一后面服务端不再发贴片,
+                // 到点也会把已收到的部分上屏,不会一直黑着。
+                // OnFrame 跑在收帧线程上,计时器得回 UI 线程去开停。
+                Dispatcher.InvokeAsync(() =>
+                {
+                    _firstScreenTimer.Stop();
+                    _firstScreenTimer.Start();
+                }, DispatcherPriority.Render);
+            }
+            else if (_coverage.Width != frame.ScreenWidth || _coverage.Height != frame.ScreenHeight)
+            {
+                // 分辨率变了 —— 服务端会重发一整屏。
+                //
+                // 【必须把 _sawFrame 打回 false】,不然闸门就失效了:
+                // _sawFrame 为 true 时,OnFrame 里的闸门整段被跳过,
+                // 服务端每发一块贴片就立刻上屏一次 —— 画面又变成一块一块往上爬。
+                // 这就是「改分辨率之后画面突然又开始爬」的原因。
+                //
+                // 覆盖图也要重置:新尺寸的格子跟旧的不一样,旧进度不算数。
+                //
+                // 【不盖遮罩】:用户这会儿正看着画面呢,盖回去是倒退。
+                // 旧画面先留在屏幕上,新画面攒齐了再整块换上去。
+                _coverage.Reset(frame.ScreenWidth, frame.ScreenHeight);
+                _sawFrame = false;
+                _firstFrameSince = DateTime.UtcNow;
+
+                Dispatcher.InvokeAsync(() =>
+                {
+                    _firstScreenTimer.Stop();
+                    _firstScreenTimer.Start();
+                }, DispatcherPriority.Render);
+            }
+
+            _coverage.Mark(frame.X, frame.Y,
+                frame.X + frame.Width - 1, frame.Y + frame.Height - 1, tick);
+
+            // 首屏还没画完就先不上屏 —— 等画面静止了再整块呈现,和 mstsc 一个样子。
+            //
+            // 判据是「画面静止」而不是「几何覆盖满」:服务端的纯色占位块会把几何覆盖
+            // 提前凑到 100%,那时候画面其实还是一张纯色底 + 内容正在往上爬。
+            // 详见 _coverage 的说明。
+            if (!_sawFrame)
+            {
+                // 注意 IsQuiet 要拿**当前时刻**去比,不是拿这一帧的到达时刻:
+                // 这一帧可能已经在队列里躺了一会儿,拿它的时刻当「现在」会低估静止程度。
+                //
+                // 静默期是自适应的:覆盖图记下了贴片流里出现过的最大间隔,
+                // 要求静止期至少盖得住那个空档,不然空档一过就误判成「画完了」。
+                var now = Stopwatch.GetTimestamp();
+                var need = _coverage.AdaptiveQuietTicks(quietTicks);
+                var quiet = _coverage.IsQuiet(now, need);
+                var expired = DateTime.UtcNow - _firstFrameSince >= FirstFrameTimeout;
+
+                // 【硬闸门】画面还是一整片纯色 → 服务端的占位屏,绝不能放出去。
+                //
+                // 这条不依赖时间,所以不赌。服务端铺占位块时画面 100% 是同一个颜色;
+                // 真画面永远不是(有壁纸渐变、窗口、图标)。等到画面不再是纯色,
+                // 才说明真内容已经盖上来了。
+                var dominant = DominantColorRatio();
+                var stillPlaceholder = dominant >= PlaceholderColorRatio;
+
+                if ((!quiet || stillPlaceholder) && !expired)
+                {
+                    _framesBlocked++;
+                    return;
+                }
+
+                _framesPassed++;
+                // 静止了(或超时兜底):不用再等守望者了。
+                Dispatcher.InvokeAsync(_firstScreenTimer.Stop, DispatcherPriority.Render);
+            }
+
+            // 一轮爆发里(服务端一块一块发)只排一次上屏,后面的贴片直接并进
+            // 后备缓冲,等这一轮到点了再一次性合成。
+            needPresent = !_drainScheduled;
+            if (needPresent)
+                _drainScheduled = true;
         }
 
-        // 用 Background:比输入消息低,鼠标键盘不会被画面刷得没机会处理。
-        Dispatcher.InvokeAsync(Drain, DispatcherPriority.Background);
+        if (!needPresent)
+            return;
+
+        SchedulePresent("frame");
+    }
+
+    /// <summary>
+    /// 排一次上屏,并保证两次上屏之间至少隔 <see cref="FrameInterval"/>。
+    ///
+    /// 节流的用意:服务端把整屏拆成几百块 64x64 贴片一口气发过来时,
+    /// 每块都上屏一次,UI 线程会被几百次「快照 + WritePixels + 缩放合成」打爆,
+    /// 画面变成一块块往上爬,鼠标也被挤得没反应。
+    /// 按节奏合并成一次,屏幕才是整块出来的。
+    ///
+    /// 注意 OnFrame 跑在收帧线程上,所以真正上屏必须回 Dispatcher。
+    /// </summary>
+    private void SchedulePresent(string source = "frame")
+    {
+        _presentSource = source;
+
+        var now = Stopwatch.GetTimestamp();
+        var intervalTicks = (long)(FrameInterval.TotalSeconds * Stopwatch.Frequency);
+
+        // 上一次上屏才刚过,那就把这一轮推到下一个节拍点。
+        var due = _lastPresentTicks + intervalTicks;
+        if (due < now)
+            due = now;
+
+        _presentDueTicks = due;
+        var delay = due - now;
+
+        _presentTimer.Stop();
+        if (delay <= 0)
+        {
+            // 已经到点了,直接回 UI 线程上屏。
+            Dispatcher.InvokeAsync(Present, DispatcherPriority.Render);
+            return;
+        }
+
+        _presentTimer.Interval = TimeSpan.FromMilliseconds(
+            delay * 1000.0 / Stopwatch.Frequency);
+        _presentTimer.Start();
+    }
+
+    /// <summary>
+    /// 把后备缓冲的脏区上屏。只在 UI 线程调用。
+    /// </summary>
+    private void Present()
+    {
+        if (_disposed || _closed)
+            return;
+
+        int l, t, w, h, bw, bh;
+        byte[] snap;
+        lock (_gate)
+        {
+            if (_back is null || _dirtyR < _dirtyL)
+            {
+                _drainScheduled = false;
+                return;
+            }
+
+            l = _dirtyL;
+            t = _dirtyT;
+            w = _dirtyR - l + 1;
+            h = _dirtyB - t + 1;
+            _dirtyL = int.MaxValue;
+            _dirtyT = int.MaxValue;
+            _dirtyR = -1;
+            _dirtyB = -1;
+            bw = _backW;
+            bh = _backH;
+
+            // 快照脏区,好让 WritePixels 在锁外跑,收帧线程不被 UI 卡住。
+            snap = new byte[w * h * 4];
+            for (var y = 0; y < h; y++)
+                Buffer.BlockCopy(_back, ((t + y) * bw + l) * 4, snap, y * w * 4, w * 4);
+        }
+
+        // 会话刚改过尺寸:先按新尺寸重建画布,再上屏。
+        if (_bitmap is null || _bitmap.PixelWidth != bw || _bitmap.PixelHeight != bh)
+        {
+            _width = bw;
+            _height = bh;
+            _bitmap = new WriteableBitmap(_width, _height, 96, 96, PixelFormats.Bgra32, null);
+            _view.Source = _bitmap;
+
+            // Stretch.None 下 Image 的尺寸由 Source 决定,但在 Canvas 里
+            // 显式写死更稳(免得某一帧 Source 还没生效时量到 0)。
+            _view.Width = _width;
+            _view.Height = _height;
+
+            GridChanged?.Invoke(this);
+            UpdateViewTransform();
+        }
+
+        _bitmap.WritePixels(new Int32Rect(l, t, w, h), snap, w * 4, 0);
+        _lastPresentTicks = Stopwatch.GetTimestamp();
+        LastPresentSource = _presentSource;
+        Presents++;
+
+        // 【首屏收尾】画面第一次真的上屏了 —— 把遮罩收掉。
+        //
+        // 这一段必须紧跟在 WritePixels 之后、**不能**被下面的 drain 分支跳过。
+        // 以前它写在函数末尾,而 drain 分支会先 return,于是:
+        //   上屏了 → 但 _sawFrame 还是 false → 闸门继续拦 → 遮罩一直不收
+        //   → 用户永远只看到「正在连接…」,哪怕画面早就画好了。
+        // 那一轮 drain 之后 _drainScheduled 还被置成 true,Present() 空转不停
+        // (脏区已经是空的,每 15ms 转一次),UI 线程被这个空转占着。
+        if (!_sawFrame)
+        {
+            _sawFrame = true;
+
+            // 重连成功、画面回来了:把断开时加的那层收掉,重连按钮也撤了。
+            if (_reconnectButton is not null)
+            {
+                _overlayContent.Children.Remove(_reconnectButton);
+                _reconnectButton = null;
+            }
+
+            _status.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+            _overlay.Visibility = Visibility.Collapsed;
+
+            AppLog.Write($"RDP 首屏已呈现(累计 {Presents} 次上屏),画面 {bw}x{bh},遮罩已收起");
+
+            // 画面回来了:告诉上层把「已断开」的标记撤掉。
+            Restored?.Invoke(this);
+        }
+
+        // 还有贴片在排队(上屏期间又进来新的),接着排下一轮。
+        lock (_gate)
+        {
+            if (_dirtyR >= _dirtyL)
+            {
+                SchedulePresent("drain");
+                return;
+            }
+            _drainScheduled = false;
+        }
+    }
+
+    /// <summary>
+    /// 后备缓冲里「最大同色块」占的比例。
+    ///
+    /// 这是判别「服务端占位屏」和「真实画面」的结构性信号,不依赖时间。
+    ///
+    /// 为什么要它:光靠「画面静止多久」是**赌**。服务端铺完占位块到开始盖真内容
+    /// 之间的空档长度实测有 170ms、280ms、476ms、568ms 等多种,还会随调度变。
+    /// 固定窗口赌输了就会把一整片纯色放给用户 —— 也就是原来那个「一块一块往上爬」。
+    /// 而「画面是不是一片纯色」跟时间无关,占位屏永远是纯色,真画面永远不是。
+    ///
+    /// 判据本身在 <see cref="PlaceholderDetector"/> 里,那里有完整的道理说明。
+    /// </summary>
+    private double DominantColorRatio() =>
+        PlaceholderDetector.DominantColorRatio(_back!, _backW, _backH);
+
+    /// <summary>
+    /// 画面是不是「服务端还没画完的占位屏」。
+    ///
+    /// 判据:画面几乎是一个颜色(默认 98% 以上)。占位屏一定是这样的;
+    /// 真实画面一定不是 —— 桌面有壁纸渐变、窗口、图标、文字,同色块再大也到不了 98%。
+    ///
+    /// 阈值定 98% 是实测出来的:占位屏是 100%,而真实桌面最大的同色块只有 1~2%
+    /// (大面积的纯白窗口也才 40% 左右)。两者中间空得很远,阈值怎么取都对。
+    /// </summary>
+    private const double PlaceholderColorRatio = PlaceholderDetector.PlaceholderRatio;
+
+    /// <summary>
+    /// 把画面按「等比缩放 + 居中留白」摆到宿主画布上。
+    ///
+    /// 缩放用 <see cref="ScaleTransform"/> 而不是 Image 的 Stretch:
+    /// Stretch 走的是 WPF 的 CPU 重采样(每帧重算全屏),RenderTransform 由
+    /// 合成器在 GPU 上做,只重传被改过的那块纹理。
+    ///
+    /// 缩放比和留白,和 <see cref="TryGetScale"/> 是同一套口径 ——
+    /// 鼠标坐标换算必须和画面实际呈现的位置一致,否则点哪儿偏哪儿。
+    /// </summary>
+    private void UpdateViewTransform()
+    {
+        if (_width <= 0 || _height <= 0)
+            return;
+
+        if (!TryGetScale(out var scale, out var offsetX, out var offsetY))
+            return;
+
+        // 画面按原始像素摆,靠 ScaleTransform 放大/缩小。
+        if (_view.RenderTransform is not ScaleTransform st)
+        {
+            st = new ScaleTransform(1, 1);
+            _view.RenderTransform = st;
+        }
+
+        st.ScaleX = scale;
+        st.ScaleY = scale;
+
+        Canvas.SetLeft(_view, offsetX);
+        Canvas.SetTop(_view, offsetY);
     }
 
     /// <summary>把一帧并进后备缓冲,撑大脏包围盒。只在 _gate 内调用。</summary>
@@ -416,55 +1152,6 @@ public sealed class RemotePane : Grid, IDisposable
         if (y0 < _dirtyT) _dirtyT = y0;
         if (x1 - 1 > _dirtyR) _dirtyR = x1 - 1;
         if (y1 - 1 > _dirtyB) _dirtyB = y1 - 1;
-    }
-
-    private void Drain()
-    {
-        if (_disposed)
-            return;
-
-        int l, t, w, h, bw, bh;
-        byte[] snap;
-        lock (_gate)
-        {
-            _drainScheduled = false;
-            if (_back is null || _dirtyR < _dirtyL)
-                return;
-
-            l = _dirtyL;
-            t = _dirtyT;
-            w = _dirtyR - l + 1;
-            h = _dirtyB - t + 1;
-            _dirtyL = int.MaxValue;
-            _dirtyT = int.MaxValue;
-            _dirtyR = -1;
-            _dirtyB = -1;
-            bw = _backW;
-            bh = _backH;
-
-            // 快照脏区,好让 WritePixels 在锁外跑,收帧线程不被 UI 卡住。
-            snap = new byte[w * h * 4];
-            for (var y = 0; y < h; y++)
-                Buffer.BlockCopy(_back, ((t + y) * bw + l) * 4, snap, y * w * 4, w * 4);
-        }
-
-        // 会话刚改过尺寸:先按新尺寸重建画布,再上屏。
-        if (_bitmap is null || _bitmap.PixelWidth != bw || _bitmap.PixelHeight != bh)
-        {
-            _width = bw;
-            _height = bh;
-            _bitmap = new WriteableBitmap(_width, _height, 96, 96, PixelFormats.Bgra32, null);
-            _view.Source = _bitmap;
-            GridChanged?.Invoke(this);
-        }
-
-        _bitmap.WritePixels(new Int32Rect(l, t, w, h), snap, w * 4, 0);
-
-        if (!_sawFrame)
-        {
-            _sawFrame = true;
-            _overlay.Visibility = Visibility.Collapsed;
-        }
     }
 
     // ---- 输入 ----
@@ -505,7 +1192,7 @@ public sealed class RemotePane : Grid, IDisposable
     {
         // 服务端不单独发光标位置,远端光标就镜像本端鼠标(和 mstsc 同一套逻辑),
         // 所以没按键时也要记位置 —— 悬停高亮、光标形状都靠它摆。
-        if (!TryMapPoint(e.GetPosition(_view), out var x, out var y))
+        if (!TryMapPoint(e.GetPosition(_host), out var x, out var y))
         {
             _localPointer = null;
             UpdateCursorOverlay();
@@ -523,7 +1210,7 @@ public sealed class RemotePane : Grid, IDisposable
     private void Press(MouseButton button)
     {
         _buttons |= Mask(button);
-        if (TryMapPoint(Mouse.GetPosition(_view), out var x, out var y))
+        if (TryMapPoint(Mouse.GetPosition(_host), out var x, out var y))
         {
             _localPointer = (x, y);
             _serverPointer = null;
@@ -535,7 +1222,7 @@ public sealed class RemotePane : Grid, IDisposable
     private void Release(MouseButton button)
     {
         _buttons &= ~Mask(button);
-        if (TryMapPoint(Mouse.GetPosition(_view), out var x, out var y))
+        if (TryMapPoint(Mouse.GetPosition(_host), out var x, out var y))
         {
             _localPointer = (x, y);
             _serverPointer = null;
@@ -546,7 +1233,7 @@ public sealed class RemotePane : Grid, IDisposable
 
     private void OnWheel(object sender, MouseWheelEventArgs e)
     {
-        if (!TryMapPoint(e.GetPosition(_view), out var x, out var y))
+        if (!TryMapPoint(e.GetPosition(_host), out var x, out var y))
             return;
 
         _session?.SendWheel(x, y, _buttons, e.Delta);
@@ -562,57 +1249,41 @@ public sealed class RemotePane : Grid, IDisposable
     };
 
     /// <summary>
-    /// 控件坐标 → 远端像素坐标。画面是等比缩放的,所以要先算实际比例和居中留白。
+    /// 宿主画布坐标 → 远端像素坐标。
+    ///
+    /// 画面按原始像素摆(Stretch.None),再整体缩放 s 倍,所以去掉留白、
+    /// 除以缩放比就是远端像素 —— 位图是 96dpi 建的,1 远端像素 = 1 局部单位。
     /// </summary>
-    private bool TryMapPoint(Point point, out int x, out int y)
-    {
-        x = 0;
-        y = 0;
-        if (!TryGetScale(out var scale, out var offsetX, out var offsetY))
-            return false;
+    private bool TryMapPoint(Point point, out int x, out int y) =>
+        RemoteFit.TryToRemote(_host.ActualWidth, _host.ActualHeight,
+            _width, _height, point.X, point.Y, out x, out y);
 
-        var px = (point.X - offsetX) / scale;
-        var py = (point.Y - offsetY) / scale;
-        if (px < 0 || py < 0 || px >= _width || py >= _height)
-            return false;
-
-        x = (int)px;
-        y = (int)py;
-        return true;
-    }
-
-    /// <summary>远端像素坐标 → 控件坐标,和 <see cref="TryMapPoint"/> 互逆。</summary>
+    /// <summary>远端像素坐标 → 宿主画布坐标,和 <see cref="TryMapPoint"/> 互逆。</summary>
     private bool TryMapPointBack(int x, int y, out Point point)
     {
-        point = default;
-        if (!TryGetScale(out var scale, out var offsetX, out var offsetY))
+        if (!RemoteFit.TryToLocal(_host.ActualWidth, _host.ActualHeight,
+                _width, _height, x, y, out var px, out var py))
+        {
+            point = default;
             return false;
+        }
 
-        point = new Point(offsetX + x * scale, offsetY + y * scale);
+        point = new Point(px, py);
         return true;
     }
 
-    /// <summary>画面在控件里的等比缩放比例和居中留白(两边共用,口径必须一致)。</summary>
+    /// <summary>
+    /// 画面在窗格里的等比缩放比例和居中留白(两边共用,口径必须一致)。
+    ///
+    /// 单位是 DIP:画面按远端原始像素摆(1 像素 = 1 DIP,位图是 96dpi 创建的),
+    /// 再整体缩放 s 倍。留白是窗格和缩放后画面之间的空隙。
+    /// </summary>
     private bool TryGetScale(out double scale, out double offsetX, out double offsetY)
     {
-        scale = 0;
-        offsetX = 0;
-        offsetY = 0;
-        if (_width <= 0 || _height <= 0)
-            return false;
-
-        var viewWidth = _view.ActualWidth;
-        var viewHeight = _view.ActualHeight;
-        if (viewWidth <= 0 || viewHeight <= 0)
-            return false;
-
-        scale = Math.Min(viewWidth / _width, viewHeight / _height);
-        if (scale <= 0)
-            return false;
-
-        offsetX = (viewWidth - _width * scale) / 2;
-        offsetY = (viewHeight - _height * scale) / 2;
-        return true;
+        // 用宿主画布的尺寸,不用 _view 的 —— _view 现在是按原始像素摆的,
+        // 它自己的尺寸不是「窗口有多大」。
+        return RemoteFit.TryCompute(_host.ActualWidth, _host.ActualHeight,
+            _width, _height, out scale, out offsetX, out offsetY);
     }
 
     /// <summary>收到远端光标形状/可见性变化(已在 UI 线程)。</summary>
@@ -669,6 +1340,8 @@ public sealed class RemotePane : Grid, IDisposable
 
         _disposed = true;
         _resizeTimer.Stop();
+        _presentTimer.Stop();
+        _firstScreenTimer.Stop();
         _session?.Dispose();
         _session = null;
     }

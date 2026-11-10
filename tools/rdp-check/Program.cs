@@ -17,6 +17,103 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
+        // 全局诊断标记:nopers = 抹掉 PERSISTENT,noenc = 抹掉 ENCRYPT_RDP。
+        // 放最前面是因为 --desk 和 --clipidle 两条路都要能用同一个标记做 A/B。
+        if (Array.IndexOf(args, "nopers") > 0)
+        {
+            RdpMcs.CliprdrDropPersistent = true;
+            Console.WriteLine("nopers:cliprdr 通道选项抹掉 PERSISTENT,按 0xC0800000 声明。");
+        }
+
+        if (Array.IndexOf(args, "noenc") > 0)
+        {
+            RdpMcs.CliprdrDropEncrypt = true;
+            Console.WriteLine("noenc:cliprdr 通道选项抹掉 ENCRYPT_RDP,按 0x80A00000 声明(跟 rdpdr 同类)。");
+        }
+
+        // rawopts:cliprdr 整条照抄 rdpdr 的 0x80800000。前面只抹过单独一位,剩下的
+        // 差别位没排干净,这一发一次排完。
+        if (Array.IndexOf(args, "rawopts") > 0)
+        {
+            RdpMcs.CliprdrRdpdrOptions = true;
+            Console.WriteLine("rawopts:cliprdr 通道选项照抄 rdpdr,按 0x80800000 声明。");
+        }
+
+        // mirror:能力集不报自己的 0x0E,原样镜像服务端的 0x3E。
+        if (Array.IndexOf(args, "mirror") > 0)
+        {
+            RdpClient.CliprdrMirrorServerCaps = true;
+            Console.WriteLine("mirror:本端能力集 generalFlags 镜像服务端。 ");
+        }
+
+        // wildcapsresp:把「能力集收尾应答」那条非规范报文(0x0010)塞回通道,复现历史症状。
+        // 规范 msgType 表止于 0x000B,本端默认已不再发它。
+        if (Array.IndexOf(args, "wildcapsresp") > 0)
+        {
+            RdpClient.CliprdrSendWildCapsResponse = true;
+            Console.WriteLine("wildcapsresp:收到服务端能力集后回一条非规范的 0x0010。");
+        }
+
+        // latecaps:本端能力集回到「等 Monitor Ready 才报」的老摆法,与默认的抢先报做 A/B。
+        if (Array.IndexOf(args, "latecaps") > 0)
+        {
+            RdpClient.CliprdrLateCaps = true;
+            Console.WriteLine("latecaps:会话就绪时不报本端能力集,等 Monitor Ready。");
+        }
+
+        // nodrop:本端格式表里不报「首选放置效果」。A/B 用:看远端到底是因为少了
+        // 这一条才把文件清单要了 70 遍,还是因为别的。
+        if (Array.IndexOf(args, "nodrop") > 0)
+        {
+            RdpClient.ClipOfferDropEffect = false;
+            Console.WriteLine("nodrop:本端格式表不报 Preferred DropEffect。");
+        }
+
+        if (args.Length >= 1 && args[0] == "--secprobe")
+        {
+            // 用法: rdpcheck --secprobe <host> <port>
+            // 中间人代理能不能在客户端侧收到明文,全看服务端允不允许只走 TLS(不强制 NLA)。
+            // 手写 X.224 + GCC 会被服务端直接 RST(实测),所以用我们自己那套已能正常协商的
+            // 报文,按单一协议逐个试,看服务端分别选什么。
+            if (args.Length < 3)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --secprobe <host> [port]");
+                return 2;
+            }
+
+            var probeHost = args[1];
+            var probePort = args.Length > 2 ? int.Parse(args[2]) : 3389;
+            var matrix = new (string Label, RdpProtocol Want)[]
+            {
+                ("仅 TLS(无 NLA)", RdpProtocol.Tls),
+                ("仅 HYBRID(NLA)", RdpProtocol.Hybrid),
+                ("TLS+HYBRID", RdpProtocol.Tls | RdpProtocol.Hybrid),
+            };
+            foreach (var (label, want) in matrix)
+            {
+                try
+                {
+                    using var conn = RdpConnection.Connect(new RdpConnectOptions
+                    {
+                        Host = probeHost,
+                        Port = probePort,
+                        RequestedProtocols = want,
+                        TimeoutSeconds = 8,
+                        Log = _ => { },
+                    });
+                    Console.WriteLine($"请求 {(int)want:X}({label}) → 服务端选择 " +
+                        $"{RdpNegotiation.Describe(conn.Result.Protocol)} " +
+                        $"raw=0x{conn.Result.SelectedProtocolRaw:X} 证书 SHA256={conn.CertificateSha256}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"请求 {(int)want:X}({label}) → 失败:{ex.Message.Split('\n')[0]}");
+                }
+            }
+
+            return 0;
+        }
+
         if (args.Length >= 1 && args[0] == "--verifypng")
         {
             // 用法: rdpcheck --verifypng <抓包文件> <w> <h> <PNG>
@@ -576,6 +673,485 @@ internal static class Program
             }
 
             return LockWorkstation.Run(args[1], int.Parse(args[2]), args[3], args[4]);
+        }
+
+        if (args.Length >= 1 && args[0] == "--clip")
+        {
+            // 用法: rdpcheck --clip <host> <port> <user> <password> [每步等待秒] [截图前缀]
+            //   —— 剪贴板通道实机探针,两边各走一遍,结论只看通道日志。
+            //   口令给 - 时从设备清单取已存的那份,不让它出现在命令行里。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --clip <host> <port> <user> <password> [等待秒] [截图前缀]");
+                return 2;
+            }
+
+            var clipHost = args[1];
+            var clipUser = args[3];
+            var clipPassword = args[4];
+            if (clipPassword == "-")
+            {
+                if (!StoredCredential.TryGet(clipHost, out var clipStoredUser, out var clipStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {clipHost} 的账号口令。");
+                    return 2;
+                }
+
+                if (string.IsNullOrEmpty(clipUser) || clipUser == "-")
+                    clipUser = clipStoredUser;
+                clipPassword = clipStoredPassword;
+            }
+
+            var step = args.Length > 5 ? int.Parse(args[5]) : 4;
+            var shotPrefix = args.Length > 6 ? args[6] : "clip";
+            // 第 7 个参数给 restart 时,先把远端的 rdpclip 杀一遍再拉起来 ——
+            // 用来分清「服务端剪贴板进程挂了」和「我们发的报文它没收」。
+            var restart = args.Length > 7 && args[7] == "restart";
+            return ClipboardProbe.Run(clipHost, int.Parse(args[2]), clipUser, clipPassword,
+                step, shotPrefix, restart);
+        }
+
+        if (args.Length >= 1 && args[0] == "--fileclip")
+        {
+            // 用法: rdpcheck --fileclip <host> <port> <user> <password> [等待秒] [截图前缀]
+            //   —— 文件剪贴板实机探针:本机→远端(桌面粘文件)、远端→本机(桌面复制再取回、逐字节比)。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --fileclip <host> <port> <user> <password> [等待秒] [截图前缀]");
+                return 2;
+            }
+
+            var fileHost = args[1];
+            var fileUser = args[3];
+            var filePassword = args[4];
+            if (filePassword == "-")
+            {
+                if (!StoredCredential.TryGet(fileHost, out var fileStoredUser, out var fileStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {fileHost} 的账号口令。");
+                    return 2;
+                }
+
+                if (string.IsNullOrEmpty(fileUser) || fileUser == "-")
+                    fileUser = fileStoredUser;
+                filePassword = fileStoredPassword;
+            }
+
+            return FileClipProbe.Run(fileHost, int.Parse(args[2]), fileUser, filePassword,
+                args.Length > 5 ? int.Parse(args[5]) : 4,
+                args.Length > 6 ? args[6] : "fileclip");
+        }
+
+        if (args.Length >= 1 && args[0] == "--present")
+        {
+            // 用法: rdpcheck --present <host> <port> <user> <password> [宽] [高] [秒]
+            //   —— 走真实的 RemotePane 渲染路径,量「上屏次数 vs 贴片数」,
+            //      确认贴片被合并成了整块上屏(而不是一块块爬)。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --present <host> <port> <user> <password> [宽] [高] [秒]");
+                return 2;
+            }
+
+            var presentHost = args[1];
+            var presentUser = args[3];
+            var presentPassword = args[4];
+            if (presentPassword == "-")
+            {
+                if (!StoredCredential.TryGet(presentHost, out var presentStoredUser, out var presentStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {presentHost} 的账号口令。");
+                    return 2;
+                }
+                if (string.IsNullOrEmpty(presentUser) || presentUser == "-")
+                    presentUser = presentStoredUser;
+                presentPassword = presentStoredPassword;
+            }
+
+            return PresentProbe.Run(presentHost, int.Parse(args[2]), presentUser, presentPassword,
+                args.Length > 5 ? int.Parse(args[5]) : 1444,
+                args.Length > 6 ? int.Parse(args[6]) : 810,
+                args.Length > 7 ? int.Parse(args[7]) : 6);
+        }
+
+        if (args.Length >= 1 && args[0] == "--tileprobe")
+        {
+            // 用法: rdpcheck --tileprobe <host> <port> <user> <password> [宽] [高] [秒]
+            //   —— 量首屏贴片的粒度与到达节奏,定位「一块一块渲染」和「顿」的来源。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --tileprobe <host> <port> <user> <password> [宽] [高] [秒]");
+                return 2;
+            }
+
+            var tileHost = args[1];
+            var tileUser = args[3];
+            var tilePassword = args[4];
+            if (tilePassword == "-")
+            {
+                if (!StoredCredential.TryGet(tileHost, out var tileStoredUser, out var tileStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {tileHost} 的账号口令。");
+                    return 2;
+                }
+                if (string.IsNullOrEmpty(tileUser) || tileUser == "-")
+                    tileUser = tileStoredUser;
+                tilePassword = tileStoredPassword;
+            }
+
+            return TileProbe.Run(tileHost, int.Parse(args[2]), tileUser, tilePassword,
+                args.Length > 5 ? int.Parse(args[5]) : 1444,
+                args.Length > 6 ? int.Parse(args[6]) : 810,
+                args.Length > 7 ? int.Parse(args[7]) : 6);
+        }
+
+        if (args.Length >= 1 && args[0] == "--updates")
+        {
+            // 用法: rdpcheck --updates <host> <port> <user> <password> [宽] [高] [秒]
+            //   —— 列出服务端发来的所有更新类型,找「这屏画完了」的确定性信号。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --updates <host> <port> <user> <password> [宽] [高] [秒]");
+                return 2;
+            }
+
+            var utHost = args[1];
+            var utUser = args[3];
+            var utPassword = args[4];
+            if (utPassword == "-")
+            {
+                if (!StoredCredential.TryGet(utHost, out var utStoredUser, out var utStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {utHost} 的账号口令。");
+                    return 2;
+                }
+                if (string.IsNullOrEmpty(utUser) || utUser == "-")
+                    utUser = utStoredUser;
+                utPassword = utStoredPassword;
+            }
+
+            return UpdateTimeline.Run(utHost, int.Parse(args[2]), utUser, utPassword,
+                args.Length > 5 ? int.Parse(args[5]) : 1444,
+                args.Length > 6 ? int.Parse(args[6]) : 810,
+                args.Length > 7 ? int.Parse(args[7]) : 8);
+        }
+
+        if (args.Length >= 1 && args[0] == "--alphatile")
+        {
+            // 用法: rdpcheck --alphatile <host> <port> <user> <password> [宽] [高] [秒]
+            //   —— 对比占位块和真内容的 alpha 平面,看能不能用 alpha 区分。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --alphatile <host> <port> <user> <password> [宽] [高] [秒]");
+                return 2;
+            }
+
+            var atHost = args[1];
+            var atUser = args[3];
+            var atPassword = args[4];
+            if (atPassword == "-")
+            {
+                if (!StoredCredential.TryGet(atHost, out var atStoredUser, out var atStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {atHost} 的账号口令。");
+                    return 2;
+                }
+                if (string.IsNullOrEmpty(atUser) || atUser == "-")
+                    atUser = atStoredUser;
+                atPassword = atStoredPassword;
+            }
+
+            return AlphaTile.Run(atHost, int.Parse(args[2]), atUser, atPassword,
+                args.Length > 5 ? int.Parse(args[5]) : 1444,
+                args.Length > 6 ? int.Parse(args[6]) : 810,
+                args.Length > 7 ? int.Parse(args[7]) : 8);
+        }
+
+        if (args.Length >= 1 && args[0] == "--tiletimeline")
+        {
+            // 用法: rdpcheck --tiletimeline <host> <port> <user> <password> [宽] [高] [秒] [csv]
+            //   —— 逐贴片时间线(含纯色/内容分类),用来定首屏静默期参数。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --tiletimeline <host> <port> <user> <password> [宽] [高] [秒] [csv]");
+                return 2;
+            }
+
+            var tlHost = args[1];
+            var tlUser = args[3];
+            var tlPassword = args[4];
+            if (tlPassword == "-")
+            {
+                if (!StoredCredential.TryGet(tlHost, out var tlStoredUser, out var tlStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {tlHost} 的账号口令。");
+                    return 2;
+                }
+                if (string.IsNullOrEmpty(tlUser) || tlUser == "-")
+                    tlUser = tlStoredUser;
+                tlPassword = tlStoredPassword;
+            }
+
+            return TileTimeline.Run(tlHost, int.Parse(args[2]), tlUser, tlPassword,
+                args.Length > 5 ? int.Parse(args[5]) : 1444,
+                args.Length > 6 ? int.Parse(args[6]) : 810,
+                args.Length > 7 ? int.Parse(args[7]) : 10,
+                args.Length > 8 ? args[8] : "timeline.csv");
+        }
+
+        if (args.Length >= 1 && args[0] == "--planarprobe")
+        {
+            // 用法: rdpcheck --planarprobe <host> <port> <user> <password> [宽] [高]
+            //   —— 手工拆 RDP 6.0 平面编码的四个平面,验证平面边界和增量语义。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --planarprobe <host> <port> <user> <password> [宽] [高]");
+                return 2;
+            }
+
+            var ppHost = args[1];
+            var ppUser = args[3];
+            var ppPassword = args[4];
+            if (ppPassword == "-")
+            {
+                if (!StoredCredential.TryGet(ppHost, out var ppStoredUser, out var ppStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {ppHost} 的账号口令。");
+                    return 2;
+                }
+                if (string.IsNullOrEmpty(ppUser) || ppUser == "-")
+                    ppUser = ppStoredUser;
+                ppPassword = ppStoredPassword;
+            }
+
+            return PlanarProbe.Run(ppHost, int.Parse(args[2]), ppUser, ppPassword,
+                args.Length > 5 ? int.Parse(args[5]) : 1444,
+                args.Length > 6 ? int.Parse(args[6]) : 810);
+        }
+
+        if (args.Length >= 1 && args[0] == "--tileaudit")
+        {
+            // 用法: rdpcheck --tileaudit <host> <port> <user> <password> [宽] [高] [秒]
+            //   —— 逐矩形审计:找出「解成一整片纯色」的贴片(画面被它铺满,真内容再盖回来)。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --tileaudit <host> <port> <user> <password> [宽] [高] [秒]");
+                return 2;
+            }
+
+            var auditHost = args[1];
+            var auditUser = args[3];
+            var auditPassword = args[4];
+            if (auditPassword == "-")
+            {
+                if (!StoredCredential.TryGet(auditHost, out var auditStoredUser, out var auditStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {auditHost} 的账号口令。");
+                    return 2;
+                }
+                if (string.IsNullOrEmpty(auditUser) || auditUser == "-")
+                    auditUser = auditStoredUser;
+                auditPassword = auditStoredPassword;
+            }
+
+            return TileAudit.Run(auditHost, int.Parse(args[2]), auditUser, auditPassword,
+                args.Length > 5 ? int.Parse(args[5]) : 1444,
+                args.Length > 6 ? int.Parse(args[6]) : 810,
+                args.Length > 7 ? int.Parse(args[7]) : 8);
+        }
+
+        if (args.Length >= 1 && args[0] == "--framesnap")
+        {
+            // 用法: rdpcheck --framesnap <host> <port> <user> <password> [宽] [高] [秒] [输出目录]
+            //   —— 抓 GUI 渲染路径每一帧的快照,统计「最大同色块占比」。
+            //      一大片纯色就是用户说的「一块一块/中间态」,和协议层数据对照即可定位。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --framesnap <host> <port> <user> <password> [宽] [高] [秒] [输出目录]");
+                return 2;
+            }
+
+            var snapHost = args[1];
+            var snapUser = args[3];
+            var snapPassword = args[4];
+            if (snapPassword == "-")
+            {
+                if (!StoredCredential.TryGet(snapHost, out var snapStoredUser, out var snapStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {snapHost} 的账号口令。");
+                    return 2;
+                }
+                if (string.IsNullOrEmpty(snapUser) || snapUser == "-")
+                    snapUser = snapStoredUser;
+                snapPassword = snapStoredPassword;
+            }
+
+            return FrameSnap.Run(snapHost, int.Parse(args[2]), snapUser, snapPassword,
+                args.Length > 5 ? int.Parse(args[5]) : 1444,
+                args.Length > 6 ? int.Parse(args[6]) : 810,
+                args.Length > 7 ? int.Parse(args[7]) : 10,
+                args.Length > 8 ? args[8] : "snap");
+        }
+
+        if (args.Length >= 1 && args[0] == "--alphacheck")
+        {
+            // 验证:WPF 把 alpha=0 的 WriteableBitmap 渲染成什么颜色。
+            // 用户截图里 74% 的像素是同一个 (0,91,158),真实远端桌面里 0 个。
+            return AlphaCheck.Run();
+        }
+
+        if (args.Length >= 1 && args[0] == "--burstprobe")
+        {
+            // 用法: rdpcheck --burstprobe <host> <port> <user> <password> [宽] [高] [秒]
+            //   —— 把首屏那 1.5 秒拆成「服务端发的」和「我们解的」两段,
+            //      钉死瓶颈到底在哪一层(旧 TileProbe 用锁采样,结论自相矛盾不可信)。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --burstprobe <host> <port> <user> <password> [宽] [高] [秒]");
+                return 2;
+            }
+
+            var burstHost = args[1];
+            var burstUser = args[3];
+            var burstPassword = args[4];
+            if (burstPassword == "-")
+            {
+                if (!StoredCredential.TryGet(burstHost, out var burstStoredUser, out var burstStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {burstHost} 的账号口令。");
+                    return 2;
+                }
+                if (string.IsNullOrEmpty(burstUser) || burstUser == "-")
+                    burstUser = burstStoredUser;
+                burstPassword = burstStoredPassword;
+            }
+
+            return BurstProbe.Run(burstHost, int.Parse(args[2]), burstUser, burstPassword,
+                args.Length > 5 ? int.Parse(args[5]) : 1024,
+                args.Length > 6 ? int.Parse(args[6]) : 768,
+                args.Length > 7 ? int.Parse(args[7]) : 8);
+        }
+
+        if (args.Length >= 1 && args[0] == "--desk")
+        {
+            // 用法: rdpcheck --desk <host> <port> <user> <password> 动作...
+            //   清远端桌面上那些抢焦点的模态框、顺手做一次 PrintScreen,都靠它。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --desk <host> <port> <user> <password> [click:X,Y|key:NAME|type:文本|prnt|shot:a.png|sleep:ms]...");
+                return 2;
+            }
+
+            var deskHost = args[1];
+            var deskUser = args[3];
+            var deskPassword = args[4];
+            if (deskPassword == "-")
+            {
+                if (!StoredCredential.TryGet(deskHost, out var deskStoredUser, out var deskStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {deskHost} 的账号口令。");
+                    return 2;
+                }
+
+                if (string.IsNullOrEmpty(deskUser) || deskUser == "-")
+                    deskUser = deskStoredUser;
+                deskPassword = deskStoredPassword;
+            }
+
+            return RemoteDesk.Run(deskHost, int.Parse(args[2]), deskUser, deskPassword,
+                args.Length > 5 ? args[5..] : Array.Empty<string>());
+        }
+
+        if (args.Length >= 1 && args[0] == "--clipidle")
+        {
+            // 用法: rdpcheck --clipidle <host> <port> <user> <password> <静置秒> [本机标记] [ping]
+            //   —— A/B 对照用的静置监听:连上后不碰界面,只把通道报文连时间戳记下来。
+            //   口令给 - 时从设备清单取,标记给了就先报本机格式表;
+            //   末位给 ping 就在最后发一条 FORMAT_DATA_REQUEST 当主动探针(对端必有回应)。
+            if (args.Length < 6)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --clipidle <host> <port> <user> <password> <静置秒> [本机标记] [ping]");
+                return 2;
+            }
+
+            var idleHost = args[1];
+            var idleUser = args[3];
+            var idlePassword = args[4];
+            if (idlePassword == "-")
+            {
+                if (!StoredCredential.TryGet(idleHost, out var idleStoredUser, out var idleStoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {idleHost} 的账号口令。");
+                    return 2;
+                }
+
+                if (string.IsNullOrEmpty(idleUser) || idleUser == "-")
+                    idleUser = idleStoredUser;
+                idlePassword = idleStoredPassword;
+            }
+
+            // 开关词(ping/mute/short/notemp/burst N/single:/sec:)可以任意次序摆,
+            // 剩下第一个不像开关的词就是本机标记 —— 早先标记只能占第 7 位,和 notemp/ping
+            // 抢位子,导致「带内容的格式表 + 跳过临时目录」这种组合打不出来。
+            // PowerShell 传空串会被吞掉,所以别指望 "" 占位。
+            string? idleOffer = null;
+            var idlePing = false;
+            for (var i = 6; i < args.Length; i++)
+            {
+                if (args[i] == "ping")
+                {
+                    idlePing = true;
+                    continue;
+                }
+
+                if (args[i] == "mute" || args[i] == "short" || args[i] == "notemp" || args[i] == "prnt"
+                    || args[i] == "nopers" || args[i] == "noenc" || args[i] == "rawopts" || args[i] == "mirror")
+                    continue;
+
+                if (args[i] == "burst")
+                {
+                    i++;   // 后面的条数不是标记
+                    continue;
+                }
+
+                if (args[i].StartsWith("single:", StringComparison.Ordinal) ||
+                    args[i].StartsWith("sec:", StringComparison.Ordinal))
+                    continue;
+
+                idleOffer ??= args[i];
+            }
+            var idleMute = Array.IndexOf(args, "mute") > 0;
+            var idleShort = Array.IndexOf(args, "short") > 0;
+            var idleNoTemp = Array.IndexOf(args, "notemp") > 0;
+            // prnt:连上后往远端按 PrintScreen,拿「远端剪贴板自己变了」去逼服务端推格式表。
+            var idlePrnt = Array.IndexOf(args, "prnt") > 0;
+            // burst 后面可以跟条数,不跟就是 200 —— 只用来放大服务端进程的 I/O 读计数。
+            var idleBurst = 0;
+            var burstAt = Array.IndexOf(args, "burst");
+            if (burstAt > 0)
+                idleBurst = args.Length > burstAt + 1 && int.TryParse(args[burstAt + 1], out var burstCount)
+                    ? burstCount
+                    : 200;
+
+            // single:xxx —— 整场只发一条报文,用来逐条判定「哪一条让 rdpclip 失联」。
+            string? idleSingle = null;
+            foreach (var a in args)
+            {
+                if (a.StartsWith("single:", StringComparison.Ordinal))
+                    idleSingle = a["single:".Length..];
+            }
+
+            // 安全层对照:钉死成纯 TLS 或 CredSSP,单独看这个变量的影响。
+            string? idleSecurity = null;
+            foreach (var a in args)
+            {
+                if (a.StartsWith("sec:", StringComparison.Ordinal))
+                    idleSecurity = a[4..];
+            }
+
+            return ClipboardProbe.RunIdle(idleHost, int.Parse(args[2]), idleUser, idlePassword,
+                int.Parse(args[5]), idleOffer, idlePing, idleMute, idleShort, idleNoTemp, idleBurst, idleSingle,
+                idleSecurity, idlePrnt);
         }
 
         if (args.Length >= 1 && args[0] == "--selfcheck")

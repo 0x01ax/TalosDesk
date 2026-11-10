@@ -20,6 +20,9 @@
     <None Remove="tools\**" />
     <Compile Remove="artifacts\**" />
     <Page Remove="artifacts\**" />
+    <!-- 测试工程是独立项目,它的源码不能被应用顺手编进去(否则一个类型两处定义) -->
+    <Compile Remove="TalosDesk.Tests\**" />
+    <None Remove="TalosDesk.Tests\**" />
   </ItemGroup>
   <ItemGroup>
     <!-- 窗口标题栏/任务栏/快捷方式的图标都取自这一个文件(由 tools\make-icon.ps1 生成) -->
@@ -30,6 +33,11 @@
     <PackageReference Include="System.IO.Ports" Version="10.0.14" />
     <!-- Ed25519 签名:.NET 10 只给了复合的 MLDsa44WithEd25519,没有独立的 Ed25519 曲线。 -->
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+  </ItemGroup>
+
+  <!-- 口令加解密(DPAPI)是 internal 的,测试要直接验证它能原样解回来 -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="TalosDesk.Tests" />
   </ItemGroup>
 
 </Project>

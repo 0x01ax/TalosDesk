@@ -8,6 +8,7 @@ namespace TalosDesk.Hosts;
 public partial class DeviceDialog : Window
 {
     private HostProtocol _protocol;
+    private ProxyRecord? _proxy;
 
     public DeviceRecord Record { get; }
 
@@ -39,6 +40,9 @@ public partial class DeviceDialog : Window
         var password = DeviceStore.ReadPassword(Record);
         if (!string.IsNullOrEmpty(password))
             PasswordBox.Password = password;
+
+        _proxy = ProxyStore.Instance.Find(Record.ProxyId);
+        RefreshProxyButton();
 
         ApplyProtocol();
 
@@ -161,6 +165,41 @@ public partial class DeviceDialog : Window
             KeyBox.Text = dialog.FileName;
     }
 
+    /// <summary>
+    /// 从密钥库挑一把。选的是路径 —— 认证链本来就读路径,
+    /// 这里只是把「记不住密码学文件名」这件事省掉。
+    /// </summary>
+    private void OnPickFromKeyStore(object sender, RoutedEventArgs e)
+    {
+        var keys = KeyStore.Instance.Keys;
+        if (keys.Count == 0)
+        {
+            MessageBox.Show(this, "密钥库还是空的。先到工作区的「密钥」页登记一把私钥。", "密钥库为空",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark") };
+        foreach (var key in keys.OrderBy(k => k.DisplayName, StringComparer.CurrentCultureIgnoreCase))
+        {
+            var item = new MenuItem
+            {
+                // Header 用 TextBlock 而不是字符串:字符串里的下划线会被当成助记符,id_ed25519 会显示成 "ided25519"。
+                Header = new TextBlock
+                {
+                    Text = $"{key.DisplayName}    {(string.IsNullOrWhiteSpace(key.Summary) ? key.Algorithm : key.Summary)}",
+                },
+                Style = (Style)FindResource("MenuItemDark"),
+                ToolTip = key.Path,
+            };
+            item.Click += (_, _) => KeyBox.Text = key.Path;
+            menu.Items.Add(item);
+        }
+
+        menu.PlacementTarget = (Button)sender;
+        menu.IsOpen = true;
+    }
+
     private void OnSave(object sender, RoutedEventArgs e)
     {
         var host = HostBox.Text.Trim();
@@ -200,14 +239,80 @@ public partial class DeviceDialog : Window
         Record.Note = NoteBox.Text.Trim();
         Record.RememberPassword = _protocol != HostProtocol.Serial && RememberBox.IsChecked == true;
         Record.VerifyHostKey = _protocol == HostProtocol.Ssh && VerifyBox.IsChecked == true;
+        // 代理目前只接在 SSH 的建连路径上;换成别的协议就把这条引用清掉,免得以后接回来时指向一条旧规则。
+        Record.ProxyId = _protocol == HostProtocol.Ssh ? _proxy?.Id ?? "" : "";
 
-        if (_protocol != HostProtocol.Serial)
+        // 编辑时口令框永远是空的(不回填明文)。空着保存等于"口令没改",不能把已存的那份抹掉 ——
+        // 否则只改个备注就会把口令弄丢,下次连接还得重输。
+        if (_protocol == HostProtocol.Serial)
+            Record.PasswordCipher = null;
+        else if (PasswordBox.Password.Length > 0)
             DeviceStore.WritePassword(Record, PasswordBox.Password);
+        else if (!Record.RememberPassword)
+            Record.PasswordCipher = null;
 
         DialogResult = true;
     }
 
     private void OnCancel(object sender, RoutedEventArgs e) => DialogResult = false;
+
+    // ---- 代理档 ----
+
+    private void RefreshProxyButton() => ProxyButton.Content = _proxy is null
+        ? "直连"
+        : $"{_proxy.DisplayName}    {_proxy.KindName} {_proxy.Endpoint}";
+
+    private void OnPickProxy(object sender, RoutedEventArgs e)
+    {
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark") };
+
+        var direct = new MenuItem
+        {
+            Header = new TextBlock { Text = "直连(不经过任何中间站)" },
+            Style = (Style)FindResource("MenuItemDark"),
+        };
+        direct.Click += (_, _) =>
+        {
+            _proxy = null;
+            RefreshProxyButton();
+        };
+        menu.Items.Add(direct);
+
+        foreach (var proxy in ProxyStore.Instance.Proxies.OrderBy(p => p.DisplayName, StringComparer.CurrentCultureIgnoreCase))
+        {
+            var item = new MenuItem
+            {
+                Header = new TextBlock { Text = proxy.MenuLabel },
+                Style = (Style)FindResource("MenuItemDark"),
+            };
+            item.Click += (_, _) =>
+            {
+                _proxy = proxy;
+                RefreshProxyButton();
+            };
+            menu.Items.Add(item);
+        }
+
+        menu.Items.Add(new Separator());
+        var create = new MenuItem
+        {
+            Header = new TextBlock { Text = "新建代理档…" },
+            Style = (Style)FindResource("MenuItemDark"),
+        };
+        create.Click += (_, _) =>
+        {
+            // 在设备对话框里就地建一条,省得保存一半跑去代理档页再回来。
+            if (TalosDesk.Views.ProxyDialog.TryAsk(this, null, out var created))
+            {
+                _proxy = created;
+                RefreshProxyButton();
+            }
+        };
+        menu.Items.Add(create);
+
+        menu.PlacementTarget = ProxyButton;
+        menu.IsOpen = true;
+    }
 
     private void Warn(string message) =>
         MessageBox.Show(this, message, "设备", MessageBoxButton.OK, MessageBoxImage.Warning);

@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    mstsc 线上报文取证代理(降级式)。
+
+    为什么必须是「降级」而不是普通 TLS 中间人:靶机 198.51.100.59 强制 NLA
+    (实测:只请求 TLS 时服务端直接回失败码 5 拒掉),而 CredSSP 的 TLS 通道绑定
+    是对**服务端证书字节**算哈希的 —— 我们只有导出的 .cer(公钥),没有私钥,
+    冒充不了那台机器。
+
+    绕法:把 NLA 只留在「代理 → 靶机」这一段(用产品代码里已经跑通的 CredSSP),
+    在「mstsc → 代理」这一段只报 PROTOCOL_SSL(1) 并用自签证书终结 TLS。
+    mstsc 在 authentication level:i:0 下不校验证书、也不自己做 CredSSP,
+    于是它的 MCS/cliprdr 报文在代理手里就是明文。NLA 之后 TLS 隧道里跑的
+    本来就是未再加密的 RDP PDU,所以两段之间可以按 TPKT 原样中继。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>RdpMitm</RootNamespace>
+    <AssemblyName>rdpmitm</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\Rdp\RdpWire.cs" Link="Rdp\RdpWire.cs" />
+    <Compile Include="..\..\Rdp\RdpNegotiation.cs" Link="Rdp\RdpNegotiation.cs" />
+    <Compile Include="..\..\Rdp\RdpConnection.cs" Link="Rdp\RdpConnection.cs" />
+    <Compile Include="..\..\Rdp\RdpTap.cs" Link="Rdp\RdpTap.cs" />
+    <Compile Include="..\..\Rdp\RdpMcs.cs" Link="Rdp\RdpMcs.cs" />
+    <Compile Include="..\..\Rdp\RdpChannelChunker.cs" Link="Rdp\RdpChannelChunker.cs" />
+    <Compile Include="..\..\Rdp\RdpAsn1.cs" Link="Rdp\RdpAsn1.cs" />
+    <Compile Include="..\..\Rdp\RdpNtlm.cs" Link="Rdp\RdpNtlm.cs" />
+    <Compile Include="..\..\Rdp\RdpCredSsp.cs" Link="Rdp\RdpCredSsp.cs" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- DPAPI:从设备清单里取靶机凭据,.NET 10 里它是个独立包 -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
+  </ItemGroup>
+
+</Project>
