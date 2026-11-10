@@ -101,6 +101,28 @@ public class ProxyChainTests
         Timeout = Timeout,
     };
 
+    [Fact]
+    public void NeutralEntryAlsoRejectsCycleBeforeConnecting()
+    {
+        // RDP / VNC / Telnet 走的是不带 SshConnectOptions 的那个重载 ——
+        // 成环也必须在建连之前拒掉,不能只给 SSH 做。
+        var proxy = new ProxyRecord { Name = "自环档", Kind = ProxyKind.Jump, DeviceId = "neutral-loop" };
+        var device = new DeviceRecord
+        {
+            Id = "neutral-loop", Name = "自环机", Host = "127.0.0.1", Port = 3389,
+            Protocol = HostProtocol.Rdp, ProxyId = proxy.Id,
+        };
+
+        using var _ = Stash(proxy);
+        using var __ = Stash(device);
+
+        var ex = Assert.Throws<SshException>(() =>
+            ProxyConnector.Connect("127.0.0.1", 3389, TimeSpan.FromSeconds(2), proxy));
+
+        Assert.Contains("成环", ex.Message);
+        Assert.Contains("自环机", ex.Message);
+    }
+
     // ---- 临时塞进单例,真身走 Upsert 会写进 %APPDATA% 的清单文件 ----
 
     private static IDisposable Stash(ProxyRecord record)

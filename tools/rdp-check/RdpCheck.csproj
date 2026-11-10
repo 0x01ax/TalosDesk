@@ -26,35 +26,17 @@
     <Using Include="System.Collections.Generic" />
   </ItemGroup>
 
+  <!--
+    直接引用主工程:探针调的就是产品代码本身(RdpClient / RemotePane / ProxyConnector …)。
+    以前是把需要的 .cs 一个个 Link 进来,主工程每新增一个类型(Net\HostLink、
+    Rdp\RdpDiagnostics、Remote\PlaceholderDetector …)这里就编不过一次 ——
+    链接清单永远追不上主工程。
+  -->
   <ItemGroup>
-    <Compile Include="..\..\Rdp\RdpWire.cs" Link="Rdp\RdpWire.cs" />
-    <Compile Include="..\..\Rdp\RdpNegotiation.cs" Link="Rdp\RdpNegotiation.cs" />
-    <Compile Include="..\..\Rdp\RdpConnection.cs" Link="Rdp\RdpConnection.cs" />
-    <Compile Include="..\..\Rdp\RdpTap.cs" Link="Rdp\RdpTap.cs" />
-    <Compile Include="..\..\Rdp\RdpAsn1.cs" Link="Rdp\RdpAsn1.cs" />
-    <Compile Include="..\..\Rdp\RdpNtlm.cs" Link="Rdp\RdpNtlm.cs" />
-    <Compile Include="..\..\Rdp\RdpCredSsp.cs" Link="Rdp\RdpCredSsp.cs" />
-    <Compile Include="..\..\Rdp\RdpMcs.cs" Link="Rdp\RdpMcs.cs" />
-    <Compile Include="..\..\Rdp\RdpClientInfo.cs" Link="Rdp\RdpClientInfo.cs" />
-    <Compile Include="..\..\Rdp\RdpCapabilities.cs" Link="Rdp\RdpCapabilities.cs" />
-    <Compile Include="..\..\Rdp\RdpSharePdus.cs" Link="Rdp\RdpSharePdus.cs" />
-    <Compile Include="..\..\Rdp\RdpDynamicChannel.cs" Link="Rdp\RdpDynamicChannel.cs" />
-    <Compile Include="..\..\Rdp\RdpChannelChunker.cs" Link="Rdp\RdpChannelChunker.cs" />
-    <Compile Include="..\..\Rdp\RdpCliprdr.cs" Link="Rdp\RdpCliprdr.cs" />
-    <Compile Include="..\..\Rdp\RdpClipFiles.cs" Link="Rdp\RdpClipFiles.cs" />
-    <Compile Include="..\..\Rdp\RdpRdpdr.cs" Link="Rdp\RdpRdpdr.cs" />
-    <Compile Include="..\..\Rdp\RdpRdpdrDrive.cs" Link="Rdp\RdpRdpdrDrive.cs" />
-    <Compile Include="..\..\Rdp\RdpFrameReader.cs" Link="Rdp\RdpFrameReader.cs" />
-    <Compile Include="..\..\Rdp\RdpFastPath.cs" Link="Rdp\RdpFastPath.cs" />
-    <Compile Include="..\..\Rdp\RdpBitmapUpdate.cs" Link="Rdp\RdpBitmapUpdate.cs" />
-    <Compile Include="..\..\Rdp\RdpRleDecoder.cs" Link="Rdp\RdpRleDecoder.cs" />
-    <Compile Include="..\..\Rdp\RdpPlanarDecoder.cs" Link="Rdp\RdpPlanarDecoder.cs" />
-    <Compile Include="..\..\Rdp\RdpScreenCoverage.cs" Link="Rdp\RdpScreenCoverage.cs" />
-    <Compile Include="..\..\Rdp\RdpInput.cs" Link="Rdp\RdpInput.cs" />
-    <Compile Include="..\..\Rdp\RdpPointer.cs" Link="Rdp\RdpPointer.cs" />
-    <Compile Include="..\..\Rdp\RdpKeymap.cs" Link="Rdp\RdpKeymap.cs" />
-    <Compile Include="..\..\Rdp\RdpClient.cs" Link="Rdp\RdpClient.cs" />
-    <Compile Include="..\..\Remote\IRemoteSession.cs" Link="Remote\IRemoteSession.cs" />
+    <ProjectReference Include="..\..\TalosDesk.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="PngWriter.cs" />
     <Compile Include="StoredCredential.cs" />
     <Compile Include="NtlmOracle.cs" />
@@ -115,15 +97,7 @@
   </ItemGroup>
 
   <!--
-    present 探针要跑真实的 RemotePane 渲染路径(离屏 WPF 窗口),
-    所以这个工具得能引用 WPF。RemotePane 本身也从主项目链接过来。
+    present 探针要跑真实的 RemotePane 渲染路径(离屏 WPF 窗口)。RemotePane 现在
+    从主工程的程序集里来(见上面的 ProjectReference),不再逐文件链接。
   -->
-  <ItemGroup>
-    <Compile Include="..\..\Remote\RemotePane.cs" Link="Remote\RemotePane.cs" />
-    <Compile Include="..\..\Remote\RemoteFit.cs" Link="Remote\RemoteFit.cs" />
-    <Compile Include="..\..\Remote\HostClipboard.cs" Link="Remote\HostClipboard.cs" />
-    <Compile Include="..\..\Remote\KeyMap.cs" Link="Remote\KeyMap.cs" />
-    <Compile Include="..\..\AppLog.cs" Link="AppLog.cs" />
-  </ItemGroup>
-
 </Project>

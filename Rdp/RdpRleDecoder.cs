@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace TalosDesk.Rdp;
 
 /// <summary>
@@ -114,13 +116,27 @@ public static class RdpRleDecoder
                     run--;
                 }
 
-                while (run-- > 0 && dstPos + pixelSize <= dst.Length)
+                // 背景 run 就是「把上一扫描行原样搬到这一行」—— 全屏重绘里最长的一类 order。
+                // 只要不跨过行尾,源和目的就不重叠,一次 BlockCopy 顶得上几十万次逐像素读写;
+                // 跨行尾那种(一段长过一整行)必须逐像素:它的语义是「读已经写过的新值」,
+                // 块拷在重叠区间上的结果不可靠 —— 不拿正确性换速度。
+                var bytes = run * pixelSize;
+                if (!firstLine && dstPos >= rowDelta && bytes <= rowDelta &&
+                    dstPos + bytes <= dst.Length)
                 {
-                    var pixel = firstLine
-                        ? 0u
-                        : Read(dst, dstPos - rowDelta, pixelSize);
-                    Write(dst, dstPos, pixel, pixelSize);
-                    dstPos += pixelSize;
+                    Buffer.BlockCopy(dst, dstPos - rowDelta, dst, dstPos, bytes);
+                    dstPos += bytes;
+                }
+                else
+                {
+                    while (run-- > 0 && dstPos + pixelSize <= dst.Length)
+                    {
+                        var pixel = firstLine
+                            ? 0u
+                            : Read(dst, dstPos - rowDelta, pixelSize);
+                        Write(dst, dstPos, pixel, pixelSize);
+                        dstPos += pixelSize;
+                    }
                 }
 
                 insertFgPel = true;
@@ -140,10 +156,15 @@ public static class RdpRleDecoder
                     srcPos += pixelSize;
                 }
 
-                while (run-- > 0 && dstPos + pixelSize <= dst.Length)
+                // 前景 run:首行直写前景色(整段同值,一趟填完),其余行是「上一行 XOR 前景色」。
+                var count = Math.Min(run, (dst.Length - dstPos) / pixelSize);
+                if (count > 0)
                 {
-                    WriteInFirstLineOrXor(dst, dstPos, rowDelta, fgPel, pixelSize, firstLine, fgPel);
-                    dstPos += pixelSize;
+                    if (firstLine)
+                        FillRun(dst, dstPos, fgPel, count, pixelSize);
+                    else
+                        XorAbove(dst, dstPos, rowDelta, count, fgPel, pixelSize);
+                    dstPos += count * pixelSize;
                 }
 
                 continue;
@@ -178,10 +199,12 @@ public static class RdpRleDecoder
                 var pixel = Read(src, srcPos, pixelSize);
                 srcPos += pixelSize;
 
-                while (run-- > 0 && dstPos + pixelSize <= dst.Length)
+                // 纯色 run:整段同一个值,按像素数截到缓冲区末尾后一趟填完。
+                var count = Math.Min(run, (dst.Length - dstPos) / pixelSize);
+                if (count > 0)
                 {
-                    Write(dst, dstPos, pixel, pixelSize);
-                    dstPos += pixelSize;
+                    FillRun(dst, dstPos, pixel, count, pixelSize);
+                    dstPos += count * pixelSize;
                 }
 
                 continue;
@@ -219,9 +242,14 @@ public static class RdpRleDecoder
                 run = ExtractRunLength(code, src, srcPos, end);
                 srcPos = AdvanceOverOrderHeader(code, src, srcPos);
 
-                var byteCount = run * pixelSize;
-                while (byteCount-- > 0 && srcPos < end && dstPos < dst.Length)
-                    dst[dstPos++] = src[srcPos++];
+                // 图像 run 就是一段原样字节,整段一次拷完;超出码流或目的缓冲就截到界限上。
+                var copy = Math.Min(run * pixelSize, Math.Min(end - srcPos, dst.Length - dstPos));
+                if (copy > 0)
+                {
+                    Buffer.BlockCopy(src, srcPos, dst, dstPos, copy);
+                    srcPos += copy;
+                    dstPos += copy;
+                }
 
                 continue;
             }
@@ -304,6 +332,41 @@ public static class RdpRleDecoder
 
             Write(dst, dstPos, pixel, pixelSize);
             dstPos += pixelSize;
+        }
+    }
+
+    /// <summary>把同一个像素值重复写 count 次(纯色 run / 首行前景 run 用)。</summary>
+    /// <remarks>
+    /// 会走进来的只有 15/16bpp(pixelSize=2)和 24bpp(pixelSize=3):32bpp 的压缩位图是
+    /// RDP 6.0 平面编码,根本不经过交错 RLE(见 RdpBitmapRect.IsPlanarCompressed)。
+    /// 纯色 run 在一次全屏重绘里能占掉大半像素,2 字节像素一趟 ushort fill 就够;
+    /// 3 字节没有对应的基础类型,只能逐像素写。
+    /// </remarks>
+    private static void FillRun(byte[] dst, int dstPos, uint value, int count, int pixelSize)
+    {
+        switch (pixelSize)
+        {
+            case 2:
+                MemoryMarshal.Cast<byte, ushort>(dst.AsSpan(dstPos, count * 2)).Fill((ushort)value);
+                return;
+            default:
+                for (var i = 0; i < count; i++)
+                    Write(dst, dstPos + i * pixelSize, value, pixelSize);
+                return;
+        }
+    }
+
+    /// <summary>前景 run 的非首行写法:每个像素 = 上一扫描行同列 XOR 前景色。</summary>
+    /// <remarks>
+    /// 交错 RLE 只承载 15/16/24bpp(像素 2 或 3 字节),所以这里没有 uint 版 —— 3 字节像素
+    /// 本来就得逐字节拼装。32bpp 走 RDP 6.0 平面编码,不会到这里。
+    /// </remarks>
+    private static void XorAbove(byte[] dst, int dstPos, int rowDelta, int count, uint fgPel, int pixelSize)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            var pos = dstPos + i * pixelSize;
+            Write(dst, pos, Read(dst, pos - rowDelta, pixelSize) ^ fgPel, pixelSize);
         }
     }
 

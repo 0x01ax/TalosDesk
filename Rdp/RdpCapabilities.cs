@@ -362,15 +362,7 @@ public static class RdpCapabilities
     /// </summary>
     private const ushort DefaultInputFlags = 0x0375;
     
-    /// <summary>
-    /// 探针用的覆盖开关:环境变量 TALOS_INPUT_FLAGS(十六进制)非空时替代 inputFlags。
-    /// 排查「服务端认不认 FastPath 输入」时用来做单变量对照,产品路径不会设它。
-    /// </summary>
-    private static readonly ushort? InputFlagsOverride =
-        ushort.TryParse(Environment.GetEnvironmentVariable("TALOS_INPUT_FLAGS"),
-            System.Globalization.NumberStyles.HexNumber, null, out var overrideFlags)
-            ? overrideFlags
-            : null;
+    // 探针覆盖开关 TALOS_INPUT_FLAGS 已收进 RdpDiagnostics.InputFlagsOverride。
     
     /// <summary>
     /// Input(88 字节):键盘布局/类型,服务端据此解释键盘事件。
@@ -381,7 +373,7 @@ public static class RdpCapabilities
         var ime = new byte[64];
         return new RdpWriter()
             .UInt16(CapInput).UInt16(88)
-            .UInt16(InputFlagsOverride ?? DefaultInputFlags)  // inputFlags
+            .UInt16(RdpDiagnostics.InputFlagsOverride ?? DefaultInputFlags)  // inputFlags
             .UInt16(0)              // pad2octetsA
             .UInt32(0x00000409)     // keyboardLayout = 美式
             .UInt32(4)              // keyboardType = IBM 增强

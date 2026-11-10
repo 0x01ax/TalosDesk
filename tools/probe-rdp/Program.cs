@@ -1050,14 +1050,19 @@ static int ClientProbe(string host, int port, string user, string password, int 
                     Console.WriteLine($"   >> �����ؽ��� {width}x{height}");
                 }
 
+                // 像素可能来自整幅帧缓冲(零拷贝),也可能是脏块本身 —— 口径收在 RemoteFrame 里。
+                var source = frame.PixelSource;
+                var stride = frame.PixelStride;
                 for (var row = 0; row < frame.Height; row++)
                 {
-                    var src = row * frame.Width * 4;
+                    var src = frame.PixelOffset + row * stride;
                     var dst = ((frame.Y + row) * width + frame.X) * 4;
+                    if (src < 0 || src + frame.Width * 4 > source.Length)
+                        continue;
                     if (dst < 0 || dst + frame.Width * 4 > canvas.Length)
                         continue;
 
-                    Array.Copy(frame.Block, src, canvas, dst, frame.Width * 4);
+                    Array.Copy(source, src, canvas, dst, frame.Width * 4);
                 }
 
                 frames++;

@@ -1,8 +1,10 @@
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
 using System.Threading;
+using TalosDesk.Hosts;
 using TalosDesk.Remote;
 
 namespace TalosDesk.Rdp;
@@ -37,6 +39,18 @@ public sealed class RdpClient : IRemoteSession
 
     /// <summary>帧缓冲。改分辨率时整个换掉,所以不是 readonly。</summary>
     private RdpFramebuffer _frame;
+
+    // ---- 解码耗时统计 ----
+    //
+    // 「打开/关闭远端程序时画面晚半拍」到底晚在哪:是服务端没发、还是我们解得慢、
+    // 还是上屏挤不进去。这三件事在代码里隔了好几层,不计数就只能猜。
+    // 这里每 3 秒落一行日志:块数、压缩方式、合计/峰值耗时。稳态下这笔开销可以忽略。
+    private long _decodeWindowTicks = Stopwatch.GetTimestamp();
+    private long _decodeTicks;
+    private long _decodeMaxTicks;
+    private int _decodePdus;
+    private int _decodePlanar;
+    private int _decodeRle;
 
     /// <summary>虚拟通道号 → 通道名(靠 CS_NET 的声明顺序对号)。</summary>
     private readonly Dictionary<ushort, string> _channelNames = [];
@@ -75,19 +89,7 @@ public sealed class RdpClient : IRemoteSession
     private uint _channelChunkSize = RdpChannelChunker.DefaultChunkSize;
 
     // ---- cliprdr(剪贴板)状态 ----
-
-    /// <summary>
-    /// 诊断开关:本端能力集不在会话就绪时抢先报,回到「等 Monitor Ready 才报」的老摆法。
-    /// </summary>
-    public static bool CliprdrLateCaps;
-
-    /// <summary>
-    /// 诊断开关:把「能力交换收尾应答」那条**非规范**报文(0x0010)塞回通道。
-    /// MS-RDPECLIP 2.2.1 的 msgType 表止于 CB_UNLOCK_CLIPDATA(0x000B),3.1.4 的初始化序列
-    /// 也只有五步,没有这一步;历史上这个类型是照着一份误读文档加的,发给 rdpclip 之后
-    /// 整条通道再也不回话。留成开关只为在真机上做一次 A/B 复现。默认不发。
-    /// </summary>
-    public static bool CliprdrSendWildCapsResponse;
+    // 会改报文语义的诊断开关统一在 RdpDiagnostics,这里只留本会话的运行状态。
 
     /// <summary>本端能力通告是否已发。服务端每报一次能力集就作废一次(重激活它会重来)。</summary>
     private bool _clipCapsSent;
@@ -101,18 +103,8 @@ public sealed class RdpClient : IRemoteSession
     /// <summary>服务端要长格式名(UTF-16)。它的能力集里没这一位,我们报过去的格式表就用 32 字节短名槽位。</summary>
     private bool _clipServerLongNames;
 
-    /// <summary>服务端能力集里的 generalFlags 原值,给 <see cref="CliprdrMirrorServerCaps"/> 用。</summary>
+    /// <summary>服务端能力集里的 generalFlags 原值,给 <see cref="RdpDiagnostics.CliprdrMirrorServerCaps"/> 用。</summary>
     private uint _clipServerGeneralFlags;
-
-    /// <summary>
-    /// 诊断开关:本端能力集的 generalFlags 不报自己的 0x0E,而是原样镜像服务端的 0x3E
-    /// (多 CB_CAN_LOCK_CLIPDATA + 0x20 大文件那两位)。默认 false。
-    ///
-    /// 为什么值得试:出站投递已经被 rdpdr 钉死是通的(服务端在收到我们的 id 确认之后才发
-    /// 能力请求、设备清单也是逐台 status 0),而 cliprdr 这边发了 2000 条零回应。剩下的差别
-    /// 只在报文语义 —— 能力协商没谈拢,rdpclip 就可能停在"还没初始化完",一条都不再读。
-    /// </summary>
-    public static bool CliprdrMirrorServerCaps;
 
     /// <summary>本机最新的剪贴板文本,远端来要就从这里取(不在接收线程里回头问 UI)。</summary>
     private string? _localClipText;
@@ -253,11 +245,13 @@ public sealed class RdpClient : IRemoteSession
     /// <param name="driveRedirection">能力协商后是否宣告本地磁盘(设备清单)。默认关,只在探针/对照实验里开:
     /// 打开后会建一个**只读**文件系统后端(<see cref="RdpRdpdrDrive"/>)应答 IRP——远端可浏览/读盘,
     /// 任何写请求一律回写保护。生产路径保持关,避免默认把本地盘暴露给远端。</param>
+    /// <param name="proxy">设备挂的代理档。为空直连;给了就走 SOCKS5 / HTTP CONNECT / 跳板机,
+    /// 和 SSH 系完全同一套连路语义。</param>
     public static RdpClient Connect(
         string host, int port, string user, string password, Action<string> log,
         string? expectedFingerprint = null, int width = DefaultWidth, int height = DefaultHeight,
         RdpProtocol requestedProtocols = RdpProtocol.Tls | RdpProtocol.Hybrid | RdpProtocol.HybridEx,
-        bool driveRedirection = false)
+        bool driveRedirection = false, ProxyRecord? proxy = null)
     {
         RdpConnection? conn = null;
         try
@@ -272,6 +266,7 @@ public sealed class RdpClient : IRemoteSession
                 RequestedProtocols = requestedProtocols,
                 ExpectedFingerprint = expectedFingerprint,
                 TimeoutSeconds = 15,
+                Proxy = proxy,
                 Log = log,
             });
 
@@ -375,7 +370,7 @@ public sealed class RdpClient : IRemoteSession
         // 服务端 Monitor Ready。服务端那两句几乎同时发出,说明它根本没等我们,
         // 那么它的收包状态机多半是在「客户端 CAPS 应当已经在库里」的前提下跑的 ——
         // 我们直到 Monitor Ready 才补第一句,前面那轮就没人认领。
-        if (!CliprdrLateCaps)
+        if (!RdpDiagnostics.CliprdrLateCaps)
             SendClipCapabilities(ownIntent: true);
     }
 
@@ -586,6 +581,8 @@ public sealed class RdpClient : IRemoteSession
     /// </summary>
     private void ApplyBitmap(byte[] data)
     {
+        var startedAt = Stopwatch.GetTimestamp();
+
         List<RdpBitmapRect> rects;
         try
         {
@@ -617,9 +614,8 @@ public sealed class RdpClient : IRemoteSession
                 continue;
             }
 
-            // 逐块日志只在 trace 或解码异常真的涨了时才落盘:AppLog 每行开一次文件,
-            // 全屏渐变刷新(如 176.59 的锁屏壁纸)上千块 64x64 瓦片会把收帧线程卡在磁盘 I/O 上,
-            // 画面表现为一点点爬着渲染。
+            // 逐块日志只在 trace 或解码异常真的涨了时才落盘:全屏渐变刷新(如 176.59 的锁屏壁纸)
+            // 一次就是上千块 64x64 瓦片,逐条拼字符串+入日志队列也够可观,排查时更读不动。
             if (TraceBitmaps || _frame.DecodeAnomalies != anomaliesSeen)
             {
                 anomaliesSeen = _frame.DecodeAnomalies;
@@ -646,8 +642,51 @@ public sealed class RdpClient : IRemoteSession
             maxY = Math.Max(maxY, rect.DestBottom + 1);
         }
 
+        CountDecode(rects, Stopwatch.GetTimestamp() - startedAt);
+
         if (maxX > minX && maxY > minY)
             Emit(minX, minY, maxX - minX, maxY - minY);
+    }
+
+    /// <summary>
+    /// 累加一批位图的解码耗时,满一个统计窗口就落一行日志。
+    /// 窗口用 Stopwatch 计,和上屏那边是同一把锤,方便两边对上时间。
+    /// 只报块数的构成(平面 / 交错 RLE)和耗时 —— 这三样能直接回答「慢在解码还是慢在别处」。
+    /// </summary>
+    private void CountDecode(List<RdpBitmapRect> rects, long elapsedTicks)
+    {
+        foreach (var rect in rects)
+        {
+            if (!rect.IsCompressed)
+                continue;
+
+            if (rect.IsPlanarCompressed)
+                _decodePlanar++;
+            else
+                _decodeRle++;
+        }
+
+        _decodePdus++;
+        _decodeTicks += elapsedTicks;
+        if (elapsedTicks > _decodeMaxTicks)
+            _decodeMaxTicks = elapsedTicks;
+
+        var window = Stopwatch.GetTimestamp() - _decodeWindowTicks;
+        if (window < Stopwatch.Frequency * 3)
+            return;
+
+        var totalMs = _decodeTicks * 1000.0 / Stopwatch.Frequency;
+        var maxMs = _decodeMaxTicks * 1000.0 / Stopwatch.Frequency;
+        _log($"RDP 解码统计: {window * 1.0 / Stopwatch.Frequency:F1}s 内 {_decodePdus} 批 / " +
+            $"{_decodePlanar + _decodeRle} 块(平面 {_decodePlanar} / 交错RLE {_decodeRle})," +
+            $"合计 {totalMs:F0}ms  单批峰值 {maxMs:F1}ms");
+
+        _decodeWindowTicks = Stopwatch.GetTimestamp();
+        _decodePdus = 0;
+        _decodePlanar = 0;
+        _decodeRle = 0;
+        _decodeTicks = 0;
+        _decodeMaxTicks = 0;
     }
 
     private void NoteUpdate(int updateCode, int size)
@@ -733,23 +772,29 @@ public sealed class RdpClient : IRemoteSession
         if (width <= 0 || height <= 0)
             return;
 
-        var block = new byte[width * 4 * height];
-        for (var row = 0; row < height; row++)
-            Buffer.BlockCopy(frame.Pixels, (y + row) * stride + x * 4, block, row * width * 4, width * 4);
-
         if (Interlocked.Exchange(ref _firstFrame, 1) == 0)
         {
             _log($"RDP 首帧已到({screenWidth}x{screenHeight})");
             Status?.Invoke($"已连上 {screenWidth}x{screenHeight}");
         }
 
+        // 【不再为每块脏矩形拷一份】:帧缓冲本来就是整幅的,窗格要的也就是这块矩形,
+        // 按 SourceStride 直接读就行。以前这里 new byte[w*h*4] 再逐行 BlockCopy ——
+        // 一块全屏就是 4.7MB,直接落在大对象堆上;打开/关闭远端程序时服务端一口气下发
+        // 几十上百个 PDU,每个 PDU 一扔就是几十上百 MB 垃圾,GC 一停本地界面就卡一下,
+        // 画面也跟着晚到。现在只递一个引用,零分配零拷贝。
+        //
+        // 代价是帧缓冲的生命周期变成「回调返回即失效」:订阅方必须同步把像素拷走。
+        // 这也是 RemotePane.OnFrame 一进来就 Blit 的原因。
+        //
         Frame?.Invoke(new RemoteFrame
         {
             X = x,
             Y = y,
             Width = width,
             Height = height,
-            Block = block,
+            Source = frame.Pixels,
+            SourceStride = stride,
             ScreenWidth = screenWidth,
             ScreenHeight = screenHeight,
             Resized = resized,
@@ -973,7 +1018,7 @@ public sealed class RdpClient : IRemoteSession
                 // 初始化序列是「服务端 CAPS → 服务端 Monitor Ready → 本端 CAPS → 临时目录 → 格式表」。
                 // 以前在这里回了一条自造的 0x0010,rdpclip 收到未知类型就把整条通道判坏,
                 // 本端随后发的任何报文都不再被读(真机症状:一问三不回)。
-                if (CliprdrSendWildCapsResponse)
+                if (RdpDiagnostics.CliprdrSendWildCapsResponse)
                     SendCliprdr(RdpCliprdr.BuildCapsResponse(msg.Data));
                 break;
             }
@@ -1114,7 +1159,7 @@ public sealed class RdpClient : IRemoteSession
 
         _log($"RDP cliprdr 本端能力集已发出(文本 + 文件,{(longNames ? "长" : "短")}格式名)");
         uint? mirrorFlags = null, mirrorVersion = null;
-        if (CliprdrMirrorServerCaps)
+        if (RdpDiagnostics.CliprdrMirrorServerCaps)
         {
             lock (_clipLock)
             {
@@ -1315,7 +1360,7 @@ public sealed class RdpClient : IRemoteSession
             // 一并报「首选放置效果」,和 Windows rdpclip 的做法一致:对方的资源管理器
             // 靠它判断这次粘贴是「复制」还是「移动」。只报 COPY,绝不报 MOVE ——
             // 报 MOVE 的话远端会把原文件挪走,用户复制一次就变成了移动。
-            if (ClipOfferDropEffect)
+            if (RdpDiagnostics.ClipOfferDropEffect)
                 formats.Add(new RdpCliprdr.Format(RdpClipFiles.IdPreferredDropEffect,
                     RdpClipFiles.FormatPreferredDropEffect));
         }
@@ -1361,9 +1406,6 @@ public sealed class RdpClient : IRemoteSession
 
     /// <summary>"整个文件一把给"这类应答的上限。超了如实回 FAIL,不试图一口吞下几 GB。</summary>
     private const long ClipWholeFileLimit = 64L * 1024 * 1024;
-
-    /// <summary>诊断开关:本端格式表里要不要报「首选放置效果」。默认报。</summary>
-    public static bool ClipOfferDropEffect = true;
 
     /// <summary>短名模式下一条 FileContents 占一格格式表,能报出去的文件条数上限。</summary>
     private const int MaxClipOfferedFiles = 1024;

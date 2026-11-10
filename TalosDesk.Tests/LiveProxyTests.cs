@@ -185,7 +185,7 @@ public class LiveProxyTests
     }
 
     [Fact]
-    public void SilentLinkIsCaughtByHeartbeat()
+    public async Task SilentLinkIsCaughtByHeartbeat()
     {
         if (!Enabled)
             return;
@@ -206,8 +206,10 @@ public class LiveProxyTests
         // 两个方向都收不到任何东西,也不会抛异常。没有心跳的话读循环会一直卡在那儿。
         socks.Freeze();
 
-        Assert.True(reported.Task.Wait(TimeSpan.FromSeconds(20)), "链路静默 20 秒仍未上报断开,心跳没起作用");
-        Assert.Contains("心跳超时", reported.Task.Result);
+        // 别用 Task.Wait 堵测试线程(xUnit1031):等超时就等超时,把等待交回给调度器。
+        var finished = await Task.WhenAny(reported.Task, Task.Delay(TimeSpan.FromSeconds(20)));
+        Assert.True(finished == reported.Task, "链路静默 20 秒仍未上报断开,心跳没起作用");
+        Assert.Contains("心跳超时", await reported.Task);
     }
 
     private static DeviceRecord JumpDevice()

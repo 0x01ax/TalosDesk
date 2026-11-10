@@ -3,6 +3,7 @@ using System.IO;
 using System.Net.Sockets;
 using System.Text;
 using TalosDesk.Hosts;
+using TalosDesk.Net;
 
 namespace TalosDesk.Ssh;
 

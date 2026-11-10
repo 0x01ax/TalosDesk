@@ -252,6 +252,56 @@ public class ProxyConnectorTests
         Assert.Contains($"127.0.0.1:{port}", ex.Message);
     }
 
+    // ---- 协议无关入口:RDP / VNC / Telnet 走的就是这三条 ----
+
+    [Fact]
+    public void NeutralEntryIsDirectWhenNoProxyGiven()
+    {
+        using var echo = new FakeServer(s => Echo(s));
+
+        // 不传代理档就是直连 —— RDP/VNC/Telnet 的默认路径,行为必须和以前手写 TcpClient 一致
+        using var link = ProxyConnector.Connect("127.0.0.1", echo.Port, Timeout, proxy: null);
+
+        Assert.Equal("直连", link.Route);
+        Assert.Equal("ping", RoundTrip(link.Stream, "ping"));
+    }
+
+    [Fact]
+    public void NeutralEntryRoutesNonSshProtocolThroughSocks5()
+    {
+        using var socks = new FakeSocks5();
+
+        // 目标写成 3389:这条测试断的就是「RDP 也能挂代理档」——
+        // 以前 RdpConnection 自己 new TcpClient,代理只在 SSH 系生效。
+        using var link = ProxyConnector.Connect("rdp.example", 3389, Timeout,
+            new ProxyRecord { Kind = ProxyKind.Socks5, Host = "127.0.0.1", Port = socks.Port });
+
+        Assert.StartsWith("经 SOCKS5", link.Route);
+        Assert.Equal("rdp.example", socks.RequestedTarget);
+        Assert.Equal(3389, socks.RequestedPort);
+        Assert.Equal("x", RoundTrip(link.Stream, "x"));
+    }
+
+    [Fact]
+    public void NeutralEntryNamesTheProxyThatRefused()
+    {
+        // 先占一个端口再放掉,拿到的端口肯定没人监听
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+
+        var ex = Assert.Throws<SshException>(() =>
+        {
+            using var _ = ProxyConnector.Connect("127.0.0.1", 3389, Timeout,
+                new ProxyRecord { Kind = ProxyKind.Socks5, Host = "127.0.0.1", Port = port });
+        });
+
+        // 报错要说清哪一段挂了:是代理连不上,不是目标连不上
+        Assert.Contains("SOCKS5", ex.Message);
+        Assert.Contains($"127.0.0.1:{port}", ex.Message);
+    }
+
     // ---- 工具 ----
 
     private static string RoundTrip(Stream stream, string text)

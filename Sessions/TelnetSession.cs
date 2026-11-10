@@ -1,6 +1,8 @@
 using System.IO;
-using System.Net.Sockets;
 using System.Text;
+using TalosDesk.Hosts;
+using TalosDesk.Net;
+using TalosDesk.Ssh;
 
 namespace TalosDesk.Sessions;
 
@@ -38,13 +40,14 @@ public sealed class TelnetSession : ITerminalSession
 
     private readonly string _host;
     private readonly int _port;
+    private readonly ProxyRecord? _proxy;
     private readonly Action<string> _log;
     private readonly object _sync = new();
     private readonly List<byte[]> _backlog = new();
     private readonly List<byte> _pendingKeys = new();
 
-    private TcpClient? _client;
-    private NetworkStream? _stream;
+    private HostLink? _link;
+    private Stream? _stream;
     private bool _disposed;
     private int _cols;
     private int _rows;
@@ -93,10 +96,14 @@ public sealed class TelnetSession : ITerminalSession
         }
     }
 
-    public TelnetSession(string host, int port, int cols, int rows, Action<string> log)
+    /// <param name="proxy">设备挂的代理档。网络设备的 Console server 常在跳板后面,
+    /// 所以 telnet 也走同一条连路,不另开一条直连。</param>
+    public TelnetSession(string host, int port, int cols, int rows, Action<string> log,
+        ProxyRecord? proxy = null)
     {
         _host = host;
         _port = port;
+        _proxy = proxy;
         _cols = cols;
         _rows = rows;
         _log = log;
@@ -112,28 +119,26 @@ public sealed class TelnetSession : ITerminalSession
         {
             _log($"连接 telnet {_host}:{_port}");
 
-            var client = new TcpClient { NoDelay = true };
-            if (!client.ConnectAsync(_host, _port).Wait(TimeSpan.FromSeconds(15)))
-                throw new TimeoutException("连接超时");
-            client.ReceiveTimeout = 0;
+            var link = ProxyConnector.Connect(_host, _port, TimeSpan.FromSeconds(15), _proxy, _log);
+            _log($"连路 {link.Route} → {_host}:{_port}");
 
-            var stream = client.GetStream();
+            var stream = link.Stream;
             byte[] pending;
             lock (_sync)
             {
                 if (_disposed)
                 {
-                    client.Dispose();
+                    link.Dispose();
                     return;
                 }
 
-                _client = client;
+                _link = link;
                 _stream = stream;
                 pending = _pendingKeys.ToArray();
                 _pendingKeys.Clear();
             }
 
-            _log($"已连接 telnet {_host}:{_port}");
+            _log($"已连接 telnet {_host}:{_port}({link.Route})");
             if (pending.Length > 0)
                 SendData(pending);
 
@@ -150,8 +155,8 @@ public sealed class TelnetSession : ITerminalSession
             lock (_sync)
             {
                 _stream = null;
-                _client?.Dispose();
-                _client = null;
+                _link?.Dispose();
+                _link = null;
             }
 
             if (code == 0)
@@ -164,7 +169,7 @@ public sealed class TelnetSession : ITerminalSession
         ex is AggregateException { InnerException: { } inner } ? inner : ex;
 
     /// <summary>读循环:数据原样吐给终端,命令码就地处理,不往下传。</summary>
-    private void Pump(NetworkStream stream)
+    private void Pump(Stream stream)
     {
         var buffer = new byte[8 * 1024];
         var plain = new List<byte>(1024);
@@ -368,7 +373,7 @@ public sealed class TelnetSession : ITerminalSession
 
     public void Write(byte[] data)
     {
-        NetworkStream? stream;
+        Stream? stream;
         lock (_sync)
         {
             if (_disposed)
@@ -412,7 +417,7 @@ public sealed class TelnetSession : ITerminalSession
     /// <summary>原样上线,不做任何转义。命令帧和已经转义过的数据都走这里。</summary>
     private void WriteWire(byte[] payload)
     {
-        NetworkStream? stream;
+        Stream? stream;
         lock (_sync)
         {
             if (_disposed)
@@ -469,18 +474,18 @@ public sealed class TelnetSession : ITerminalSession
 
     public void Dispose()
     {
-        TcpClient? client;
+        HostLink? link;
         lock (_sync)
         {
             if (_disposed)
                 return;
             _disposed = true;
-            client = _client;
-            _client = null;
+            link = _link;
+            _link = null;
             _stream = null;
             _output = null;
         }
 
-        client?.Dispose();
+        link?.Dispose();
     }
 }

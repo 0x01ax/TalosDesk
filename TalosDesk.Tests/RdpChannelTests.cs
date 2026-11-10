@@ -62,7 +62,7 @@ public class RdpChannelTests
     public void MissingChunkSizeFallsBackToSpecDefault()
     {
         // chunkSize 是不可用的坏值(0)时按默认 1600 走:1600 字节正好一片,1601 就得两片。
-        Assert.Equal(1, RdpChannelChunker.Split(new byte[1600], 0).Count);
+        Assert.Single(RdpChannelChunker.Split(new byte[1600], 0));
         Assert.Equal(2, RdpChannelChunker.Split(new byte[1601], 0).Count);
     }
 

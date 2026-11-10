@@ -99,9 +99,10 @@ public sealed class TerminalPane : Grid, IDisposable
             (cols, rows) => OpenSsh(host, port, user, password, keyPath, true, cols, rows));
 
     /// <summary>Telnet 窗格。设备侧的登录提示是它自己弹的,我们只管字节流。</summary>
-    public static TerminalPane Telnet(string host, int port, string title) =>
+    /// <param name="proxy">设备挂的代理档,和 SSH 用同一条连路。</param>
+    public static TerminalPane Telnet(string host, int port, string title, ProxyRecord? proxy = null) =>
         new(title, $"{host}:{port}",
-            (cols, rows) => new TelnetSession(host, port, cols, rows, AppLog.Write));
+            (cols, rows) => new TelnetSession(host, port, cols, rows, AppLog.Write, proxy));
 
     /// <summary>串口窗格。一根 Console 线,设备那头是哑终端。</summary>
     public static TerminalPane Serial(string portName, int baudRate, string title) =>

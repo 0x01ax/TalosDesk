@@ -219,13 +219,7 @@ public static class RdpInput
         return [(byte)(EventCodeSync << 5 | toggle)];
     }
 
-    /// <summary>
-    /// length 字段是否只算事件字节(不含 fpInputHeader/length1)。
-    /// 探针用一个环境变量把它切成两种写法做单变量对照:规范在输入方向上只说了
-    /// “长度”而没说含不含头,这一字之差恰好能解释“服务端收了但不当回事”。
-    /// </summary>
-    private static readonly bool LengthExcludesHeader =
-        string.Equals(Environment.GetEnvironmentVariable("TALOS_FP_LEN"), "excl", StringComparison.OrdinalIgnoreCase);
+    // length 口径的探针开关 TALOS_FP_LEN 已收进 RdpDiagnostics.FastPathLengthExcludesHeader。
 
     /// <summary>
     /// 包成 TS_FP_INPUT_PDU(MS-RDPBCGR 2.2.8.1.2)。
@@ -258,7 +252,7 @@ public static class RdpInput
         const int headerBytes = 2;          // fpInputHeader + length1
         int total;
         bool wide;
-        if (LengthExcludesHeader)
+        if (RdpDiagnostics.FastPathLengthExcludesHeader)
         {
             total = bodyBytes.Length;
             wide = total >= 0x80;

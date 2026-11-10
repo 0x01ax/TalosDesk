@@ -3,58 +3,38 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using TalosDesk.Hosts;
+using TalosDesk.Net;
 
 namespace TalosDesk.Ssh;
-
-/// <summary>
-/// 一条到目标的「连路」:可能是一根直接的 TCP,也可能是从跳板机里伸出来的隧道。
-///
-/// 上层(SshTransport)只认 Stream,不关心脚底下是什么,所以这里统一成 Stream + 一个
-/// 给人看的 Route,出问题时日志里能说清"是直连失败还是跳板失败"。
-/// </summary>
-public sealed class HostLink : IDisposable
-{
-    private readonly IDisposable[] _owners;
-
-    internal HostLink(Stream stream, string route, params IDisposable[] owners)
-    {
-        Stream = stream;
-        Route = route;
-        _owners = owners;
-    }
-
-    public Stream Stream { get; }
-
-    /// <summary>"直连" / "经 SOCKS5 1.2.3.4:1080" / "经跳板机 堡垒-1"。</summary>
-    public string Route { get; }
-
-    public void Dispose()
-    {
-        // 反序:先拆隧道再关它下面那条连接,否则下面的连接一断,拆隧道的报文就发不出去了。
-        for (var i = _owners.Length - 1; i >= 0; i--)
-        {
-            try { _owners[i].Dispose(); }
-            catch (Exception) { /* 已经在拆了 */ }
-        }
-    }
-}
 
 /// <summary>
 /// 按代理档把连接铺到目标跟前。
 ///
 /// 跳板机是拿另一台设备的 SSH 连接开一条 direct-tcpip 通道,而那条设备自己也可以挂代理档,
 /// 于是多跳是递归出来的,不需要"第几跳"这种字段。成环在建立时检测。
+///
+/// 出口只有一个(返回 HostLink),所以 SSH / RDP / VNC / Telnet 共用这一份代理语义,
+/// 不用各自再实现一遍 SOCKS5 和 CONNECT。
 /// </summary>
 public static class ProxyConnector
 {
-    public static HostLink Connect(SshConnectOptions options, Action<string>? log = null)
+    public static HostLink Connect(SshConnectOptions options, Action<string>? log = null) =>
+        // timeout 用 SshConnectOptions.Timeout(TimeSpan.Zero 表示"用默认值");
+        // 非 SSH 协议按自己的超时习惯显式给。
+        Connect(options.Host, options.Port, options.Timeout, options.Proxy, log);
+
+    /// <summary>
+    /// 协议无关的入口:RDP / VNC / Telnet 都从这里拿连路。
+    /// proxy 为空就是直连,给了就按代理档铺(SOCKS5 / HTTP CONNECT / 跳板机,可多跳)。
+    /// </summary>
+    public static HostLink Connect(string host, int port, TimeSpan timeout, ProxyRecord? proxy,
+        Action<string>? log = null)
     {
         // 成环、跳板设备被删,这些光看引用关系就知道,没必要先连上第一跳再报 ——
         // A→B→A 要是等连上才发现,用户已经白等了两轮超时。
-        CheckChain(options.Proxy);
+        CheckChain(proxy);
 
-        return Connect(options.Proxy, options.Host, options.Port, options.Timeout, log,
-            new HashSet<string>(StringComparer.Ordinal));
+        return Open(proxy, host, port, timeout, log, new HashSet<string>(StringComparer.Ordinal));
     }
 
     /// <summary>
@@ -76,7 +56,7 @@ public static class ProxyConnector
         }
     }
 
-    private static HostLink Connect(ProxyRecord? proxy, string host, int port, TimeSpan timeout, Action<string>? log,
+    private static HostLink Open(ProxyRecord? proxy, string host, int port, TimeSpan timeout, Action<string>? log,
         HashSet<string> chain)
     {
         if (proxy is null)

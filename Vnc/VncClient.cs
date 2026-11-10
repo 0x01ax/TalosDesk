@@ -1,8 +1,10 @@
 using System.IO;
-using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using TalosDesk.Hosts;
+using TalosDesk.Net;
 using TalosDesk.Remote;
+using TalosDesk.Ssh;
 
 namespace TalosDesk.Vnc;
 
@@ -27,7 +29,7 @@ public sealed class VncClient : IRemoteSession
     private const byte HextileAnySubrects = 8;
     private const byte HextileSubrectsColoured = 16;
 
-    private readonly TcpClient _tcp;
+    private readonly HostLink _link;
     private readonly Stream _stream;
     private readonly VncReader _reader;
     private readonly VncWriter _writer;
@@ -51,10 +53,10 @@ public sealed class VncClient : IRemoteSession
     public int Width => _width;
     public int Height => _height;
 
-    private VncClient(TcpClient tcp, Action<string> log)
+    private VncClient(HostLink link, Action<string> log)
     {
-        _tcp = tcp;
-        _stream = tcp.GetStream();
+        _link = link;
+        _stream = link.Stream;
         _reader = new VncReader(_stream);
         _writer = new VncWriter(_stream);
         _log = log;
@@ -64,27 +66,31 @@ public sealed class VncClient : IRemoteSession
     /// 连一台 VNC 服务端并完成握手。失败直接抛 VncException,消息可以直接给用户看。
     /// 返回时画面还没到,读线程已经起来了。
     /// </summary>
-    public static VncClient Connect(string host, int port, string password, Action<string> log)
+    /// <param name="proxy">设备挂的代理档。为空直连;给了就走 SOCKS5 / HTTP CONNECT / 跳板机。</param>
+    public static VncClient Connect(string host, int port, string password, Action<string> log,
+        ProxyRecord? proxy = null)
     {
-        var tcp = new TcpClient { NoDelay = true };
+        HostLink link;
         try
         {
-            if (!tcp.ConnectAsync(host, port).Wait(TimeSpan.FromSeconds(8)))
-                throw new VncException($"连 {host}:{port} 超时");
+            link = ProxyConnector.Connect(host, port, TimeSpan.FromSeconds(8), proxy, log);
+            log($"连路 {link.Route} → {host}:{port}");
+        }
+        catch (Exception ex) when (ex is not VncException)
+        {
+            throw new VncException($"连 {host}:{port} 失败: {ex.Message}", ex);
+        }
 
-            var client = new VncClient(tcp, log);
+        try
+        {
+            var client = new VncClient(link, log);
             client.Handshake(password);
             client.Start();
             return client;
         }
-        catch (AggregateException ex) when (ex.InnerException is not null)
-        {
-            tcp.Dispose();
-            throw new VncException($"连 {host}:{port} 失败: {ex.InnerException.Message}", ex.InnerException);
-        }
         catch
         {
-            tcp.Dispose();
+            link.Dispose();
             throw;
         }
     }
@@ -612,17 +618,11 @@ public sealed class VncClient : IRemoteSession
     public void Dispose()
     {
         _alive = false;
-        try
-        {
-            _tcp.Close();
-        }
-        catch
-        {
-            // 关连接失败没什么可做的
-        }
 
         if (_loop is { IsAlive: true } && _loop != Thread.CurrentThread)
             _loop.Join(500);
-        _tcp.Dispose();
+
+        // 关流就够:HostLink 会按反序把底下的 socket / 跳板隧道一起拆掉。
+        _link.Dispose();
     }
 }

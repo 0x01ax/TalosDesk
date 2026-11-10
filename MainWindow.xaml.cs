@@ -63,6 +63,12 @@ public partial class MainWindow : Window
         VaultViewHost.SettingsRequested += () => AgentHost.ShowSettingsDialog();
 
         ShowView(AppViewKind.Vault);
+
+        // 顶栏自己当标题栏(见 MainWindow.xaml 的 WindowChrome):窗口状态变了要换图标 ——
+        // 最大化之后那个方块得变成"还原"的样子,否则用户没有任何地方能看出当前是哪种状态。
+        StateChanged += (_, _) => UpdateWindowStateVisual();
+        UpdateWindowStateVisual();
+
         Closed += (_, _) =>
         {
             CloseAllTabs();
@@ -93,6 +99,30 @@ public partial class MainWindow : Window
         _clipboard = new HostClipboard(this);
         _clipboard.LocalChanged += snap => _active?.Remote?.SendLocalClipboard(snap);
         Closed += (_, _) => _clipboard?.Dispose();
+    }
+
+    // ---- 窗口按钮 ----
+
+    // 顶栏就是标题栏,所以这三个按钮自己做 —— 系统那一栏已经去掉了(不用 WindowStyle=None 的话
+    // 它们会和顶栏叠在一起,白占一行)。
+
+    private void OnMinimizeWindow(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState.Minimized;
+
+    private void OnToggleMaximize(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void OnCloseWindow(object sender, RoutedEventArgs e) => Close();
+
+    /// <summary>最大化/还原的图标跟着状态换,提示文字一起改。</summary>
+    private void UpdateWindowStateVisual()
+    {
+        if (MaximizeGlyph is null)
+            return;
+
+        var maximized = WindowState == WindowState.Maximized;
+        MaximizeGlyph.Data = (Geometry)FindResource(maximized ? "IconWinRestore" : "IconWinMax");
+        MaximizeButton.ToolTip = maximized ? "还原" : "最大化";
     }
 
     // ---- 视图切换 ----
@@ -247,7 +277,8 @@ public partial class MainWindow : Window
 
         if (device.Protocol == HostProtocol.Telnet)
         {
-            AddTab(new SessionTab(title, () => TerminalPane.Telnet(device.Host, device.Port, title)));
+            AddTab(new SessionTab(title,
+                () => TerminalPane.Telnet(device.Host, device.Port, title, ProxyStore.Instance.Find(device.ProxyId))));
             DeviceStore.Instance.Touch(device);
             VaultViewHost.ReloadHosts();
             return;
@@ -260,7 +291,8 @@ public partial class MainWindow : Window
             if (string.IsNullOrEmpty(vncPassword) && !PasswordPrompt.TryAsk(this, device, out vncPassword))
                 return;
 
-            AddTab(new SessionTab(title, MakeVncPane(title, $"{device.Host}:{device.Port}", device.Host, device.Port, vncPassword)));
+            AddTab(new SessionTab(title, MakeVncPane(title, $"{device.Host}:{device.Port}", device.Host, device.Port, vncPassword,
+                ProxyStore.Instance.Find(device.ProxyId))));
             DeviceStore.Instance.Touch(device);
             VaultViewHost.ReloadHosts();
             return;
@@ -274,7 +306,7 @@ public partial class MainWindow : Window
                 return;
 
             AddTab(new SessionTab(title, MakeRdpPane(title, $"{device.Host}:{device.Port}",
-                device.Host, device.Port, device.User, rdpPassword)));
+                device.Host, device.Port, device.User, rdpPassword, ProxyStore.Instance.Find(device.ProxyId))));
             DeviceStore.Instance.Touch(device);
             VaultViewHost.ReloadHosts();
             return;
@@ -328,17 +360,20 @@ public partial class MainWindow : Window
     /// 这里不再 try/catch,免得同一个错误既弹框又画画。
     /// VNC 的尺寸由服务端定,窗格给的两个参数它用不上。
     /// </summary>
-    private static RemotePane MakeVncPane(string title, string subtitle, string host, int port, string password) =>
-        new(title, subtitle, (_, _) => VncClient.Connect(host, port, password, AppLog.Write));
+    private static RemotePane MakeVncPane(string title, string subtitle, string host, int port, string password,
+        ProxyRecord? proxy = null) =>
+        new(title, subtitle, (_, _) => VncClient.Connect(host, port, password, AppLog.Write, proxy));
 
     /// <summary>
     /// RDP 画面窗格。桌面尺寸跟着窗格走:连接时就按它当前大小要一块桌面,
     /// 之后窗口拖动/最大化会通过显示器布局通道(MS-RDPEDISP)让服务端改分辨率。
     /// </summary>
-    private static RemotePane MakeRdpPane(string title, string subtitle, string host, int port, string user, string password) =>
+    private static RemotePane MakeRdpPane(string title, string subtitle, string host, int port, string user, string password,
+        ProxyRecord? proxy = null) =>
         new(title, subtitle, (width, height) =>
         {
-            var client = RdpClient.Connect(host, port, user, password, AppLog.Write, width: width, height: height);
+            var client = RdpClient.Connect(host, port, user, password, AppLog.Write, width: width, height: height,
+                proxy: proxy);
 
             // 诊断开关:把服务端发的原始位图码流落盘。
             // 离线重放这份码流得到的画面就是「解码层」的真相,

@@ -20,6 +20,8 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
 - VT 屏幕缓冲:光标定位、清屏清行、插入删除、滚屏、保存恢复光标
 - 颜色:16 色 / 256 色 / 真彩、粗体提亮、反显,中文与 emoji 按双格对齐
 - 回滚 5000 行:滚轮、Shift+PageUp/PageDown、Ctrl+Home/End,右侧细滚动条
+- 渲染按行走:一屏拆成每行一个视觉,只有内容真变了的行才重排版 —— 输出洪水时不再一帧
+  重排上千个格子,光标闪烁只重画覆盖层
 - 选中复制:鼠标拖选高亮,Ctrl+C 有选区就复制、没选区才是中断
 - SSH 会话:自研传输层(版本交换 / 密钥交换 / 加解密 / 重协商)、口令与 keyboard-interactive 认证、
   主机指纹校验、pty 尺寸跟随窗口变化
@@ -52,14 +54,22 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
   `-R` 的固定端口被临时占用时退回让服务端重新分配
 - 连路代理:设备可以选一条代理档 —— 跳板机、SOCKS5、HTTP CONNECT。跳板机复用 SSH 的
   `direct-tcpip` 通道,把它包成一条普通流交给上层;跳板机本身是主机清单里的设备,那台设备
-  自己也能挂代理档,于是多跳是递归出来的。成环与悬空引用在建连之前就拒掉,不白等超时
+  自己也能挂代理档,于是多跳是递归出来的。成环与悬空引用在建连之前就拒掉,不白等超时。
+  这条连路(`HostLink`)不分协议:SSH 会话、SFTP、端口转发、监控、RDP、VNC、Telnet 都从
+  同一个出口拿流,只是串口是一根物理线,不经过它
 - SFTP:自研 SFTP v3(独立连接 + sftp 子系统),本机/远端双栏、可拖分隔、上传/下载、
   传输进度与历史;两侧都能新建目录,右键可重命名与删除
 - 智能体:OpenAI 兼容接口直连,三个工具(run_command / read_terminal / list_sessions),
-  run_command 必须人点「执行」才发到终端;面板在终端视图右侧可开合(368px)
+  run_command 必须人点「执行」才发到终端;面板在终端视图右侧可开合(368px)。
+  接口密钥只在内存里是明文,`settings.json` 里存的是 DPAPI 密文(跟设备口令同一套),
+  老版本留下的明文会在读入时自动换成密文
 - 深色主题集中在 `Themes/Dark.xaml`,XAML 里不写十六进制;标题栏跟随深色
-- 测试:`TalosDesk.Tests` 是 xunit 工程,169 项盖住屏幕网格、终端查找的列号映射、SSH 报文逐字节、
-  私钥解析、DPAPI、代理握手与跳板链路、转发探活与退避;`tools/test.ps1` 一条命令跑完。
+- 测试:`TalosDesk.Tests` 是 xunit 工程,279 项盖住屏幕网格、终端查找的列号映射、SSH 报文逐字节、
+  私钥解析、DPAPI、代理握手与跳板链路(含 RDP/VNC/Telnet 走的那个协议无关入口)、
+  连路的拆解顺序、转发探活与退避、RDP 诊断开关的默认值与通道声明位、
+  以及三层位图解码(更新解析、未压缩行序与 5/5/5~5/6/5 展开、交错 RLE、RDP 6.0 平面编码)、
+  日志队列的并发不丢行与后台自落盘、终端逐行重绘的比对边界、模型密钥的落盘形态;
+  `tools/test.ps1` 一条命令跑完。
   其中 8 项实机验证(203.0.113.27),靠环境变量开关
 - 打包:`tools/build.ps1` 出免安装目录 + zip,加 `-Setup` 再出安装包 exe
 
@@ -71,7 +81,8 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
 
 **只做了一层**
 
-- 代理:只接在 SSH 系(SSH 会话、SFTP、端口转发、监控);RDP / VNC / Telnet / 串口仍然直连
+- 代理:串口以外都走同一条连路,RDP / VNC / Telnet 已接入;串口是一根物理线,
+  没有"连路"这回事
 - RDP 静态虚拟通道:通道地基(分块/重组 + CS_NET 声明)已立起来,drdynvc 上的自适应分辨率通了。
   cliprdr(剪贴板)的文本与文件双向已通(见上),拖拽传输、目录递归复制还没做 ——
   协议清单里只报一层,目录条目取回时也只建那一层。
@@ -84,7 +95,7 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
   (RdpRdpdrDrive):CREATE 开根/子路径、QUERY_VOLUME 报真实盘量、QUERY_INFORMATION 回文件基本信息、
   QUERY_DIRECTORY 逐条枚举(先 `.``..` 再真实条目,取完回 STATUS_NO_MORE_FILES)、READ 按偏移读字节;
   路径解析把设备根钉死为前缀挡 `..` 越界,任何 WRITE/SET 一律回 STATUS_MEDIA_WRITE_PROTECTED。
-  169/169 单测绿(含逐字节应答校验与喂 IRP 序列的目录/读集成测试)。设备宣告默认仍关闭(Connect 的
+  279/279 单测绿(含逐字节应答校验与喂 IRP 序列的目录/读集成测试)。设备宣告默认仍关闭(Connect 的
   driveRedirection 参数,只在探针里开),以免默认把本地盘暴露给远端。
 - SFTP:续传、多选传输、改权限、远端文本编辑;上传/下载只处理单个文件,目录要自己进去
 - 监控:只能采 SSH 设备且需要已存口令;RDP / VNC / 串口没有采集项,如实写“采不到”
@@ -134,6 +145,8 @@ TalosDesk/
     KnownHosts.cs        主机指纹记录
     DeviceDialog.xaml(.cs)  新建/编辑主机
     PasswordPrompt.xaml(.cs) 临时问口令,不落盘
+  Net/
+    HostLink.cs          连路:一条流 + 要拆的东西(按反序拆)—— SSH / RDP / VNC / Telnet 共用
   Ssh/
     SshTransport.cs      传输层:版本交换、密钥交换、包层加解密、重协商
     SshKex.cs / SshCrypto.cs / SshHostKey.cs / SshWire.cs  算法与报文
@@ -142,7 +155,7 @@ TalosDesk/
     SftpClient.cs        SFTP v3:另开一条连接,开 session 通道 + sftp 子系统
     SshPortForward.cs    端口转发:global request + direct-tcpip / forwarded-tcpip 通道
     HeartbeatWatch.cs    探活的判定规则(一个周期探一次,三个周期没回音就判死) —— 纯函数
-    ProxyConnector.cs    连路:直连 / SOCKS5 / HTTP CONNECT / 跳板隧道,统一交回一条流
+    ProxyConnector.cs    连路:直连 / SOCKS5 / HTTP CONNECT / 跳板隧道,统一交回一条 HostLink
     SshPrivateKey.cs     私钥装载(OpenSSH / PEM 格式)
     SshAgent.cs          ssh-agent 客户端(命名管道)
     Umac.cs              UMAC-128(RFC 4418)
@@ -150,6 +163,7 @@ TalosDesk/
     ConPty.cs            ConPTY 会话:CreatePipe → CreatePseudoConsole → CreateProcess
     VtScreen.cs          VT 屏幕缓冲(字符网格 + 控制序列 + 回滚历史)
     TerminalSearch.cs    在格子上找子串,顺带记下字符来自哪一列(宽字符占两格)
+    RowRenderCache.cs    逐行重绘的比对表:内容没变的行不重画(行视觉逐个 RenderOpen)
     TerminalControl.cs   自绘渲染、选区、滚动、查找高亮、键盘映射
   Sessions/
     TerminalPane.cs      一个窗格 = 一个终端 + 一个会话,自己管生命周期
@@ -183,6 +197,7 @@ TalosDesk/
     RdpRdpdrDrive.cs     rdpdr 只读文件系统后端:IRP→本地盘映射、目录枚举、读文件
     RdpAsn1.cs / RdpWire.cs / RdpFrameReader.cs  DER 编解码与报文读写
     RdpTap.cs            诊断:把 TLS 记录按类型/长度成帧打出来
+    RdpDiagnostics.cs    诊断开关总闸:cliprdr 报文摆法、CS_NET 通道声明位、FastPath 长度口径
   Vnc/
     VncClient.cs         RFB 3.8 客户端:握手、安全类型、帧缓冲更新
     VncAuth.cs           VNC 认证
@@ -190,7 +205,7 @@ TalosDesk/
   Theming/
     DarkTitleBar.cs      标题栏跟随深色(DWM 属性)
   Agent/
-    Settings.cs          模型配置(%APPDATA%\TalosDesk\settings.json)
+    Settings.cs          模型配置(%APPDATA%\TalosDesk\settings.json);接口密钥只存 DPAPI 密文
     LlmClient.cs         OpenAI 兼容 /chat/completions,只用 System.Text.Json + HttpClient
     TerminalTools.cs     工具定义与执行
     AgentPanel.xaml(.cs) 右栏对话与命令审批卡片
@@ -199,6 +214,7 @@ TalosDesk/
     capture-window.ps1   只截应用窗口的截图工具,用于验证 UI 改动
     shot-page.ps1        点开某个工作区分区(可再点一个按钮)再截图,UI 冒烟用
     shot-term-search.ps1 开本机会话、打几行字、按 Ctrl+F 查找,截终端查找的图
+    shot-terminal-rows.ps1  开本机会话、敲一行算式、截两张图,核对逐行重绘后的首帧与增量更新
     shot-forward-reconnect.ps1  起假 SSH 服务端 → 启动转发 → 杀掉服务端 → 再拉起,截断线与恢复三张图
     shot-forward-live.ps1 同上,但真机在 relay 后面:杀掉 relay 就是真断线,截真机的断线与恢复
     stub_ssh.py          本机假 SSH 服务端(paramiko),网关可冻结/掐断,给探活和重连做验证

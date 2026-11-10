@@ -1,0 +1,107 @@
+using System.Globalization;
+
+namespace TalosDesk.Rdp;
+
+/// <summary>
+/// RDP 协议层的诊断开关,全部收在这一个类型里 —— 它们是探针阶段的遗留,过去散落在
+/// <see cref="RdpClient"/> / <see cref="RdpMcs"/> / <see cref="RdpCapabilities"/> / <see cref="RdpInput"/>,
+/// 谁也不知道到底有几处、哪一处被谁开着。
+///
+/// 这些开关会改变**发出去的字节**:能力集摆法、通道声明位、FastPath 长度字段口径。
+/// 产品路径必须全部取默认值,<c>RdpDiagnosticsTests</c> 把默认值钉住,改默认值就会红。
+///
+/// 有意**没有**搬进来的:
+/// <list type="bullet">
+/// <item><c>RdpClient.TraceBitmaps</c> / <c>MuteCliprdr</c> / <c>CliprdrShortNames</c> ——
+///   工具按单个 client 实例设(一次跑多个会话要分别开),是实例属性不是全局状态。</item>
+/// <item><c>RdpRleDecoder.TraceOrders</c> / <c>LastStop</c> / <c>RdpPlanarDecoder.LastStop</c> ——
+///   解码器内部逐块轨迹,被 <c>tools/</c> 下三十多处直接读,搬过来只是换个前缀。</item>
+/// <item>环境变量形式的探针 <c>RDP_TAP</c> / <c>TALOSDESK_RDP_DUMP</c> —— 它们只在进程
+///   启动时读一次,不构成全局可变状态,留在各自靠近数据路径的地方更好读。</item>
+/// </list>
+/// </summary>
+public static class RdpDiagnostics
+{
+    // ---- cliprdr(剪贴板)行为 ----
+
+    /// <summary>
+    /// 诊断开关:本端能力集不在会话就绪时抢先报,回到「等 Monitor Ready 才报」的老摆法。
+    /// </summary>
+    public static bool CliprdrLateCaps { get; set; }
+
+    /// <summary>
+    /// 诊断开关:把「能力交换收尾应答」那条**非规范**报文(0x0010)塞回通道。
+    /// MS-RDPECLIP 2.2.1 的 msgType 表止于 CB_UNLOCK_CLIPDATA(0x000B),3.1.4 的初始化序列
+    /// 也只有五步,没有这一步;历史上这个类型是照着一份误读文档加的,发给 rdpclip 之后
+    /// 整条通道再也不回话。留成开关只为在真机上做一次 A/B 复现。默认不发。
+    /// </summary>
+    public static bool CliprdrSendWildCapsResponse { get; set; }
+
+    /// <summary>
+    /// 诊断开关:本端能力集的 generalFlags 不报自己的 0x0E,而是原样镜像服务端的 0x3E
+    /// (多 CB_CAN_LOCK_CLIPDATA + 0x20 大文件那两位)。默认 false。
+    ///
+    /// 为什么值得试:出站投递已经被 rdpdr 钉死是通的(服务端在收到我们的 id 确认之后才发
+    /// 能力请求、设备清单也是逐台 status 0),而 cliprdr 这边发了 2000 条零回应。剩下的差别
+    /// 只在报文语义 —— 能力协商没谈拢,rdpclip 就可能停在"还没初始化完",一条都不再读。
+    /// </summary>
+    public static bool CliprdrMirrorServerCaps { get; set; }
+
+    /// <summary>诊断开关:本端格式表里要不要报「首选放置效果」。默认报。</summary>
+    public static bool ClipOfferDropEffect { get; set; } = true;
+
+    // ---- cliprdr 通道声明位(CS_NET 里的 channelOptions)----
+
+    /// <summary>
+    /// 诊断开关:声明 cliprdr 时抹掉 CHANNEL_OPTION_PERSISTENT(0x00200000)。默认 false。
+    /// </summary>
+    public static bool CliprdrDropPersistent { get; set; }
+
+    /// <summary>
+    /// 诊断开关:声明 cliprdr 时抹掉 CHANNEL_OPTION_ENCRYPT_RDP(0x40000000),
+    /// 即按 rdpdr 那种「不要求 RDP 安全层加密」的摆法报 0x80A00000。默认 false。
+    /// </summary>
+    public static bool CliprdrDropEncrypt { get; set; }
+
+    /// <summary>
+    /// 诊断开关:抹掉 CHANNEL_OPTION_SHOW_PROTOCOL(0x00200000)。名字和上面那条不同,
+    /// 但这一位就是 SHOW_PROTOCOL —— 上一轮把它误记成 PERSISTENT 试过一次,症状不变。
+    /// 留着是因为「抹一位」和「整条换掉」是两种试法,后面还要用。
+    /// </summary>
+    public static bool CliprdrDropShowProtocol { get; set; }
+
+    /// <summary>
+    /// 诊断开关:cliprdr 整条通道选项照抄 rdpdr 的 0x80800000(INITIALIZED + PRI_HIGH,
+    /// 不带 ENCRYPT_RDP、不带 COMPRESS、不带 SHOW_PROTOCOL)。默认 false。
+    ///
+    /// 到目前为止唯一双向可用的静态通道就是 rdpdr,而它是这批声明里唯一
+    /// 「连 ENCRYPT_RDP 都没带」的一条。前两轮只抹过单独一位,没试过完整照抄,
+    /// 剩下的差别位(COMPRESS_RDP 0x00C00000 那一族)只有整条换掉才能一次排除干净。
+    /// </summary>
+    public static bool CliprdrRdpdrOptions { get; set; }
+
+    // ---- 环境变量口径 ----
+
+    /// <summary>
+    /// 探针用的覆盖开关:环境变量 TALOS_INPUT_FLAGS(十六进制)非空时替代 inputFlags。
+    /// 排查「服务端认不认 FastPath 输入」时用来做单变量对照,产品路径不会设它。
+    /// </summary>
+    public static ushort? InputFlagsOverride { get; } =
+        ParseInputFlags(Environment.GetEnvironmentVariable("TALOS_INPUT_FLAGS"));
+
+    /// <summary>
+    /// length 字段是否只算事件字节(不含 fpInputHeader/length1)。
+    /// 探针用环境变量 TALOS_FP_LEN=excl 把它切成另一种写法做单变量对照:规范在输入方向上
+    /// 只说了“长度”而没说含不含头,这一字之差恰好能解释“服务端收了但不当回事”。
+    /// </summary>
+    public static bool FastPathLengthExcludesHeader { get; } =
+        ParseFastPathLength(Environment.GetEnvironmentVariable("TALOS_FP_LEN"));
+
+    /// <summary>解析 TALOS_INPUT_FLAGS:十六进制,解析不出来当作没设。</summary>
+    internal static ushort? ParseInputFlags(string? raw) =>
+        ushort.TryParse(raw, NumberStyles.HexNumber, null, out var flags) ? flags : null;
+
+    /// <summary>解析 TALOS_FP_LEN:只认 excl(不分大小写)。</summary>
+    internal static bool ParseFastPathLength(string? raw) =>
+        string.Equals(raw, "excl", StringComparison.OrdinalIgnoreCase);
+}

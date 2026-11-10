@@ -52,13 +52,31 @@ public static class RdpPlanarDecoder
     private const int NaBit = 0x20;
 
     /// <summary>
+    /// 解码用的临时平面缓冲(每线程一套,只扩容不释放)。
+    ///
+    /// 平面解码是屏幕级别的分配:一块 1444x810 的贴片要 4 个 1.17MB 平面再加一个
+    /// 4.7MB 的组合缓冲。服务端一次重绘能发几百块贴片,每块 new 一遍就是几十上百 MB
+    /// 垃圾 —— GC 一停本地界面就跟着卡,这也是「远端打开程序本地卡顿」的主因之一。
+    /// 收帧线程是单线程顺序解码,一套缓冲反复用就能把这条分配彻底抹掉。
+    /// </summary>
+    [ThreadStatic]
+    private static byte[][]? _planes;
+
+    [ThreadStatic]
+    private static byte[]? _combined;
+
+    /// <summary>
     /// 解一段 RDP 6.0 位图流,返回 BGRA 像素(自上而下,每像素 4 字节)。
     /// </summary>
     /// <param name="src">RDP6_BITMAP_STREAM 的字节。</param>
     /// <param name="width">贴片宽度。</param>
     /// <param name="height">贴片高度。</param>
-    /// <param name="out">解出来的 BGRA 像素,长度 = width * height * 4。</param>
+    /// <param name="out">解出来的 BGRA 像素,长度 ≥ width * height * 4。</param>
     /// <returns>成功返回 true;格式不认识或数据不足返回 false。</returns>
+    /// <remarks>
+    /// 【生命周期】返回的数组是每线程复用的解码缓冲,**到本线程下一次解码就失效**。
+    /// 调用方必须当场拷走(RdpFramebuffer.Apply 是同步 Blit),不能存起来晚点再用。
+    /// </remarks>
     public static bool TryDecompress(byte[] src, int width, int height, out byte[] @out)
     {
         @out = [];
@@ -90,7 +108,7 @@ public static class RdpPlanarDecoder
         }
 
         var planeSize = width * height;
-        var planes = new byte[4][];
+        var planes = RentPlanes(planeSize);
 
         try
         {
@@ -99,29 +117,27 @@ public static class RdpPlanarDecoder
             {
                 if (hasAlpha)
                 {
-                    if (!TryDecodePlane(src, pos, width, height, out planes[3], out var used))
+                    if (!TryDecodePlane(src, pos, width, height, planes[3], out var used))
                         return false;
 
                     pos += used;
                 }
                 else
                 {
-                    planes[3] = new byte[planeSize];
-                    for (var i = 0; i < planeSize; i++)
-                        planes[3][i] = 0xFF;
+                    Array.Fill(planes[3], (byte)0xFF, 0, planeSize);
                 }
 
-                if (!TryDecodePlane(src, pos, width, height, out planes[0], out var usedR))
+                if (!TryDecodePlane(src, pos, width, height, planes[0], out var usedR))
                     return false;
 
                 pos += usedR;
 
-                if (!TryDecodePlane(src, pos, width, height, out planes[1], out var usedG))
+                if (!TryDecodePlane(src, pos, width, height, planes[1], out var usedG))
                     return false;
 
                 pos += usedG;
 
-                if (!TryDecodePlane(src, pos, width, height, out planes[2], out var usedB))
+                if (!TryDecodePlane(src, pos, width, height, planes[2], out var usedB))
                     return false;
 
                 pos += usedB;
@@ -138,21 +154,19 @@ public static class RdpPlanarDecoder
 
                 if (hasAlpha)
                 {
-                    planes[3] = src[pos..(pos + planeSize)];
+                    Buffer.BlockCopy(src, pos, planes[3], 0, planeSize);
                     pos += planeSize;
                 }
                 else
                 {
-                    planes[3] = new byte[planeSize];
-                    for (var i = 0; i < planeSize; i++)
-                        planes[3][i] = 0xFF;
+                    Array.Fill(planes[3], (byte)0xFF, 0, planeSize);
                 }
 
-                planes[0] = src[pos..(pos + planeSize)];
+                Buffer.BlockCopy(src, pos, planes[0], 0, planeSize);
                 pos += planeSize;
-                planes[1] = src[pos..(pos + planeSize)];
+                Buffer.BlockCopy(src, pos, planes[1], 0, planeSize);
                 pos += planeSize;
-                planes[2] = src[pos..(pos + planeSize)];
+                Buffer.BlockCopy(src, pos, planes[2], 0, planeSize);
                 pos += planeSize;
 
                 // RLE==0 时末尾还有 1 字节 Pad。
@@ -171,13 +185,27 @@ public static class RdpPlanarDecoder
         }
     }
 
-    /// <summary>解一个颜色平面(带 RDP 6.0 RLE),返回平面字节和消费的源字节数。</summary>
-    private static bool TryDecodePlane(byte[] src, int start, int width, int height, out byte[] plane, out int used)
+    /// <summary>
+    /// 取一套可复用的平面缓冲。只扩容不缩 —— 贴片变小了不必重新分配,
+    /// 解码器只会写前 planeSize 字节。
+    /// </summary>
+    private static byte[][] RentPlanes(int planeSize)
     {
-        plane = [];
+        var planes = _planes ??= [new byte[0], new byte[0], new byte[0], new byte[0]];
+        for (var i = 0; i < planes.Length; i++)
+        {
+            if (planes[i].Length < planeSize)
+                planes[i] = new byte[planeSize];
+        }
+
+        return planes;
+    }
+
+    /// <summary>解一个颜色平面(带 RDP 6.0 RLE),返回消费的源字节数。</summary>
+    private static bool TryDecodePlane(byte[] src, int start, int width, int height, byte[] dst, out int used)
+    {
         used = 0;
 
-        var dst = new byte[width * height];
         var pos = start;
         var end = src.Length;
 
@@ -282,7 +310,6 @@ public static class RdpPlanarDecoder
             }
         }
 
-        plane = dst;
         used = pos - start;
         return true;
     }
@@ -290,7 +317,15 @@ public static class RdpPlanarDecoder
     private static byte[] Combine(byte[] r, byte[] g, byte[] b, byte[] a, int width, int height, bool yCoCg)
     {
         var count = width * height;
-        var result = new byte[count * 4];
+
+        // 输出缓冲同样复用:这是每块里最大的一笔分配(4 字节/像素),
+        // 也是 GC 最容易停一下的地方。
+        var result = _combined;
+        if (result is null || result.Length < count * 4)
+        {
+            result = new byte[count * 4];
+            _combined = result;
+        }
 
         for (var i = 0; i < count; i++)
         {

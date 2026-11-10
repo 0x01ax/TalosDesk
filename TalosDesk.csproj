@@ -38,6 +38,10 @@
   <!-- 口令加解密(DPAPI)是 internal 的,测试要直接验证它能原样解回来 -->
   <ItemGroup>
     <InternalsVisibleTo Include="TalosDesk.Tests" />
+    <!-- 探针工具(tools\rdp-check)要直接拼内部报文形状并读解码器轨迹:
+         BuildTsCredentials、RdpRleDecoder.LastStop 等都是 internal 的。
+         它以前是把产品源码 Link 进来编的,现在改成 ProjectReference,靠这条取得同等可见性。 -->
+    <InternalsVisibleTo Include="rdpcheck" />
   </ItemGroup>
 
 </Project>

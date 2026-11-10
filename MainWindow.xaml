@@ -8,7 +8,23 @@
         MinHeight="640" MinWidth="1120"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource BgBrush}"
-        FontFamily="{StaticResource UiFont}">
+        FontFamily="{StaticResource UiFont}"
+        WindowStyle="None">
+
+    <!--
+        自己去标题栏:系统那一条和下面这排工具是同一件事,叠成两栏纯属浪费一行高度。
+        WindowChrome 把非客户区接管过来,但保留系统的窗口行为:
+          · CaptionHeight = 顶栏高度 —— 顶栏空白处就是标题栏,能拖、双击最大化、贴边分屏、右键出系统菜单;
+          · ResizeBorderThickness —— 四边和四角还能拉伸;
+          · 顶栏里的按钮/标签得显式标 WindowChrome.IsHitTestVisibleInChrome,
+            否则鼠标事件先被当成「拖动窗口」吃掉(见下面各处的标记)。
+        最大化时的越界修正由 WindowChrome 自己做,不用手写 WM_GETMINMAXINFO。
+    -->
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="44" ResizeBorderThickness="6"
+                      GlassFrameThickness="-1" CornerRadius="0"
+                      UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
 
     <Grid>
         <Grid.RowDefinitions>
@@ -23,7 +39,13 @@
         -->
         <Border Grid.Row="0" Background="{StaticResource BgElevBrush}"
                 BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1">
-            <Grid Margin="14,0,10,0">
+          <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <Grid Grid.Column="0" Margin="14,0,10,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
@@ -53,7 +75,7 @@
 
                 <!-- 视图切换:图标 + 文字。图标的前景色跟着按钮走,选中时一起变亮。 -->
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
-                            Margin="18,0,10,0">
+                            Margin="18,0,10,0" WindowChrome.IsHitTestVisibleInChrome="True">
                     <Button x:Name="ViewVaultButton" Style="{StaticResource ViewTab}" Click="OnShowVault">
                         <StackPanel Orientation="Horizontal">
                             <Path Style="{StaticResource GlyphFit}" Width="13" Height="13"
@@ -84,12 +106,14 @@
                     <!-- 终端视图:会话标签。其它视图不放东西 —— 顶栏那几个按钮已经亮着当前视图了,
                          再在这里写一遍视图名就是重复。 -->
                     <ScrollViewer x:Name="TabScroll" HorizontalScrollBarVisibility="Hidden"
-                                  VerticalScrollBarVisibility="Disabled" Margin="0,0,8,0">
+                                  VerticalScrollBarVisibility="Disabled" Margin="0,0,8,0"
+                                  WindowChrome.IsHitTestVisibleInChrome="True">
                         <StackPanel x:Name="TabStrip" Orientation="Horizontal" VerticalAlignment="Center" />
                     </ScrollViewer>
                 </Grid>
 
-                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center"
+                            WindowChrome.IsHitTestVisibleInChrome="True">
                     <Button x:Name="SplitButton" Style="{StaticResource TopToolButton}" Click="OnSplit"
                             ToolTip="左右分屏">
                         <TextBlock Text="分屏" FontSize="11.5" Foreground="{StaticResource TextFaintBrush}"
@@ -119,6 +143,33 @@
                     </Button>
                 </StackPanel>
             </Grid>
+
+            <!--
+                窗口按钮:顶栏就是标题栏,所以最小化/最大化/关闭贴着右上角,和系统那三个同一个位置。
+                它们必须标 IsHitTestVisibleInChrome,不然点下去只会拖动窗口。
+            -->
+            <StackPanel Grid.Column="1" Orientation="Horizontal"
+                        WindowChrome.IsHitTestVisibleInChrome="True">
+                <Button x:Name="MinimizeButton" Style="{StaticResource CaptionButton}"
+                        Click="OnMinimizeWindow" ToolTip="最小化">
+                    <Path Style="{StaticResource Glyph}" Width="11" Height="11"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          Data="{StaticResource IconWinMin}" />
+                </Button>
+                <Button x:Name="MaximizeButton" Style="{StaticResource CaptionButton}"
+                        Click="OnToggleMaximize" ToolTip="最大化">
+                    <Path x:Name="MaximizeGlyph" Style="{StaticResource Glyph}" Width="11" Height="11"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          Data="{StaticResource IconWinMax}" />
+                </Button>
+                <Button x:Name="CloseWindowButton" Style="{StaticResource CaptionButton}" Tag="close"
+                        Click="OnCloseWindow" ToolTip="关闭">
+                    <Path Style="{StaticResource Glyph}" Width="11" Height="11"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          Data="{StaticResource IconWinClose}" />
+                </Button>
+            </StackPanel>
+          </Grid>
         </Border>
 
         <!--

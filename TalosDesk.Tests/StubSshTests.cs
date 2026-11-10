@@ -25,7 +25,7 @@ public class StubSshTests
     private const string Password = "talos-stub";
 
     [Fact]
-    public void SilentLinkIsCaughtByHeartbeat()
+    public async Task SilentLinkIsCaughtByHeartbeat()
     {
         using var stub = StubSsh.Start();
         if (stub is null)
@@ -38,12 +38,12 @@ public class StubSshTests
         // 连接还在,字节不再流动 —— 没有心跳的话读循环会在这里一直卡到超时。
         stub.Freeze();
 
-        Assert.True(reported.Task.Wait(TimeSpan.FromSeconds(20)), "链路静默 20 秒仍未上报断开,心跳没起作用");
-        Assert.Contains("心跳超时", reported.Task.Result);
+        Assert.True(await Within(reported.Task, 20), "链路静默 20 秒仍未上报断开,心跳没起作用");
+        Assert.Contains("心跳超时", await reported.Task);
     }
 
     [Fact]
-    public void LinkThatActuallyBreaksIsReportedRightAway()
+    public async Task LinkThatActuallyBreaksIsReportedRightAway()
     {
         using var stub = StubSsh.Start();
         if (stub is null)
@@ -54,9 +54,9 @@ public class StubSshTests
 
         stub.Drop();
 
-        Assert.True(reported.Task.Wait(TimeSpan.FromSeconds(10)), "链路断开 10 秒内没有上报");
+        Assert.True(await Within(reported.Task, 10), "链路断开 10 秒内没有上报");
         // 这条走的是读循环抛异常那条路,不是心跳判定 —— 两者不能混为一谈。
-        Assert.DoesNotContain("心跳超时", reported.Task.Result);
+        Assert.DoesNotContain("心跳超时", await reported.Task);
     }
 
     [Fact]
@@ -113,6 +113,14 @@ public class StubSshTests
         forwarder.Disconnected += reason => reported.TrySetResult(reason);
         return reported;
     }
+
+    /// <summary>
+    /// 等 <paramref name="task"/> 落定,最多等 <paramref name="seconds"/> 秒。
+    /// 不用 <c>Task.Wait</c>/<c>.Result</c> 阻塞测试线程 ——
+    /// 那是 xUnit1031 警告的由来,真碰上调度不巧时还会把测试自己卡死。
+    /// </summary>
+    private static async Task<bool> Within(Task task, int seconds) =>
+        await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(seconds))) == task;
 }
 
 /// <summary>本机回显服务:-L 的另一头,用来证明转发链路上真的能过字节。</summary>

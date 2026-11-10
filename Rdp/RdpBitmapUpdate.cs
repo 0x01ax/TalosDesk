@@ -92,6 +92,13 @@ public static class RdpBitmapUpdate
 
             var payload = reader.Raw(length);
 
+            // 声明了 TS_CD_HEADER 却连 8 字节都不到,报文自己就不自洽。
+            // 以前这里直接切片,越界抛的是 ArgumentOutOfRangeException —— 不是 RdpException,
+            // 上层的 catch 接不住,一条坏矩形就能把整条收帧线程打断。
+            if (hasCdHeader && bpp != 32 && payload.Length < TsCdHeaderLength)
+                throw new RdpException(
+                    $"位图矩形 {width}x{height}@{bpp}bpp 声明了 TS_CD_HEADER,但只有 {payload.Length} 字节");
+
             // 32bpp 的压缩位图走 RDP 6.0 平面编码(见 IsPlanarCompressed 的说明),
             // 它的码流开头就是 FormatHeader,没有 TS_CD_HEADER。实测 .59 上的服务端
             // 虽然把 flags 置成 0x0001(按规范应该带头),实际却没发那 8 字节 ——
@@ -166,6 +173,10 @@ public sealed class RdpFramebuffer
         int stride;
         bool topDown;
 
+        // 平面解码出来的像素在 Combine 里已经补过 alpha=FF,贴图时不用再补一遍。
+        // 全屏 1.17M 像素就是少 1.17M 次字节写 —— 小钱,但白送。
+        var alphaIsOpaque = rect.IsPlanarCompressed;
+
         if (rect.IsCompressed)
         {
             if (rect.IsPlanarCompressed)
@@ -209,12 +220,14 @@ public sealed class RdpFramebuffer
             topDown = false;
         }
 
-        Blit(source, rect, bytesPerPixel, stride, topDown, ref _pixelBytes);
+        Blit(source, rect, bytesPerPixel, stride, topDown, alphaIsOpaque, ref _pixelBytes);
 
         RectCount++;
     }
 
-    private void Blit(byte[] source, RdpBitmapRect rect, int bytesPerPixel, int stride, bool topDown, ref long pixelBytes)
+    private void Blit(
+        byte[] source, RdpBitmapRect rect, int bytesPerPixel, int stride, bool topDown, bool alphaIsOpaque,
+        ref long pixelBytes)
     {
         var written = 0L;
 
@@ -240,8 +253,11 @@ public sealed class RdpFramebuffer
             {
                 var dstRow = (dstY * Width + rect.DestLeft) * 4;
                 Buffer.BlockCopy(source, srcRow, Pixels, dstRow, rowBytes);
-                for (var i = dstRow + 3; i < dstRow + rowBytes; i += 4)
-                    Pixels[i] = 0xFF;
+                if (!alphaIsOpaque)
+                {
+                    for (var i = dstRow + 3; i < dstRow + rowBytes; i += 4)
+                        Pixels[i] = 0xFF;
+                }
 
                 written += rect.Width;
                 continue;

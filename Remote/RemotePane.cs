@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -110,6 +111,18 @@ public sealed class RemotePane : Grid, IDisposable
 
     /// <summary>通过了首屏闸门的帧数。</summary>
     public int FramesPassed => _framesPassed;
+
+    /// <summary>
+    /// 上屏耗时统计。上屏跑在 UI 线程上 —— 这里要是每帧几毫秒,本地界面就会
+    /// 跟着远端画面一起顿。脏区占比一并报出来,是为了分辨「帧太密」和「每帧都把整屏当脏区」。
+    /// 每 3 秒落一行,和 RdpClient 的解码统计对得上时间。
+    /// </summary>
+    private long _presentWindowTicks = Stopwatch.GetTimestamp();
+    private long _presentTicks;
+    private long _presentMaxTicks;
+    private int _presentCount;
+    private long _presentDirtyPixels;
+    private long _presentScreenPixels;
 
     /// <summary>
     /// 上一次上屏的来源。用来定位「谁把闸门绕过去了」。
@@ -977,8 +990,9 @@ public sealed class RemotePane : Grid, IDisposable
         if (_disposed || _closed)
             return;
 
+        var startedAt = Stopwatch.GetTimestamp();
+
         int l, t, w, h, bw, bh;
-        byte[] snap;
         lock (_gate)
         {
             if (_back is null || _dirtyR < _dirtyL)
@@ -991,17 +1005,8 @@ public sealed class RemotePane : Grid, IDisposable
             t = _dirtyT;
             w = _dirtyR - l + 1;
             h = _dirtyB - t + 1;
-            _dirtyL = int.MaxValue;
-            _dirtyT = int.MaxValue;
-            _dirtyR = -1;
-            _dirtyB = -1;
             bw = _backW;
             bh = _backH;
-
-            // 快照脏区,好让 WritePixels 在锁外跑,收帧线程不被 UI 卡住。
-            snap = new byte[w * h * 4];
-            for (var y = 0; y < h; y++)
-                Buffer.BlockCopy(_back, ((t + y) * bw + l) * 4, snap, y * w * 4, w * 4);
         }
 
         // 会话刚改过尺寸:先按新尺寸重建画布,再上屏。
@@ -1021,10 +1026,75 @@ public sealed class RemotePane : Grid, IDisposable
             UpdateViewTransform();
         }
 
-        _bitmap.WritePixels(new Int32Rect(l, t, w, h), snap, w * 4, 0);
+        // 直接往 WriteableBitmap 的后备存储里搬脏区,只走一遍内存。
+        //
+        // 以前是「先拷进一块快照缓冲,再让 WritePixels 把快照拷进后备存储」——
+        // 整屏刷新时同一份 4.7MB 要搬两遍。真机实测那两次 27ms 的上屏尖峰就出在这。
+        //
+        // 拷贝必须在 _gate 里做:以前靠「快照已经拷完」把收帧线程隔开,现在目标就是
+        // 后备存储,只能自己把这段时间挡住。Lock 会挡住 WPF 渲染线程,所以锁内只留
+        // 纯 memcpy,不写日志、不碰 UI。
+        _bitmap.Lock();
+        var stale = false;
+        try
+        {
+            lock (_gate)
+            {
+                // 两次取脏区之间尺寸可能变过(重连/改窗口),那这一轮作废 ——
+                // 脏标记不动,下面按新尺寸重新排一次。
+                if (_dirtyR < _dirtyL || _back is null || _backW != bw || _backH != bh)
+                {
+                    stale = true;
+                }
+                else
+                {
+                    _dirtyL = int.MaxValue;
+                    _dirtyT = int.MaxValue;
+                    _dirtyR = -1;
+                    _dirtyB = -1;
+
+                    var dstBase = _bitmap.BackBuffer;
+                    var dstStride = _bitmap.BackBufferStride;
+                    var srcStride = bw * 4;
+                    var rowBytes = w * 4;
+
+                    if (dstStride == srcStride && l == 0 && rowBytes == srcStride)
+                    {
+                        // 整行覆盖(全屏刷新就是这种):源和目的布局一致,一次搬完。
+                        Marshal.Copy(_back, t * srcStride, IntPtr.Add(dstBase, t * dstStride), h * srcStride);
+                    }
+                    else
+                    {
+                        for (var y = 0; y < h; y++)
+                        {
+                            Marshal.Copy(
+                                _back,
+                                (t + y) * srcStride + l * 4,
+                                IntPtr.Add(dstBase, (t + y) * dstStride + l * 4),
+                                rowBytes);
+                        }
+                    }
+
+                    _bitmap.AddDirtyRect(new Int32Rect(l, t, w, h));
+                }
+            }
+        }
+        finally
+        {
+            _bitmap.Unlock();
+        }
+
+        if (stale)
+        {
+            // 脏标记还在,重新排一轮:下一轮按新尺寸重建画布。
+            SchedulePresent("drain");
+            return;
+        }
+
         _lastPresentTicks = Stopwatch.GetTimestamp();
         LastPresentSource = _presentSource;
         Presents++;
+        CountPresent(_lastPresentTicks - startedAt, w * h, bw * bh);
 
         // 【首屏收尾】画面第一次真的上屏了 —— 把遮罩收掉。
         //
@@ -1064,6 +1134,40 @@ public sealed class RemotePane : Grid, IDisposable
             }
             _drainScheduled = false;
         }
+    }
+
+    /// <summary>
+    /// 累加上屏耗时,满一个统计窗口就落一行日志。
+    /// 脏区占比能把两种完全不同的慢区分开:占比高就是每帧都在重传整屏,
+    /// 占比低但次数多就是帧太密 —— 两种改法不一样。
+    /// </summary>
+    private void CountPresent(long elapsedTicks, int dirtyPixels, int screenPixels)
+    {
+        _presentCount++;
+        _presentTicks += elapsedTicks;
+        _presentDirtyPixels += dirtyPixels;
+        _presentScreenPixels += screenPixels;
+        if (elapsedTicks > _presentMaxTicks)
+            _presentMaxTicks = elapsedTicks;
+
+        var window = Stopwatch.GetTimestamp() - _presentWindowTicks;
+        if (window < Stopwatch.Frequency * 3)
+            return;
+
+        var totalMs = _presentTicks * 1000.0 / Stopwatch.Frequency;
+        var maxMs = _presentMaxTicks * 1000.0 / Stopwatch.Frequency;
+        var share = _presentScreenPixels <= 0
+            ? 0
+            : _presentDirtyPixels * 100.0 / _presentScreenPixels;
+        AppLog.Write($"RDP 上屏统计: {window * 1.0 / Stopwatch.Frequency:F1}s 内 {_presentCount} 次," +
+            $"合计 {totalMs:F0}ms  单次峰值 {maxMs:F1}ms  脏区平均 {share:F0}%");
+
+        _presentWindowTicks = Stopwatch.GetTimestamp();
+        _presentCount = 0;
+        _presentTicks = 0;
+        _presentMaxTicks = 0;
+        _presentDirtyPixels = 0;
+        _presentScreenPixels = 0;
     }
 
     /// <summary>
@@ -1127,7 +1231,13 @@ public sealed class RemotePane : Grid, IDisposable
     /// <summary>把一帧并进后备缓冲,撑大脏包围盒。只在 _gate 内调用。</summary>
     private void Blit(RemoteFrame frame)
     {
-        if (_back is not { } back || frame.Block.Length == 0)
+        if (_back is not { } back)
+            return;
+
+        // 像素可能来自会话的整幅帧缓冲(RDP 直接递引用,零拷贝),也可能是脏块本身(VNC)。
+        // 两者只差行跨距和首像素下标,取值口径收在 RemoteFrame 里。
+        var source = frame.PixelSource;
+        if (source.Length == 0)
             return;
 
         var x0 = Math.Max(0, frame.X);
@@ -1138,14 +1248,15 @@ public sealed class RemotePane : Grid, IDisposable
             return;
 
         var rowBytes = (x1 - x0) * 4;
-        var srcStride = frame.Width * 4;
+        var srcStride = frame.PixelStride;
+        var srcBase = frame.PixelOffset;
         for (var y = y0; y < y1; y++)
         {
-            var srcRow = (y - frame.Y) * srcStride + (x0 - frame.X) * 4;
-            if (srcRow + rowBytes > frame.Block.Length)
+            var srcRow = srcBase + ((y - frame.Y) * srcStride) + ((x0 - frame.X) * 4);
+            if (srcRow + rowBytes > source.Length)
                 break; // 帧数据被截断:画到这儿为止,别越界。
 
-            Buffer.BlockCopy(frame.Block, srcRow, back, (y * _backW + x0) * 4, rowBytes);
+            Buffer.BlockCopy(source, srcRow, back, (y * _backW + x0) * 4, rowBytes);
         }
 
         if (x0 < _dirtyL) _dirtyL = x0;

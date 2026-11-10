@@ -1,18 +1,52 @@
 using System.IO;
+using System.Text;
 
 namespace TalosDesk;
 
 /// <summary>
 /// 桌面版自己的运行日志。终端类软件出错时窗口往往正开着,
 /// 弹窗会把用户挡在外面,所以失败一律先落盘再在状态栏提示。
+///
+/// 【为什么是队列 + 后台线程】
+/// 调用点遍布收帧线程、SSH 读线程、PTY 泵线程 —— 一次 <c>Write</c> 卡在磁盘 I/O 上,
+/// 表现就是画面一点点爬着渲染、键盘半秒才回显。所以 <c>Write</c> 只入队,真正的写盘
+/// 交给一条后台线程按批做:高频时一口气写一批(一次 syscall),低频时最多晚
+/// <see cref="FlushInterval"/> 毫秒落盘。
+///
+/// 入队和写盘用两把锁分开:<c>Write</c> 只碰队列锁,永远不因为磁盘慢而被拖住。
+///
+/// 【会丢什么】
+/// 进程被强杀时,队列里最多剩 <see cref="FlushInterval"/> 毫秒的内容没落盘。
+/// 正常退出走 <see cref="Shutdown"/> 排空;真正的崩溃现场(未处理异常)由
+/// <see cref="Flush"/> 在崩溃处理里补一次。
 /// </summary>
 internal static class AppLog
 {
-    private static readonly object Gate = new();
+    /// <summary>队列攒这么久还没等到下一批就落盘。</summary>
+    private const int FlushInterval = 250;
+
+    /// <summary>队列上限。超过说明盘写不动了,丢新行比把内存吃光好 —— 但要记下丢了多少。</summary>
+    private const int MaxPendingLines = 4096;
+
+    private static readonly object QueueLock = new();
+    private static readonly object IoLock = new();
+    private static readonly Queue<string> Pending = new();
+    private static readonly AutoResetEvent Work = new(false);
+
     private static string _path = BuildPath();
+    private static StreamWriter? _writer;
+    private static Thread? _pump;
+    private static int _dropped;
 
     /// <summary>当前实际在写的文件。写不进本地目录时会变成临时目录下的那个。</summary>
-    public static string FilePath => _path;
+    public static string FilePath
+    {
+        get
+        {
+            lock (IoLock)
+                return _path;
+        }
+    }
 
     private static string BuildPath()
     {
@@ -35,37 +69,135 @@ internal static class AppLog
     public static void Write(string message)
     {
         var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}";
-        lock (Gate)
+        lock (QueueLock)
         {
-            // 常驻追加句柄:File.AppendAllText 每行都要开/写/关一次文件,
-            // 画面刷新这类高频日志会把调用线程卡在磁盘 I/O 上。
-            // AutoFlush 保证进程崩了日志也已经在盘上——日志不能为了省几次写而丢现场。
-            for (var attempt = 0; attempt < 2; attempt++)
+            if (_pump is null)
+                StartPumpLocked();
+
+            if (Pending.Count >= MaxPendingLines)
             {
-                try
-                {
-                    (_writer ??= Open(_path)).Write(line);
-                    return;
-                }
-                catch
-                {
-                    // 本地目录写不进去(权限、磁盘、句柄)就退到临时目录。
-                    // 出问题时日志就是唯一的现场,不能因为位置写不进去就整条丢掉 ——
-                    // 而“写不进LOCALAPPDATA”和“进程在受限上下文里”往往是同一个原因。
-                    try { _writer?.Dispose(); } catch { }
-                    _writer = null;
-                    var fallback = Path.Combine(Path.GetTempPath(), "talosdesk.log");
-                    if (string.Equals(_path, fallback, StringComparison.OrdinalIgnoreCase))
-                        return; // 临时目录也不行,只能放弃
-                    _path = fallback;
-                }
+                _dropped++;
+                return;
+            }
+
+            Pending.Enqueue(line);
+        }
+
+        Work.Set();
+    }
+
+    /// <summary>把队列里剩下的行写下去。退出前、以及崩溃处理里调用。</summary>
+    public static void Flush()
+    {
+        string text;
+        lock (QueueLock)
+            text = DrainLocked();
+
+        lock (IoLock)
+            EmitLocked(text);
+    }
+
+    /// <summary>退出前收尾:排空队列并关掉句柄。</summary>
+    internal static void Shutdown()
+    {
+        Flush();
+        lock (IoLock)
+        {
+            try { _writer?.Dispose(); } catch { }
+            _writer = null;
+        }
+    }
+
+    /// <summary>测试专用:把日志改到指定文件。必须在写之前调用。</summary>
+    internal static void Redirect(string path)
+    {
+        lock (IoLock)
+        {
+            try { _writer?.Dispose(); } catch { }
+            _writer = null;
+            _path = path;
+        }
+    }
+
+    private static void StartPumpLocked()
+    {
+        _pump = new Thread(Pump)
+        {
+            IsBackground = true,
+            Name = "talosdesk-log",
+        };
+        _pump.Start();
+    }
+
+    private static void Pump()
+    {
+        while (true)
+        {
+            // 有活就立刻醒,没活等够一个间隔再兜底落盘。
+            Work.WaitOne(FlushInterval);
+
+            string text;
+            lock (QueueLock)
+                text = DrainLocked();
+
+            if (text.Length == 0)
+                continue;
+
+            lock (IoLock)
+                EmitLocked(text);
+        }
+    }
+
+    /// <summary>把队列拼成一段文本(调用方持 QueueLock)。</summary>
+    private static string DrainLocked()
+    {
+        if (Pending.Count == 0 && _dropped == 0)
+            return "";
+
+        var builder = new StringBuilder(Pending.Count * 80);
+        if (_dropped > 0)
+        {
+            builder.Append($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} 日志队列溢出,丢弃 {_dropped} 行{Environment.NewLine}");
+            _dropped = 0;
+        }
+
+        while (Pending.Count > 0)
+            builder.Append(Pending.Dequeue());
+
+        return builder.ToString();
+    }
+
+    /// <summary>真正写盘(调用方持 IoLock)。</summary>
+    private static void EmitLocked(string text)
+    {
+        if (text.Length == 0)
+            return;
+
+        // 常驻追加句柄:每行开/写/关一次文件会让一次日志变成三次 syscall。
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                var writer = _writer ??= Open(_path);
+                writer.Write(text);
+                writer.Flush();
+                return;
+            }
+            catch
+            {
+                // 本地目录写不进去(权限、磁盘、句柄)就退到临时目录。
+                // 出问题时日志就是唯一的现场,不能因为位置写不进去就整条丢掉 ——
+                // 而“写不进LOCALAPPDATA”和“进程在受限上下文里”往往是同一个原因。
+                try { _writer?.Dispose(); } catch { }
+                _writer = null;
+                var fallback = Path.Combine(Path.GetTempPath(), "talosdesk.log");
+                if (string.Equals(_path, fallback, StringComparison.OrdinalIgnoreCase))
+                    return; // 临时目录也不行,只能放弃
+                _path = fallback;
             }
         }
     }
 
     private static StreamWriter Open(string path) =>
-        new(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
-        { AutoFlush = true };
-
-    private static StreamWriter? _writer;
+        new(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite));
 }

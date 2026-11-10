@@ -92,8 +92,30 @@ public sealed class RemoteFrame
     public int Width { get; init; }
     public int Height { get; init; }
 
-    /// <summary>脏矩形的像素,步长 = Width * 4。</summary>
+    /// <summary>脏矩形的像素,步长 = Width * 4。Source 非空时不用它。</summary>
     public byte[] Block { get; init; } = [];
+
+    /// <summary>
+    /// 整幅帧缓冲。会话手里本来就有一份完整的画面,再为每块脏矩形拷一份纯属白发 ——
+    /// 1440x810 一块就是 4.7MB,每帧一次就是大对象堆上的定时炸弹(GC 一抖,本地界面就跟着卡)。
+    /// 给了它之后 <see cref="Block"/> 为空,像素直接按 <see cref="SourceStride"/> 从整幅缓冲里取。
+    ///
+    /// 【生命周期】只在 Frame 回调当场有效 —— 那是收帧线程的私有缓冲,一旦回调返回,
+    /// 下一条更新就会覆写它。订阅方必须在回调里把像素拷走(RemotePane 就是这么做的)。
+    /// </summary>
+    public byte[]? Source { get; init; }
+
+    /// <summary>Source 的行跨距(字节)。</summary>
+    public int SourceStride { get; init; }
+
+    /// <summary>像素来源:能用整幅缓冲就用它,否则用 Block(VNC 这种一块一块给的)。</summary>
+    public byte[] PixelSource => Source ?? Block;
+
+    /// <summary>PixelSource 的行跨距。</summary>
+    public int PixelStride => Source is not null ? SourceStride : Width * 4;
+
+    /// <summary>矩形首像素在 PixelSource 里的字节下标。</summary>
+    public int PixelOffset => Source is not null ? (Y * SourceStride) + (X * 4) : 0;
 
     /// <summary>当前整幅画面的尺寸,画布按它定大小。</summary>
     public int ScreenWidth { get; init; }

@@ -176,7 +176,7 @@ public static class RdpCliprdr
     /// <summary>
     /// 【非规范,默认不发】按当初误读的「收尾应答」摆法造一条 0x0010:正文是服务端能力集的
     /// 原样拷贝。规范里没有这条报文,见 <see cref="MsgCapsResponse"/>。
-    /// 只由 RdpClient.CliprdrSendWildCapsResponse 这个 A/B 开关调用。
+    /// 只由 RdpDiagnostics.CliprdrSendWildCapsResponse 这个 A/B 开关调用。
     /// </summary>
     public static byte[] BuildCapsResponse(byte[] serverCapabilityBody) =>
         Build(MsgCapsResponse, 0, serverCapabilityBody);

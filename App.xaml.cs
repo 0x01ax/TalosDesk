@@ -16,12 +16,22 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        // 日志是队列 + 后台批量写的(见 AppLog)。进程真要倒下时得把队列里剩下的行抢出来,
+        // 否则崩溃现场恰好是“最后 250 毫秒”——也就是最想看的那段。
+        AppDomain.CurrentDomain.UnhandledException += (_, _) => AppLog.Flush();
+
         RdpVerify = ParseRdpVerify(e.Args);
 
         // 启动就把运行环境的判断依据记下来:本机终端点不开时,先看这一行是谁拉起的、权限到哪一级。
         // 日志位置也一并写,免得事后去猜它到底写到哪个文件里了。
         AppLog.Write($"启动 版本={typeof(App).Assembly.GetName().Version} 进程={Environment.ProcessId} "
             + $"{ConPtySession.DescribeEnvironment()} 日志={AppLog.FilePath}");
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        AppLog.Shutdown();
+        base.OnExit(e);
     }
 
     private static (string Host, int Port, string User, string Password)? ParseRdpVerify(string[] args)

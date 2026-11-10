@@ -30,6 +30,14 @@ public sealed class TerminalControl : FrameworkElement
     private bool _dirty = true;
     private bool _metricsReady;
 
+    // 一屏拆成「元素自身铺底 + 每行一个 DrawingVisual + 覆盖层」。
+    // 输出洪水时只有真变了的那几行重画(比对见 RowRenderCache);光标闪烁更是一次文字都不用碰,
+    // 只重画覆盖层。以前是一帧把上千个格子全部重新排版一遍,流量大时光排版就把 UI 线程占了。
+    private readonly VisualCollection _visuals;
+    private readonly DrawingVisual _overlay = new();
+    private readonly List<DrawingVisual> _rowVisuals = new();
+    private readonly RowRenderCache _rows = new();
+
     /// <summary>视口相对屏幕底部的回滚行数:0 = 跟随输出。</summary>
     private int _scrollOffset;
 
@@ -71,6 +79,9 @@ public sealed class TerminalControl : FrameworkElement
         _typeface = BuildTypeface(MonoFont);
         _screen = new VtScreen(80, 24);
 
+        // 覆盖层永远在最上;行视觉插在它前面,见 EnsureRowVisuals。
+        _visuals = new VisualCollection(this) { _overlay };
+
         // 高频重绘会让 CPU 打满:合并到 ~25fps,人眼已经看不出卡顿。
         _renderTimer = new DispatcherTimer(DispatcherPriority.Render)
         {
@@ -87,7 +98,7 @@ public sealed class TerminalControl : FrameworkElement
             if (!_dirty)
                 return;
             _dirty = false;
-            InvalidateVisual();
+            RenderFrame();
         };
         _renderTimer.Start();
 
@@ -110,6 +121,10 @@ public sealed class TerminalControl : FrameworkElement
     }
 
     public (int Cols, int Rows) GridSize => (_screen.Cols, _screen.Rows);
+
+    protected override int VisualChildrenCount => _visuals.Count;
+
+    protected override Visual GetVisualChild(int index) => _visuals[index];
 
     public void Feed(byte[] data)
     {
@@ -232,7 +247,7 @@ public sealed class TerminalControl : FrameworkElement
             _fontSize = value;
             _metricsReady = false;
             UpdateGrid();
-            InvalidateVisual();
+            InvalidateAllRows();
         }
     }
 
@@ -243,7 +258,28 @@ public sealed class TerminalControl : FrameworkElement
         term._typeface = BuildTypeface(term.MonoFont);
         term._metricsReady = false;
         term.UpdateGrid();
-        term.InvalidateVisual();
+        term.InvalidateAllRows();
+    }
+
+    /// <summary>字号、字体、主题色变了:已经画出去的行全部作废,下一帧整屏重画。</summary>
+    private void InvalidateAllRows()
+    {
+        _rows.InvalidateAll();
+        _dirty = true;
+    }
+
+    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
+    {
+        base.OnPropertyChanged(e);
+
+        // 主题色是从 XAML 注入的依赖属性。以前靠 AffectsRender 触发 OnRender 整屏重画,
+        // 现在重画由渲染节拍驱动:这里不作废缓存,换主题就要等到下一次有输出才生效。
+        if (e.Property == BackgroundProperty || e.Property == ForegroundProperty
+            || e.Property == CursorBrushProperty || e.Property == SelectionBrushProperty
+            || e.Property == SearchHitBrushProperty || e.Property == ActiveSearchHitBrushProperty)
+        {
+            InvalidateAllRows();
+        }
     }
 
     private static Typeface BuildTypeface(FontFamily family) =>
@@ -274,7 +310,19 @@ public sealed class TerminalControl : FrameworkElement
     protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
     {
         base.OnRenderSizeChanged(sizeInfo);
+
+        // 底色是按 RenderSize 铺的:尺寸一变就得让元素自己重画一遍,否则多出来的那块会空着。
+        InvalidateVisual();
         UpdateGrid();
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+
+        // 格子的像素尺寸重新量,已经画出去的每一行都作废。
+        _metricsReady = false;
+        InvalidateAllRows();
     }
 
     protected override void OnGotKeyboardFocus(KeyboardFocusChangedEventArgs e)
@@ -314,25 +362,42 @@ public sealed class TerminalControl : FrameworkElement
             return;
 
         _screen.Resize(cols, rows);
+
+        // 行列都变了,行视觉与比对表跟着重排,下一帧整屏重画。
+        InvalidateAllRows();
+
         GridResized?.Invoke(cols, rows);
-        _dirty = true;
     }
 
     // ---- 绘制 ----
 
-    protected override void OnRender(DrawingContext dc)
+    /// <summary>
+    /// 底色画在元素自己身上而不是单独一个视觉:FrameworkElement 只有画了东西的地方才吃鼠标事件,
+    /// 全靠子视觉的话,网格右边和下面那块空白会变成点击穿透。
+    /// </summary>
+    protected override void OnRender(DrawingContext dc) =>
+        dc.DrawRectangle(Background, null, new Rect(RenderSize));
+
+    /// <summary>
+    /// 画一帧。行内容交给 <see cref="RowRenderCache"/> 比,没变的行不碰;
+    /// 选区、查找高亮、回滚条、光标每帧重画 —— 加起来就几个矩形。
+    /// </summary>
+    private void RenderFrame()
     {
+        if (ActualWidth <= 0 || ActualHeight <= 0)
+            return;
+
         var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         EnsureMetrics(dpi);
-
-        dc.DrawRectangle(Background, null, new Rect(RenderSize));
 
         if (_scrollOffset > _screen.HistoryCount)
             _scrollOffset = _screen.HistoryCount;
 
+        EnsureRowVisuals();
+
+        var top = _screen.HistoryCount - _scrollOffset;
         var cols = _screen.Cols;
         var rows = _screen.Rows;
-        var top = _screen.HistoryCount - _scrollOffset;
         var defFg = ThemeForeground;
         var defBg = ThemeBackground;
 
@@ -340,18 +405,55 @@ public sealed class TerminalControl : FrameworkElement
         {
             var absolute = top + y;
             var row = _screen.RowAt(absolute);
-            if (!row.IsEmpty)
+            if (!_rows.NeedsRender(y, absolute, row))
+                continue;
+
+            using (var dc = _rowVisuals[y].RenderOpen())
+            {
+                // 行视觉自己铺不透明底色:文字用 ClearType 画,底下必须是实色,
+                // 不能指望下面那层背景透过独立视觉合成过来。
+                dc.DrawRectangle(Background, null,
+                    new Rect(0, y * _cellHeight, Math.Max(ActualWidth, cols * _cellWidth), _cellHeight));
                 DrawCells(dc, row, y, dpi, defFg, defBg);
+            }
+
+            _rows.Store(y, absolute, row);
         }
 
-        DrawSelection(dc, top, cols, rows);
-        DrawSearchHits(dc, top, rows);
+        using (var dc = _overlay.RenderOpen())
+        {
+            DrawSelection(dc, top, cols, rows);
+            DrawSearchHits(dc, top, rows);
 
-        // 回滚指示条:贴在右边缘,半透明,不去挤网格列数。
-        if (_screen.HistoryCount > 0)
-            DrawScrollIndicator(dc, top);
+            // 回滚指示条:贴在右边缘,半透明,不去挤网格列数。
+            if (_screen.HistoryCount > 0)
+                DrawScrollIndicator(dc, top);
 
-        DrawCursor(dc);
+            DrawCursor(dc);
+        }
+    }
+
+    /// <summary>行数变了就补齐/拆掉行视觉:行视觉必须与网格行一一对应。</summary>
+    private void EnsureRowVisuals()
+    {
+        var rows = _screen.Rows;
+
+        while (_rowVisuals.Count > rows)
+        {
+            _visuals.Remove(_rowVisuals[^1]);
+            _rowVisuals.RemoveAt(_rowVisuals.Count - 1);
+        }
+
+        while (_rowVisuals.Count < rows)
+        {
+            var visual = new DrawingVisual();
+            RenderOptions.SetClearTypeHint(visual, ClearTypeHint.Enabled);
+            // 插在覆盖层之前,保证选区与光标永远压在文字上面。
+            _visuals.Insert(_visuals.Count - 1, visual);
+            _rowVisuals.Add(visual);
+        }
+
+        _rows.Resize(rows);
     }
 
     private void DrawCells(DrawingContext dc, ReadOnlySpan<Cell> row, int screenRow,

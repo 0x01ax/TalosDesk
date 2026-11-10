@@ -21,13 +21,13 @@ internal static class Program
         // 放最前面是因为 --desk 和 --clipidle 两条路都要能用同一个标记做 A/B。
         if (Array.IndexOf(args, "nopers") > 0)
         {
-            RdpMcs.CliprdrDropPersistent = true;
+            RdpDiagnostics.CliprdrDropPersistent = true;
             Console.WriteLine("nopers:cliprdr 通道选项抹掉 PERSISTENT,按 0xC0800000 声明。");
         }
 
         if (Array.IndexOf(args, "noenc") > 0)
         {
-            RdpMcs.CliprdrDropEncrypt = true;
+            RdpDiagnostics.CliprdrDropEncrypt = true;
             Console.WriteLine("noenc:cliprdr 通道选项抹掉 ENCRYPT_RDP,按 0x80A00000 声明(跟 rdpdr 同类)。");
         }
 
@@ -35,14 +35,14 @@ internal static class Program
         // 差别位没排干净,这一发一次排完。
         if (Array.IndexOf(args, "rawopts") > 0)
         {
-            RdpMcs.CliprdrRdpdrOptions = true;
+            RdpDiagnostics.CliprdrRdpdrOptions = true;
             Console.WriteLine("rawopts:cliprdr 通道选项照抄 rdpdr,按 0x80800000 声明。");
         }
 
         // mirror:能力集不报自己的 0x0E,原样镜像服务端的 0x3E。
         if (Array.IndexOf(args, "mirror") > 0)
         {
-            RdpClient.CliprdrMirrorServerCaps = true;
+            RdpDiagnostics.CliprdrMirrorServerCaps = true;
             Console.WriteLine("mirror:本端能力集 generalFlags 镜像服务端。 ");
         }
 
@@ -50,14 +50,14 @@ internal static class Program
         // 规范 msgType 表止于 0x000B,本端默认已不再发它。
         if (Array.IndexOf(args, "wildcapsresp") > 0)
         {
-            RdpClient.CliprdrSendWildCapsResponse = true;
+            RdpDiagnostics.CliprdrSendWildCapsResponse = true;
             Console.WriteLine("wildcapsresp:收到服务端能力集后回一条非规范的 0x0010。");
         }
 
         // latecaps:本端能力集回到「等 Monitor Ready 才报」的老摆法,与默认的抢先报做 A/B。
         if (Array.IndexOf(args, "latecaps") > 0)
         {
-            RdpClient.CliprdrLateCaps = true;
+            RdpDiagnostics.CliprdrLateCaps = true;
             Console.WriteLine("latecaps:会话就绪时不报本端能力集,等 Monitor Ready。");
         }
 
@@ -65,7 +65,7 @@ internal static class Program
         // 这一条才把文件清单要了 70 遍,还是因为别的。
         if (Array.IndexOf(args, "nodrop") > 0)
         {
-            RdpClient.ClipOfferDropEffect = false;
+            RdpDiagnostics.ClipOfferDropEffect = false;
             Console.WriteLine("nodrop:本端格式表不报 Preferred DropEffect。");
         }
 
@@ -1332,12 +1332,13 @@ internal static class Program
                 Pixels = new byte[Width * Height * 4];
             }
 
-            if (frame.Block.Length == 0 || frame.Width == 0 || frame.Height == 0)
+            // 像素可能来自会话的整幅帧缓冲(零拷贝),也可能是脏块本身 —— 口径收在 RemoteFrame 里。
+            var source = frame.PixelSource;
+            if (source.Length == 0 || frame.Width == 0 || frame.Height == 0)
                 return;
 
-            // 服务端给的 Block 步长就是 Width*4,直接按行贴进整幅画布。
-            var stride = frame.Width * 4;
-            if (frame.Block.Length < stride * frame.Height)
+            var stride = frame.PixelStride;
+            if (source.Length < stride * frame.Height)
                 return;
 
             for (var row = 0; row < frame.Height; row++)
@@ -1347,12 +1348,12 @@ internal static class Program
                     continue;
 
                 var dst = dstY * Width * 4 + frame.X * 4;
-                var src = row * stride;
-                var copy = Math.Min(stride, Width * 4 - frame.X * 4);
+                var src = frame.PixelOffset + row * stride;
+                var copy = Math.Min(frame.Width * 4, Width * 4 - frame.X * 4);
                 if (copy <= 0)
                     continue;
 
-                Buffer.BlockCopy(frame.Block, src, Pixels, dst, copy);
+                Buffer.BlockCopy(source, src, Pixels, dst, copy);
             }
         }
 

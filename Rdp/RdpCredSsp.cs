@@ -844,7 +844,8 @@ public static class RdpCredSsp
                 lastTag = tag;
             }
 
-            return lastTag == 0x03 ? last : spki;
+            // last 在空 SEQUENCE 时是 null:这时原样返回,交给上层按“不是 BIT STRING”处理。
+            return lastTag == 0x03 && last is not null ? last : spki;
         }
         catch (Exception)
         {

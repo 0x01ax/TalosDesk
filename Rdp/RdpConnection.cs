@@ -5,6 +5,9 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using TalosDesk.Hosts;
+using TalosDesk.Net;
+using TalosDesk.Ssh;
 
 namespace TalosDesk.Rdp;
 
@@ -23,6 +26,15 @@ public sealed class RdpConnectOptions
 
     public int TimeoutSeconds { get; init; } = 10;
 
+    /// <summary>
+    /// 连路:设备挂了代理档就把它传进来,为空就是直连。
+    ///
+    /// RDP 不关心代理是 SOCKS5、HTTP CONNECT 还是跳板机 —— 拿到一条流之后
+    /// X.224 / TLS / MCS 全跑在它上面,和直连时没有区别。代理语义只在这一处收口,
+    /// 免得 RDP、VNC、Telnet 各写一套。
+    /// </summary>
+    public ProxyRecord? Proxy { get; init; }
+
     public Action<string>? Log { get; init; }
 }
 
@@ -32,12 +44,12 @@ public sealed class RdpConnectOptions
 /// </summary>
 public sealed class RdpConnection : IDisposable
 {
-    private readonly TcpClient _client;
+    private readonly HostLink _link;
     private bool _disposed;
 
-    private RdpConnection(TcpClient client, Stream stream, SslStream? tls, RdpConnectResult result)
+    private RdpConnection(HostLink link, Stream stream, SslStream? tls, RdpConnectResult result)
     {
-        _client = client;
+        _link = link;
         Stream = stream;
         Tls = tls;
         Result = result;
@@ -58,21 +70,28 @@ public sealed class RdpConnection : IDisposable
 
     public X509Certificate2? ServerCertificate { get; private set; }
 
+    /// <summary>这条连接走的是哪条连路(直连 / SOCKS5 / HTTP 代理 / 跳板机),日志和状态栏用。</summary>
+    public string Route => _link.Route;
+
     public static RdpConnection Connect(RdpConnectOptions options)
     {
         var log = options.Log ?? (_ => { });
-        var client = new TcpClient();
+        HostLink? link = null;
         try
         {
-            var connect = client.ConnectAsync(options.Host, options.Port);
-            if (!connect.Wait(TimeSpan.FromSeconds(options.TimeoutSeconds)))
-                throw new RdpException($"连接 {options.Host}:{options.Port} 超时");
+            link = ProxyConnector.Connect(options.Host, options.Port,
+                TimeSpan.FromSeconds(options.TimeoutSeconds), options.Proxy, log);
+            log($"连路 {link.Route} → {options.Host}:{options.Port}");
 
-            log($"TCP 已连上 {options.Host}:{options.Port}");
+            var stream = link.Stream;
 
-            var stream = client.GetStream();
-            stream.ReadTimeout = options.TimeoutSeconds * 1000;
-            stream.WriteTimeout = options.TimeoutSeconds * 1000;
+            // 裸 TCP 才有时限可设。跳板机交回来的是自定义隧道流,超时跟着那条 SSH 连接走,
+            // 在这里硬设反而会抛 NotSupportedException。
+            if (stream is NetworkStream net)
+            {
+                net.ReadTimeout = options.TimeoutSeconds * 1000;
+                net.WriteTimeout = options.TimeoutSeconds * 1000;
+            }
 
             var request = RdpNegotiation.BuildConnectionRequest(options.RequestedProtocols);
             stream.Write(request, 0, request.Length);
@@ -112,7 +131,7 @@ public sealed class RdpConnection : IDisposable
                     "如果确实换过证书,把记录里的指纹改掉再连。");
             }
 
-            return new RdpConnection(client, tls, tls, result)
+            return new RdpConnection(link, tls, tls, result)
             {
                 Host = options.Host,
                 CertificateSha256 = fingerprint,
@@ -121,7 +140,7 @@ public sealed class RdpConnection : IDisposable
         }
         catch
         {
-            client.Dispose();
+            link?.Dispose();
             throw;
         }
     }
@@ -295,6 +314,6 @@ public sealed class RdpConnection : IDisposable
 
         _disposed = true;
         Tls?.Dispose();
-        _client.Dispose();
+        _link.Dispose();
     }
 }

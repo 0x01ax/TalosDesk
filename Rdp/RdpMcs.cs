@@ -268,7 +268,7 @@ public static class RdpMcs
         if (name != CliprdrChannelName)
             return options;
 
-        // 诊断开关:抹掉 cliprdr 声明里的某一位再报,用来做逐位 A/B。
+        // 诊断开关(定义在 RdpDiagnostics):抹掉 cliprdr 声明里的某一位再报,用来做逐位 A/B。
         //
         // SHOW_PROTOCOL(0x00200000):真 mstsc 对 cliprdr 声明了它,而且每一片出站帧都带 0x10;
         //   它没有声明这一位的 rdpdr/drdynvc 发的就是 0x03。以前这里把它误记成 PERSISTENT。
@@ -278,45 +278,17 @@ public static class RdpMcs
         //   标了加密的通道硬要去解密,拿到的就是垃圾,直接丢掉 —— 那正好是
         //   「服务端能写给我们、我们发的它一条都不读」这个半通状态。
         // 整条换掉:不是抹某一位,而是照抄 rdpdr 的摆法。
-        if (CliprdrRdpdrOptions)
+        if (RdpDiagnostics.CliprdrRdpdrOptions)
             return 0x80800000;
 
-        if (CliprdrDropPersistent)
+        if (RdpDiagnostics.CliprdrDropPersistent)
             options &= ~ChannelOptionShowProtocol;
-        if (CliprdrDropEncrypt)
+        if (RdpDiagnostics.CliprdrDropEncrypt)
             options &= ~0x40000000u;
-        if (CliprdrDropShowProtocol)
+        if (RdpDiagnostics.CliprdrDropShowProtocol)
             options &= ~ChannelOptionShowProtocol;
         return options;
     }
-
-    /// <summary>
-    /// 诊断开关:声明 cliprdr 时抹掉 CHANNEL_OPTION_PERSISTENT(0x00200000)。默认 false。
-    /// </summary>
-    public static bool CliprdrDropPersistent;
-
-    /// <summary>
-    /// 诊断开关:声明 cliprdr 时抹掉 CHANNEL_OPTION_ENCRYPT_RDP(0x40000000),
-    /// 即按 rdpdr 那种「不要求 RDP 安全层加密」的摆法报 0x80A00000。默认 false。
-    /// </summary>
-    public static bool CliprdrDropEncrypt;
-
-    /// <summary>
-    /// 诊断开关:抹掉 CHANNEL_OPTION_SHOW_PROTOCOL(0x00200000)。名字和上面那条不同,
-    /// 但这一位就是 SHOW_PROTOCOL —— 上一轮把它误记成 PERSISTENT 试过一次,症状不变。
-    /// 留着是因为「抹一位」和「整条换掉」是两种试法,后面还要用。
-    /// </summary>
-    public static bool CliprdrDropShowProtocol;
-
-    /// <summary>
-    /// 诊断开关:cliprdr 整条通道选项照抄 rdpdr 的 0x80800000(INITIALIZED + PRI_HIGH,
-    /// 不带 ENCRYPT_RDP、不带 COMPRESS、不带 SHOW_PROTOCOL)。默认 false。
-    ///
-    /// 到目前为止唯一双向可用的静态通道就是 rdpdr,而它是这批声明里唯一
-    /// 「连 ENCRYPT_RDP 都没带」的一条。前两轮只抹过单独一位,没试过完整照抄,
-    /// 剩下的差别位(COMPRESS_RDP 0x00C00000 那一族)只有整条换掉才能一次排除干净。
-    /// </summary>
-    public static bool CliprdrRdpdrOptions;
 
     private static void AppendChannel(RdpWriter writer, string name, uint options)
     {
