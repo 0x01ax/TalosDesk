@@ -56,12 +56,17 @@ public static class RdpProgressivePixel
         LL3,
     }
 
-    private static readonly int[] BandOffsets =
+    /// <summary>十个子带在 4096 个系数里的起点。顺序与 <see cref="Band"/> 一致。</summary>
+    public static readonly int[] BandOffsets =
     [
         0, 1023, 2046, 3007, 3279, 3551, 3807, 3879, 3951, 4015,
     ];
 
-    private static readonly int[] BandLengths =
+    /// <summary>
+    /// 十个子带各自的系数个数。UPGRADE 遍按同一张表逐段精化,
+    /// 前九个用 raw 位流、最后那个 LL3 用 Simplified-RL —— 这个分界就是「nonLL」。
+    /// </summary>
+    public static readonly int[] BandLengths =
     [
         1023, 1023, 961, 272, 272, 256, 72, 72, 64, 81,
     ];
@@ -113,6 +118,47 @@ public static class RdpProgressivePixel
                 data[4] >> 4);      // HH1
             return true;
         }
+
+        /// <summary>
+        /// 逐子带相加。CA_PROGRESSIVE 的「位深」= 分量量化表 + 渐进量化表,
+        /// 上一遍存的位深减去这一遍的,就是 UPGRADE 每个系数要读的位数。
+        /// </summary>
+        public QuantTable Plus(QuantTable other) => new(
+            Ll3 + other.Ll3, Hl3 + other.Hl3, Lh3 + other.Lh3, Hh3 + other.Hh3,
+            Hl2 + other.Hl2, Lh2 + other.Lh2, Hh2 + other.Hh2,
+            Hl1 + other.Hl1, Lh1 + other.Lh1, Hh1 + other.Hh1);
+
+        /// <summary>
+        /// 逐子带相减。任一子带为负说明两遍的位深反了(这一遍反而更粗),
+        /// 参考实现直接判这一段失败,这里同样返回 false。
+        /// </summary>
+        public bool TryMinus(QuantTable other, out QuantTable result)
+        {
+            var ll3 = Ll3 - other.Ll3;
+            var hl3 = Hl3 - other.Hl3;
+            var lh3 = Lh3 - other.Lh3;
+            var hh3 = Hh3 - other.Hh3;
+            var hl2 = Hl2 - other.Hl2;
+            var lh2 = Lh2 - other.Lh2;
+            var hh2 = Hh2 - other.Hh2;
+            var hl1 = Hl1 - other.Hl1;
+            var lh1 = Lh1 - other.Lh1;
+            var hh1 = Hh1 - other.Hh1;
+
+            result = default;
+            if (ll3 < 0 || hl3 < 0 || lh3 < 0 || hh3 < 0 || hl2 < 0 || lh2 < 0 ||
+                hh2 < 0 || hl1 < 0 || lh1 < 0 || hh1 < 0)
+                return false;
+
+            result = new QuantTable(ll3, hl3, lh3, hh3, hl2, lh2, hh2, hl1, lh1, hh1);
+            return true;
+        }
+
+        /// <summary>
+        /// 逐子带减一:逆量化的位移 = 位深 − 1。任一子带不足 1,说明量化表本身不合规。
+        /// </summary>
+        public bool TryMinusOne(out QuantTable result) =>
+            TryMinus(new QuantTable(1, 1, 1, 1, 1, 1, 1, 1, 1, 1), out result);
 
         /// <summary>调试用:十个子带一行打印出来。</summary>
         public override string ToString() =>
@@ -173,12 +219,30 @@ public static class RdpProgressivePixel
         /// 所以这里不碰 DWT —— 逆 DWT 会把系数就地改掉。
         /// </summary>
         public static bool TryReadCoefficients(
-            ReadOnlySpan<byte> data, QuantTable quant, QuantTable progressive, Span<short> coefficients)
+            ReadOnlySpan<byte> data, QuantTable quant, QuantTable progressive, Span<short> coefficients) =>
+            TryReadCoefficients(data, quant, progressive, coefficients, Span<short>.Empty);
+
+        /// <summary>
+        /// 同上,外加把 <paramref name="sign"/> 填成**熵解码原样输出**(还没做 LL3 差分还原、
+        /// 还没逆量化、也没跨帧累加)。
+        ///
+        /// 这份东西是 UPGRADE 遍的判据,不是「系数的样子」而已 —— 参考实现里它是 tile 上一个
+        /// 独立的 <c>INT16* sign</c> 缓冲区,首遍时 <c>CopyMemory(sign, buffer, 4096*2)</c> 直接抄
+        /// 熵解码结果(progressive.c:881),之后**只在 SRL 分支被改写**(upgrade_block)。
+        /// 所以增量 tile(<see cref="TileDifferenceFlag"/>)累加后 <paramref name="coefficients"/> 会变多,而
+        /// <paramref name="sign"/> 只留这一份增量的非零位置 —— 两者不能互相代替。
+        /// </summary>
+        public static bool TryReadCoefficients(
+            ReadOnlySpan<byte> data, QuantTable quant, QuantTable progressive,
+            Span<short> coefficients, Span<short> sign)
         {
             if (coefficients.Length < CoefficientCount)
                 return false;
 
             RdpRlgr1.Decode(data, coefficients[..CoefficientCount], out _, out _);
+
+            if (sign.Length >= CoefficientCount)
+                coefficients[..CoefficientCount].CopyTo(sign);
 
             if (!TryDifferentialDecode(coefficients[..CoefficientCount]))
                 return false;

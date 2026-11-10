@@ -14,7 +14,8 @@ namespace TalosDesk.Rdp;
 /// 经常分在两条报文里(实测 msg-0004 只有 START_FRAME + WIRE,END_FRAME 在 msg-0005),
 /// 所以「帧」的状态必须跨报文留着。
 ///
-/// 目前只解 CA_PROGRESSIVE(0x0009/0x000D);其它编码(AVC/平面/未压缩)只计数。
+/// 目前解 CA_PROGRESSIVE(0x0009/0x000D)、CLEARCODEC(0x0008) 和 PLANAR(0x000A);
+/// AVC420/AVC444 与未压缩只计数(名字会出现在统计的「未解编码」那一栏)。
 /// </summary>
 public sealed class RdpGfxRenderer
 {
@@ -23,6 +24,9 @@ public sealed class RdpGfxRenderer
     private readonly int _canvasHeight;
     private readonly Dictionary<ushort, RdpGfxSurface> _surfaces = [];
     private readonly Dictionary<ushort, GfxCachedBitmap> _cache = [];
+
+    /// <summary>CLEARCODEC 解码器。必须跨块复用 —— vBar/字形缓存就存在它身上。</summary>
+    private readonly RdpClearCodec _clear = new();
 
     private bool _frameOpen;
     private uint _frameId;
@@ -243,13 +247,109 @@ public sealed class RdpGfxRenderer
         if (!_surfaces.TryGetValue(surfaceId, out var surface))
             return;
 
+        if (codec == RdpGfxWire.CodecClearCodec)
+        {
+            ApplyClearCodec(surface, body, header, dataLength, pdu2);
+            return;
+        }
+
+        if (codec == RdpGfxWire.CodecPlanar)
+        {
+            ApplyPlanar(surface, body, header, dataLength, pdu2);
+            return;
+        }
+
         if (codec is not (RdpGfxWire.CodecProgressive or RdpGfxWire.CodecProgressiveV2))
         {
-            Stats.OtherCodecs++;
+            Stats.SkipCodec(codec);
             return;
         }
 
         surface.TryApplyProgressive(body.Slice(header, dataLength), Stats);
+    }
+
+    /// <summary>
+    /// CLEARCODEC(MS-RDPEGFX 2.2.4.1)块。它自己不带位置和尺寸 —— 目标矩形就是 destRect,
+    /// 而 WIRE_TO_SURFACE_PDU_1 的 RDPGFX_RECT16 是 **left,top,right,bottom**(不是 x,y,w,h,
+    /// 实测 64,256,128,320 对应一块 64×64),所以宽高得减出来。
+    ///
+    /// PDU_2 没有 destRect,规范也没给 ClearCodec 配 PDU_2 的用法,只计数跳过。
+    /// 另:解码器是有状态的(vBar/字形缓存),必须跨块复用。
+    /// </summary>
+    private void ApplyClearCodec(
+        RdpGfxSurface surface, ReadOnlySpan<byte> body, int header, int dataLength, bool pdu2)
+    {
+        if (pdu2)
+        {
+            Stats.SkipCodec(RdpGfxWire.CodecClearCodec);
+            return;
+        }
+
+        var left = ReadUInt16(body, 5);
+        var top = ReadUInt16(body, 7);
+        var right = ReadUInt16(body, 9);
+        var bottom = ReadUInt16(body, 11);
+        var width = right - left;
+        var height = bottom - top;
+        if (width <= 0 || height <= 0)
+        {
+            Stats.BrokenMessages++;
+            return;
+        }
+
+        if (!_clear.TryDecompress(body.Slice(header, dataLength), width, height, out var bgra, out var note))
+        {
+            // 失败就整块不贴 —— 宁可少一块也不能把半成品抄上屏。原因留在统计里,
+            // 和「统计 …」那行日志一起看。
+            Stats.ClearFailures++;
+            Stats.ClearNote = $"{width}x{height}@{left},{top}: {note}";
+            return;
+        }
+
+        surface.BlitBgra(bgra, width, height, left, top);
+        Stats.ClearBlocks++;
+    }
+
+    /// <summary>
+    /// PLANAR(0x000A)块。线上的字节就是 RDP6_BITMAP_STREAM(MS-RDPEGDI 2.2.2.5.1),
+    /// 跟老 RDP 位图路径同一个格式,所以直接交给 <see cref="RdpPlanarDecoder"/>。
+    ///
+    /// 尺寸同样取 destRect(RECT16 是 left,top,right,bottom,得减出宽高),
+    /// 而且同一个 PDU_1 只装一块 —— 不分瓦片。
+    ///
+    /// PDU_2 没有 destRect,没地方落料;它的设计用途本来就是自带几何的 AVC。
+    /// </summary>
+    private void ApplyPlanar(
+        RdpGfxSurface surface, ReadOnlySpan<byte> body, int header, int dataLength, bool pdu2)
+    {
+        if (pdu2)
+        {
+            Stats.SkipCodec(RdpGfxWire.CodecPlanar);
+            return;
+        }
+
+        var left = ReadUInt16(body, 5);
+        var top = ReadUInt16(body, 7);
+        var right = ReadUInt16(body, 9);
+        var bottom = ReadUInt16(body, 11);
+        var width = right - left;
+        var height = bottom - top;
+        if (width <= 0 || height <= 0)
+        {
+            Stats.BrokenMessages++;
+            return;
+        }
+
+        if (!RdpPlanarDecoder.TryDecompress(body.Slice(header, dataLength), width, height, out var bgra))
+        {
+            Stats.PlanarFailures++;
+            Stats.PlanarNote = $"{width}x{height}@{left},{top}: {RdpPlanarDecoder.LastStop}";
+            return;
+        }
+
+        // TryDecompress 返回的是每线程复用缓冲,必须当场贴走。
+        surface.BlitBgra(bgra, width, height, left, top);
+        Stats.PlanarBlocks++;
     }
 
     private void SolidFill(ReadOnlySpan<byte> body)
@@ -295,8 +395,14 @@ public sealed class RdpGfxRenderer
             return;
 
         var slot = ReadUInt16(body, 10);
-        var rect = new GfxRect(
-            ReadUInt16(body, 12), ReadUInt16(body, 14), ReadUInt16(body, 16), ReadUInt16(body, 18));
+
+        // destRect 是 RDPGFX_RECT16(left,top,right,bottom),不是 x,y,w,h ——
+        // 实测同一帧里就是 190 块 64×64 拼满屏,按 w,h 读会把每块都抓宽一倍。
+        var left = ReadUInt16(body, 12);
+        var top = ReadUInt16(body, 14);
+        var right = ReadUInt16(body, 16);
+        var bottom = ReadUInt16(body, 18);
+        var rect = new GfxRect(left, top, right - left, bottom - top);
 
         if (surface.StoreToCache(rect) is { } bitmap)
         {

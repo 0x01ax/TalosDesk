@@ -82,7 +82,8 @@ public class RdpGfxProgressiveTests
             {
                 foreach (var tile in ReadTiles(blob))
                 {
-                    // 只有首遍(FIRST)的分量是纯 RLGR1;UPGRADE 走 Simplified-RL,没实现。
+                    // FIRST/SIMPLE 的分量是纯 RLGR1;UPGRADE 走 Simplified-RL,由
+                    // RdpProgressiveUpgradeTests 和下面的整链路回放负责。
                     if (tile.Type != RdpGfxProgressive.WbtTileFirst)
                         continue;
 
@@ -356,7 +357,12 @@ public class RdpGfxProgressiveTests
     /// (上屏走的就是它),应当解出多帧、576 个 FIRST tile、0 失败,最后一帧把整屏铺满。
     ///
     /// 跟上面那个用例的区别:这里走的是 surface 管理 + 缓存命令 + 脏区合并的全套,
-    /// 而不只是把 tile 直接拼到一块画布上。UPGRADE 那 384 个 tile 目前只计数不解。
+    /// 而不只是把 tile 直接拼到一块画布上。
+    ///
+    /// 同时钉住 UPGRADE 遍:全都得真精化成功(<see cref="RdpGfxRenderStats.UpgradeRefined"/>),
+    /// 而且两个位流都要在字节 padding 内收尾(<see cref="RdpGfxRenderStats.UpgradeNote"/> 为空)。
+    /// 后者是最硬的校验 —— 判错「哪些系数走 raw」会让 raw 位流读超或读不够,
+    /// 真机首例就报过「raw 剩 −46 位」。
     /// </summary>
     [Fact]
     public void GoldenCaptureReplaysThroughRenderer()
@@ -402,6 +408,10 @@ public class RdpGfxProgressiveTests
         Assert.True(stats.TilesFirst >= 576, $"只解了 {stats.TilesFirst} 个 FIRST tile");
         Assert.True(stats.TilesUpgrade > 0, "抓包里应该有 UPGRADE 遍的 tile");
         Assert.True(stats.CacheBlits > 0, "抓包里应该有 CACHE_TO_SURFACE");
+
+        // UPGRADE 遍必须真的补上低位,而且两个位流都要刚好收尾。
+        Assert.Equal(stats.TilesUpgrade, stats.UpgradeRefined);
+        Assert.Equal("", stats.UpgradeNote);
 
         // 最后一帧应当是一整屏真画面:整块 64×64 瓦片铺满,颜色远不止几种。
         var colors = new HashSet<int>();

@@ -307,7 +307,9 @@ public static class RdpGfxProgressive
         else
         {
             flags = data[p + 7];
-            quality = type == WbtTileFirst ? data[p + 8] : 0;
+            // SIMPLE 的头里没有 quality 字节 —— 参考实现直接当 0xFF(满精度、渐进表全零)
+            // 走同一条首遍解码路径,所以这里得跟着补成 0xFF,不能拿 0 去索引渐进量化表。
+            quality = type == WbtTileFirst ? data[p + 8] : 0xFF;
             var lens = type == WbtTileFirst ? p + 9 : p + 8;
             lengths =
             [

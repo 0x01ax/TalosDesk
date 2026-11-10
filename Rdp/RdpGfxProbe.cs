@@ -204,6 +204,16 @@ public static class RdpGfxProbe
             {
                 var codec = (ushort)(plain[offset + 10] | (plain[offset + 11] << 8));
                 text += $" codec={CodecName(codec)}";
+
+                // CLEARCODEC 的层结构(残差/条带/子编码)在 body 里,只能从数据头读。
+                // PDU_1 的 data 在命令起点 +25 处,长度在 +21;日志里看到「条带=0 子编码=0」
+                // 就知道那块是纯残差片。PDU_2 没有 destRect,目前不解,也就不读了。
+                if (cmd == CmdWireToSurface1 && codec == RdpGfxWire.CodecClearCodec && length >= 25)
+                {
+                    var dataLength = (int)BitConverter.ToUInt32(plain, offset + 21);
+                    if (dataLength > 0 && 25 + dataLength <= length)
+                        text += $" {RdpClearCodec.Describe(plain.AsSpan(offset + 25, dataLength))}";
+                }
             }
 
             if (parts.Count > 0 && SameShape(parts[^1], text))

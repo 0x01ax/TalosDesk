@@ -185,7 +185,14 @@ TalosDesk/
     RdpNtlm.cs           NTLMv2
     RdpFastPath.cs       FastPath 输出/输入封装
     RdpBitmapUpdate.cs   位图更新解析 + 整屏帧缓冲
-    RdpPlanarDecoder.cs  RDP 6.0 位图压缩(MS-RDPEGDI)解码
+    RdpGfxWire.cs        GFX 通道信封:拆 RDP_SEGMENTED_DATA、解 RDP8、认命令号
+    RdpGfxRenderer.cs    GFX 绘图命令分派:surface/缓存/成帧,输出直接写帧缓冲
+    RdpGfxSurface.cs     一块 GFX surface:CA_PROGRESSIVE 的系数基准、脏区、上屏
+    RdpGfxProgressive.cs CA_PROGRESSIVE 容器(REGION/TILE 头)
+    RdpProgressivePixel.cs  RLGR1 熵解码、逆量化、逆 DWT、YCbCr→RGB
+    RdpProgressiveUpgrade.cs  UPGRADE 遍:Simplified-RL + 位平面精化
+    RdpClearCodec.cs     CLEARCODEC 解压(残差/条带/子编码三层 + vBar/字形缓存)
+    RdpPlanarDecoder.cs  RDP 6.0 位图压缩(MS-RDPEGDI)解码;GFX 的 PLANAR 也走它
     RdpRleDecoder.cs     交错 RLE 位图解码
     RdpPointer.cs        FastPath 指针更新
     RdpInput.cs / RdpKeymap.cs  键鼠事件编码与扫描码换算

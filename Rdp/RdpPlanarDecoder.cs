@@ -76,8 +76,12 @@ public static class RdpPlanarDecoder
     /// <remarks>
     /// 【生命周期】返回的数组是每线程复用的解码缓冲,**到本线程下一次解码就失效**。
     /// 调用方必须当场拷走(RdpFramebuffer.Apply 是同步 Blit),不能存起来晚点再用。
+    ///
+    /// 【同一份格式的两条来路】老 RDP 位图路径(TS_BITMAP_DATA)和 GFX 的 PLANAR(0x000A)
+    /// 送的都就是这个 RDP6_BITMAP_STREAM,所以两边共用这一个解码器。参数收 span 是为了
+    /// GFX 那边能直接从报文切片解,不必先拷一份。
     /// </remarks>
-    public static bool TryDecompress(byte[] src, int width, int height, out byte[] @out)
+    public static bool TryDecompress(ReadOnlySpan<byte> src, int width, int height, out byte[] @out)
     {
         @out = [];
         LastStop = "";
@@ -154,7 +158,7 @@ public static class RdpPlanarDecoder
 
                 if (hasAlpha)
                 {
-                    Buffer.BlockCopy(src, pos, planes[3], 0, planeSize);
+                    src.Slice(pos, planeSize).CopyTo(planes[3]);
                     pos += planeSize;
                 }
                 else
@@ -162,11 +166,11 @@ public static class RdpPlanarDecoder
                     Array.Fill(planes[3], (byte)0xFF, 0, planeSize);
                 }
 
-                Buffer.BlockCopy(src, pos, planes[0], 0, planeSize);
+                src.Slice(pos, planeSize).CopyTo(planes[0]);
                 pos += planeSize;
-                Buffer.BlockCopy(src, pos, planes[1], 0, planeSize);
+                src.Slice(pos, planeSize).CopyTo(planes[1]);
                 pos += planeSize;
-                Buffer.BlockCopy(src, pos, planes[2], 0, planeSize);
+                src.Slice(pos, planeSize).CopyTo(planes[2]);
                 pos += planeSize;
 
                 // RLE==0 时末尾还有 1 字节 Pad。
@@ -202,7 +206,7 @@ public static class RdpPlanarDecoder
     }
 
     /// <summary>解一个颜色平面(带 RDP 6.0 RLE),返回消费的源字节数。</summary>
-    private static bool TryDecodePlane(byte[] src, int start, int width, int height, byte[] dst, out int used)
+    private static bool TryDecodePlane(ReadOnlySpan<byte> src, int start, int width, int height, byte[] dst, out int used)
     {
         used = 0;
 

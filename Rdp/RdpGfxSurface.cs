@@ -70,10 +70,19 @@ public sealed class RdpGfxRenderStats
     /// <summary>带 RFX_TILE_DIFFERENCE 的 tile 数(增量系数)。</summary>
     public int TilesDifference { get; set; }
 
-    /// <summary>UPGRADE 遍的 tile 数。Simplified-RL 还没实现,只计数。</summary>
+    /// <summary>收到的 UPGRADE tile 数(其中成功精化的见 <see cref="UpgradeRefined"/>)。</summary>
     public int TilesUpgrade { get; set; }
 
+    /// <summary>UPGRADE 真的补上低位并重新上屏的次数。</summary>
+    public int UpgradeRefined { get; set; }
+
+    /// <summary>第一次 UPGRADE 位流「没对齐」的说明(raw/SRL 剩的位数超出字节 padding)。</summary>
+    public string UpgradeNote { get; set; } = "";
+
     public int TileFailures { get; set; }
+
+    /// <summary>最近一次 tile 解码失败的原因(哪一块、卡在哪一步)。</summary>
+    public string TileNote { get; set; } = "";
 
     public int TileOutOfRange { get; set; }
 
@@ -83,17 +92,63 @@ public sealed class RdpGfxRenderStats
 
     public int CacheBlits { get; set; }
 
-    /// <summary>不是 CA_PROGRESSIVE 的 WIRE_TO_SURFACE(比如 AVC/平面编码),目前不解。</summary>
+    /// <summary>认得出、但还没实现解码的 WIRE_TO_SURFACE(目前只剩 AVC420/AVC444/未压缩)。</summary>
     public int OtherCodecs { get; set; }
+
+    /// <summary>
+    /// 被挂起的那几块分别是什么编码。「其它编码=3」看不出缺的是哪一类,
+    /// 这里按编码名聚合成 <c>AVC420×3</c> 这样的明细。
+    /// </summary>
+    public string OtherNote { get; private set; } = "";
+
+    private readonly Dictionary<ushort, int> _skipped = [];
+
+    /// <summary>
+    /// 记一块「认得命令、但编码还解不了」的 WIRE_TO_SURFACE。
+    /// 它对应的矩形会空着,所以编码名一定要看得见 —— 将来真碰上 PLANAR/AVC 以外的
+    /// 编码时,日志里直接就能读出是哪一种。
+    /// </summary>
+    public void SkipCodec(ushort codec)
+    {
+        OtherCodecs++;
+        _skipped.TryGetValue(codec, out var count);
+        _skipped[codec] = count + 1;
+        OtherNote = string.Join(" ", _skipped.Select(p => $"{RdpGfxWire.CodecName(p.Key)}×{p.Value}"));
+    }
+
+    /// <summary>CLEARCODEC 块成功解出并贴上的次数。</summary>
+    public int ClearBlocks { get; set; }
+
+    /// <summary>CLEARCODEC 块解码失败的次数。</summary>
+    public int ClearFailures { get; set; }
+
+    /// <summary>最近一次 CLEARCODEC 解码失败的原因(矩形 + 卡在哪一层)。</summary>
+    public string ClearNote { get; set; } = "";
+
+    /// <summary>PLANAR(0x000A,即 RDP6 平面编码)块成功解出并贴上的次数。</summary>
+    public int PlanarBlocks { get; set; }
+
+    /// <summary>PLANAR 块解码失败的次数。</summary>
+    public int PlanarFailures { get; set; }
+
+    /// <summary>最近一次 PLANAR 解码失败的原因。</summary>
+    public string PlanarNote { get; set; } = "";
 
     public int UnknownCommands { get; set; }
 
     public int BrokenMessages { get; set; }
 
     public override string ToString() =>
-        $"帧={Frames}(解出 {FramesDecoded}) tile={TilesFirst}(增量 {TilesDifference},UPGRADE {TilesUpgrade}) " +
+        $"帧={Frames}(解出 {FramesDecoded}) tile={TilesFirst}(增量 {TilesDifference},UPGRADE {TilesUpgrade}/精化 {UpgradeRefined}) " +
         $"失败={TileFailures} 越界={TileOutOfRange} 整块填={SolidFills} 缓存入={CacheStores} " +
-        $"缓存贴={CacheBlits} 其它编码={OtherCodecs} 未知命令={UnknownCommands} 坏报文={BrokenMessages}";
+        $"缓存贴={CacheBlits} Clear={ClearBlocks}(失败 {ClearFailures}) " +
+        $"Planar={PlanarBlocks}(失败 {PlanarFailures}) 其它编码={OtherCodecs} " +
+        $"未知命令={UnknownCommands} 坏报文={BrokenMessages}" +
+        (TileNote.Length > 0 ? $" 最近 tile 失败: {TileNote}" : "") +
+        (UpgradeNote.Length > 0 ? $" UPGRADE 位流: {UpgradeNote}" : "") +
+        (ClearNote.Length > 0 ? $" 最近 Clear 失败: {ClearNote}" : "") +
+        (PlanarNote.Length > 0 ? $" 最近 Planar 失败: {PlanarNote}" : "") +
+        (OtherNote.Length > 0 ? $" 未解编码: {OtherNote}" : "");
 }
 
 /// <summary>
@@ -112,6 +167,20 @@ public sealed class RdpGfxSurface
     private const int TileStride = TileSize * 4;
 
     private readonly Dictionary<int, short[]> _current = [];
+
+    /// <summary>
+    /// 每个 tile、每个分量的「首遍熵解码原样输出」。UPGRADE 靠它的符号决定哪个系数走 raw、
+    /// 哪个走 SRL。它**不是** <see cref="_current"/> 的别名:增量 tile 累加只改 _current,
+    /// 而这里留的只是那一份增量的非零位置(参考实现的 RFX_PROGRESSIVE_TILE::sign)。
+    /// </summary>
+    private readonly Dictionary<int, short[]> _sign = [];
+
+    /// <summary>
+    /// 每个 tile、每个分量在**上一遍**用的「位深」(分量量化表 + 渐进量化表,逐子带)。
+    /// UPGRADE 每个系数要读多少位 = 这里的值 − 这一遍的值，所以它必须跨遍记住，
+    /// 参考实现把它存在 RFX_PROGRESSIVE_TILE::yBitPos/cbBitPos/crBitPos 里。
+    /// </summary>
+    private readonly Dictionary<int, RdpProgressivePixel.QuantTable> _bitPos = [];
     private readonly RdpProgressivePixel.Decoder _decoder = new();
     private readonly short[] _scratch = new short[RdpProgressivePixel.CoefficientCount];
     private readonly byte[] _tile = new byte[TileSize * TileStride];
@@ -148,7 +217,9 @@ public sealed class RdpGfxSurface
 
     /// <summary>
     /// 解一段 CA_PROGRESSIVE 的 bitmapData。返回 true 表示至少有一个 tile 真的落到像素上。
-    /// UPGRADE 遍(Simplified-RL)还没实现,只计数、不改像素。
+    ///
+    /// 三种 tile 都走到底：SIMPLE / FIRST 解系数(RLGR1 → 逆量化 → 逆 DWT)，
+    /// UPGRADE 在已有系数上补低位后重跑逆 DWT。
     /// </summary>
     public bool TryApplyProgressive(ReadOnlySpan<byte> blob, RdpGfxRenderStats stats)
     {
@@ -186,6 +257,12 @@ public sealed class RdpGfxSurface
 
             switch (tile.Type)
             {
+                case RdpGfxProgressive.WbtTileSimple:
+                    // SIMPLE 与 FIRST 同一条解码路径，区别只是头里没有 quality(当 0xFF = 满精度)。
+                    stats.TilesFirst++;
+                    applied |= ApplyFirst(blob, region, tile, stats);
+                    break;
+
                 case RdpGfxProgressive.WbtTileFirst:
                     stats.TilesFirst++;
                     applied |= ApplyFirst(blob, region, tile, stats);
@@ -193,6 +270,7 @@ public sealed class RdpGfxSurface
 
                 case RdpGfxProgressive.WbtTileUpgrade:
                     stats.TilesUpgrade++;
+                    applied |= ApplyUpgrade(blob, region, tile, stats);
                     break;
             }
 
@@ -210,7 +288,7 @@ public sealed class RdpGfxSurface
                 out var quantY, out var quantCb, out var quantCr,
                 out var progY, out var progCb, out var progCr))
         {
-            stats.TileFailures++;
+            Fail(stats, tile, "量化表取不到(quality 越界)");
             return false;
         }
 
@@ -228,9 +306,14 @@ public sealed class RdpGfxSurface
             !Accumulate(key + 1, blob[cbStart..crStart], quantCb, progCb, differ) ||
             !Accumulate(key + 2, blob[crStart..crEnd], quantCr, progCr, differ))
         {
-            stats.TileFailures++;
+            Fail(stats, tile, "首遍位流解不出 4096 个系数");
             return false;
         }
+
+        // 记住这一遍的位深：下一个 UPGRADE 就靠它算 numBits。
+        _bitPos[key] = quantY.Plus(progY);
+        _bitPos[key + 1] = quantCb.Plus(progCb);
+        _bitPos[key + 2] = quantCr.Plus(progCr);
 
         _decoder.RenderCoefficients(
             _current[key], _current[key + 1], _current[key + 2], _tile, TileStride);
@@ -239,8 +322,131 @@ public sealed class RdpGfxSurface
     }
 
     /// <summary>
+    /// UPGRADE 遍：拿首遍(或上一遍 UPGRADE)留在 <c>_current</c> 里的系数就地把低位补回去,
+    /// 然后重跑逆 DWT + 上屏。六个长度字段的顺序就是数据段的顺序：
+    /// Y 的 SRL、Y 的 raw、Cb 的 SRL、Cb 的 raw、Cr 的 SRL、Cr 的 raw。
+    ///
+    /// 哪些系数走 raw 由 <see cref="_sign"/> 判,不是由 _current 判 —— 两者在增量 tile
+    /// 累加后就不再相同。
+    ///
+    /// 注意这一遍**没有** flags、也没有 tail：头是 3 + 2 + 2 + quality + 6×len = 26 字节。
+    /// </summary>
+    private bool ApplyUpgrade(
+        ReadOnlySpan<byte> blob, RdpGfxProgressive.Region region, RdpGfxProgressive.TileHeader tile,
+        RdpGfxRenderStats stats)
+    {
+        if (!TryReadQuantTables(region, tile,
+                out var quantY, out var quantCb, out var quantCr,
+                out var progY, out var progCb, out var progCr))
+        {
+            Fail(stats, tile, "量化表取不到(quality 越界)");
+            return false;
+        }
+
+        var key = (tile.YIdx * GridWidth + tile.XIdx) * 3;
+
+        // 这一遍的位深(分量表 + 渐进表)；上一遍的位深由 _bitPos 记着,
+        // 两者之差就是每个系数要读的位数。
+        var bitY = quantY.Plus(progY);
+        var bitCb = quantCb.Plus(progCb);
+        var bitCr = quantCr.Plus(progCr);
+
+        if (!TryUpgradeTables(key, bitY, out var shiftY, out var numY) ||
+            !TryUpgradeTables(key + 1, bitCb, out var shiftCb, out var numCb) ||
+            !TryUpgradeTables(key + 2, bitCr, out var shiftCr, out var numCr))
+        {
+            Fail(stats, tile, "这一遍的位深不高于上一遍(numBits 为负)");
+            return false;
+        }
+
+        var lengths = tile.ComponentLengths;
+        var data = blob.Slice(tile.DataOffset, tile.ComponentTotal);
+        var at = 0;
+        var ySrl = data.Slice(at, lengths[0]);
+        at += lengths[0];
+        var yRaw = data.Slice(at, lengths[1]);
+        at += lengths[1];
+        var cbSrl = data.Slice(at, lengths[2]);
+        at += lengths[2];
+        var cbRaw = data.Slice(at, lengths[3]);
+        at += lengths[3];
+        var crSrl = data.Slice(at, lengths[4]);
+        at += lengths[4];
+        var crRaw = data.Slice(at, lengths[5]);
+
+        var y = Coeffs(_current, key);
+        var cb = Coeffs(_current, key + 1);
+        var cr = Coeffs(_current, key + 2);
+        var ySign = Coeffs(_sign, key);
+        var cbSign = Coeffs(_sign, key + 1);
+        var crSign = Coeffs(_sign, key + 2);
+
+        if (!RdpProgressiveUpgrade.TryDecode(ySrl, yRaw, y, ySign, shiftY, numY, out var yStats) ||
+            !RdpProgressiveUpgrade.TryDecode(cbSrl, cbRaw, cb, cbSign, shiftCb, numCb, out var cbStats) ||
+            !RdpProgressiveUpgrade.TryDecode(crSrl, crRaw, cr, crSign, shiftCr, numCr, out var crStats))
+        {
+            Fail(stats, tile, "UPGRADE 位流解不开");
+            return false;
+        }
+
+        // 位流没对齐不拦上屏 —— 但这是「numBits 算歪了」的证据,留一句在统计里。
+        if (stats.UpgradeNote.Length == 0)
+            stats.UpgradeNote = yStats.Note.Length > 0 ? $"Y {yStats.Note}"
+                : cbStats.Note.Length > 0 ? $"Cb {cbStats.Note}"
+                : crStats.Note.Length > 0 ? $"Cr {crStats.Note}"
+                : "";
+
+        // 这一遍成功才算数：下一遍的 numBits 从它算。
+        _bitPos[key] = bitY;
+        _bitPos[key + 1] = bitCb;
+        _bitPos[key + 2] = bitCr;
+
+        _decoder.RenderCoefficients(y, cb, cr, _tile, TileStride);
+        stats.UpgradeRefined++;
+        return BlitTile(tile.XIdx, tile.YIdx, stats);
+    }
+
+    /// <summary>
+    /// 算 UPGRADE 用的两个表：这一遍的位移(位深 − 1)和每个系数要读的位数(上一遍位深 − 这一遍位深)。
+    /// 上一遍位深没记过就当全零 —— 参考实现那边 tiles[zIdx] 还没解过时也是全零,
+    /// 于是 numBits 算成负数、这一段直接判失败，两边行为一致。
+    /// </summary>
+    private bool TryUpgradeTables(
+        int key, RdpProgressivePixel.QuantTable bitPos,
+        out RdpProgressivePixel.QuantTable shift, out RdpProgressivePixel.QuantTable numBits)
+    {
+        numBits = default;
+        _bitPos.TryGetValue(key, out var previous);
+        return bitPos.TryMinusOne(out shift) && previous.TryMinus(bitPos, out numBits);
+    }
+
+    /// <summary>取一个 (tile, 分量) 的系数缓冲区；没解过就给一块全零的。</summary>
+    private static short[] Coeffs(Dictionary<int, short[]> store, int key)
+    {
+        if (!store.TryGetValue(key, out var coefficients))
+        {
+            coefficients = new short[RdpProgressivePixel.CoefficientCount];
+            store[key] = coefficients;
+        }
+
+        return coefficients;
+    }
+
+    /// <summary>tile 层级的失败：计数 + 留下第一句原因，日志里能看出是「真坏」还是「还不支持」。</summary>
+    private static void Fail(
+        RdpGfxRenderStats stats, RdpGfxProgressive.TileHeader tile, string note)
+    {
+        stats.TileFailures++;
+        if (stats.TileNote.Length == 0)
+            stats.TileNote = $"{RdpGfxProgressive.BlockName(tile.Type)} {tile.XIdx},{tile.YIdx}: {note}";
+    }
+
+    /// <summary>
     /// 按 <c>RFX_TILE_DIFFERENCE</c> 决定覆盖还是累加。累加是逐元素加后夹到 int16 ——
     /// 参考实现用的是 add_16s_inplace,同样会饱和。
+    ///
+    /// 不管走哪条路,<see cref="_sign"/> 都**只记这一份位流自己的熵解码结果**,
+    /// 不跟着累加 —— 这正是它的用途。
     /// </summary>
     private bool Accumulate(
         int key, ReadOnlySpan<byte> data,
@@ -248,7 +454,8 @@ public sealed class RdpGfxSurface
         RdpProgressivePixel.QuantTable progressive,
         bool differ)
     {
-        if (!RdpProgressivePixel.Decoder.TryReadCoefficients(data, quant, progressive, _scratch))
+        if (!RdpProgressivePixel.Decoder.TryReadCoefficients(
+                data, quant, progressive, _scratch, Coeffs(_sign, key)))
             return false;
 
         if (differ && _current.TryGetValue(key, out var existing))
@@ -289,6 +496,11 @@ public sealed class RdpGfxSurface
             !TryGetQuant(region.QuantValues, tile.QuantCb, out quantCb) ||
             !TryGetQuant(region.QuantValues, tile.QuantCr, out quantCr))
             return false;
+
+        // quality 0xFF 是「满精度」:参考实现这时用 quantProgValFull,那张表除了 quality 字段之外
+        // 全零,也就是「没有额外的精度余量」。实测工具提示那几帧就是 progQuant=0 + quality=0xFF。
+        if (tile.ProgressiveQuality == 0xFF)
+            return true; // progY/Cb/Cr 已置成全零
 
         var index = tile.ProgressiveQuality;
         var table = region.ProgressiveQuantValues;
@@ -382,6 +594,31 @@ public sealed class RdpGfxSurface
             Buffer.BlockCopy(bitmap.Bgra, row * bitmap.Width * 4, Pixels, ((y + row) * Width + x) * 4, width * 4);
 
         Dirty = Dirty.Union(new GfxRect(x, y, width, height));
+    }
+
+    /// <summary>
+    /// 把一块任意尺寸的 BGRA(行距 width×4)贴到 surface 的 (x,y)。
+    ///
+    /// CA_PROGRESSIVE 是按 64×64 tile 落的,直接写 Pixels 即可;而 ClearCodec 解出来的是
+    /// destRect 那么大的整块(实测 64×64、14×10 都有),得走这条带裁剪的通用路径。
+    /// </summary>
+    public void BlitBgra(ReadOnlySpan<byte> bgra, int width, int height, int x, int y)
+    {
+        if (width <= 0 || height <= 0 || bgra.Length < width * height * 4)
+            return;
+
+        var area = new GfxRect(x, y, width, height).Clip(Width, Height);
+        if (area.IsEmpty)
+            return;
+
+        var srcX = area.X - x;
+        var srcY = area.Y - y;
+
+        for (var row = 0; row < area.Height; row++)
+            bgra.Slice(((srcY + row) * width + srcX) * 4, area.Width * 4)
+                .CopyTo(Pixels.AsSpan(((area.Y + row) * Width + area.X) * 4));
+
+        Dirty = Dirty.Union(area);
     }
 
     /// <summary>把脏区抄到输出画布上并清空脏标记。</summary>
