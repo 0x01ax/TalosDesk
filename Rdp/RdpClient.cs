@@ -804,7 +804,7 @@ public sealed class RdpClient : IRemoteSession
             case RdpFastPath.UpdateTypeNewPointer:
             case RdpFastPath.UpdateTypeLargePointer:
             {
-                if (!RdpPointerCodec.TryParseShape(data, out var shape, out var cacheIndex))
+                if (!RdpPointerCodec.TryParseShape(data, updateCode, out var shape, out var cacheIndex))
                 {
                     if (!_notedBadPointer)
                     {

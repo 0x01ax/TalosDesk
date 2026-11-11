@@ -5,204 +5,212 @@ using Xunit;
 namespace TalosDesk.Tests;
 
 /// <summary>
-/// FastPath 指针形状解码。
-///
-/// 【为什么单独钉】远端光标形状一直不对,根因是解码器只认 4/2/1 字节每像素,
-/// 漏了 24bpp(BGR)。实测服务端发的就是 24bpp:
-///   32×32 光标 → 16 字节头 + AND 128 字节 + XOR 3072 字节 = 3216 字节。
-/// 解不开就直接丢弃,于是远端光标形状永远拿不到,只能退回本端箭头镜像。
-///
-/// 这些用例的载荷是按真机字节构造的(头字段与 3216/4240 两种长度都对得上)。
+/// FastPath 指针形状解码(MS-RDPBCGR 2.2.9.1.2.1.7/8/11)。
+/// 掩码顺序 XOR 在前、AND 在后,每行 2 字节对齐,和之前写反的版本做对照。
 /// </summary>
 public class RdpPointerShapeTests
 {
-    /// <summary>
-    /// 造一条 NewPointer(ColorPointer) 形状载荷。
-    ///
-    /// 头部 16 字节:
-    ///   width(2) cacheIndex(2) hotspotX(2) hotspotY(2) xorW(2) xorH(2) andLen(2) xorLen(2)
-    /// 之后 AND 掩码(每行 4 字节对齐,末行不用补满 —— 规范里掩码按整幅宽铺),
-    /// 再之后 XOR 位图(行序自下而上)。
-    /// </summary>
     private static byte[] BuildShape(
-        int width, int height, int cacheIndex, int hotspotX, int hotspotY,
-        int bytesPerPixel, bool transparentTopRow = false)
+        int updateCode, int bpp, int width, int height,
+        int cacheIndex, int hotspotX, int hotspotY, bool andFirstPixel = false)
     {
-        var xorW = width;
-        var xorH = height;
-        var andRowBytes = ((xorW + 7) / 8 + 3) & ~3;
-        var andLen = andRowBytes * xorH;
-        var xorLen = xorW * xorH * bytesPerPixel;
+        var xorRowBytes = (int)((((long)width * bpp + 7) / 8 + 1) & ~1L);
+        var andRowBytes = (int)((((long)width + 7) / 8 + 1) & ~1L);
+        var xorLen = xorRowBytes * height;
+        var andLen = andRowBytes * height;
 
-        var data = new byte[16 + andLen + xorLen];
+        int headerLen = updateCode switch
+        {
+            RdpFastPath.UpdateTypeColorPointer => 14,
+            RdpFastPath.UpdateTypeNewPointer => 16,
+            RdpFastPath.UpdateTypeLargePointer => 20,
+            _ => throw new ArgumentOutOfRangeException(nameof(updateCode)),
+        };
+        var data = new byte[headerLen + xorLen + andLen];
         var p = 0;
         void Put16(int value)
         {
             data[p++] = (byte)(value & 0xFF);
             data[p++] = (byte)((value >> 8) & 0xFF);
         }
+        void Put32(long value)
+        {
+            data[p++] = (byte)(value & 0xFF);
+            data[p++] = (byte)((value >> 8) & 0xFF);
+            data[p++] = (byte)((value >> 16) & 0xFF);
+            data[p++] = (byte)((value >> 24) & 0xFF);
+        }
 
-        Put16(width);
+        if (updateCode != RdpFastPath.UpdateTypeColorPointer)
+            Put16(bpp);
         Put16(cacheIndex);
         Put16(hotspotX);
         Put16(hotspotY);
-        Put16(xorW);
-        Put16(xorH);
-        Put16(andLen);
-        Put16(xorLen);
-
-        // AND 掩码全 0 = 没有透明点。
-        // XOR 位图:填一个可辨认的渐变,方便断言像素读回来对不对。
-        for (var row = 0; row < xorH; row++)
+        Put16(width);
+        Put16(height);
+        if (updateCode == RdpFastPath.UpdateTypeLargePointer)
         {
-            for (var x = 0; x < xorW; x++)
+            Put32(andLen);
+            Put32(xorLen);
+        }
+        else
+        {
+            Put16(andLen);
+            Put16(xorLen);
+        }
+
+        // XOR 在前:填渐变;AND 在后:默认全 0(不透明)。
+        var xorOff = headerLen;
+        var andOff = headerLen + xorLen;
+        for (var row = 0; row < height; row++)
+        {
+            for (var x = 0; x < width; x++)
             {
-                var o = 16 + andLen + (row * xorW + x) * bytesPerPixel;
                 var b = (byte)(x * 8);
                 var g = (byte)(row * 8);
                 var r = (byte)(x + row);
-                switch (bytesPerPixel)
+                var o = xorOff + row * xorRowBytes;
+                switch (bpp)
                 {
-                    case 4:
+                    case 32:
+                        o += x * 4;
                         data[o] = b; data[o + 1] = g; data[o + 2] = r; data[o + 3] = 255;
                         break;
-                    case 3:
+                    case 24:
+                        o += x * 3;
                         data[o] = b; data[o + 1] = g; data[o + 2] = r;
                         break;
-                    case 2:
-                        var v = (ushort)(((r >> 3) & 0x1F) << 10 | ((g >> 3) & 0x1F) << 5 | ((b >> 3) & 0x1F));
+                    case 16:
+                        o += x * 2;
+                        var v = (ushort)(((r >> 3) & 0x1F) << 11 | ((g >> 2) & 0x3F) << 5 | ((b >> 3) & 0x1F));
                         data[o] = (byte)(v & 0xFF);
-                        data[o + 1] = (byte)((v >> 8) & 0xFF);
+                        data[o + 1] = (byte)(v >> 8);
+                        break;
+                    case 1:
+                        if (((x + row) & 1) == 0)
+                            data[o + (x >> 3)] |= (byte)(0x80 >> (x & 7));
                         break;
                 }
             }
         }
 
-        // 服务端抓光标的 bug:顶行是整行彩色垃圾,客户端要丢掉(见 RdpPointerCodec 注释)。
-        // 这里让 AND 掩码的顶行全 1(全透明),验证解码后顶行确实被清掉。
-        if (transparentTopRow)
-        {
-            for (var x = 0; x < xorW; x++)
-                data[16 + (xorH - 1) * andRowBytes + (x >> 3)] |= (byte)(0x80 >> (x & 7));
-        }
+        if (andFirstPixel)
+            data[andOff] |= 0x80;
 
         return data;
     }
 
-    /// <summary>
-    /// 24bpp(BGR)光标必须能解开 —— 这是本次修复的正题。
-    /// 载荷长度 3216,与真机日志里那句「指针形状载荷对不上(3216 字节)」对得上。
-    /// </summary>
     [Fact]
-    public void Bgr24PointerShapeIsParsed()
+    public void NewPointer24IsParsed_XorFirst()
     {
-        var data = BuildShape(32, 32, cacheIndex: 3, hotspotX: 16, hotspotY: 16, bytesPerPixel: 3);
-
-        Assert.Equal(3216, data.Length);
-        Assert.True(RdpPointerCodec.TryParseShape(data, out var shape, out var cacheIndex),
-            "24bpp 光标应该能解开");
+        var data = BuildShape(RdpFastPath.UpdateTypeNewPointer, 24, 32, 32, cacheIndex: 3, hotspotX: 16, hotspotY: 16);
+        Assert.Equal(16 + 3072 + 128, data.Length);
+        Assert.True(RdpPointerCodec.TryParseShape(data, RdpFastPath.UpdateTypeNewPointer, out var shape, out var cacheIndex));
         Assert.Equal(3, cacheIndex);
         Assert.Equal(32, shape.Width);
         Assert.Equal(32, shape.Height);
         Assert.Equal(16, shape.HotspotX);
         Assert.Equal(16, shape.HotspotY);
+        // 不透明点 alpha 必须 255(之前 AND/XOR 弄反会全黑)。
+        Assert.Equal(255, shape.Bgra[3]);
     }
 
-    /// <summary>32bpp(BGRA)是常见路径,不能被这次改动弄坏。</summary>
     [Fact]
-    public void Bgra32PointerShapeIsParsed()
+    public void ColorPointer24IsParsed()
     {
-        var data = BuildShape(32, 32, cacheIndex: 1, hotspotX: 2, hotspotY: 3, bytesPerPixel: 4);
-
-        Assert.Equal(16 + 128 + 4096, data.Length);
-        Assert.True(RdpPointerCodec.TryParseShape(data, out var shape, out var cacheIndex));
+        var data = BuildShape(RdpFastPath.UpdateTypeColorPointer, 24, 32, 32, cacheIndex: 1, hotspotX: 2, hotspotY: 3);
+        Assert.Equal(14 + 3072 + 128, data.Length);
+        Assert.True(RdpPointerCodec.TryParseShape(data, RdpFastPath.UpdateTypeColorPointer, out var shape, out var cacheIndex));
         Assert.Equal(1, cacheIndex);
         Assert.Equal(32, shape.Width);
     }
 
-    /// <summary>16bpp(15bpp 真彩)是降级路径,也要认。</summary>
     [Fact]
-    public void Bgr16PointerShapeIsParsed()
+    public void LargePointer32IsParsed()
     {
-        var data = BuildShape(32, 32, cacheIndex: 7, hotspotX: 0, hotspotY: 0, bytesPerPixel: 2);
-
-        Assert.True(RdpPointerCodec.TryParseShape(data, out var shape, out var cacheIndex));
-        Assert.Equal(7, cacheIndex);
-        Assert.Equal(32, shape.Width);
+        var data = BuildShape(RdpFastPath.UpdateTypeLargePointer, 32, 64, 64, cacheIndex: 5, hotspotX: 0, hotspotY: 0);
+        Assert.Equal(20 + 64 * 64 * 4 + 8 * 64, data.Length);
+        Assert.True(RdpPointerCodec.TryParseShape(data, RdpFastPath.UpdateTypeLargePointer, out var shape, out _));
+        Assert.Equal(64, shape.Width);
+        Assert.Equal(64, shape.Height);
     }
 
-    /// <summary>
-    /// AND 位为 1 的点必须透明 —— 这是 Win32 光标掩码规则,
-    /// 也是「光标边缘锯齿/黑边」的来源,反了就会看到一圈脏边。
-    /// </summary>
+    [Fact]
+    public void NewPointer32XrgbAlphaZeroIsOpaque()
+    {
+        var data = BuildShape(RdpFastPath.UpdateTypeNewPointer, 32, 8, 8, 0, 0, 0);
+        // XRGB:alpha 全 0,但 AND 全 0(不透明) → 必须抬成 255,否则光标隐身。
+        var xorRowBytes = 8 * 4;
+        for (var row = 0; row < 8; row++)
+            for (var x = 0; x < 8; x++)
+                data[16 + row * xorRowBytes + x * 4 + 3] = 0;
+        Assert.True(RdpPointerCodec.TryParseShape(data, RdpFastPath.UpdateTypeNewPointer, out var shape, out _));
+        Assert.Equal(255, shape.Bgra[3]);
+    }
+
     [Fact]
     public void AndMaskBitMakesPixelTransparent()
     {
-        var data = BuildShape(8, 8, cacheIndex: 0, hotspotX: 0, hotspotY: 0, bytesPerPixel: 4);
-
-        // AND 掩码第 0 行第 0 个点置 1 → 该点透明。
-        data[16] |= 0x80;
-
-        Assert.True(RdpPointerCodec.TryParseShape(data, out var shape, out _));
-
-        // 行序自下而上:源第 0 行落在目的的最后一行。
+        var data = BuildShape(RdpFastPath.UpdateTypeNewPointer, 32, 8, 8, 0, 0, 0, andFirstPixel: true);
+        Assert.True(RdpPointerCodec.TryParseShape(data, RdpFastPath.UpdateTypeNewPointer, out var shape, out _));
+        // AND 首字节 bit7 置 1 → 源第 0 行第 0 列透明 → 目的最后一行首像素。
         var lastRow = (8 - 1) * 8;
         Assert.Equal(0, shape.Bgra[(lastRow + 0) * 4 + 3]);
-        // 同一个源行的第二个点没被置位 → 不透明。
         Assert.Equal(255, shape.Bgra[(lastRow + 1) * 4 + 3]);
     }
 
-    /// <summary>
-    /// 顶行(源数据的最后一行)是服务端的垃圾行,解码后必须整行透明。
-    /// 不清掉的话,光标旁边会多一条彩色小条。
-    /// </summary>
     [Fact]
-    public void TopRowGarbageIsCleared()
+    public void MonochromeNarrowCursorIsParsed()
     {
-        var data = BuildShape(16, 16, cacheIndex: 0, hotspotX: 0, hotspotY: 0, bytesPerPixel: 4);
-
-        Assert.True(RdpPointerCodec.TryParseShape(data, out var shape, out _));
-
-        for (var x = 0; x < 16; x++)
-            Assert.Equal(0, shape.Bgra[x * 4 + 3]);
+        // Excel 文本光标这类窄单色形状:之前按 4 字节对齐直接拒掉/错位变黑块。
+        var data = BuildShape(RdpFastPath.UpdateTypeNewPointer, 1, 13, 24, 0, 6, 12);
+        Assert.True(RdpPointerCodec.TryParseShape(data, RdpFastPath.UpdateTypeNewPointer, out var shape, out _));
+        Assert.Equal(13, shape.Width);
+        Assert.Equal(24, shape.Height);
+        Assert.Equal(6, shape.HotspotX);
+        Assert.Equal(12, shape.HotspotY);
     }
 
-    /// <summary>
-    /// 头部与总长不自洽时必须解不开 —— 宁可丢掉,也不能按错位的布局画出垃圾。
-    /// </summary>
+    [Fact]
+    public void XorAndOrderMatters()
+    {
+        // 把 AND/XOR 顺序调反(旧解码器的错法)解出来必须是另一幅图,
+        // 证明顺序不能搞错:正确顺序下底行第 2 个像素 B=8,调反后是 AND 零字节。
+        var good = BuildShape(RdpFastPath.UpdateTypeNewPointer, 24, 32, 32, 0, 0, 0);
+        Assert.True(RdpPointerCodec.TryParseShape(good, RdpFastPath.UpdateTypeNewPointer, out var goodShape, out _));
+        Assert.Equal(8, goodShape.Bgra[(31 * 32 + 1) * 4]);
+
+        var xorLen = 32 * 32 * 3;
+        var andLen = 4 * 32;
+        var bad = new byte[good.Length];
+        Buffer.BlockCopy(good, 0, bad, 0, 16);
+        Buffer.BlockCopy(good, 16 + xorLen, bad, 16, andLen);
+        Buffer.BlockCopy(good, 16, bad, 16 + andLen, xorLen);
+        Assert.True(RdpPointerCodec.TryParseShape(bad, RdpFastPath.UpdateTypeNewPointer, out var badShape, out _));
+        Assert.NotEqual(
+            BitConverter.ToString(goodShape.Bgra, 0, 64),
+            BitConverter.ToString(badShape.Bgra, 0, 64));
+    }
+
     [Fact]
     public void InconsistentPayloadIsRejected()
     {
-        var data = BuildShape(32, 32, cacheIndex: 0, hotspotX: 0, hotspotY: 0, bytesPerPixel: 4);
-
-        // 把 xorLen 改大 1 字节 → 长度对不上。
+        var data = BuildShape(RdpFastPath.UpdateTypeNewPointer, 24, 32, 32, 0, 0, 0);
         data[14]++;
-        Assert.False(RdpPointerCodec.TryParseShape(data, out _, out _));
+        Assert.False(RdpPointerCodec.TryParseShape(data, RdpFastPath.UpdateTypeNewPointer, out _, out _));
     }
 
-    /// <summary>载荷太短(连 16 字节头都不够)时解不开。</summary>
     [Fact]
     public void TooShortPayloadIsRejected()
     {
-        Assert.False(RdpPointerCodec.TryParseShape(new byte[8], out _, out _));
+        Assert.False(RdpPointerCodec.TryParseShape(new byte[8], RdpFastPath.UpdateTypeNewPointer, out _, out _));
     }
 
-    /// <summary>
-    /// 不认识的位深(比如 5 字节每像素)必须解不开,而不是猜着画。
-    /// </summary>
     [Fact]
     public void UnknownBitDepthIsRejected()
     {
-        var data = BuildShape(32, 32, cacheIndex: 0, hotspotX: 0, hotspotY: 0, bytesPerPixel: 4);
-
-        // 把 xorLen 改成 5 字节每像素的大小,长度同时补齐 —— 头部自洽但位深不认识。
-        var xorLen = 32 * 32 * 5;
-        var extra = xorLen - 32 * 32 * 4;
-        var bigger = new byte[data.Length + extra];
-        data.CopyTo(bigger, 0);
-        bigger[14] = (byte)(xorLen & 0xFF);
-        bigger[15] = (byte)(xorLen >> 8);
-
-        Assert.False(RdpPointerCodec.TryParseShape(bigger, out _, out _));
+        var data = BuildShape(RdpFastPath.UpdateTypeNewPointer, 24, 8, 8, 0, 0, 0);
+        data[0] = 5; data[1] = 0; // xorBpp=5 不认识
+        Assert.False(RdpPointerCodec.TryParseShape(data, RdpFastPath.UpdateTypeNewPointer, out _, out _));
     }
 }

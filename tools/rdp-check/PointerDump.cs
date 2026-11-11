@@ -83,19 +83,23 @@ internal static class PointerDump
         return counts.Count > 0 ? 0 : 1;
     }
 
-    /// <summary>离线验证解码器:把 --ptrdump 存的形状 .bin 解回 PNG,肉眼对形状/朝向/透明。</summary>
+    /// <summary>离线验证解码器:把 --ptrdump 存的形状 .bin 解回 PNG,肉眼看形状/朝向/透明。</summary>
     public static int Decode(string binPath, string pngPath)
     {
         var data = File.ReadAllBytes(binPath);
-        if (!RdpPointerCodec.TryParseShape(data, out var shape, out var cacheIndex))
+        // .bin 只存了 updateData、没存 updateCode,三种头长都试一遍。
+        var codes = new[] { RdpFastPath.UpdateTypeNewPointer, RdpFastPath.UpdateTypeColorPointer, RdpFastPath.UpdateTypeLargePointer };
+        foreach (var code in codes)
         {
-            Console.Error.WriteLine("载荷解不开(头部不自洽或位深不认识)");
-            return 1;
+            if (!RdpPointerCodec.TryParseShape(data, code, out var shape, out var cacheIndex))
+                continue;
+            Console.WriteLine($"shape={shape.Width}x{shape.Height} hotspot=({shape.HotspotX},{shape.HotspotY}) cacheIndex={cacheIndex} code=0x{code:X}");
+            RdpProbe.PngWriter.SaveBgra(pngPath, shape.Width, shape.Height, shape.Bgra);
+            Console.WriteLine($"→ {pngPath}");
+            return 0;
         }
 
-        Console.WriteLine($"shape={shape.Width}x{shape.Height} hotspot=({shape.HotspotX},{shape.HotspotY}) cacheIndex={cacheIndex}");
-        RdpProbe.PngWriter.SaveBgra(pngPath, shape.Width, shape.Height, shape.Bgra);
-        Console.WriteLine($"→ {pngPath}");
-        return 0;
+        Console.Error.WriteLine("载荷解不开(头部不自洽或位深不认识)");
+        return 1;
     }
 }
