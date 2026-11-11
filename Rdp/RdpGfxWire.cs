@@ -37,13 +37,19 @@ public sealed class RdpGfxWire
     public const ushort CmdCacheImportReply = 0x0011;
     public const ushort CmdCapsAdvertise = 0x0012;
     public const ushort CmdCapsConfirm = 0x0013;
+    public const ushort CmdMapSurfaceToWindow = 0x0015;
+    public const ushort CmdMapSurfaceToScaledOutput = 0x0017;
+    public const ushort CmdMapSurfaceToScaledWindow = 0x0018;
 
     public const ushort CodecUncompressed = 0x0000;
     public const ushort CodecClearCodec = 0x0008;
     public const ushort CodecProgressive = 0x0009;
     public const ushort CodecPlanar = 0x000A;
     public const ushort CodecAvc420 = 0x000B;
+    public const ushort CodecAlpha = 0x000C;
     public const ushort CodecProgressiveV2 = 0x000D;
+    public const ushort CodecAvc444 = 0x000E;
+    public const ushort CodecAvc444v2 = 0x000F;
 
     private const byte SegmentedSingle = 0xE0;
     private const byte SegmentedMultipart = 0xE1;
@@ -239,6 +245,9 @@ public sealed class RdpGfxWire
         CmdCacheImportReply => "CACHE_IMPORT_REPLY",
         CmdCapsAdvertise => "CAPS_ADVERTISE",
         CmdCapsConfirm => "CAPS_CONFIRM",
+        CmdMapSurfaceToWindow => "MAP_SURFACE_TO_WINDOW",
+        CmdMapSurfaceToScaledOutput => "MAP_SURFACE_TO_SCALED_OUTPUT",
+        CmdMapSurfaceToScaledWindow => "MAP_SURFACE_TO_SCALED_WINDOW",
         _ => "",
     };
 
@@ -250,10 +259,10 @@ public sealed class RdpGfxWire
         CodecProgressive => "CA_PROGRESSIVE",
         CodecPlanar => "PLANAR",
         CodecAvc420 => "AVC420",
-        0x000C => "ALPHA",
+        CodecAlpha => "ALPHA",
         CodecProgressiveV2 => "CA_PROGRESSIVE_V2",
-        0x000E => "AVC444",
-        0x000F => "AVC444v2",
+        CodecAvc444 => "AVC444",
+        CodecAvc444v2 => "AVC444v2",
         _ => $"0x{codec:X4}",
     };
 }
