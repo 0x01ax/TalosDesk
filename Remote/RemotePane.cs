@@ -93,6 +93,16 @@ public sealed class RemotePane : Grid, IDisposable
     private int _width;
     private int _height;
     private int _buttons;
+
+    /// <summary>
+    /// 当前在远端处于按下状态的键(keysym)。
+    ///
+    /// 【为什么得记】失去键盘焦点时收不到 KeyUp,那个键就**永远卡在远端按下**。
+    /// Alt 最典型:按了 Alt 后用 Alt+Tab 切本地程序/点顶栏/弹对话框,焦点走了,
+    /// KeyUp 再也不回来 —— 之后再在远端双击图标就是 Alt+双击,Windows 把它当「属性」。
+    /// 用户看到的就是「第一次双击是打开文件,第二次变成属性」。
+    /// </summary>
+    private readonly HashSet<int> _downKeys = [];
     private bool _started;
     private bool _disposed;
     private bool _sawFrame;
@@ -125,6 +135,14 @@ public sealed class RemotePane : Grid, IDisposable
     private long _presentScreenPixels;
 
     /// <summary>
+    /// 锁内扩盒的次数与扩出来的像素面积。
+    ///
+    /// 一次都没发生说明脏盒在 <c>_bitmap.Lock()</c> 期间没被收帧线程撑大;真涨了就说明
+    /// 旧行为「按旧盒拷贝 + 整片清脏」正在丢更新 —— 那正是画面某块停在旧帧的成因。
+    /// </summary>
+    private int _dirtyPeakBoxes;
+
+    /// <summary>
     /// 上一次上屏的来源。用来定位「谁把闸门绕过去了」。
     ///
     /// 闸门在 OnFrame 里,只拦「贴片驱动的上屏」。但上屏还有别的入口:
@@ -148,6 +166,35 @@ public sealed class RemotePane : Grid, IDisposable
     private (int X, int Y)? _serverPointer;
     private ContextMenu? _remoteMenu;
 
+    /// <summary>
+    /// 当前画在叠加层里的形状。用来判断「位图内容变了没有」——
+    /// 内容没变就不该重写 WriteableBitmap(见 UpdateCursorOverlay)。
+    /// </summary>
+    private object? _cursorShape;
+
+    /// <summary>形状位图需要重画(新建了 WriteableBitmap、或形状换了)。</summary>
+    private bool _cursorShapeDirty = true;
+
+    /// <summary>
+    /// 悬停(没按键)的鼠标移动,两次上报之间的最小间隔(毫秒)。
+    ///
+    /// 取 16ms ≈ 60Hz:再密也看不出差别(人眼分辨不出 60Hz 以上的光标移动),
+    /// 但能让发给服务端的报文量降下来一大截。
+    /// </summary>
+    private const double PointerSendIntervalMs = 16;
+
+    /// <summary>上一次真正发给服务端的鼠标位置时间。</summary>
+    private DateTime _lastPointerSentAt = DateTime.MinValue;
+
+    /// <summary>还没到发送间隔、攒着待发的最新位置。</summary>
+    private (int X, int Y)? _pendingPointer;
+
+    /// <summary>待发位置的补发计时器(到点把攒下的位置发出去)。</summary>
+    private readonly DispatcherTimer _pointerFlushTimer = new()
+    {
+        Interval = TimeSpan.FromMilliseconds(PointerSendIntervalMs),
+    };
+
     // 收帧线程可能瞬间砸来几百帧(初始全屏刷新、176.59 锁屏壁纸那种),一帧一个
     // Invoke 会把输入饿死。这里不再攒帧列表(攒多了 Clear 丢帧会留下半屏黑 ——
     // 离线重放同一批码流是全的,丢就丢在实时渲染),而是把每帧直接并进一份常驻
@@ -156,7 +203,25 @@ public sealed class RemotePane : Grid, IDisposable
     private readonly object _gate = new();
     private byte[]? _back;
     private int _backW, _backH;
-    private int _dirtyL = int.MaxValue, _dirtyT = int.MaxValue, _dirtyR = -1, _dirtyB = -1;
+
+    /// <summary>
+    /// 待上屏的脏矩形(闭区间)。
+    ///
+    /// 【为什么不再用单个并集盒】原来只记一个包围盒:两块相距很远的更新(左上角一个
+    /// 图标 + 右下角时钟)会被并成几乎整屏,于是每次上屏都要拷半屏以上,WPF 还得把
+    /// 整幅位图重新合成一遍。实测脏区平均 30%~64%,绝大部分字节根本没被改过 ——
+    /// 这也是「画面一直有细碎更新时手感发滞」的主因。改成按块记之后,小更新只拷那一块。
+    /// </summary>
+    private readonly List<(int L, int T, int R, int B)> _dirty = [];
+
+    /// <summary>
+    /// 脏块超过这个数就并成一个包围盒。
+    ///
+    /// 一次爆发里能来几百上千块(首屏、拖窗口),逐块贴的开销会超过省下的拷贝量。
+    /// 24 块是实测的分水岭:再小就没收益,再大就看着像卡了一下。
+    /// </summary>
+    private const int MaxDirtyRects = 24;
+
     private bool _drainScheduled;
 
     /// <summary>
@@ -212,6 +277,51 @@ public sealed class RemotePane : Grid, IDisposable
     private RdpScreenCoverage? _coverage;
 
     /// <summary>
+    /// 首屏是不是可以放行了。守望者和 OnFrame 两处共用这一套判据。
+    ///
+    /// 【这里曾经是首屏卡 9 秒的元凶】
+    ///
+    /// 原来的判据只有一条:「所有格子在静默期内都没被碰过」+
+    /// 「画面不是一整片纯色」。静默期是自适应的,上限 1200ms。
+    ///
+    /// 问题在于自适应静默期是**单调递增、永不衰减**的,而用户一动鼠标,
+    /// 服务端就持续重画整屏 —— 同一格两次重画隔七八百毫秒很常见,
+    /// 于是静默期被顶到 1200ms 上限,判据变成「1200ms 内一格都不许动」。
+    /// 服务端一直在重画 → 永远不满足 → 只能等 8 秒超时兜底。
+    ///
+    /// 实测日志(覆盖 322/322、主色占比 0.2%、静默期 1200ms、超时=False)
+    /// 正是这个状态:画面早就画完了,闸门却不放。
+    ///
+    /// 【现在有三条独立的放行理由,任何一条成立就放】
+    ///   1. 内容就位 —— 几何覆盖满了,且绝大多数格子被画过两遍以上
+    ///      (服务端先铺纯色占位、再盖真内容,真内容就是第二遍);
+    ///      同时画面不是一整片纯色(纯色 = 还是占位屏)。
+    ///      这条不看时间,不受后续重画影响,是主力判据。
+    ///   2. 画面静止 —— 所有格子在静默期内没被碰过(用户没动鼠标时的常见情形)。
+    ///   3. 超时兜底 —— 交给调用方处理。
+    ///
+    /// 第 1 条是新增的,它把首屏时间从 9 秒压回到 1 秒出头。
+    /// </summary>
+    private static bool IsFirstScreenReady(RdpScreenCoverage coverage, long tick, long quietTicks, double dominant)
+    {
+        // 纯色屏 = 服务端的占位屏,永远不能放。
+        if (dominant >= PlaceholderColorRatio)
+            return false;
+
+        // 判据 2:画面确实静止了。
+        if (coverage.IsQuiet(tick, quietTicks))
+            return true;
+
+        // 判据 1:内容已经就位 —— 覆盖满了,而且大多数格子画过不止一遍。
+        //
+        // 「大多数」取八成:服务端铺完占位后会整屏盖真内容,覆盖到满屏时
+        // 绝大多数格子都已经有了第二遍。留两成余量是为了容忍边角上
+        // 只有一块占位色(比如任务栏纯色块)的情况。
+        return coverage.Complete
+            && coverage.RedrawnBlocks * 5 >= coverage.TotalBlocks * 4;
+    }
+
+    /// <summary>
     /// 首屏的「静默期」基础值:这么久之内没有任何一格被更新过,就认为画面画完了。
     ///
     /// 【为什么基础值要 400ms,而不是拍脑袋定 150ms】
@@ -234,12 +344,19 @@ public sealed class RemotePane : Grid, IDisposable
     private static readonly TimeSpan FirstScreenQuiet = TimeSpan.FromMilliseconds(400);
 
     /// <summary>
-    /// 首屏等待的兜底上限。超过这个时间还没静止就强制上屏,不能让用户干等。
+    /// 首屏等待的兜底上限。超过这个时间还没就绪就强制上屏,不能让用户干等。
     ///
-    /// 实测 .59 从握手完到画面画完约 1.2 秒;WAN 上慢一点可能到 3~4 秒。
-    /// 给 8 秒的余量 —— 反正中途一直有「正在连接…」盖着,不像黑屏。
+    /// 【为什么从 8 秒收到 3 秒】
+    ///
+    /// 原来给 8 秒是因为判据不可靠 —— 只能靠「画面静止了」来猜,
+    /// 万一猜错(比如用户一直在动鼠标)就得多等一会儿兜底。
+    /// 现在多了一条不看时间的判据(「内容就位」:覆盖满了且大多数格子画过两遍以上),
+    /// 正常情况下 1 秒出头就能放行,8 秒的兜底几乎用不上。
+    ///
+    /// 真到了兜底(服务端就是不发完整的屏),3 秒也比 8 秒好 ——
+    /// 用户宁可看一张不完整的画面,也不愿意盯着「正在连接…」发呆。
     /// </summary>
-    private static readonly TimeSpan FirstFrameTimeout = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan FirstFrameTimeout = TimeSpan.FromSeconds(3);
 
     /// <summary>首屏开始等的时刻。</summary>
     private DateTime _firstFrameSince;
@@ -368,6 +485,22 @@ public sealed class RemotePane : Grid, IDisposable
         };
         _presentTimer.Tick += (_, _) => Present();
 
+        // 悬停鼠标位置的补发计时器。
+        //
+        // 【为什么不用 DispatcherTimer 的低优先级】这里要跟的是人的手,
+        // 不是渲染 —— 补发晚了,远端光标就顿一下。
+        // 但也不能用 Render 优先级去抢上屏的带宽。
+        _pointerFlushTimer.Tick += (_, _) =>
+        {
+            _pointerFlushTimer.Stop();
+            if (_pendingPointer is not { } pending)
+                return;
+
+            _pendingPointer = null;
+            _session?.SendPointer(pending.X, pending.Y, _buttons);
+            _lastPointerSentAt = DateTime.UtcNow;
+        };
+
         // 宿主画布尺寸变了要重摆画面。
         //
         // 光靠窗格自己的 SizeChanged 不够:画面是在连接之后才到的,
@@ -416,8 +549,7 @@ public sealed class RemotePane : Grid, IDisposable
                 newest = _coverage?.NewestTouchTicks ?? 0;
                 dominant = DominantColorRatio();
                 ready = _coverage is not null
-                    && (_coverage.IsQuiet(tick, need) || expired)
-                    && dominant < PlaceholderColorRatio;
+                    && (IsFirstScreenReady(_coverage, tick, need, dominant) || expired);
             }
 
             if (!ready)
@@ -464,6 +596,9 @@ public sealed class RemotePane : Grid, IDisposable
 
         GotKeyboardFocus += (_, _) => Activated?.Invoke(this);
         MouseDown += (_, _) => Keyboard.Focus(this);
+
+        // 焦点一离开就把按住的键/钮全放开,不然远端会一直以为 Alt 还按着。
+        LostKeyboardFocus += (_, _) => ReleaseAllInput();
 
         // 焦点在本窗格时关掉本机输入法(②):不然中文输入法会把击键吞进
         // 本地候选条,远端一个字符都收不到。远端有自己的输入法,让它去处理。
@@ -834,18 +969,22 @@ public sealed class RemotePane : Grid, IDisposable
         lock (_gate)
         {
             // 尺寸变了(或首帧):重建后备缓冲并整屏标脏,保证重画一遍。
-            if (_back is null || _backW != frame.ScreenWidth || _backH != frame.ScreenHeight)
+            var rebuilt = _back is null || _backW != frame.ScreenWidth || _backH != frame.ScreenHeight;
+            if (rebuilt)
             {
                 _backW = frame.ScreenWidth;
                 _backH = frame.ScreenHeight;
                 _back = new byte[checked(_backW * _backH * 4)];
-                _dirtyL = 0;
-                _dirtyT = 0;
-                _dirtyR = _backW - 1;
-                _dirtyB = _backH - 1;
+                _dirty.Clear();
+                _dirty.Add((0, 0, _backW - 1, _backH - 1));
             }
 
-            Blit(frame);
+            // 【刚重建的缓冲是全零的】改分辨率之后服务端常年只补变化的那几个矩形,
+            // 只按脏矩形贴的话,剩下的区域就停在「零」上,而脏盒已经整屏标了、照样上屏 ——
+            // 屏幕上就是一片片 64 对齐的黑块,要等那块下次被改动才会好。
+            // 帧里带着整幅缓冲(Source),这时候直接整屏抄一遍最省事。
+            if (!(rebuilt && BlitWhole(frame)))
+                Blit(frame);
 
             // 首屏覆盖图:记下这块贴片覆盖了哪些格子,以及它什么时候到的。
             //
@@ -909,7 +1048,6 @@ public sealed class RemotePane : Grid, IDisposable
                 // 要求静止期至少盖得住那个空档,不然空档一过就误判成「画完了」。
                 var now = Stopwatch.GetTimestamp();
                 var need = _coverage.AdaptiveQuietTicks(quietTicks);
-                var quiet = _coverage.IsQuiet(now, need);
                 var expired = DateTime.UtcNow - _firstFrameSince >= FirstFrameTimeout;
 
                 // 【硬闸门】画面还是一整片纯色 → 服务端的占位屏,绝不能放出去。
@@ -918,9 +1056,10 @@ public sealed class RemotePane : Grid, IDisposable
                 // 真画面永远不是(有壁纸渐变、窗口、图标)。等到画面不再是纯色,
                 // 才说明真内容已经盖上来了。
                 var dominant = DominantColorRatio();
-                var stillPlaceholder = dominant >= PlaceholderColorRatio;
 
-                if ((!quiet || stillPlaceholder) && !expired)
+                // 和守望者用同一套判据(见 IsFirstScreenReady 的说明):
+                // 「内容就位」这条不看时间,所以用户一直动鼠标也不会卡住首屏。
+                if (!IsFirstScreenReady(_coverage, now, need, dominant) && !expired)
                 {
                     _framesBlocked++;
                     return;
@@ -951,6 +1090,14 @@ public sealed class RemotePane : Grid, IDisposable
     /// 每块都上屏一次,UI 线程会被几百次「快照 + WritePixels + 缩放合成」打爆,
     /// 画面变成一块块往上爬,鼠标也被挤得没反应。
     /// 按节奏合并成一次,屏幕才是整块出来的。
+    ///
+    /// 【按到达节拍,不对齐固定网格】这一版判的是「距上次上屏过了多久」,
+    /// 而不是「现在是不是某个 16ms 网格点」。
+    ///
+    /// 对齐网格的做法是:due = 上次上屏 + 16ms,于是每帧都要等到那个边界才上屏。
+    /// 帧来得越密,这个等待越接近 16ms —— 白白多出将近一帧的延迟,
+    /// 表现出来就是「画面总差那么一点点」。
+    /// 按到达节拍则是:间隔够了就**立刻**上屏,不够才排一个精确的 timer。
     ///
     /// 注意 OnFrame 跑在收帧线程上,所以真正上屏必须回 Dispatcher。
     /// </summary>
@@ -992,19 +1139,15 @@ public sealed class RemotePane : Grid, IDisposable
 
         var startedAt = Stopwatch.GetTimestamp();
 
-        int l, t, w, h, bw, bh;
+        int bw, bh;
         lock (_gate)
         {
-            if (_back is null || _dirtyR < _dirtyL)
+            if (_back is null || _dirty.Count == 0)
             {
                 _drainScheduled = false;
                 return;
             }
 
-            l = _dirtyL;
-            t = _dirtyT;
-            w = _dirtyR - l + 1;
-            h = _dirtyB - t + 1;
             bw = _backW;
             bh = _backH;
         }
@@ -1036,46 +1179,59 @@ public sealed class RemotePane : Grid, IDisposable
         // 纯 memcpy,不写日志、不碰 UI。
         _bitmap.Lock();
         var stale = false;
+        var dirtyPixels = 0L;
+        var boxes = 0;
         try
         {
             lock (_gate)
             {
-                // 两次取脏区之间尺寸可能变过(重连/改窗口),那这一轮作废 ——
+                // 两次取尺寸之间尺寸可能变过(重连/改窗口),那这一轮作废 ——
                 // 脏标记不动,下面按新尺寸重新排一次。
-                if (_dirtyR < _dirtyL || _back is null || _backW != bw || _backH != bh)
+                if (_dirty.Count == 0 || _back is null || _backW != bw || _backH != bh)
                 {
                     stale = true;
                 }
                 else
                 {
-                    _dirtyL = int.MaxValue;
-                    _dirtyT = int.MaxValue;
-                    _dirtyR = -1;
-                    _dirtyB = -1;
-
+                    // 【拷贝必须持 _gate】目标是位图后备存储,而收帧线程还在往 _back 写。
+                    // 把这一轮拿到的脏块全部拷完再清表,「拷过的」和「清掉的」才是一批。
                     var dstBase = _bitmap.BackBuffer;
                     var dstStride = _bitmap.BackBufferStride;
                     var srcStride = bw * 4;
-                    var rowBytes = w * 4;
+                    boxes = _dirty.Count;
 
-                    if (dstStride == srcStride && l == 0 && rowBytes == srcStride)
+                    foreach (var (bl, bt, br, bb) in _dirty)
                     {
-                        // 整行覆盖(全屏刷新就是这种):源和目的布局一致,一次搬完。
-                        Marshal.Copy(_back, t * srcStride, IntPtr.Add(dstBase, t * dstStride), h * srcStride);
-                    }
-                    else
-                    {
-                        for (var y = 0; y < h; y++)
+                        var x = Math.Max(0, bl);
+                        var y = Math.Max(0, bt);
+                        var width = Math.Min(bw, br + 1) - x;
+                        var height = Math.Min(bh, bb + 1) - y;
+                        if (width <= 0 || height <= 0)
+                            continue;
+
+                        var rowBytes = width * 4;
+                        if (dstStride == srcStride && x == 0 && rowBytes == srcStride)
                         {
-                            Marshal.Copy(
-                                _back,
-                                (t + y) * srcStride + l * 4,
-                                IntPtr.Add(dstBase, (t + y) * dstStride + l * 4),
-                                rowBytes);
+                            // 整行覆盖(全屏刷新就是这种):源和目的布局一致,一次搬完。
+                            Marshal.Copy(_back, y * srcStride, IntPtr.Add(dstBase, y * dstStride), height * srcStride);
                         }
+                        else
+                        {
+                            for (var row = 0; row < height; row++)
+                            {
+                                Marshal.Copy(
+                                    _back,
+                                    (y + row) * srcStride + x * 4,
+                                    IntPtr.Add(dstBase, (y + row) * dstStride + x * 4),
+                                    rowBytes);
+                            }
+                        }
+
+                        _bitmap.AddDirtyRect(new Int32Rect(x, y, width, height));
+                        dirtyPixels += (long)width * height;
                     }
 
-                    _bitmap.AddDirtyRect(new Int32Rect(l, t, w, h));
+                    _dirty.Clear();
                 }
             }
         }
@@ -1094,7 +1250,9 @@ public sealed class RemotePane : Grid, IDisposable
         _lastPresentTicks = Stopwatch.GetTimestamp();
         LastPresentSource = _presentSource;
         Presents++;
-        CountPresent(_lastPresentTicks - startedAt, w * h, bw * bh);
+        if (boxes > _dirtyPeakBoxes)
+            _dirtyPeakBoxes = boxes;
+        CountPresent(_lastPresentTicks - startedAt, dirtyPixels, bw * bh);
 
         // 【首屏收尾】画面第一次真的上屏了 —— 把遮罩收掉。
         //
@@ -1122,16 +1280,18 @@ public sealed class RemotePane : Grid, IDisposable
 
             // 画面回来了:告诉上层把「已断开」的标记撤掉。
             Restored?.Invoke(this);
+
         }
 
         // 还有贴片在排队(上屏期间又进来新的),接着排下一轮。
         lock (_gate)
         {
-            if (_dirtyR >= _dirtyL)
+            if (_dirty.Count > 0)
             {
                 SchedulePresent("drain");
                 return;
             }
+
             _drainScheduled = false;
         }
     }
@@ -1141,7 +1301,7 @@ public sealed class RemotePane : Grid, IDisposable
     /// 脏区占比能把两种完全不同的慢区分开:占比高就是每帧都在重传整屏,
     /// 占比低但次数多就是帧太密 —— 两种改法不一样。
     /// </summary>
-    private void CountPresent(long elapsedTicks, int dirtyPixels, int screenPixels)
+    private void CountPresent(long elapsedTicks, long dirtyPixels, int screenPixels)
     {
         _presentCount++;
         _presentTicks += elapsedTicks;
@@ -1160,7 +1320,10 @@ public sealed class RemotePane : Grid, IDisposable
             ? 0
             : _presentDirtyPixels * 100.0 / _presentScreenPixels;
         AppLog.Write($"RDP 上屏统计: {window * 1.0 / Stopwatch.Frequency:F1}s 内 {_presentCount} 次," +
-            $"合计 {totalMs:F0}ms  单次峰值 {maxMs:F1}ms  脏区平均 {share:F0}%");
+            $"合计 {totalMs:F0}ms  单次峰值 {maxMs:F1}ms  脏区平均 {share:F0}%" +
+            (_dirtyPeakBoxes > 1
+                ? $"  脏块峰值 {_dirtyPeakBoxes}"
+                : ""));
 
         _presentWindowTicks = Stopwatch.GetTimestamp();
         _presentCount = 0;
@@ -1168,6 +1331,7 @@ public sealed class RemotePane : Grid, IDisposable
         _presentMaxTicks = 0;
         _presentDirtyPixels = 0;
         _presentScreenPixels = 0;
+        _dirtyPeakBoxes = 0;
     }
 
     /// <summary>
@@ -1259,10 +1423,68 @@ public sealed class RemotePane : Grid, IDisposable
             Buffer.BlockCopy(source, srcRow, back, (y * _backW + x0) * 4, rowBytes);
         }
 
-        if (x0 < _dirtyL) _dirtyL = x0;
-        if (y0 < _dirtyT) _dirtyT = y0;
-        if (x1 - 1 > _dirtyR) _dirtyR = x1 - 1;
-        if (y1 - 1 > _dirtyB) _dirtyB = y1 - 1;
+        AddDirty(x0, y0, x1 - 1, y1 - 1);
+    }
+
+    /// <summary>
+    /// 记一块脏矩形。只在 _gate 内调用。
+    ///
+    /// 块数到顶就并成一个包围盒 —— 宁可多拷几块空地,也不能让「几千块逐块贴」
+    /// 把一帧的上屏开销顶上去。
+    /// </summary>
+    private void AddDirty(int l, int t, int r, int b)
+    {
+        if (_dirty.Count >= MaxDirtyRects)
+        {
+            var (nl, nt, nr, nb) = _dirty[0];
+            foreach (var (dl, dt, dr, db) in _dirty)
+            {
+                if (dl < nl) nl = dl;
+                if (dt < nt) nt = dt;
+                if (dr > nr) nr = dr;
+                if (db > nb) nb = db;
+            }
+
+            if (l < nl) nl = l;
+            if (t < nt) nt = t;
+            if (r > nr) nr = r;
+            if (b > nb) nb = b;
+
+            _dirty.Clear();
+            _dirty.Add((nl, nt, nr, nb));
+            return;
+        }
+
+        _dirty.Add((l, t, r, b));
+    }
+
+    /// <summary>
+    /// 整幅帧缓冲抄进后备缓冲(行跨距不一样也能抄)。
+    ///
+    /// 只在刚重建 _back / 会话换了分辨率时用 —— 那时后备缓冲是全零的,
+    /// 而服务端下一帧可能只送变化的那几块,只贴脏矩形会留下大片黑块。
+    /// 返回 false 表示这帧没带整幅数据(VNC 那种一块一块给的),调用方退回按脏矩形贴。
+    /// 只在 _gate 内调用。
+    /// </summary>
+    private bool BlitWhole(RemoteFrame frame)
+    {
+        if (_back is not { } back || frame.Source is not { } source || frame.SourceStride <= 0)
+            return false;
+
+        var stride = frame.SourceStride;
+        if (stride < _backW * 4 || source.Length < (long)stride * _backH)
+            return false;
+
+        if (stride == _backW * 4)
+        {
+            Buffer.BlockCopy(source, 0, back, 0, _backW * _backH * 4);
+            return true;
+        }
+
+        for (var y = 0; y < _backH; y++)
+            Buffer.BlockCopy(source, y * stride, back, y * _backW * 4, _backW * 4);
+
+        return true;
     }
 
     // ---- 输入 ----
@@ -1274,6 +1496,7 @@ public sealed class RemotePane : Grid, IDisposable
             return;
 
         _session?.SendKey(true, keysym);
+        _downKeys.Add(keysym);
         e.Handled = true;
     }
 
@@ -1284,6 +1507,7 @@ public sealed class RemotePane : Grid, IDisposable
             return;
 
         _session?.SendKey(false, keysym);
+        _downKeys.Remove(keysym);
         e.Handled = true;
     }
 
@@ -1314,8 +1538,37 @@ public sealed class RemotePane : Grid, IDisposable
         _serverPointer = null;
         UpdateCursorOverlay();
 
-        if (_buttons != 0 || e.LeftButton == MouseButtonState.Pressed || e.RightButton == MouseButtonState.Pressed)
+        // 【没按键也要上报】原来只在按下按钮时才发,于是「纯移动」完全不到服务端:
+        //   · 远端悬停效果(链接变色、按钮高亮)不出现;
+        //   · 远端光标形状不跟着变(悬停到不同控件上本该换形状);
+        //   · 服务端不知道光标在哪,光标相关的重绘也就不会来。
+        // 这正是「画面看着卡、光标也不跟手」的一部分原因。
+        //
+        // 【但要合并】WPF 的 MouseMove 是按显示器刷新率来的(120Hz 屏就是 120 次/秒),
+        // 每一次都发一条 FastPath 会把带宽和远端的输入处理都打满,
+        // 反而更卡。所以按固定间隔合并,只发最新的位置。
+        if (_buttons != 0)
+        {
+            // 按住的时候必须每次都发 —— 拖拽要跟手,不能合并。
             _session?.SendPointer(x, y, _buttons);
+            _lastPointerSentAt = DateTime.UtcNow;
+            _pendingPointer = null;
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        if ((now - _lastPointerSentAt).TotalMilliseconds >= PointerSendIntervalMs)
+        {
+            _session?.SendPointer(x, y, _buttons);
+            _lastPointerSentAt = now;
+            _pendingPointer = null;
+            return;
+        }
+
+        // 还没到发送间隔 —— 记下最新位置,到点补发。
+        _pendingPointer = (x, y);
+        if (!_pointerFlushTimer.IsEnabled)
+            _pointerFlushTimer.Start();
     }
 
     private void Press(MouseButton button)
@@ -1327,6 +1580,12 @@ public sealed class RemotePane : Grid, IDisposable
             _serverPointer = null;
             UpdateCursorOverlay();
             _session?.SendPointer(x, y, _buttons);
+
+            // 按下/抬起也发过位置,把节流时钟拨到当前 ——
+            // 否则紧跟着的一次移动会因为「距上次发送不到 16ms」而被攒住,
+            // 按下去的那一下反而没跟上。
+            _lastPointerSentAt = DateTime.UtcNow;
+            _pendingPointer = null;
         }
     }
 
@@ -1339,6 +1598,49 @@ public sealed class RemotePane : Grid, IDisposable
             _serverPointer = null;
             UpdateCursorOverlay();
             _session?.SendPointer(x, y, _buttons);
+            _lastPointerSentAt = DateTime.UtcNow;
+            _pendingPointer = null;
+        }
+    }
+
+    /// <summary>
+    /// 把本端认为「还按着」的键和鼠标键全部向远端抬起。
+    ///
+    /// 只在失去焦点时调 —— 那一刻之后的 KeyUp 我们收不到,不发这一下,
+    /// 远端就会卡着一个按住的 Alt/Ctrl/Shift(见 <see cref="_downKeys"/> 的注释)。
+    /// </summary>
+    private void ReleaseAllInput()
+    {
+        var session = _session;
+        if (session is null)
+            return;
+
+        foreach (var keysym in _downKeys)
+        {
+            try
+            {
+                session.SendKey(false, keysym);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write($"RDP 失焦抬键失败({keysym:X}): {ex.Message}");
+            }
+        }
+
+        _downKeys.Clear();
+
+        if (_buttons == 0)
+            return;
+
+        var at = _localPointer ?? (0, 0);
+        _buttons = 0;
+        try
+        {
+            session.SendPointer(at.X, at.Y, 0);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"RDP 失焦抬鼠标键失败: {ex.Message}");
         }
     }
 
@@ -1428,13 +1730,24 @@ public sealed class RemotePane : Grid, IDisposable
         _cursorImage.Width = shape.Width * scale;
         _cursorImage.Height = shape.Height * scale;
 
+        // 【位图只在形状真的变了才重写】原来每次鼠标移动都 WritePixels 一遍:
+        // 一帧 32×32 就是 4KB 的拷贝 + 一次 WriteableBitmap 脏标记,
+        // 在 UI 线程上高频跑,直接把主线程占满 —— 这是「光标一动就卡」的元凶。
+        // 形状不变时位图内容也不变,只挪位置就够了。
         if (_cursorImage.Source is not WriteableBitmap wb ||
             wb.PixelWidth != shape.Width || wb.PixelHeight != shape.Height)
         {
             wb = new WriteableBitmap(shape.Width, shape.Height, 96, 96, PixelFormats.Bgra32, null);
             _cursorImage.Source = wb;
+            _cursorShapeDirty = true;
         }
-        wb.WritePixels(new Int32Rect(0, 0, shape.Width, shape.Height), shape.Bgra, shape.Width * 4, 0);
+
+        if (_cursorShapeDirty || !ReferenceEquals(_cursorShape, shape))
+        {
+            wb.WritePixels(new Int32Rect(0, 0, shape.Width, shape.Height), shape.Bgra, shape.Width * 4, 0);
+            _cursorShape = shape;
+            _cursorShapeDirty = false;
+        }
 
         Canvas.SetLeft(_cursorImage, at.X - shape.HotspotX * scale);
         Canvas.SetTop(_cursorImage, at.Y - shape.HotspotY * scale);
@@ -1453,6 +1766,7 @@ public sealed class RemotePane : Grid, IDisposable
         _resizeTimer.Stop();
         _presentTimer.Stop();
         _firstScreenTimer.Stop();
+        _pointerFlushTimer.Stop();
         _session?.Dispose();
         _session = null;
     }

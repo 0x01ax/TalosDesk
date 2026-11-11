@@ -9,7 +9,11 @@ namespace TalosDesk.Tests;
 ///
 /// 这三层以前零单测,而它们正是「画面糊/上下颠倒/一条彩色条纹」这类问题的发生地 ——
 /// 每个用例的期望值都是手工从码流推出来的,不是照抄当前实现的输出。
+///
+/// 【和 RdpGfxPlanarTests 同属一个集合】<see cref="RdpPlanarDecoder"/> 的诊断字段是进程级的,
+/// 两个类并行跑会互相覆盖,于是断言拿到别人的数字 —— 见那边的说明。
 /// </summary>
+[Collection("RdpPlanarDecoder 诊断字段")]
 public class RdpBitmapDecodeTests
 {
     // ---------- PDU 构造 ----------

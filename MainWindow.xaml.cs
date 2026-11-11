@@ -39,6 +39,31 @@ public partial class MainWindow : Window
     /// <summary>本机剪贴板 ↔ 远端会话的桥。整个应用一个,挂在主窗口句柄上。</summary>
     private HostClipboard? _clipboard;
 
+    /// <summary>
+    /// 版本号取 exe 的 ProductVersion(打包脚本用 -p:Version 注入)。
+    /// informational version 默认会带 +commit 后缀,打包时已关,这里再兜一层剥掉;
+    /// 开发构建没注入过版本就显示 dev。
+    /// </summary>
+    private static string AppVersion()
+    {
+        try
+        {
+            var path = Environment.ProcessPath;
+            if (path is not null)
+            {
+                var v = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).ProductVersion;
+                if (!string.IsNullOrEmpty(v))
+                    return v.Split('+')[0];
+            }
+        }
+        catch
+        {
+            // 取不到版本不该影响开窗口。
+        }
+
+        return "dev";
+    }
+
     public MainWindow()
     {
         // 先读设备清单再建界面:VaultView 在构造时就会把主机画出来,
@@ -49,6 +74,9 @@ public partial class MainWindow : Window
         ProxyStore.Instance.Load();
 
         InitializeComponent();
+
+        // 状态栏右下角放版本号:用户确认装的是哪个包,不用去翻 exe 属性。
+        StatusVersion.Text = "v" + AppVersion();
 
         // 智能体只认当前活动的窗格:切标签、分屏之后不用再通知它。
         AgentHost.PaneProvider = () => _active?.ActivePane;

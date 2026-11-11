@@ -91,6 +91,18 @@ public sealed class RdpClient : IRemoteSession
     private bool _gfxCapsLogged;
 
     /// <summary>
+    /// 上一次打「GFX 异常计数」日志时的快照。
+    ///
+    /// 缓存缺槽 / 无主 surface 这类故障丢的是「整条 PDU 的全部目标点」,屏幕上一片 64 对齐的黑,
+    /// 但它们不会让脏区变大、也不会让帧数停,以前只在首帧和 300 帧时打统计 ——
+    /// 结果就是画面已经黑了、日志里一个字都找不到。这里数字一变就记一行。
+    ///
+    /// 「未知命令」和「其它编码」也在这个快照里:它们丢的是**整条命令**,
+    /// 屏幕上是那块区域永远停在旧帧上(残影),同样是静默的。
+    /// </summary>
+    private (int CacheMisses, int StoreFailures, int SurfaceMisses, int OutOfRange, int Broken, int Unknown, int OtherCodecs) _gfxAnomaly;
+
+    /// <summary>
     /// 诊断用的时钟:给每条 GFX 报文打个到达时刻。帧率不对时靠相邻两条的时间差
     /// 分辨「服务端在憋」还是「我们在拖」—— 二者调优方向完全不同。
     /// </summary>
@@ -449,6 +461,28 @@ public sealed class RdpClient : IRemoteSession
     /// 某段时间里这个数一动不动,就说明对端一个字都没发,不是我们解错了。
     /// </summary>
     public long FramesReceived => Interlocked.Read(ref _framesReceived);
+
+    /// <summary>
+    /// 画面走的是哪条路径:GFX(Graphics Pipeline)还是旧的 RDPEGDI 位图。
+    ///
+    /// 【为什么要有这个】这两条路的帧率差着数量级 —— 实测同一台服务端、同样 20 秒窗口:
+    /// 走 GFX(CA_PROGRESSIVE)约 6 fps,走旧位图路径约 30 fps。
+    /// 而服务端选哪条,取决于我们报的能力集(报 AVC420 会让它退回旧位图路径)。
+    /// 所以「现在走的是哪条」是排查画面不顺时的第一手事实。
+    /// </summary>
+    public string FramePath => _gfx is null
+        ? "RDPEGDI 位图(未启用 GFX)"
+        : $"GFX {(_gfx.Stats.FramesDecoded > 0 ? "CA_PROGRESSIVE" : "待定")}" +
+          $" 帧={_gfx.Stats.Frames} 解出={_gfx.Stats.FramesDecoded}";
+
+    /// <summary>GFX 渲染统计的快照。没启用 GFX 时是 null。</summary>
+    public RdpGfxRenderStats? GfxStats => _gfx?.Stats;
+
+    /// <summary>累计收到的位图更新批数(RDPEGDI 路径)。</summary>
+    public long DecodePduCount => _decodePdus;
+
+    /// <summary>累计的位图解码块数(RDPEGDI 路径:平面 + 交错 RLE)。</summary>
+    public long DecodeBlockCount => _decodePlanar + _decodeRle;
 
     private long _framesReceived;
 
@@ -897,7 +931,7 @@ public sealed class RdpClient : IRemoteSession
                 // 默认只认显示器布局通道和 GFX:其它通道答应了也用不上,明确拒绝比干挂着好。
                 // GFX 不在时(TALOS_GFX_OFF=1)只认显示器布局。
                 var display = pdu.ChannelName == RdpDynamicChannel.DisplayControlChannelName;
-                var gfx = !display && !RdpDiagnostics.GfxDisabled && pdu.ChannelName == RdpGfxProbe.ChannelName;
+                var gfx = !display && !RdpDiagnostics.GfxOff && pdu.ChannelName == RdpGfxProbe.ChannelName;
                 var supported = display || gfx;
 
                 if (display)
@@ -1004,6 +1038,21 @@ public sealed class RdpClient : IRemoteSession
         }
 
         // 探针的落盘开关开着时把明文留一份 —— 离线实验要的就是「拆完信封、解完 RDP8」这一段。
+        // 产品侧也留同一条通道:TALOS_GFX_PLAINDIR 指了目录就按同一格式写 msg-NNNN.bin,
+        // 直接喂 `rdpcheck --gfxrender <目录> <输出目录>` 就能把这场会话离线重放一遍 ——
+        // 画面复现不了的时候靠它分辨「服务端没发」还是「我们没画」。
+        if (RdpGfxProbe.DumpDirectory is null)
+        {
+            var plainDir = Environment.GetEnvironmentVariable("TALOS_GFX_PLAINDIR");
+            if (!string.IsNullOrEmpty(plainDir))
+            {
+                // 这个开关会把明文 RDP 流量(含屏幕内容)写到磁盘,只供取证:
+                // 开启时必须在日志里留一行,事后排查能知道明文曾经落盘。
+                RdpGfxProbe.DumpDirectory = plainDir;
+                _log($"RDP gfx 明文落盘已启用(TALOS_GFX_PLAINDIR={plainDir}):流量含屏幕内容,用完即关");
+            }
+        }
+
         if (RdpGfxProbe.DumpDirectory is not null)
             RdpGfxProbe.Dump(plain, $"len={plain.Length}");
 
@@ -1020,12 +1069,37 @@ public sealed class RdpClient : IRemoteSession
         if (!_gfxCapsLogged && plain.Length >= 16 && BitConverter.ToUInt16(plain, 0) == RdpGfxWire.CmdCapsConfirm)
         {
             _gfxCapsLogged = true;
-            _log($"RDP gfx 能力集已确认 version=0x{BitConverter.ToUInt32(plain, 8):X8} {note}");
+
+            // 【这一行是「服务端选了哪档能力」的唯一事实】
+            //
+            // 它决定了后面所有画面的编码路径:服务端挑了 8.1 就意味着它准备发
+            // AVC420(H.264),挑了 10.3+ 则是 CA_PROGRESSIVE 位图。
+            // 排查「画面不顺」第一眼就要看它 —— 之前那轮对照就是因为
+            // 服务端压根没建 Graphics 通道,导致我们误判成「报 AVC 会退回位图」。
+            _log($"RDP gfx 能力集已确认 version=0x{BitConverter.ToUInt32(plain, 8):X8} " +
+                $"flags=0x{(plain.Length >= 20 ? BitConverter.ToUInt32(plain, 16) : 0u):X8} {note}");
         }
 
         // 只在看得见的探针里计时,免得每报都造一个 Stopwatch。
         var started = RdpDiagnostics.GfxTrace ? GfxClock.Elapsed.TotalMilliseconds : 0;
-        var completed = _gfx.Process(plain, out var dirty, out var ackFrame);
+
+        // 【一条坏报文不许断整条会话】坏 PDU 的越界切片、并行段的 AggregateException
+        // 都会从 Process 里抛出来,而外层读循环是 fail-fast 的 —— 不接住的话,
+        // 服务端一个坏包就等于一次断链。接住、记日志、丢这一条,会话继续等下一帧。
+        bool completed;
+        GfxRect dirty;
+        uint ackFrame;
+        bool shouldAck;
+        try
+        {
+            completed = _gfx.Process(plain, out dirty, out ackFrame);
+            shouldAck = _gfx.ShouldAcknowledge;
+        }
+        catch (Exception ex)
+        {
+            _log($"RDP gfx 解码异常,丢弃本条报文: {ex.Message}");
+            return;
+        }
 
         // 查「为什么这条报文没回 ack」时看这行:没成帧只能是半帧、或者命令走岔了。
         // 耗时一列用来分清帧率低是「服务端不发」还是「我们解得慢」—— 累加值接近总时长就是后者。
@@ -1038,7 +1112,34 @@ public sealed class RdpClient : IRemoteSession
         if (!completed)
             return;
 
-        if (!RdpDiagnostics.GfxNoAck && _drdynvcChannel is { } drdynvc && _gfxChannel is { } gfx)
+        // 异常计数先看:它们不会体现在脏区上,而且往往正是「黑块」的原因。
+        (int CacheMisses, int StoreFailures, int SurfaceMisses, int OutOfRange, int Broken, int Unknown, int OtherCodecs) anomalies =
+            (_gfx.Stats.CacheMisses, _gfx.Stats.CacheStoreFailures,
+                _gfx.Stats.SurfaceMisses, _gfx.Stats.TileOutOfRange, _gfx.Stats.BrokenMessages,
+                _gfx.Stats.UnknownCommands, _gfx.Stats.OtherCodecs);
+        if (anomalies != _gfxAnomaly)
+        {
+            // 越界只在「从 0 变成非 0」时报一次 —— 修好之后它应该永远是 0,
+            // 真又涨起来就是又一次把边界 tile 整块丢了。
+            var worth = anomalies.CacheMisses > _gfxAnomaly.CacheMisses ||
+                anomalies.StoreFailures > _gfxAnomaly.StoreFailures ||
+                anomalies.SurfaceMisses > _gfxAnomaly.SurfaceMisses ||
+                anomalies.Broken > _gfxAnomaly.Broken ||
+                anomalies.Unknown > _gfxAnomaly.Unknown ||
+                anomalies.OtherCodecs > _gfxAnomaly.OtherCodecs ||
+                (anomalies.OutOfRange > 0 && _gfxAnomaly.OutOfRange == 0);
+
+            if (worth)
+                _log($"RDP gfx 异常计数 {_gfx.Stats}");
+
+            _gfxAnomaly = anomalies;
+        }
+
+        // 【只有成帧才回 ack】没收到 END_FRAME 的报文(比如只有 SOLID_FILL)不该回 ——
+        // 回一个陈旧帧号会让服务端的待确认窗口偏掉。帧号 0 本身合法,
+        // 所以用「要不要 ack」这个独立标记来判,不能拿 0 当哨兵。
+        if (!RdpDiagnostics.GfxNoAck && shouldAck &&
+            _drdynvcChannel is { } drdynvc && _gfxChannel is { } gfx)
         {
             // totalFramesDecoded 用「解出多少帧」(END_FRAME 计数),不是「上屏多少次」——
             // 空帧不上屏但算解过,漏算它会和服务端的预期越跑越偏。

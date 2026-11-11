@@ -17,27 +17,55 @@ param(
     [switch]$SingleFile,
     [switch]$Setup,
     [switch]$NoZip,
-    [string]$Version = '1.0.0'
+    # 不传版本号就复用 tools/VERSION.txt 里记的版本(日常开发构建);
+    # -Setup 出包时必须显式传一个比记录值大的新版本,脚本成功后会把它写回。
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
 $desk = Split-Path $PSScriptRoot
+$versionFile = Join-Path $PSScriptRoot 'VERSION.txt'
+$lastVersion = '0.0.0'
+if (Test-Path $versionFile) { $lastVersion = (Get-Content $versionFile -Raw).Trim() }
+if ($Version -eq '') { $Version = $lastVersion }
+
+# 版本号门禁:手工递增靠记忆,容易打错/重复/跳号 —— 让打包脚本当唯一关卡。
+try { $parsedVersion = [version]$Version } catch { throw "版本号格式不对: '$Version'" }
+try { $parsedLast = [version]$lastVersion } catch { $parsedLast = [version]'0.0.0' }
+if ($Setup -and $parsedVersion -le $parsedLast) {
+    throw "版本号 $Version 不大于上次打包的 $lastVersion(tools/VERSION.txt 记录)。递增后重打: .\tools\build.ps1 -Setup -Version <新版本>"
+}
 $artifacts = Join-Path $desk 'artifacts'
 $publish = Join-Path $artifacts 'publish'
 $name = "TalosDesk-$Version-win-x64"
 $out = Join-Path $artifacts $name
 $zip = Join-Path $artifacts "$name.zip"
 
+Write-Host "== 测试门禁" -ForegroundColor Cyan
+# 打包前必须全绿:发布包带着坏测试出去,比晚发一天代价大。
+& dotnet test (Join-Path $desk 'TalosDesk.Tests\TalosDesk.Tests.csproj') --nologo -v quiet
+if ($LASTEXITCODE -ne 0) { throw "dotnet test 失败(见上方输出),打包中止" }
+
 Write-Host "== 发布 $Version" -ForegroundColor Cyan
 if (Test-Path $publish) { Remove-Item $publish -Recurse -Force }
+
+# -p:Version 把版本号烙进程序集:状态栏显示、exe 属性、安装包写的 version.txt 才对得上。
+# IncludeSourceRevisionInInformationalVersion=false 去掉 informational version 的 +commit 后缀。
+#
+# 【必须给每项加括号】PowerShell 里逗号的优先级比 + 高,
+# 所以写成 @('-p:Version=' + $Version, '-p:X=false') 会被解析成
+# '-p:Version=' + (数组) —— 数组被 ToString 拼成 "1.0.13 -p:X=false",
+# 两个参数粘成一个,MSBuild 于是把 "1.0.13 -p:X=false" 当版本号,直接报
+# 「不是有效的版本字符串」。
+$verArgs = @(('-p:Version=' + $Version), '-p:IncludeSourceRevisionInInformationalVersion=false')
 
 if ($SingleFile) {
     & dotnet publish $desk -c Release -r win-x64 --self-contained true `
         -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true `
-        -p:IncludeNativeLibrariesForSelfExtract=true -o $publish --nologo
+        -p:IncludeNativeLibrariesForSelfExtract=true @verArgs -o $publish --nologo
 } else {
-    & dotnet publish $desk -c Release -r win-x64 --self-contained true -o $publish --nologo
+    & dotnet publish $desk -c Release -r win-x64 --self-contained true @verArgs -o $publish --nologo
 }
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败,退出码 $LASTEXITCODE" }
 
@@ -66,4 +94,6 @@ if ($NoZip) {
 
 if ($Setup) {
     & (Join-Path $PSScriptRoot 'make-setup.ps1') -Version $Version -SourceDir $out
+    Set-Content -Path $versionFile -Value $Version -Encoding ascii
+    Write-Host "== tools/VERSION.txt 已记为 $Version(随本次发布一起提交)" -ForegroundColor DarkGray
 }

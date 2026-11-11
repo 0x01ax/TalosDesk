@@ -101,6 +101,22 @@ public static class RdpDiagnostics
     public static bool GfxDisabled { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_GFX_OFF"));
 
     /// <summary>
+    /// 【会话级】GFX 开关,优先于 <see cref="GfxDisabled"/>。
+    ///
+    /// 为什么要会话级:图形管线是**连接期**由能力集协商决定的,
+    /// 同一个会话里服务端只发一种编码(GFX 模式下位图更新实测为 0 次),
+    /// 没法在会话中途切换。所以「自适应」只能是「这次连接选哪条管线」,
+    /// 这个选择必须能按连接传下去 —— 静态只读的环境变量做不到。
+    ///
+    /// null = 不覆盖,沿用 <see cref="GfxDisabled"/>。
+    /// </summary>
+    public static bool? GfxDisabledOverride { get; set; }
+
+    /// <summary>这一条连接实际要不要走 GFX。</summary>
+    public static bool GfxOff =>
+        GfxDisabledOverride ?? GfxDisabled;
+
+    /// <summary>
     /// 诊断开关:环境变量 TALOS_GFX_TRACE=1 时,把 GFX 通道每条入站报文的命令序列
     /// 和本端回的 FRAME_ACKNOWLEDGE 字节都打进日志。
     ///

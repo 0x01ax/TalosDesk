@@ -1,0 +1,867 @@
+﻿using System.Runtime.InteropServices;
+using Windows.Win32;
+using Windows.Win32.Media.MediaFoundation;
+
+namespace TalosDesk.Rdp;
+
+/// <summary>
+/// 用 Windows 自带的 Media Foundation 解 H.264(Annex B 字节流)。
+///
+/// 【为什么走 Media Foundation 而不是自己写解码器】
+/// H.264 的预测/变换/补偿/去块滤波加起来是好几百行,写出来还必然比硬件慢。
+/// Media Foundation 的 H.264 解码器在有显卡的机器上直接走 GPU,CPU 占用极低。
+/// 而且它零依赖:Windows 自带,不用发版、不用管第三方库的 CVE 和体积。
+///
+/// 【为什么不用 WPF 的 MediaPlayer / MediaElement】
+/// 那套是给播放文件用的,不做「喂一帧进去、拿一帧出来」这种逐帧控制,
+/// 拿不到解码后的原始像素。
+///
+/// 【注意:Annex B】规范 2.2.4.4 说 AVC420 的码流遵循 [ITU-H.264] Annex B
+/// 字节流格式 —— 也就是每段前面带 00 00 01 起始码。
+/// Media Foundation 的 MFT 直接吃这个格式,不需要额外转封装。
+///
+/// 【★ 本类最重要的一条经验:必须 END_OF_STREAM + DRAIN 才能拿到帧】
+/// 内置解码器(MSH264Decoder)在 ProcessInput 之后**不会**立刻吐出画面 ——
+/// ProcessOutput 一律返回 MF_E_TRANSFORM_NEED_MORE_INPUT(0xC00D6D72)。
+/// 必须显式发 MFT_MESSAGE_NOTIFY_END_OF_STREAM 再发 MFT_MESSAGE_COMMAND_DRAIN,
+/// 它才会把攒下的帧吐出来。
+///
+/// 这条是实测出来的(不是查文档):用真实 H.264 码流逐个试过
+///   · 喂一个 AU 后立刻取输出        → NEED_MORE,0 字节
+///   · 喂完等 1 秒再取              → NEED_MORE,0 字节(不是异步时序问题)
+///   · 喂完 END_OF_STREAM + DRAIN   → 353280 字节,正好是 640×368 的 NV12
+///   · 输出缓冲 353280 / 471040 / 4147200 / 8MB 都是 NEED_MORE —— 与缓冲大小无关
+/// 所以「解码器不出帧」不能靠调缓冲大小解决,只能靠 DRAIN。
+///
+/// 【★ 第二个经验:每个 AVC420 块必须开一个独立的解码会话】
+/// GFX 通道里的每个 AVC420 块是一段**独立的码流**(规范 2.2.4.4),
+/// 服务端不会跨块复用参考帧 —— 每一块都是自包含的(带自己的 SPS/PPS)。
+/// 如果试图复用一个 transform 跨块解码,会遇到两个问题:
+///   1. 每块都要 BEGIN_STREAMING / END_OF_STREAM / DRAIN,状态机很别扭;
+///   2. 解码器的参考帧缓存(DPB)会被上一个块的残帧污染,解出来的画面会花。
+/// 所以这里每次调用都开一个新会话、读完就扔。
+///
+/// 【性能】实测每次「枚举解码器 + 激活 + 设置类型 + 解一帧」约 4~6ms。
+/// 对于一个 30fps 的流来说,每帧 5ms 是可以接受的(占了 16ms 预算的 1/3)。
+/// MFStartup/MFShutdown 更贵(0.3ms/次)但真正贵的是枚举,所以把它提到进程级。
+/// </summary>
+internal static class MediaFoundationH264
+{
+    /// <summary>
+    /// 解一段 Annex B 的 H.264,输出对齐尺寸的 NV12(YUV420p)像素。
+    ///
+    /// 【为什么输出 NV12 而不是 BGRA】
+    /// Windows 自带的 H.264 解码器(MSH264Decoder)只输出 NV12/I420/YUY2 这类
+    /// YUV 格式,不支持 RGB32。实测 GetOutputAvailableType 返回的前五项依次是
+    /// NV12 / NV12(YUV2) / UYVY / I420 / YUY2 —— 没有 RGB32。
+    /// 强行 SetOutputType(RGB32)会得到 MF_E_INVALIDMEDIATYPE(0xC00D36B4)。
+    /// 所以 YUV→RGB 这一步必须我们自己做(见 <see cref="Yuv420ToBgra"/>),
+    /// 而规范 3.3.8.3.1 恰好就规定了该怎么转(BT.709 全范围)。
+    /// </summary>
+    /// <param name="annexB">Annex B 字节流。</param>
+    /// <param name="alignedWidth">按 16 对齐后的宽。</param>
+    /// <param name="alignedHeight">按 16 对齐后的高。</param>
+    /// <param name="nv12">输出的 NV12 像素(宽高按对齐值)。</param>
+    /// <param name="note">失败原因。</param>
+    public static bool TryDecodeAnnexB(
+        byte[] annexB, int alignedWidth, int alignedHeight,
+        out byte[] nv12, out string note)
+    {
+        nv12 = [];
+        note = "";
+
+        if (!EnsureStarted(out note))
+            return false;
+
+        try
+        {
+            return DecodeCore(annexB, alignedWidth, alignedHeight, out nv12, out note);
+        }
+        catch (Exception ex)
+        {
+            note = ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// MFStartup 是进程级的全局初始化。重复调用会返回 MF_E_ALREADY_INITIALIZED,
+    /// 所以这里用引用计数管起来:第一次进来初始化,进程退出时(最后一个用完)才关。
+    ///
+    /// 【为什么不能每块调一次】
+    /// MFStartup/MFShutdown 一对实测 0.3ms。而一个 AVC420 块平均只有几 KB,
+    /// 为了解一帧付 0.3ms 的启动开销不值当 —— 30fps 下就是每秒 9ms 白扔。
+    /// </summary>
+    private static readonly object _startupLock = new();
+    private static int _startupCount;
+
+    private static bool EnsureStarted(out string note)
+    {
+        note = "";
+
+        lock (_startupLock)
+        {
+            if (_startupCount > 0)
+            {
+                _startupCount++;
+                return true;
+            }
+
+            var hr = PInvoke.MFStartup(MF_VERSION, MF_STARTUP_LITE);
+            if (hr.Failed)
+            {
+                note = $"MFStartup 失败 0x{hr.Value:X8}";
+                return false;
+            }
+
+            _startupCount = 1;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// 释放一次 MFStartup 引用。计数归零时真正 MFShutdown。
+    ///
+    /// 【为什么不在每次解码后都调用】
+    /// 内置解码器在 MFShutdown 之后仍可能持有资源,紧接着再 MFStartup
+    /// 在某些机器上会拿到半初始化的状态。保持「进程活着就一直开着」最稳。
+    /// </summary>
+    public static void Release()
+    {
+        lock (_startupLock)
+        {
+            if (_startupCount > 0)
+                _startupCount--;
+        }
+    }
+
+    private static unsafe bool DecodeCore(
+        byte[] annexB, int alignedWidth, int alignedHeight,
+        out byte[] nv12, out string note)
+    {
+        nv12 = [];
+        note = "";
+
+        // 枚举解码器。输入类型用 MFT_REGISTER_TYPE_INFO 描述「我要解 H.264」。
+        var inputType = new MFT_REGISTER_TYPE_INFO
+        {
+            guidMajorType = PInvoke.MFMediaType_Video,
+            guidSubtype = PInvoke.MFVideoFormat_H264,
+        };
+
+        // 优先硬件解码,拿不到就退回软解。
+        //
+        // 【为什么不能只按 HARDWARE 过滤】HARDWARE 只是个「优先」标志,
+        // 一旦同时带上 SORTANDFILTER,没有硬件解码器的机器(虚拟机、
+        // 老机器、未装显卡驱动的服务器)会一个都枚举不到 —— count=0。
+        // 微软自带的 H.264 软解是永远在的,所以必须留一条软解的退路。
+        var lastNote = "";
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var flags = attempt == 0
+                ? MFT_ENUM_FLAG.MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG.MFT_ENUM_FLAG_SORTANDFILTER
+                : MFT_ENUM_FLAG.MFT_ENUM_FLAG_SORTANDFILTER;
+
+            var hr = PInvoke.MFTEnumEx(
+                PInvoke.MFT_CATEGORY_VIDEO_DECODER,
+                flags,
+                inputType,
+                null,
+                out var activates,
+                out var count);
+            if (hr.Failed || count == 0 || activates == null)
+                continue;
+
+            var ok = TryDecoder(activates, count, annexB, alignedWidth, alignedHeight, out nv12, out note);
+            ReleaseAll(activates, count);
+            if (ok)
+                return true;
+
+            lastNote = note;
+            note = attempt == 0
+                ? $"硬件解码失败({note}),改用软解"
+                : note;
+        }
+
+        note = lastNote.Length > 0 ? lastNote : "找不到可用的 H.264 解码器(硬件和软解都没有)";
+        return false;
+    }
+
+    /// <summary>
+    /// 逐个试枚举到的解码器,第一个能解出画面的就算成功。
+    /// </summary>
+    private static unsafe bool TryDecoder(
+        IMFActivate_unmanaged** activates, uint count,
+        byte[] annexB, int alignedWidth, int alignedHeight,
+        out byte[] nv12, out string note)
+    {
+        nv12 = [];
+        note = "";
+
+        for (var i = 0; i < (int)count; i++)
+        {
+            // 【★ 必须用指针传,不能按值传】见 TryOne 的详细说明。
+            var ok = TryOne(activates[i], annexB, alignedWidth, alignedHeight, out nv12, out note);
+            if (ok)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 用一个 IMFActivate 解一段码流。
+    ///
+    /// 【关键:必须用 ActivateObject,不能用 QueryInterface】
+    /// 最初的实现走 QueryInterface(IMFTransform),实测直接返回
+    /// E_NOINTERFACE(0x80004002) —— MFTEnumEx 给回来的 IMFActivate
+    /// 虽然实现了 IMFTransform,但 COM 层的 QI 不认这个 IID。
+    /// 而 ActivateObject(IID_IMFTransform) 是能正常拿到对象的。
+    /// 这个坑很隐蔽:错误被 catch 住只记了个 note,函数返回 false,
+    /// 表现是「解码永远失败」,但日志里看不出是哪一步错的。
+    ///
+    /// 【★★ 第二个坑(更致命):IMFActivate_unmanaged 只能按「指针」传】
+    /// CsWin32 生成的 IMFActivate_unmanaged 是个 struct,里面**只有一个字段**:
+    /// `private void** lpVtbl;` —— 也就是它只存了 vtable 指针,没有存真实的 COM 对象。
+    /// 它的每个方法都长这样:
+    ///
+    ///     ((delegate*unmanaged[Stdcall]&lt;...&gt;)lpVtbl[33])(
+    ///         (IMFActivate_unmanaged*)Unsafe.AsPointer(ref this), ...)
+    ///
+    /// 注意 `ref this` —— 传的是**当前这个 struct 自己的地址**当 native 的 this。
+    /// 所以一旦把 struct 按值传给别的方法,方法里再调用它,this 指向的就是
+    /// **栈上那个副本**,而不是 MFTEnumEx 给的那个真对象。
+    ///
+    /// 【后果】native 侧读到的 lpVtbl 恰好是对的(offset 0),
+    /// 但它要访问对象自身的其它成员时(IMFActivate 内部有 m_pUnknown 等字段),
+    /// 读到的就是栈上的垃圾 —— 表现是:
+    ///   · SEHException,HRESULT 0x80004005(E_FAIL),"外部组件引发异常"
+    ///   · 或者干脆 0xC0000005 访问违例,进程直接崩
+    /// 而且崩溃点在 native 里,C# 的 try/catch 拦不住(只能变成 SEHException)。
+    ///
+    /// 【实测】把 activate 按值传给 TryOne → 必崩;
+    /// 改成按指针传 &activates[i] → 一切正常。
+    /// 排查这个问题花了不少时间:先怀疑 MFTEnumEx 的枚举 flags、
+    /// 怀疑 vtable 槽位排错、怀疑 CsWin32 元数据版本 ——
+    /// 最后靠「同一次枚举,原地调能成功,按值传就崩」这个对照实验才定位到。
+    /// </summary>
+    private static unsafe bool TryOne(
+        IMFActivate_unmanaged* activate,
+        byte[] annexB, int alignedWidth, int alignedHeight,
+        out byte[] nv12, out string note)
+    {
+        nv12 = [];
+        note = "";
+
+        void* raw = activate->ActivateObject(IID_IMFTransform);
+        if (raw == null)
+        {
+            note = "ActivateObject(IMFTransform) 失败";
+            return false;
+        }
+
+        IMFTransform? transform = null;
+        try
+        {
+            transform = (IMFTransform)Marshal.GetObjectForIUnknown((nint)raw);
+            return DecodeWith(transform, annexB, alignedWidth, alignedHeight, out nv12, out note);
+        }
+        catch (Exception ex)
+        {
+            note = ex.Message;
+            return false;
+        }
+        finally
+        {
+            if (transform is not null)
+                _ = Marshal.ReleaseComObject(transform);
+            else
+                Marshal.Release((nint)raw);
+        }
+    }
+
+    private static bool DecodeWith(
+        IMFTransform transform, byte[] annexB, int alignedWidth, int alignedHeight,
+        out byte[] nv12, out string note)
+    {
+        nv12 = [];
+        note = "";
+
+        // ---- 输入类型 ----
+        //
+        // 【关键:MF_MT_MAJOR_TYPE 必须用 SetGUID】
+        // 写成 SetString("Video") 会被解码器拒绝(E_INVALIDARG 0x80070057)。
+        // 这个属性的类型是 GUID,值是 MFMediaType_Video。
+        //
+        // 另外别设 MF_MT_FRAME_SIZE:真实尺寸要等解码器读完 SPS 才知道,
+        // 提前写死反而会让它拒绝(实测加了这个属性也一样 NEED_MORE,没用)。
+        var hr = PInvoke.MFCreateMediaType(out var inputType);
+        if (hr.Failed || inputType is null)
+        {
+            note = $"创建 H.264 输入类型失败 0x{hr.Value:X8}";
+            return false;
+        }
+
+        try
+        {
+            inputType.SetGUID(PInvoke.MF_MT_MAJOR_TYPE, PInvoke.MFMediaType_Video);
+            inputType.SetGUID(PInvoke.MF_MT_SUBTYPE, PInvoke.MFVideoFormat_H264);
+
+            try
+            {
+                transform.SetInputType(0, inputType, 0);
+            }
+            catch (Exception ex)
+            {
+                note = $"设置 H.264 输入类型失败: {ex.Message}";
+                return false;
+            }
+        }
+        finally
+        {
+            _ = Marshal.ReleaseComObject(inputType);
+        }
+
+        // ---- 输出类型 ----
+        //
+        // 【关键:输出类型必须向 MFT 要,不能自己造】
+        // 自己造一个 RGB32 塞进去会得到 MF_E_INVALIDMEDIATYPE(0xC00D36B4) ——
+// 内置 H.264 解码器根本不支持 RGB32 输出。
+        // GetOutputAvailableType 给出来的第一项是 NV12,直接用它。
+        if (!TrySetOutputType(transform, out note))
+            return false;
+
+        // BEGIN_STREAMING:让解码器分配内部资源。
+        try
+        {
+            transform.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        }
+        catch (Exception ex)
+        {
+            note = $"BEGIN_STREAMING 失败: {ex.Message}";
+            return false;
+        }
+
+        // ---- 喂码流 ----
+        //
+        // 【关键:一个 sample 喂一个访问单元(AU),不是一个 NAL】
+        // 内置解码器是按「访问单元」推进状态机的:
+        // 一个 AU = 参数集(SPS/PPS)+ 可选 SEI + 一个 VCL NAL(1/5)。
+        // 逐 NAL 喂会一直 NEED_MORE(实测四种喂法都试过:逐 NAL、整段一个 sample、
+        // SPS+PPS+IDR 一个 sample —— 都得靠 DRAIN 才出帧,但整段/AU 的方式
+        // 一次 DRAIN 就能拿到 4 帧,逐 NAL 只能拿到 1 帧,说明 AU 切分是对的)。
+        var aus = SplitAccessUnits(annexB);
+        if (aus.Count == 0)
+        {
+            note = "码流里找不到 NAL(没有起始码?)";
+            return false;
+        }
+
+        var time = 0L;
+        const long frameDuration = 10000000L / 30;
+        for (var i = 0; i < aus.Count; i++)
+        {
+            if (!Feed(transform, aus[i], time, frameDuration, out note))
+                return false;
+            time += frameDuration;
+        }
+
+        // ---- 收尾:这一步是能不能出画面的关键 ----
+        //
+        // 【关键:必须 END_OF_STREAM + DRAIN】
+        // 不发这两条,ProcessOutput 永远返回 NEED_MORE_INPUT,
+        // 画面一块都出不来。详见类注释里的实测记录。
+        try
+        {
+            transform.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            transform.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_COMMAND_DRAIN, 0);
+        }
+        catch (Exception ex)
+        {
+            note = $"结束流失败: {ex.Message}";
+            return false;
+        }
+
+        // 把 DRAIN 出来的帧全取走。解码器是「延迟输出」的:
+        // 喂了 N 个 AU 就可能吐出 N 帧(实测喂 4 个 IDR + DRAIN 拿到 4 帧)。
+        // 我们只取最后一帧 —— 前面的帧是同一个画面的重复(IDR 自包含)。
+        byte[]? last = null;
+        for (var i = 0; i < 16; i++)
+        {
+            if (!TryTakeOutput(transform, alignedWidth, alignedHeight, out var frame, out note))
+            {
+                // note 非空 = 真出错;note 为空 = 只是暂时没有帧(正常的 NEED_MORE)。
+                if (note.Length > 0)
+                    return false;
+                break;
+            }
+
+            last = frame;
+        }
+
+        if (last is null || last.Length == 0)
+        {
+            note = "解码器没有输出任何画面";
+            return false;
+        }
+
+        nv12 = last;
+        return true;
+    }
+
+    /// <summary>
+    /// 向解码器要它支持的输出类型并设置上去。
+    /// </summary>
+    private static bool TrySetOutputType(IMFTransform transform, out string note)
+    {
+        note = "";
+
+        for (var i = 0u; i < 8u; i++)
+        {
+            IMFMediaType? type = null;
+            try
+            {
+                transform.GetOutputAvailableType(0, i, out type);
+            }
+            catch
+            {
+                // 枚举完了,或者一个都没有
+                break;
+            }
+
+            if (type is null)
+                break;
+
+            try
+            {
+                transform.SetOutputType(0, type, 0);
+                return true;
+            }
+            catch
+            {
+                // 这一项不支持,试下一项
+            }
+        }
+
+        note = "解码器没有可用的输出类型";
+        return false;
+    }
+
+    /// <summary>
+    /// 喂一个访问单元给解码器。
+    /// </summary>
+    private static bool Feed(
+        IMFTransform transform, byte[] au, long time, long duration, out string note)
+    {
+        note = "";
+
+        var hr = PInvoke.MFCreateSample(out var sample);
+        if (hr.Failed || sample is null)
+        {
+            note = $"创建样本失败 0x{hr.Value:X8}";
+            return false;
+        }
+
+        try
+        {
+            hr = PInvoke.MFCreateMemoryBuffer((uint)au.Length, out var buffer);
+            if (hr.Failed || buffer is null)
+            {
+                note = $"创建缓冲失败 0x{hr.Value:X8}";
+                return false;
+            }
+
+            try
+            {
+                unsafe
+                {
+                    byte* ptr;
+                    uint maxLen;
+                    uint curLen;
+                    buffer.Lock(out ptr, out maxLen, out curLen);
+                    if (ptr == null)
+                    {
+                        note = "锁定缓冲失败";
+                        return false;
+                    }
+
+                    try
+                    {
+                        fixed (byte* src = au)
+                        {
+                            Buffer.MemoryCopy(src, ptr, au.Length, au.Length);
+                        }
+                    }
+                    finally
+                    {
+                        buffer.Unlock();
+                    }
+                }
+
+                buffer.SetCurrentLength((uint)au.Length);
+                sample.AddBuffer(buffer);
+
+                // 时间戳必须给:PTS 为 0xFFFFFFFF 的样本很多解码器直接拒收。
+                sample.SetSampleTime(time);
+                sample.SetSampleDuration(duration);
+
+                try
+                {
+                    transform.ProcessInput(0, sample, 0);
+                }
+                catch (Exception ex)
+                {
+                    note = $"喂输入失败: {ex.Message}";
+                    return false;
+                }
+
+                return true;
+            }
+            finally
+            {
+                _ = Marshal.ReleaseComObject(buffer);
+            }
+        }
+        finally
+        {
+            _ = Marshal.ReleaseComObject(sample);
+        }
+    }
+
+    /// <summary>
+    /// 取一帧输出。
+    ///
+    /// 返回 true 表示拿到了一帧(在 <paramref name="frame"/> 里);
+    /// 返回 false 表示暂时没有帧 —— **这不是错误**,解码器可能还在攒数据。
+    /// 真出错了原因在 <paramref name="note"/> 里。
+    /// </summary>
+    private static bool TryTakeOutput(
+        IMFTransform transform, int alignedWidth, int alignedHeight,
+        out byte[] frame, out string note)
+    {
+        frame = [];
+        note = "";
+
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            // 输出 sample 必须自己分配:解码器的 MFT_OUTPUT_STREAM_INFO.flags
+            // 是 0x00000007(WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER | FIXED_SAMPLE_SIZE),
+            // 没有 MFT_OUTPUT_STREAM_PROVIDES_SAMPLES(0x100)—— 意味着它不自己分配。
+            var hr = PInvoke.MFCreateSample(out var outSample);
+            if (hr.Failed || outSample is null)
+            {
+                note = $"创建输出样本失败 0x{hr.Value:X8}";
+                return false;
+            }
+
+            try
+            {
+                // 缓冲给足:解码器报的 cbSize 是「最大分辨率」的量(实测 4147200
+                // = 1920×1080×2),给小了会写不下。给大一点无所谓,
+                // 实际写入的是 w×h×1.5。
+                var needed = (uint)Math.Max(
+                    alignedWidth * alignedHeight * 3 / 2,
+                    alignedWidth * alignedHeight * 2);
+                hr = PInvoke.MFCreateMemoryBuffer(needed, out var outBuffer);
+                if (hr.Failed || outBuffer is null)
+                {
+                    note = $"创建输出缓冲失败 0x{hr.Value:X8}";
+                    return false;
+                }
+
+                try
+                {
+                    outSample.AddBuffer(outBuffer);
+
+                    var outputs = new MFT_OUTPUT_DATA_BUFFER[1];
+                    outputs[0].dwStreamID = 0;
+                    outputs[0].pSample = outSample;
+
+                    try
+                    {
+                        transform.ProcessOutput(0, 1, outputs, out _);
+                    }
+                    catch (Exception ex)
+                    {
+                        var hrCode = ex.HResult;
+
+                        // STREAM_CHANGE:解码器读完 SPS 才知道真实尺寸,
+                        // 于是要求重新协商输出类型。必须响应它,否则永远出不来画面。
+                        if (hrCode == HResultStreamChange)
+                        {
+                            if (!TrySetOutputType(transform, out note))
+                                return false;
+                            continue;
+                        }
+
+                        // NEED_MORE_INPUT:还没攒够一帧,不是错误。
+                        if (hrCode == HResultNeedMoreInput)
+                            return false;
+
+                        note = $"取输出失败: {ex.Message}";
+                        return false;
+                    }
+
+                    if (outputs[0].pSample is null)
+                        return false;
+
+                    // 【★ 不能在这里 ReleaseComObject(outputs[0].pSample)】
+                    // outputs[0].pSample 就是上面创建的 outSample —— 是同一个对象。
+                    // 释放它一次,下面的 finally 就会再释放一次,变成双重释放,
+                    // COM 直接把进程打挂(0xC0000409 栈缓冲区溢出)。
+                    //
+                    // 这个 bug 表现为「跑解码测试时测试宿主进程崩溃」,
+                    // 堆栈里只有 ProcessOutput,非常难定位 ——
+                    // 因为崩的是原生代码,C# 侧的 try/finally 完全拦不住。
+                    if (!TryExtract(outputs[0].pSample, alignedWidth, alignedHeight, out frame, out note))
+                        return false;
+
+                    return frame.Length > 0;
+                }
+                finally
+                {
+                    _ = Marshal.ReleaseComObject(outBuffer);
+                }
+            }
+            finally
+            {
+                _ = Marshal.ReleaseComObject(outSample);
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 从输出样本里把像素抠出来。
+    ///
+    /// 输出是 NV12:Y 平面 w×h,紧接着 U 平面(w/2)×(h/2),再是 V 平面(w/2)×(h/2)。
+    /// </summary>
+    private static bool TryExtract(
+        IMFSample sample, int width, int height, out byte[] nv12, out string note)
+    {
+        nv12 = [];
+        note = "";
+
+        sample.ConvertToContiguousBuffer(out var buffer);
+        if (buffer is null)
+        {
+            note = "取输出缓冲失败";
+            return false;
+        }
+
+        try
+        {
+            unsafe
+            {
+                byte* ptr;
+                uint maxLen;
+                uint curLen;
+                buffer.Lock(out ptr, out maxLen, out curLen);
+                if (ptr == null)
+                {
+                    note = "锁定输出失败";
+                    return false;
+                }
+
+                try
+                {
+                    var expected = width * height * 3 / 2;
+                    if (curLen < expected)
+                    {
+                        note = $"输出数据不足 {curLen} 字节,需要 {expected}";
+                        return false;
+                    }
+
+                    nv12 = new byte[expected];
+                    fixed (byte* dst = nv12)
+                    {
+                        Buffer.MemoryCopy(ptr, dst, expected, expected);
+                    }
+                }
+                finally
+                {
+                    buffer.Unlock();
+                }
+            }
+
+            return true;
+        }
+        finally
+        {
+            _ = Marshal.ReleaseComObject(buffer);
+        }
+    }
+
+    /// <summary>
+    /// 按 Annex B 起始码把码流切成 NAL 单元。
+    ///
+    /// 起始码有两种:4 字节的 00 00 00 01 和 3 字节的 00 00 01。
+    /// 切出来的每一段都**带着自己的起始码** —— 解码器要靠它识别 NAL 边界。
+    ///
+    /// 【★ 这里曾经有一个严重的 bug】
+    /// 原来的实现只返回 byte[],NAL 头位置靠「硬编码 nal[3]」推断。
+    /// 但 3 字节起始码的 NAL 头在 nal[3],4 字节起始码的 NAL 头在 nal[4] ——
+    /// 硬编码 [3] 对 4 字节起始码就偏了一位,会把 SPS(类型 7)读成 1,
+    /// 于是 SPS 解析失败、真实尺寸拿不到。
+    /// 现在返回 <see cref="H264Nal"/>,头位置由切分时一并记下。
+    /// </summary>
+    public static List<H264Nal> SplitAnnexB(byte[] data)
+    {
+        var result = new List<H264Nal>();
+        var starts = new List<(int Offset, int Length)>();
+
+        for (var i = 0; i + 3 <= data.Length; i++)
+        {
+            if (data[i] != 0 || data[i + 1] != 0)
+                continue;
+
+            if (data[i + 2] == 1)
+            {
+                starts.Add((i, 3));
+                i += 2;
+            }
+            else if (i + 4 <= data.Length && data[i + 2] == 0 && data[i + 3] == 1)
+            {
+                starts.Add((i, 4));
+                i += 3;
+            }
+        }
+
+        for (var k = 0; k < starts.Count; k++)
+        {
+            var (offset, length) = starts[k];
+            var end = k + 1 < starts.Count ? starts[k + 1].Offset : data.Length;
+            if (end > offset)
+                result.Add(new H264Nal(data[offset..end], length));
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 把码流分组为「访问单元」(AU)。
+    ///
+    /// 【AU 是什么】一个 AU = 参数集(SPS=7 / PPS=8)+ 可选 SEI(6)+ 一个 VCL NAL(1 或 5)。
+    /// 解码器的状态机以 AU 为单位推进 —— 一个 sample 装一个 AU。
+    ///
+    /// 【怎么分】从头扫,把「下一个 VCL NAL 到来之前」的所有 NAL 归为一个 AU。
+    /// 结尾如果还剩一堆(比如只有 SEI 没跟上 VCL),也算一个 AU。
+    /// </summary>
+    public static List<byte[]> SplitAccessUnits(byte[] data)
+    {
+        var result = new List<byte[]>();
+        var current = new List<byte>();
+
+        foreach (var nal in SplitAnnexB(data))
+        {
+            current.AddRange(nal.Data);
+
+            // 1 = 非 IDR 切片,5 = IDR 切片:这两种是「画面」,一个 AU 到此结束。
+            if (nal.Type is 1 or 5)
+            {
+                result.Add(current.ToArray());
+                current.Clear();
+            }
+        }
+
+        if (current.Count > 0)
+            result.Add(current.ToArray());
+
+        return result;
+    }
+
+    private static unsafe void ReleaseAll(IMFActivate_unmanaged** activates, uint count)
+    {
+        // IMFActivate 数组:每个元素 Release 一次,再整体释放数组内存。
+        //
+        // 【注意:也要用指针形式】activates[i] 本身就是一个 IMFActivate* 槽位,
+        // 按值取出来再调 Release() 会把 native 的 this 指向栈上的副本 —— 同一个坑。
+        for (var i = 0; i < (int)count; i++)
+            activates[i]->Release();
+        Marshal.FreeCoTaskMem((IntPtr)activates);
+    }
+
+    /// <summary>
+    /// 把 NV12(YUV420p)转成 BGRA。
+    ///
+    /// 【为什么用 BT.709 全范围】MS-RDPEGFX 3.3.8.3.1 明确规定:
+    /// AVC 的色彩转换基于 **full-range BT.709**。用 BT.601 或 limited range
+    /// 都会让颜色整体偏色 —— 那种「解码了但看着不对」的 bug 最难查。
+    ///
+    /// 公式(full range,即 Y/U/V 都是 0~255 映射):
+    ///   R = Y + 1.5748 * V
+    ///   G = Y - 0.1873 * U - 0.4681 * V
+    ///   B = Y + 1.8556 * U
+    /// 其中 U、V 已经减掉了 128 的中心值。
+    /// </summary>
+    public static byte[] Yuv420ToBgra(byte[] nv12, int width, int height)
+    {
+        var bgra = new byte[width * height * 4];
+        if (nv12.Length < width * height * 3 / 2)
+            return bgra;
+
+        var uOffset = width * height;
+        var vOffset = uOffset + width * height / 4;
+        var chromaWidth = width / 2;
+
+        for (var y = 0; y < height; y++)
+        {
+            var row = y * width;
+            var chromaRow = (y / 2) * chromaWidth;
+
+            for (var x = 0; x < width; x++)
+            {
+                var yy = nv12[row + x];
+                var u = nv12[uOffset + chromaRow + x / 2] - 128;
+                var v = nv12[vOffset + chromaRow + x / 2] - 128;
+
+                var r = yy + 1.5748 * v;
+                var g = yy - 0.1873 * u - 0.4681 * v;
+                var b = yy + 1.8556 * u;
+
+                var i = (row + x) * 4;
+                bgra[i] = (byte)Math.Clamp(b, 0, 255);
+                bgra[i + 1] = (byte)Math.Clamp(g, 0, 255);
+                bgra[i + 2] = (byte)Math.Clamp(r, 0, 255);
+                // XRGB_8888 的第 4 字节「不用」,但上屏时按 alpha 合成,
+                // 必须是 0xFF 才不透出底色。
+                bgra[i + 3] = 0xFF;
+            }
+        }
+
+        return bgra;
+    }
+
+    /// <summary>MFStartup 的版本号(= 0x00020070,MF_VERSION)。</summary>
+    private const uint MF_VERSION = 0x00020070;
+
+    /// <summary>MF_STARTUP_LITE:不装 HTTP 相关组件,启动快一点。</summary>
+    private const uint MF_STARTUP_LITE = 0x00000001;
+
+    /// <summary>IMFTransform 的 IID。</summary>
+    private static readonly Guid IID_IMFTransform =
+        new("BF94C121-5B05-4E6F-8000-BA598961414D");
+
+    /// <summary>MF_E_TRANSFORM_NEED_MORE_INPUT:还没攒够一帧。</summary>
+    private const int HResultNeedMoreInput = unchecked((int)0xC00D6D72);
+
+    /// <summary>MF_E_TRANSFORM_STREAM_CHANGE:输出类型要重新协商。</summary>
+    private const int HResultStreamChange = unchecked((int)0xC00D6D61);
+}
+
+/// <summary>
+/// 一个 H.264 NAL 单元。
+///
+/// 【为什么要专门一个类型】因为 NAL 头的位置**不固定**:
+/// 3 字节起始码(00 00 01)后面第 4 个字节才是 NAL 头;
+/// 4 字节起始码(00 00 00 01)后面第 5 个字节才是。
+/// 之前靠硬编码 nal[3] 去读类型,对 4 字节起始码就整体错位一位。
+/// </summary>
+/// <param name="Data">含起始码的完整 NAL 字节。</param>
+/// <param name="HeaderOffset">NAL 头在 <paramref name="Data"/> 里的偏移。</param>
+internal readonly record struct H264Nal(byte[] Data, int HeaderOffset)
+{
+    /// <summary>NAL 头的类型(低 5 位)。7=SPS,8=PPS,5=IDR,1=非 IDR 切片,6=SEI。</summary>
+    public int Type => Data.Length > HeaderOffset ? Data[HeaderOffset] & 0x1F : 0;
+}

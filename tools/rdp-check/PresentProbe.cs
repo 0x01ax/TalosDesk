@@ -22,16 +22,40 @@ internal static class PresentProbe
 {
     internal static int Run(string host, int port, string user, string password, int width, int height, int seconds)
     {
+        return Run(host, port, user, password, width, height, seconds, "gfx");
+    }
+
+    /// <summary>
+    /// <paramref name="path"/> 取 "gfx" 或 "bitmap"。
+    ///
+    /// "bitmap" 就是关掉 GFX 通道,让服务端退回旧的 RDPEGDI 位图路径 ——
+    /// 用来跟 GFX 路径做同机同时段的 A/B(帧率、上屏次数、画面锐度)。
+    /// </summary>
+    internal static int Run(string host, int port, string user, string password, int width, int height, int seconds, string path)
+    {
+        return Run(host, port, user, password, width, height, seconds, path, null);
+    }
+
+    /// <summary>
+    /// <paramref name="path"/> 取 "gfx" 或 "bitmap"。
+    ///
+    /// "bitmap" 就是关掉 GFX 通道,让服务端退回旧的 RDPEGDI 位图路径 ——
+    /// 用来跟 GFX 路径做同机同时段的 A/B(帧率、上屏次数、画面锐度)。
+    ///
+    /// <paramref name="shotPath"/> 给定时把渲染结果存成 PNG,并算一个锐度指标。
+    /// </summary>
+    internal static int Run(string host, int port, string user, string password, int width, int height, int seconds, string path, string? shotPath)
+    {
         // WPF 的 UI 元素必须在 STA 线程上创建,主线程不是 STA 就另起一个。
         int result = 0;
-        var thread = new Thread(() => result = RunSta(host, port, user, password, width, height, seconds));
+        var thread = new Thread(() => result = RunSta(host, port, user, password, width, height, seconds, path, shotPath));
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         thread.Join();
         return result;
     }
 
-    private static int RunSta(string host, int port, string user, string password, int width, int height, int seconds)
+    private static int RunSta(string host, int port, string user, string password, int width, int height, int seconds, string path, string? shotOverride)
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
 
@@ -43,7 +67,28 @@ internal static class PresentProbe
         var seen = new HashSet<(int X, int Y)>();
         var coverage = new List<(long Ms, double Pct, long Presents)>();
 
+        // 端到端延迟的采样。见下面驱动线程处的说明。
+        var latencies = new List<double>();
+        var lastPointerSentAt = 0L;
+
         RdpClient? client = null;
+
+        // 【必须在碰 RdpDiagnostics 之前定好路径】
+        //
+        // RdpDiagnostics.GfxDisabled 是静态属性,值在类型初始化时从环境变量读一次。
+        // 探针进程是全新的,所以这里设环境变量还来得及 —— 但必须早于任何
+        // 对 RdpDiagnostics / RdpClient 的引用,否则类型已经初始化完了,
+        // 改环境变量不起作用。
+        if (path == "bitmap")
+        {
+            Environment.SetEnvironmentVariable("TALOS_GFX_OFF", "1");
+            Console.WriteLine("[探针] 走旧位图路径(GFX 关闭)");
+        }
+        else
+        {
+            Environment.SetEnvironmentVariable("TALOS_GFX_OFF", null);
+            Console.WriteLine("[探针] 走 GFX 路径");
+        }
 
         var pane = new RemotePane("探针", $"{host}:{port}", (w, h) =>
         {
@@ -59,6 +104,7 @@ internal static class PresentProbe
                 {
                     var c = RdpClient.Connect(host, port, user, password,
                         line => Console.WriteLine($"  {line}"), width: w, height: h);
+                    client = c;
                     c.TileReceived += r =>
                     {
                         lock (gate)
@@ -71,7 +117,6 @@ internal static class PresentProbe
                                     seen.Add((bx, by));
                         }
                     };
-                    client = c;
                 }
                 catch (Exception ex)
                 {
@@ -90,6 +135,49 @@ internal static class PresentProbe
             if (error is not null)
                 throw error;
             Console.WriteLine("[探针] 连接已建立");
+
+            // 【必须持续动鼠标】静止的远端桌面本来就不发帧 ——
+            // 服务端只在内容变化时才重画,不碰鼠标的话量到的是
+            // 「屏幕不动时多久刷一次」,跟「操作时跟不跟手」完全是两回事。
+            // 这里让鼠标一直画圆,服务端才持续重绘,测出来的才是真实手感。
+            //
+            // 【顺带量端到端延迟】记下每次发指针的时刻,远端画面有响应时
+            // 算一下差值。这是「跟手感」最直接的指标 ——
+            // 帧率高但延迟 200ms,手感一样是卡的(ToDesk 那种是 30-60ms)。
+            var driver = new Thread(() =>
+            {
+                var x = 400;
+                var y = 300;
+                var buttons = 0;
+                while (true)
+                {
+                    var t = sw.Elapsed.TotalSeconds;
+                    x = 400 + (int)(300 * Math.Sin(t * 2));
+                    y = 300 + (int)(200 * Math.Cos(t * 3));
+                    try
+                    {
+                        client!.SendPointer(x, y, buttons);
+                        lastPointerSentAt = sw.ElapsedMilliseconds;
+                    }
+                    catch { }
+                    Thread.Sleep(16);
+                }
+            })
+            { IsBackground = true };
+            driver.Start();
+
+            // 画面一有响应就算一次延迟。用最后一次发送时刻做基准 ——
+            // 远端渲染的是「最新那个位置」,拿更早的发送时刻算会把延迟算大。
+            client!.Frame += _ =>
+            {
+                lock (gate)
+                {
+                    var sent = lastPointerSentAt;
+                    if (sent > 0)
+                        latencies.Add(sw.ElapsedMilliseconds - sent);
+                }
+            };
+
             return client!;
         });
 
@@ -162,7 +250,11 @@ internal static class PresentProbe
 
         // 采集结束前抓一张图:确认画面确实是「整屏呈现」而不是拼贴的。
         // 抓的是窗格自己(不是窗体),走的是和用户看到的一样的渲染路径。
-        var shotPath = Environment.GetEnvironmentVariable("RDPCHECK_SHOT");
+        //
+        // 【顺带算一个锐度指标】帧率高不代表画面能看:位图路径要是解出来
+        // 是一块块纯色,再高的帧率也是「飞快地在闪一片糊」。
+        // 锐度 = 相邻像素亮度差的平均,文字/图标多的画面数值明显更高。
+        var shotPath = shotOverride ?? Environment.GetEnvironmentVariable("RDPCHECK_SHOT");
         if (!string.IsNullOrEmpty(shotPath))
         {
             app.Dispatcher.InvokeAsync(() =>
@@ -179,6 +271,26 @@ internal static class PresentProbe
                     using var fs = File.Create(shotPath);
                     encoder.Save(fs);
                     Console.WriteLine($"[探针] 截图已保存 {shotPath} ({w}x{h})");
+
+                    // 锐度:整幅图的平均相邻亮度梯度。
+                    var stride = w * 4;
+                    var px = new byte[stride * h];
+                    target.CopyPixels(px, stride, 0);
+                    var sum = 0.0;
+                    var count = 0;
+                    for (var y = 0; y < h; y++)
+                    {
+                        for (var x = 1; x < w; x++)
+                        {
+                            var i = y * stride + x * 4;
+                            var l1 = px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114;
+                            var j = i - 4;
+                            var l2 = px[j] * 0.299 + px[j + 1] * 0.587 + px[j + 2] * 0.114;
+                            sum += Math.Abs(l1 - l2);
+                            count++;
+                        }
+                    }
+                    Console.WriteLine($"[探针] 锐度(平均相邻亮度梯度) = {(count > 0 ? sum / count : 0):F3}");
                 }
                 catch (Exception ex)
                 {
@@ -240,6 +352,22 @@ internal static class PresentProbe
             {
                 rates.Sort();
                 Console.WriteLine($"上屏频率 fps: 最小 {rates[0]:F1} 中位 {rates[rates.Count / 2]:F1} 最大 {rates[^1]:F1}");
+            }
+
+            // 端到端延迟:从发出鼠标指令到画面有响应的间隔。
+            // 这是「跟手感」的核心 —— ToDesk/UU 那种是 30-60ms,
+            // 超过 100ms 用户就能明显感觉到「拖泥带水」。
+            if (latencies.Count > 0)
+            {
+                var sorted = latencies.OrderBy(v => v).ToList();
+                Console.WriteLine($"端到端延迟 ms: 最小 {sorted[0]:F0} " +
+                    $"中位 {sorted[sorted.Count / 2]:F0} " +
+                    $"P90 {sorted[(int)(sorted.Count * 0.9)]:F0} " +
+                    $"最大 {sorted[^1]:F0}  (样本 {sorted.Count})");
+            }
+            else
+            {
+                Console.WriteLine("端到端延迟 ms: (无样本,画面没响应过)");
             }
 
             Console.WriteLine();

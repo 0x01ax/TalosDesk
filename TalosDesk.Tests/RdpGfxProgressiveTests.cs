@@ -457,8 +457,10 @@ public class RdpGfxProgressiveTests
         var message = Concat(
             GfxCommand(RdpGfxWire.CmdCreateSurface,
                 new RdpWriter().UInt16(0).UInt16(64).UInt16(16).Byte(0x21).ToArray()),
+            // MAP_SURFACE_TO_OUTPUT 的体是 surfaceId(2) + reserved(2) + originX(4) + originY(4)。
+            // 别按「x,y 在前」写 —— 那样拼出来的报文自己看着能跑,真报文一上来就把位置读歪了。
             GfxCommand(RdpGfxWire.CmdMapSurfaceToOutput,
-                new RdpWriter().UInt32(0).UInt32(8).UInt16(0).UInt16(0).ToArray()),
+                new RdpWriter().UInt16(0).UInt16(0).UInt32(0).UInt32(8).ToArray()),
             GfxCommand(RdpGfxWire.CmdStartFrame,
                 new RdpWriter().UInt32(0).UInt32(5).ToArray()),
             GfxCommand(RdpGfxWire.CmdSolidFill,

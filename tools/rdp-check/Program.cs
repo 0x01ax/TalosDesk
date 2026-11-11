@@ -25,7 +25,29 @@ internal static class Program
         // --gfxrender <目录> [输出目录]:把首遍 tile 真的解成像素拼成 PNG。
         // 容器 → RLGR1 → 逆量化 → 逆 DWT → YCbCr→RGB 整条链路的终检。
         if (args.Length >= 2 && args[0] == "--gfxrender")
+        {
             return GfxRender.Run(args[1], args.Length >= 3 ? args[2] : null);
+        }
+
+        // --progpass <抓包目录>:统计 CA_PROGRESSIVE 的渐进遍结构。
+        // 回答「一帧里有几遍 tile、精化是同帧还是另起一帧」—— 决定客户端该怎么去重。
+        if (args.Length >= 2 && args[0] == "--progpass")
+            return ProgressivePass.Run(args[1]);
+
+        // --progdepth <抓包目录>:测每块 tile 的位深演进 ——
+        // 回答「服务端重发整屏时,是更清晰了还是打回模糊了」。
+        if (args.Length >= 2 && args[0] == "--progdepth")
+            return ProgressiveDepth.Run(args[1]);
+
+        // --framerate <host> <port> <user> <pass> [秒] [avc]:固定窗口逐秒统计帧率。
+        // 用来做「GFX 渐进路径 vs 旧位图路径」的严格对照 ——
+        // 退出条件只看时间,不看「有没有新帧」(否则两条路径的退出时机不同,没法比)。
+        if (args.Length >= 5 && args[0] == "--framerate")
+        {
+            var seconds = args.Length >= 6 ? int.Parse(args[5]) : 20;
+            var mode = args.Length >= 7 ? args[6] : "default";
+            return FrameRate.Run(args[1], int.Parse(args[2]), args[3], args[4], seconds, mode);
+        }
 
         // gfx:声明 DYNVC_GFX,接受 Graphics 通道,回一遭能力集,再把服务端发来的
         // RDP8 压缩报文解开、逐条报出 GFX 命令和 codecID —— 回答「到底发不发 H.264」。
@@ -816,6 +838,46 @@ internal static class Program
                 args.Length > 5 ? int.Parse(args[5]) : 1444,
                 args.Length > 6 ? int.Parse(args[6]) : 810,
                 args.Length > 7 ? int.Parse(args[7]) : 6);
+        }
+
+        if (args.Length >= 1 && args[0] == "--present2")
+        {
+            // 用法: rdpcheck --present2 <host> <port> <user> <password> [宽] [高] [秒] [gfx|bitmap]
+            //   —— --present 的加强版:能显式指定走哪条渲染路径,并落一张截图。
+            //
+            //   为什么需要它:GFX 开关原本只认环境变量 TALOS_GFX_OFF,
+            //   而同一台机器上反复跑对照时,上一个命令残留的环境变量会毒化
+            //   下一个命令(上一次就因此把「服务端放弃 GFX」误判成了
+            //   「报 AVC 会让服务端退回位图」)。参数化就没有这个坑。
+            if (args.Length < 5)
+            {
+                Console.Error.WriteLine("用法: rdpcheck --present2 <host> <port> <user> <password> [宽] [高] [秒] [gfx|bitmap]");
+                return 2;
+            }
+
+            var p2Host = args[1];
+            var p2User = args[3];
+            var p2Password = args[4];
+            if (p2Password == "-")
+            {
+                if (!StoredCredential.TryGet(p2Host, out var p2StoredUser, out var p2StoredPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {p2Host} 的账号口令。");
+                    return 2;
+                }
+                if (string.IsNullOrEmpty(p2User) || p2User == "-")
+                    p2User = p2StoredUser;
+                p2Password = p2StoredPassword;
+            }
+
+            var p2Path = args.Length > 8 ? args[8] : "gfx";
+            var p2Shot = args.Length > 9 ? args[9] : null;
+            return PresentProbe.Run(p2Host, int.Parse(args[2]), p2User, p2Password,
+                args.Length > 5 ? int.Parse(args[5]) : 1460,
+                args.Length > 6 ? int.Parse(args[6]) : 850,
+                args.Length > 7 ? int.Parse(args[7]) : 8,
+                p2Path,
+                p2Shot);
         }
 
         if (args.Length >= 1 && args[0] == "--tileprobe")

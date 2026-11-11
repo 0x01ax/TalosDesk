@@ -34,10 +34,15 @@ public class RdpGfxProbeTests
         Assert.Equal(4u, BitConverter.ToUInt32(pdu, 14));   // capsDataLength
         Assert.Equal(0u, BitConverter.ToUInt32(pdu, 18));   // 不用 thin client
 
-        // 第二套:10.3,flags=0 即「不禁用 AVC444」
+        // 第二套:10.3,flags=0x20 即「明说禁用 AVC(AVC_DISABLED)」
+        //
+        // 【为什么不是 0】规范 2.2.3.6:10.3 档上不置 AVC_DISABLED,
+        // 客户端就等于正式承诺「我能解 H.264」。我们 AVC420 之外不支持,
+        // 承诺了做不到的事,服务端真发过来时那几块矩形就会空着。
+        // 所以默认报 0x20,明确告诉服务端「别发 H.264」。
         Assert.Equal(0x000A0301u, BitConverter.ToUInt32(pdu, 22));
         Assert.Equal(4u, BitConverter.ToUInt32(pdu, 26));
-        Assert.Equal(0u, BitConverter.ToUInt32(pdu, 30));
+        Assert.Equal(0x20u, BitConverter.ToUInt32(pdu, 30));
     }
 
     [Fact]
@@ -45,6 +50,13 @@ public class RdpGfxProbeTests
     {
         // 单变量对照的钉子:请求 H.264 必须把 10.3 换成 ≤10.2 的档 ——
         // 10.3 的 flags 里 0x10 是保留位,置上去服务端会直接断链(实测)。
+        //
+        // 【flags 必须是 AVC420_ENABLED|SMALL_CACHE,不能只有 AVC420】
+        // 规范 2.2.3.2:8.1 档的 flags SHOULD 只取 THINCLIENT / SMALL_CACHE /
+        // SMALL_CACHE|AVC420_ENABLED / SMALL_CACHE|AVC420_ENABLED|THINCLIENT 四种之一,
+        // 「其它组合 SHOULD NOT」。只报光秃秃的 0x10 属于其它组合 ——
+        // 实测服务端干脆不开 GFX 通道,现象看起来像「报 AVC 就退回位图」,
+        // 真正的锅其实是非法 flags 组合。
         try
         {
             RdpGfxProbe.AdvertiseAvc = true;
@@ -53,14 +65,14 @@ public class RdpGfxProbeTests
             Assert.Equal(34, pdu.Length);
             Assert.Equal(2, BitConverter.ToUInt16(pdu, 8));
             Assert.Equal(0x00080105u, BitConverter.ToUInt32(pdu, 10));   // 8.1
-            Assert.Equal(0x10u, BitConverter.ToUInt32(pdu, 18));         // AVC420_ENABLED
+            Assert.Equal(0x12u, BitConverter.ToUInt32(pdu, 18));         // AVC420_ENABLED | SMALL_CACHE
             Assert.Equal(0x000A0200u, BitConverter.ToUInt32(pdu, 22));   // 10.2,不是 10.3
-            Assert.Equal(0x10u, BitConverter.ToUInt32(pdu, 30));
+            Assert.Equal(0x12u, BitConverter.ToUInt32(pdu, 30));
         }
         finally
         {
             RdpGfxProbe.AdvertiseAvc = false;
-            RdpGfxProbe.AvcFlags = 0x10;
+            RdpGfxProbe.AvcFlags = 0x12;
         }
     }
 
@@ -82,7 +94,7 @@ public class RdpGfxProbeTests
         finally
         {
             RdpGfxProbe.AdvertiseAvc = false;
-            RdpGfxProbe.AvcFlags = 0x10;
+            RdpGfxProbe.AvcFlags = 0x12;
         }
     }
 
