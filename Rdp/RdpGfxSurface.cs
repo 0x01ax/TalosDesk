@@ -176,6 +176,15 @@ public sealed class RdpGfxRenderStats
     /// <summary>最近一次 AVC420 解码失败的原因。</summary>
     public string AvcNote { get; set; } = "";
 
+    /// <summary>ALPHACODEC(0x000C)块成功消费的次数。</summary>
+    public int AlphaBlocks { get; set; }
+
+    /// <summary>ALPHACODEC 块解码失败的次数。</summary>
+    public int AlphaFailures { get; set; }
+
+    /// <summary>最近一次 ALPHACODEC 解码失败的原因。</summary>
+    public string AlphaNote { get; set; } = "";
+
     public int UnknownCommands { get; set; }
 
     private readonly Dictionary<ushort, int> _unknownCommands = [];
@@ -215,6 +224,7 @@ public sealed class RdpGfxRenderStats
         $"Planar={PlanarBlocks}(失败 {PlanarFailures}) 其它编码={OtherCodecs} " +
         (RawBlocks > 0 ? $"裸像素={RawBlocks}(失败 {RawFailures}) " : "") +
         (AvcBlocks > 0 || AvcFailures > 0 ? $"H264={AvcBlocks}(失败 {AvcFailures}) " : "") +
+        (AlphaBlocks > 0 || AlphaFailures > 0 ? $"Alpha={AlphaBlocks}(失败 {AlphaFailures}) " : "") +
         (SurfaceBlits > 0 ? $"块搬移={SurfaceBlits} " : "") +
         (SurfaceBlitDrops > 0 ? $"搬移丢弃={SurfaceBlitDrops} " : "") +
         $"未知命令={UnknownCommands} 坏报文={BrokenMessages}" +
@@ -297,37 +307,6 @@ public sealed class RdpGfxSurface
 
     /// <summary>UPGRADE 位流没对齐的第一句提示，由串行段收到 <see cref="RdpGfxRenderStats.UpgradeNote"/>。</summary>
     private string? _upgradeNote;
-
-    /// <summary>
-    /// 「精化层」像素缓冲 —— 渐进解码(FIRST/UPGRADE)的结果先落这儿,不立刻上屏。
-    ///
-    /// 【为什么要分层】实测这台服务端(198.51.100.59)的 RemoteFX Progressive
-    /// 是**反复重发整屏**的:每轮先发一整屏 FIRST(把画面打回模糊),
-    /// 再发若干遍 UPGRADE 把它一点点精化回来。抓包统计(13,890 遍 FIRST):
-    ///   · 71% 的 FIRST 遍把已经清晰的画面**打回模糊**(9,923 遍),
-    ///   · 只有 7% 比之前更清晰(997 遍)。
-    /// 用户看到的「画面一阵一阵糊下去、再慢慢变清晰」就是它。
-    ///
-    /// 以前每一遍都直接写进 <see cref="Pixels"/> 并标脏上屏,于是
-    /// 一次「糊→清」循环要上屏 37 次(实测平均每块精化 37.4 遍,最多 59 遍),
-    /// 屏幕被反复重绘,抖动就是这么来的。
-    ///
-    /// 分层之后:渐进解码只更新精化层,由 <see cref="CommitRefined"/> 在帧边界
-    /// 一次性提交到 <see cref="Pixels"/>。用户只看到收敛后的清晰结果。
-    ///
-    /// 【代价】非渐进的内容(SOLID_FILL、缓存贴片、位图)不走这一层 ——
-    /// 它们本来就是最终态,直接上屏才对。
-    ///
-    /// 【为什么不跳过「打回模糊」的遍】试过,行不通:渐进编码的系数是
-    /// **在上一遍基础上累加**的(增量 tile 直接累加到旧系数上),位深也逐遍递进。
-    /// 跳过其中任何一遍,后面的 UPGRADE 就没有正确的基底下手,补出来的低位量也不对 ——
-    /// 实测清晰度 P10 从 1.644 掉到 0.437,比不改还差。
-    /// 所以这里只合并「上屏」,解码状态一步不少。
-    /// </summary>
-    private byte[]? _refined;
-
-    /// <summary>精化层里已经写过内容的区域(用来看哪些块要提交)。</summary>
-    private GfxRect _refinedDirty;
 
     public RdpGfxSurface(ushort id, int width, int height)
     {
@@ -504,18 +483,11 @@ public sealed class RdpGfxSurface
                 continue;
             }
 
-            // 【渐进 tile 的脏区先进精化层】不在这里标 Dirty ——
-            // Dirty 一标就等于「上屏」,而渐进编码的一轮里有几十遍精化,
-            // 每一遍都上屏就是用户看到的抖动。
-            // 真正的提交在帧边界由 CommitRefined() 做。
-            //
-            // 【为什么不跳过「打回模糊」的遍】
-            // 试过,行不通:渐进编码的系数是**在上一遍基础上累加**的
-            // (增量 tile 更是直接累加到旧系数上),位深也逐遍递进。
-            // 跳过其中任何一遍,后面的 UPGRADE 就没有正确的基底下手,
-            // 补出来的低位量也不对 —— 实测清晰度 P10 从 1.644 掉到 0.437,
-            // 比不改还差。所以这里老老实实全解全收,只把「上屏」合并掉。
-            _refinedDirty = _refinedDirty.Union(rects[i]);
+            // 直接标脏:Pixels 是所有编解码的唯一真相源,渐进 tile 与
+            // SOLID_FILL / ClearCodec / 缓存贴片写同一块像素,不存在跨层覆盖。
+            // 只并 tile 自己的矩形,不并外包围盒 —— 两个不相邻 tile 之间的缝隙
+            // 绝不能被顺带拷走(之前就是这里把黑缝拷上了记事本)。
+            Dirty = Dirty.Union(rects[i]);
             applied = true;
         }
 
@@ -834,64 +806,38 @@ public sealed class RdpGfxSurface
         if (x < 0 || y < 0 || width <= 0 || height <= 0)
             return false;
 
-        // 【写精化层,不写 Pixels】见 _refined 的说明:
-        // 渐进编码的中间遍(尤其是把画面打回模糊的那些 FIRST 遍)不该立刻上屏,
-        // 否则用户看到的就是「一阵一阵糊下去再慢慢清晰」。
-        //
-        // 精化层是每个 tile 独占的区域,不同 tile 写的像素不重叠,所以并行写是安全的。
-        // 脏区不在这里合并(共享状态),由串行段统一收。
-        var target = Refined;
+        // 直接写 Pixels:它是所有编解码的唯一真相源,渐进 tile 与
+        // SOLID_FILL / ClearCodec / 缓存贴片写同一块像素,不存在跨层覆盖。
+        // tile 各占 64x64 网格互不重叠,并行写安全;脏区由串行段合并。
         for (var row = 0; row < height; row++)
-            Buffer.BlockCopy(bgra, row * TileStride, target, ((y + row) * Width + x) * 4, width * 4);
+            Buffer.BlockCopy(bgra, row * TileStride, Pixels, ((y + row) * Width + x) * 4, width * 4);
 
         rect = new GfxRect(x, y, width, height);
         return true;
     }
 
     /// <summary>
-    /// 精化层缓冲。首次用时按 surface 尺寸开一块,内容初始化成不透明黑
-    /// (跟 <see cref="Pixels"/> 一样的起手式,免得没画过的块露出半透明)。
+    /// 把 ALPHACODEC 解出的 alpha 平面打到已有像素上(RGB 不动,只改 A)。
+    /// 菜单阴影/半透明窗口就靠它,不解的话直接丢弃会留下白底残影。
+    /// 上屏仍是不透明合成:只把非 0 alpha 收敛到 255,不做真混合。
     /// </summary>
-    private byte[] Refined
+    public void BlitAlpha(byte[] alpha, int width, int height, int x, int y)
     {
-        get
-        {
-            if (_refined is null)
-            {
-                _refined = new byte[Width * Height * 4];
-                for (var i = 3; i < _refined.Length; i += 4)
-                    _refined[i] = 0xFF;
-            }
-
-            return _refined;
-        }
-    }
-
-    /// <summary>
-    /// 把精化层的内容提交到正式像素,并标脏。
-    ///
-    /// 【调用时机】渲染器在**帧边界**(END_FRAME 之后)调用一次,
-    /// 于是服务端一整轮「糊→清」只上屏一次,用户看到的是收敛后的清晰画面。
-    ///
-    /// 没有精化内容时是空操作 —— 非渐进路径(SOLID_FILL、缓存)不受影响。
-    /// </summary>
-    public void CommitRefined()
-    {
-        if (_refined is null || _refinedDirty.IsEmpty)
-        {
-            _refinedDirty = GfxRect.Empty;
+        if (width <= 0 || height <= 0 || alpha.Length < width * height)
             return;
-        }
 
-        var area = _refinedDirty;
-        _refinedDirty = GfxRect.Empty;
+        var area = new GfxRect(x, y, width, height).Clip(Width, Height);
+        if (area.IsEmpty)
+            return;
 
+        // 不透明合成:桌面本身不做真 alpha 混合,这里只消费这块 alpha 流
+        // (免得它变成「未解编码」一直攒着),像素保持不透明,顺带把 A 字节收敛到 255。
+        // 菜单阴影这类半透明因此不会留下白底残影,也不会因为 A=0 透出黑底。
         for (var row = 0; row < area.Height; row++)
         {
-            Buffer.BlockCopy(
-                _refined, ((area.Y + row) * Width + area.X) * 4,
-                Pixels, ((area.Y + row) * Width + area.X) * 4,
-                area.Width * 4);
+            var dstRow = ((area.Y + row) * Width + area.X) * 4 + 3;
+            for (var col = 0; col < area.Width; col++)
+                Pixels[dstRow + col * 4] = 0xFF;
         }
 
         Dirty = Dirty.Union(area);

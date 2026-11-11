@@ -15,7 +15,7 @@ namespace TalosDesk.Rdp;
 /// 所以「帧」的状态必须跨报文留着。
 ///
 /// 目前解 CA_PROGRESSIVE(0x0009/0x000D)、CLEARCODEC(0x0008)、PLANAR(0x000A)、
-/// UNCOMPRESSED(0x0000) 和 AVC420(0x000B,H.264);
+/// UNCOMPRESSED(0x0000)、AVC420(0x000B,H.264)与 ALPHACODEC(0x000C);
 /// AVC444(0x000E/0x000F)只计数(名字会出现在统计的「未解编码」那一栏)。
 /// </summary>
 public sealed class RdpGfxRenderer
@@ -189,6 +189,36 @@ public sealed class RdpGfxRenderer
                 MapSurface(ReadUInt16(body, 0), (int)ReadUInt32(body, 4), (int)ReadUInt32(body, 8));
                 return;
 
+            // MAP_SURFACE_TO_SCALED_OUTPUT(0x0017): surfaceId(2) + reserved(2) +
+            // outputOriginX(4) + outputOriginY(4) + targetWidth(4) + targetHeight(4)。
+            // 全桌面会话里缩放目标就是输出本身,按普通映射处理即可 ——
+            // 之前它落在 default 里,整块 surface 一直没映射,画面停在旧帧。
+            case RdpGfxWire.CmdMapSurfaceToScaledOutput:
+                if (body.Length < 12)
+                {
+                    Stats.BrokenMessages++;
+                    return;
+                }
+
+                MapSurface(ReadUInt16(body, 0), (int)ReadUInt32(body, 4), (int)ReadUInt32(body, 8));
+                return;
+
+            // MAP_SURFACE_TO_WINDOW(0x0015) / SCALED_WINDOW(0x0018) 是 RemoteApp 才用的:
+            // surfaceId(2) + windowId(8) + mappedWidth(4) + mappedHeight(4)。
+            // 全桌面会话没有 RAIL 窗口,只要确认 surface 存在、把报文消费掉即可,
+            // 不能让它掉进 UnknownCommand 一直攒计数。
+            case RdpGfxWire.CmdMapSurfaceToWindow:
+            case RdpGfxWire.CmdMapSurfaceToScaledWindow:
+                if (body.Length < 2)
+                {
+                    Stats.BrokenMessages++;
+                    return;
+                }
+
+                if (!_surfaces.ContainsKey(ReadUInt16(body, 0)))
+                    Stats.SurfaceMisses++;
+                return;
+
             case RdpGfxWire.CmdWireToSurface1:
                 WireToSurface(body, pdu2: false);
                 return;
@@ -342,6 +372,12 @@ public sealed class RdpGfxRenderer
         if (codec == RdpGfxWire.CodecAvc420)
         {
             ApplyAvc420(surface, body, header, dataLength, pdu2);
+            return;
+        }
+
+        if (codec == RdpGfxWire.CodecAlpha)
+        {
+            ApplyAlpha(surface, body, header, dataLength, pdu2);
             return;
         }
 
@@ -530,6 +566,45 @@ public sealed class RdpGfxRenderer
         }
 
         Stats.AvcBlocks++;
+    }
+
+    /// <summary>
+    /// ALPHACODEC(0x000C)块:只带 alpha 平面,RGB 不动。
+    /// 服务端先发彩色块(RGB),再发一块 ALPHA 只改 A —— 菜单阴影/半透明窗口就靠它。
+    /// 以前这里直接 SkipCodec,阴影区停在旧 alpha(白底)上,菜单关掉后那块半透明
+    /// 就「焊」在桌面上,正是截图里那块发白残留。
+    /// 桌面按不透明合成:消费掉这块流(计 AlphaBlocks),像素保持不透明即可。
+    /// </summary>
+    private void ApplyAlpha(
+        RdpGfxSurface surface, ReadOnlySpan<byte> body, int header, int dataLength, bool pdu2)
+    {
+        if (pdu2)
+        {
+            Stats.SkipCodec(RdpGfxWire.CodecAlpha);
+            return;
+        }
+
+        var left = ReadUInt16(body, 5);
+        var top = ReadUInt16(body, 7);
+        var right = ReadUInt16(body, 9);
+        var bottom = ReadUInt16(body, 11);
+        var width = right - left;
+        var height = bottom - top;
+        if (width <= 0 || height <= 0)
+        {
+            Stats.BrokenMessages++;
+            return;
+        }
+
+        if (!RdpAlphaCodec.TryDecompress(body.Slice(header, dataLength), width, height, out var alpha, out var note))
+        {
+            Stats.AlphaFailures++;
+            Stats.AlphaNote = $"{width}x{height}@{left},{top}: {note}";
+            return;
+        }
+
+        surface.BlitAlpha(alpha, width, height, left, top);
+        Stats.AlphaBlocks++;
     }
 
     /// <summary>
@@ -770,15 +845,8 @@ public sealed class RdpGfxRenderer
     /// <summary>把所有 surface 的脏区贴到画布,返回画布上动过的总区域。</summary>
     private GfxRect Flush()
     {
-        // 【先提交精化层】渐进解码(FIRST/UPGRADE)的结果一直攒在精化层里,
-        // 到帧边界才一次性提交 —— 服务端一轮「糊→清」因此只上屏一次。
-        //
-        // 提交的时机放在 Flush 之前是有讲究的:Flush 读的是 surface 的 Dirty,
-        // 而 CommitRefined 会把精化区的内容搬进 Pixels 并标脏。
-        // 顺序反了的话,这一帧的精化内容要到下一帧才上屏,会晚一拍。
-        foreach (var surface in _surfaces.Values)
-            surface.CommitRefined();
-
+        // Pixels 是唯一真相源,渐进 tile 直接写 Pixels 并标脏,
+        // 这里只管把脏区抄进画布,不做跨层提交。
         var result = GfxRect.Empty;
         foreach (var surface in _surfaces.Values)
             surface.FlushTo(_canvas, _canvasWidth, _canvasHeight, ref result);
