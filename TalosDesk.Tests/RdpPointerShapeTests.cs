@@ -82,7 +82,8 @@ public class RdpPointerShapeTests
                         break;
                     case 16:
                         o += x * 2;
-                        var v = (ushort)(((r >> 3) & 0x1F) << 11 | ((g >> 2) & 0x3F) << 5 | ((b >> 3) & 0x1F));
+                        // RGB555(FreeRDP PIXEL_FORMAT_RGB15)。
+                        var v = (ushort)((((r >> 3) & 0x1F) << 10) | (((g >> 3) & 0x1F) << 5) | ((b >> 3) & 0x1F));
                         data[o] = (byte)(v & 0xFF);
                         data[o + 1] = (byte)(v >> 8);
                         break;
@@ -169,6 +170,41 @@ public class RdpPointerShapeTests
         Assert.Equal(24, shape.Height);
         Assert.Equal(6, shape.HotspotX);
         Assert.Equal(12, shape.HotspotY);
+    }
+
+    [Fact]
+    public void MonochromeInvisibleComboIsInverted()
+    {
+        // 单色 11(AND=1 XOR=1)=反色:Excel 文本光标就靠它,之前按全透明直接隐身。
+        var data = BuildShape(RdpFastPath.UpdateTypeNewPointer, 1, 8, 8, 0, 0, 0);
+        var headerLen = 16;
+        var xorRowBytes = 2;
+        var andOff = headerLen + xorRowBytes * 8;
+        data[andOff] |= 0x80; // 源第 0 行第 0 列 AND=1
+        // 源第 0 行第 0 列 XOR=1(BuildShape 棋盘 (0+0)&1==0 已置 1)。
+        Assert.True(RdpPointerCodec.TryParseShape(data, RdpFastPath.UpdateTypeNewPointer, out var shape, out _));
+        // 单色不翻转:目的第 0 行首像素就是反色棋盘(0+0 白)。
+        Assert.Equal(255, shape.Bgra[0 + 3]);
+        Assert.Equal(255, shape.Bgra[0]);
+        // 同行第 2 列 XOR=1 AND=0 → 白不透明。
+        Assert.Equal(255, shape.Bgra[2 * 4 + 3]);
+    }
+
+    [Fact]
+    public void ColorWhiteWithAndIsInvertedNotTransparent()
+    {
+        // 24bpp 白 + AND=1 = 反色,不能透明,否则白底上光标隐身。
+        var data = BuildShape(RdpFastPath.UpdateTypeNewPointer, 24, 8, 8, 0, 0, 0);
+        var xorRowBytes = 24;
+        // 源第 0 行第 0 列刷白。
+        data[16] = 255; data[17] = 255; data[18] = 255;
+        var andOff = 16 + xorRowBytes * 8;
+        data[andOff] |= 0x80;
+        Assert.True(RdpPointerCodec.TryParseShape(data, RdpFastPath.UpdateTypeNewPointer, out var shape, out _));
+        // 24bpp 翻转:源第 0 行落在目的最后一行,反色棋盘(7+0 奇 → 黑)。
+        var o = (7 * 8 + 0) * 4;
+        Assert.Equal(255, shape.Bgra[o + 3]);
+        Assert.Equal(0, shape.Bgra[o]);
     }
 
     [Fact]
