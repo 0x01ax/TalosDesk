@@ -129,6 +129,17 @@ public static class RdpProgressivePixel
             Hl1 + other.Hl1, Lh1 + other.Lh1, Hh1 + other.Hh1);
 
         /// <summary>
+        /// 十个子带的位深之和,当作「这一份位流的整体精度」的一个标量。
+        ///
+        /// 【为什么需要它】逐子带比较没法回答「这一遍比上一遍更清晰吗」——
+        /// 有的子带变细、有的变粗,逐个比出来的结论互相打架。
+        /// 求和是够用的近似:服务端整套量化表一起换档,总和的变化方向跟画面的清晰度一致。
+        /// 实测用它判定「FIRST 把画面打回模糊」,13,890 遍 FIRST 里有 9,923 遍是总和下降。
+        /// </summary>
+        public int DepthSum =>
+            Ll3 + Hl3 + Lh3 + Hh3 + Hl2 + Lh2 + Hh2 + Hl1 + Lh1 + Hh1;
+
+        /// <summary>
         /// 逐子带相减。任一子带为负说明两遍的位深反了(这一遍反而更粗),
         /// 参考实现直接判这一段失败,这里同样返回 false。
         /// </summary>
@@ -250,34 +261,43 @@ public static class RdpProgressivePixel
             return TryDequantize(coefficients[..CoefficientCount], quant, progressive);
         }
 
-        /// <summary>系数 → 64×64 BGRA。内部先拷贝,调用方的系数不受影响(下一帧还要拿它做累加)。</summary>
+        /// <summary>系数 → 64×64 BGRA。内部先拷贝，调用方的系数不受影响(下一帧还要拿它做累加)。</summary>
         public void RenderCoefficients(
             ReadOnlySpan<short> y, ReadOnlySpan<short> cb, ReadOnlySpan<short> cr,
-            Span<byte> bgra, int stride)
-        {
-            y[..CoefficientCount].CopyTo(_y);
-            cb[..CoefficientCount].CopyTo(_cb);
-            cr[..CoefficientCount].CopyTo(_cr);
-            RenderInPlace(bgra, stride);
-        }
+            Span<byte> bgra, int stride) =>
+            RenderCoefficients(y, cb, cr, bgra, stride, _y, _cb, _cr, _temp);
 
-        /// <summary>已经在内部缓冲区里的三个分量 → BGRA。三级逆 DWT 就地进行。</summary>
-        private void RenderInPlace(Span<byte> bgra, int stride)
+        /// <summary>
+        /// 同上，但临时缓冲由调用方给。
+        ///
+        /// 【为什么要这个重载】实例那份临时缓冲(_y/_cb/_cr/_temp)只能被一个线程占，
+        /// 而一帧整屏有 322 个 tile —— 串行解要 50~130ms，画面就是「先半透明、再慢慢清晰」的
+        /// 渐入感。tile 之间互不相关，拿来并行是唯一能一次拿到数倍收益的地方，
+        /// 所以临时缓冲必须能跟着线程走。
+        /// </summary>
+        public static void RenderCoefficients(
+            ReadOnlySpan<short> y, ReadOnlySpan<short> cb, ReadOnlySpan<short> cr,
+            Span<byte> bgra, int stride,
+            short[] yTmp, short[] cbTmp, short[] crTmp, short[] temp)
         {
+            y[..CoefficientCount].CopyTo(yTmp);
+            cb[..CoefficientCount].CopyTo(cbTmp);
+            cr[..CoefficientCount].CopyTo(crTmp);
+
             // 从最粗的第三级往第一级重建:3 → 2 → 1,每级把四带合成一块更大的空间域。
-            InverseDwtBlock(_y, 3807, 3, _temp);
-            InverseDwtBlock(_y, 3007, 2, _temp);
-            InverseDwtBlock(_y, 0, 1, _temp);
+            InverseDwtBlock(yTmp, 3807, 3, temp);
+            InverseDwtBlock(yTmp, 3007, 2, temp);
+            InverseDwtBlock(yTmp, 0, 1, temp);
 
-            InverseDwtBlock(_cb, 3807, 3, _temp);
-            InverseDwtBlock(_cb, 3007, 2, _temp);
-            InverseDwtBlock(_cb, 0, 1, _temp);
+            InverseDwtBlock(cbTmp, 3807, 3, temp);
+            InverseDwtBlock(cbTmp, 3007, 2, temp);
+            InverseDwtBlock(cbTmp, 0, 1, temp);
 
-            InverseDwtBlock(_cr, 3807, 3, _temp);
-            InverseDwtBlock(_cr, 3007, 2, _temp);
-            InverseDwtBlock(_cr, 0, 1, _temp);
+            InverseDwtBlock(crTmp, 3807, 3, temp);
+            InverseDwtBlock(crTmp, 3007, 2, temp);
+            InverseDwtBlock(crTmp, 0, 1, temp);
 
-            ToBgra(_y, _cb, _cr, bgra, stride);
+            ToBgra(yTmp, cbTmp, crTmp, bgra, stride);
         }
     }
 

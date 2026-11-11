@@ -7,6 +7,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <IsPackable>false</IsPackable>
+    <!-- 与主工程同一道门禁:测试代码的警告一样会积累成盲区。 -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AssemblyName>TalosDesk.Tests</AssemblyName>
     <RootNamespace>TalosDesk.Tests</RootNamespace>
     <PlatformTarget>x64</PlatformTarget>
@@ -18,9 +20,33 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
   </ItemGroup>
 
+  <!--
+    【注意:这里不启用 CsWin32】测试工程通过 ProjectReference 引用主工程,
+    主工程生成的 Windows.Win32.* 互操作类型是 internal 的,
+    而主工程有 <InternalsVisibleTo Include="TalosDesk.Tests" />,
+    所以测试代码直接用主工程那一份即可。
+
+    两边都生成会出现同名的 PInvoke 类冲突(CS0436)——
+    主工程生成的那些类型本来就被测试工程看得见,没必要再生成一份。
+  -->
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
   <ItemGroup>
     <!-- 引用的是 WinExe 主工程:测试要碰 Ssh/VtScreen/Store 这些内部实现,链接源文件只会带来两套编译 -->
     <ProjectReference Include="..\TalosDesk.csproj" />
+  </ItemGroup>
+
+  <!--
+    【为什么测试要带二进制码流】
+    H.264 解码器必须用**真实的**码流才能验证 ——
+    自己用 Media Foundation 编出来的帧,编解码都走同一套 MFT,
+    万一两边犯的是同一个错,测试就「绿」了,但线上照样花屏。
+    外部来源的码流(由 hi264 项目生成、其解码器与 FFmpeg 对齐)能避开这个自证循环。
+  -->
+  <ItemGroup>
+    <None Include="TestData\**\*.264" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

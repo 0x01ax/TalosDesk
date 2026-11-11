@@ -30,6 +30,7 @@ public sealed class RdpScreenCoverage
 
     private bool[] _covered;
     private long[] _lastTouched;
+    private int[] _drawCounts;
     private int _cols;
     private int _rows;
     private int _coveredCount;
@@ -43,6 +44,7 @@ public sealed class RdpScreenCoverage
         _rows = Math.Max(1, (height + BlockSize - 1) / BlockSize);
         _covered = new bool[_cols * _rows];
         _lastTouched = new long[_cols * _rows];
+        _drawCounts = new int[_cols * _rows];
         Width = width;
         Height = height;
     }
@@ -62,6 +64,36 @@ public sealed class RdpScreenCoverage
 
     /// <summary>画面是不是已经画满了(几何意义)。</summary>
     public bool Complete => _coveredCount >= TotalBlocks;
+
+    /// <summary>
+    /// 有多少格子**至少被画过两遍**。
+    ///
+    /// 【为什么这是比时间更可靠的「内容已就位」信号】
+    ///
+    /// 服务端铺首屏是分两轮的:先铺一遍纯色占位块,再把真内容盖回来。
+    /// 于是每一格都至少被画过两遍 —— 第二遍才是真内容。
+    ///
+    /// 而时间判据(「所有格子 N 毫秒没动过」)有个硬伤:
+    /// 用户一动鼠标,服务端就持续重画,时间判据永远不满足,
+    /// 首屏只能干等到超时兜底(实测 9 秒才出画面)。
+    /// 画遍数不看时间,只看你画过几遍,不受后续重画影响。
+    ///
+    /// 实测 .59:覆盖 322/322 时,画过两遍以上的格子占绝大多数。
+    /// </summary>
+    public int RedrawnBlocks
+    {
+        get
+        {
+            var n = 0;
+            for (var i = 0; i < _drawCounts.Length; i++)
+            {
+                if (_drawCounts[i] >= 2)
+                    n++;
+            }
+
+            return n;
+        }
+    }
 
     /// <summary>
     /// 把一个矩形记成「已画过」。矩形跨到的格子都算画过 ——
@@ -123,6 +155,9 @@ public sealed class RdpScreenCoverage
                     if (gap > MaxCellGapTicks)
                         MaxCellGapTicks = gap;
                 }
+
+                // 【这一格被画过几遍】用来判「内容是不是已经就位」。
+                _drawCounts[idx]++;
 
                 // 最后更新时刻取最大值:同一格可能被多批贴片盖,要以最后一次为准。
                 if (tick > _lastTouched[idx])
@@ -197,12 +232,24 @@ public sealed class RdpScreenCoverage
     ///
     /// 乘 1.5 是留余量 —— 间隔的实际长度会抖(网络抖动、服务端调度),
     /// 正好卡在边界上等下一轮,不如多留一点。
+    ///
+    /// 【上限为什么从 1200ms 降到 500ms】这是首屏卡 9 秒的元凶。
+    ///
+    /// 自适应静默期是**单调递增、永不衰减**的:它记的是「整场会话里
+    /// 观测到的最大间隔」。而用户一动鼠标,服务端就会持续重画整屏 ——
+    /// 同一格两次重画之间隔个七八百毫秒很正常。于是:
+    ///   静默期被顶到 1200ms 上限 → 要求 1200ms 内一格都不许动
+    ///   → 服务端一直在重画 → 永远不满足 → 只能等 8 秒超时兜底
+    /// 实测日志(覆盖 322/322、主色占比 0.2%、静默期 1200ms、超时=False)
+    /// 正是这个状态:画面其实早就画完了,闸门却不放。
+    ///
+    /// 500ms 是实测批次空档最大值(280ms)的余量,足够覆盖真正的绘制节奏,
+    /// 又不会被后续的持续重画顶到天上。
     /// </summary>
     public long AdaptiveQuietTicks(long baseQuietTicks)
     {
-        // 上限 1200ms:再长就没意义了(首屏总超时才 8 秒),
-        // 而且间隔异常大时更该走超时兜底,而不是无限等。
-        var maxQuietTicks = (long)(1.2 * Stopwatch.Frequency);
+        // 上限 500ms:盖得住实测最大空档(280ms),又不会被持续重画顶飞。
+        var maxQuietTicks = (long)(0.5 * Stopwatch.Frequency);
         var worst = Math.Max(MaxCellGapTicks, MaxArrivalGapTicks);
         var needed = worst + (worst / 2);
         if (needed > maxQuietTicks)
@@ -226,6 +273,10 @@ public sealed class RdpScreenCoverage
             Array.Resize(ref _lastTouched, _cols * _rows);
         else
             Array.Clear(_lastTouched);
+        if (_drawCounts.Length != _cols * _rows)
+            Array.Resize(ref _drawCounts, _cols * _rows);
+        else
+            Array.Clear(_drawCounts);
         _coveredCount = 0;
         Width = width;
         Height = height;

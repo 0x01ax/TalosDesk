@@ -14,8 +14,9 @@ namespace TalosDesk.Rdp;
 /// 经常分在两条报文里(实测 msg-0004 只有 START_FRAME + WIRE,END_FRAME 在 msg-0005),
 /// 所以「帧」的状态必须跨报文留着。
 ///
-/// 目前解 CA_PROGRESSIVE(0x0009/0x000D)、CLEARCODEC(0x0008) 和 PLANAR(0x000A);
-/// AVC420/AVC444 与未压缩只计数(名字会出现在统计的「未解编码」那一栏)。
+/// 目前解 CA_PROGRESSIVE(0x0009/0x000D)、CLEARCODEC(0x0008)、PLANAR(0x000A)、
+/// UNCOMPRESSED(0x0000) 和 AVC420(0x000B,H.264);
+/// AVC444(0x000E/0x000F)只计数(名字会出现在统计的「未解编码」那一栏)。
 /// </summary>
 public sealed class RdpGfxRenderer
 {
@@ -25,13 +26,34 @@ public sealed class RdpGfxRenderer
     private readonly Dictionary<ushort, RdpGfxSurface> _surfaces = [];
     private readonly Dictionary<ushort, GfxCachedBitmap> _cache = [];
 
-    /// <summary>CLEARCODEC 解码器。必须跨块复用 —— vBar/字形缓存就存在它身上。</summary>
+    /// <summary>渐进块解码前的暂存区(并行段只能用数组，进不去 span)。按需扩容，不回收。</summary>
+    private byte[] _progressiveBuffer = new byte[64 * 1024];
+
+    /// <summary>
+    /// CLEARCODEC 解码器。必须跨块复用 —— vBar/字形缓存就存在它身上。
+    /// </summary>
     private readonly RdpClearCodec _clear = new();
+
+    /// <summary>surface 单边最大像素(8192 足够覆盖所有真实桌面)。</summary>
+    private const int MaxSurfaceDimension = 8192;
+
+    /// <summary>surface 像素上限(64MB = 1600 万像素,约 4096×4096)。</summary>
+    private const long MaxSurfaceBytes = 64L * 1024 * 1024;
+
+    /// <summary>PIXEL_FORMAT_XRGB_8888:32bpp,第四字节不用(MS-RDPEGFX 2.2.1.4)。</summary>
+    private const byte PixelFormatXrgb8888 = 0x20;
+
+    /// <summary>PIXEL_FORMAT_ARGB_8888:32bpp,第四字节是 alpha。</summary>
+    private const byte PixelFormatArgb8888 = 0x21;
 
     private bool _frameOpen;
     private uint _frameId;
     private bool _frameEnded;
     private uint _endedFrameId;
+
+    /// <summary><c>TALOS_S2S_TRACE=1</c> 时把 SURFACE_TO_SURFACE 的搬运参数写一行日志(Console.Error 在 GUI 进程里没有落点)。</summary>
+    private static readonly bool _traceS2S =
+        Environment.GetEnvironmentVariable("TALOS_S2S_TRACE") == "1";
 
     public RdpGfxRenderer(byte[] canvas, int width, int height)
     {
@@ -59,17 +81,29 @@ public sealed class RdpGfxRenderer
     public int FramesDecoded => Stats.FramesDecoded;
 
     /// <summary>
+    /// 上一次 <see cref="Process"/> 之后,这一报文该不该回 FRAME_ACKNOWLEDGE。
+    ///
+    /// 单独一个标记而不是拿帧号 0 当哨兵 —— 帧号 0 本身是合法的
+    /// (服务端的第一个帧就是 0),拿它当「没有」的记号会漏掉那一帧的 ack。
+    /// </summary>
+    public bool ShouldAcknowledge { get; private set; }
+
+    /// <summary>
     /// 处理一条 GFX 通道报文(已拆信封、已解 RDP8 的内层明文,里面是若干条 RDPGFX 命令)。
     ///
-    /// 返回 true 表示这一报文让一帧收尾了:<paramref name="dirty"/> 是画布上动过的区域
-    /// (可以是空 —— 空帧也得回 ack),<paramref name="ackFrameId"/> 是该回的
-    /// FRAME_ACKNOWLEDGE 的帧号。
+    /// 返回 true 表示这一报文让画面有动静(成帧,或者只是有绘图命令但还没收到 END_FRAME),
+    /// 调用方据此决定要不要把 <paramref name="dirty"/> 推上屏。
+    ///
+    /// <paramref name="ackFrameId"/> 是**该回的 FRAME_ACKNOWLEDGE 的帧号**,0 表示这一报文
+    /// 不该回 ack。判据是「这一报文里收到过 END_FRAME」—— 只有成帧才回,
+    /// 因为服务端是按帧号核对的,拿一个陈旧帧号去 ack 会让它的待确认窗口越跑越偏。
     /// </summary>
     public bool Process(ReadOnlySpan<byte> plain, out GfxRect dirty, out uint ackFrameId)
     {
         dirty = GfxRect.Empty;
         ackFrameId = 0;
         _frameEnded = false;
+        ShouldAcknowledge = false;
 
         Stats.Messages++;
 
@@ -103,17 +137,23 @@ public sealed class RdpGfxRenderer
             Stats.Frames++;
             dirty = flushed;
             ackFrameId = _endedFrameId;
+            ShouldAcknowledge = true;
             return true;
         }
 
         // 没有 END_FRAME 的报文(例如纯 SOLID_FILL)也要把画面推出去,不然脏区会攒到下一帧才显。
-        // 但它不算「解出一帧」,不回 ack。
+        //
+        // 【但它不该回 ack】ack 里的帧号必须是服务端认识的那个 —— 只有收到 END_FRAME
+        // 才知道这一帧的号。之前这里回的是 _frameId(上一次 START_FRAME 的号),
+        // 是个**陈旧帧号**:服务端收到后会以为那一帧还没确认,于是把同一个号反复记下来,
+        // totalFramesDecoded 越跑越偏。真机上确实存在这种报文
+        // (只有 SOLID_FILL、没有 END_FRAME 的那两条),所以这条路径是实打实会走到的。
         if (flushed.IsEmpty)
             return false;
 
         Stats.Frames++;
         dirty = flushed;
-        ackFrameId = _frameId;
+        ackFrameId = 0;      // 没成帧,不回 ack
         return true;
     }
 
@@ -136,9 +176,17 @@ public sealed class RdpGfxRenderer
                     _surfaces.Remove(ReadUInt16(body, 0));
                 return;
 
+            // body = surfaceId(2) + reserved(2) + outputOriginX(4) + outputOriginY(4) —— 12 字节。
+            // 顺序不能凭印象写:surfaceId 在最前,origin 从偏移 4 开始。
+            // (以前这里读成 surfaceId@8 / x@0 / y@4,对方发 origin≠0 时整块 surface 会画到错位置。)
             case RdpGfxWire.CmdMapSurfaceToOutput:
-                if (body.Length >= 10)
-                    MapSurface(ReadUInt16(body, 8), (int)ReadUInt32(body, 0), (int)ReadUInt32(body, 4));
+                if (body.Length < 12)
+                {
+                    Stats.BrokenMessages++;
+                    return;
+                }
+
+                MapSurface(ReadUInt16(body, 0), (int)ReadUInt32(body, 4), (int)ReadUInt32(body, 8));
                 return;
 
             case RdpGfxWire.CmdWireToSurface1:
@@ -151,6 +199,10 @@ public sealed class RdpGfxRenderer
 
             case RdpGfxWire.CmdSolidFill:
                 SolidFill(body);
+                return;
+
+            case RdpGfxWire.CmdSurfaceToSurface:
+                SurfaceToSurface(body);
                 return;
 
             case RdpGfxWire.CmdSurfaceToCache:
@@ -195,7 +247,7 @@ public sealed class RdpGfxRenderer
                 return;
 
             default:
-                Stats.UnknownCommands++;
+                Stats.UnknownCommand(cmd);
                 return;
         }
     }
@@ -208,13 +260,32 @@ public sealed class RdpGfxRenderer
             return;
         }
 
+        // 【surface 尺寸必须有上限】CREATE_SURFACE 的宽高是 UInt16,服务端发
+        // 65535×65535 就会让 RdpGfxSurface 去分配 17GB;再大一点的尺寸
+        // (如 40000×40000)连 int 乘法都溢,直接抛 OverflowException。
+        // 两种情况都会冒到 RdpClient 的兜底 catch,整条 GFX 报文被丢掉 ——
+        // 一个 surface 都建不出来,后面所有绘制命令全废。
+        //
+        // 正常的桌面尺寸远小于这个上限(实测 1460×850 / 1920×1080),
+        // 服务端也不会建比画布还大的 surface —— 所以超了就是坏数据,直接拒掉。
+        if (width > MaxSurfaceDimension || height > MaxSurfaceDimension ||
+            (long)width * height * 4 > MaxSurfaceBytes)
+        {
+            Stats.BrokenMessages++;
+            AppLog.Write($"RDP gfx 拒绝超大 surface {id}:{width}x{height}(上限 {MaxSurfaceDimension}px / {MaxSurfaceBytes / 1024 / 1024}MB)");
+            return;
+        }
+
         _surfaces[id] = new RdpGfxSurface(id, width, height);
     }
 
     private void MapSurface(ushort id, int x, int y)
     {
         if (!_surfaces.TryGetValue(id, out var surface))
+        {
+            Stats.SurfaceMisses++;
             return;
+        }
 
         surface.OutputX = x;
         surface.OutputY = y;
@@ -245,7 +316,10 @@ public sealed class RdpGfxRenderer
         }
 
         if (!_surfaces.TryGetValue(surfaceId, out var surface))
+        {
+            Stats.SurfaceMisses++;
             return;
+        }
 
         if (codec == RdpGfxWire.CodecClearCodec)
         {
@@ -259,13 +333,30 @@ public sealed class RdpGfxRenderer
             return;
         }
 
+        if (codec == RdpGfxWire.CodecUncompressed)
+        {
+            ApplyUncompressed(surface, body, header, dataLength, pdu2);
+            return;
+        }
+
+        if (codec == RdpGfxWire.CodecAvc420)
+        {
+            ApplyAvc420(surface, body, header, dataLength, pdu2);
+            return;
+        }
+
         if (codec is not (RdpGfxWire.CodecProgressive or RdpGfxWire.CodecProgressiveV2))
         {
             Stats.SkipCodec(codec);
             return;
         }
 
-        surface.TryApplyProgressive(body.Slice(header, dataLength), Stats);
+        // 渐进解码要并行，而 span 进不了 lambda —— 把这一块抄进复用缓冲再交过去。
+        // 一次几十 KB，拷贝代价在 5μs 量级，相对于一帧 50ms 的解码可以忽略。
+        if (_progressiveBuffer.Length < dataLength)
+            _progressiveBuffer = new byte[Math.Max(dataLength, _progressiveBuffer.Length * 2)];
+        body.Slice(header, dataLength).CopyTo(_progressiveBuffer);
+        surface.TryApplyProgressive(_progressiveBuffer, 0, dataLength, Stats);
     }
 
     /// <summary>
@@ -352,6 +443,154 @@ public sealed class RdpGfxRenderer
         Stats.PlanarBlocks++;
     }
 
+    /// <summary>
+    /// AVC420(0x000B,即 H.264 in YUV420p)块。
+    ///
+    /// 【为什么单独一个解码器】CA_PROGRESSIVE(RemoteFX 渐进)是「每轮量化重发一遍」,
+    /// 实测同机只有 9~11 fps —— 因为画面没变的地方服务端也要反复重传。
+    /// H.264 是帧间编码,只传变化的部分,同机能到 30fps 以上。
+    /// 这就是 ToDesk 那种手感的技术底座。
+    ///
+    /// 【尺寸从哪来】AVC420 的 destRect 是「包围盒」而不是精确矩形 ——
+    /// 规范 2.2.2.1 明确说:当 codecId 是 AVC420/AVC444/AVC444V2 时,
+    /// destRect 表示一个边界框,真正的内容由码流里的 regionRects 掩码裁出。
+    /// 所以我们按包围盒的宽高解码,再由解码器内部的 region 掩码决定哪些像素有效。
+    ///
+    /// PDU_2 没有 destRect,没地方落料,跳过。
+    /// </summary>
+    private void ApplyAvc420(
+        RdpGfxSurface surface, ReadOnlySpan<byte> body, int header, int dataLength, bool pdu2)
+    {
+        if (pdu2)
+        {
+            Stats.SkipCodec(RdpGfxWire.CodecAvc420);
+            return;
+        }
+
+        var left = ReadUInt16(body, 5);
+        var top = ReadUInt16(body, 7);
+        var right = ReadUInt16(body, 9);
+        var bottom = ReadUInt16(body, 11);
+        var width = right - left;
+        var height = bottom - top;
+        if (width <= 0 || height <= 0)
+        {
+            Stats.BrokenMessages++;
+            return;
+        }
+
+        if (!RdpAvcDecoder.TryDecode(
+                body.Slice(header, dataLength), width, height, out var bgra))
+        {
+            Stats.AvcFailures++;
+            Stats.AvcNote = $"{width}x{height}@{left},{top}: {RdpAvcDecoder.LastStop}";
+            return;
+        }
+
+        // 【为什么要用解出来的尺寸,不用 destRect 的】
+        // destRect 是「对齐后」的外接框(规范 2.2.4.4:H.264 码流的宽高
+        // MUST 按 16 对齐),而真实画幅要小一点(比如 640×360 对齐成 640×368)。
+        // 按 destRect 的宽高贴出去,底部会多贴 8 行垃圾像素。
+        var drawW = RdpAvcDecoder.LastWidth > 0 ? RdpAvcDecoder.LastWidth : width;
+        var drawH = RdpAvcDecoder.LastHeight > 0 ? RdpAvcDecoder.LastHeight : height;
+
+        // 【★ 必须按 regionRects 逐个贴,不能整块贴】
+        //
+        // 规范 2.2.4.4:码流「MUST 被 regionRects 指定的区域掩码裁剪」。
+        // regionRects 里每个矩形是「这块画面的哪部分变了」,
+        // 坐标空间和 destRect 一样(都是 surface 绝对坐标),
+        // 而它的像素来自解码帧里**同一个坐标**的位置 —— 源 = 目标。
+        //
+        // 整块贴(从帧原点 0,0 拷)会出两个问题:
+        //   1. 位置错:区域矩形在 (x,y) 不在 (0,0),贴到左上角去了;
+        //   2. 覆盖错:区域之间的空隙被这块画面盖住,不该变的地方也变了。
+        // 参考实现 IronRDP 踩过同样的坑(它的 issue #2042),修法就是按矩形逐个贴。
+        //
+        // 没有 regionRects 的流(元数据说 0 个)才退回整块贴 ——
+        // 那时只能把 destRect 当包围盒,从原点拷。
+        var regions = RdpAvcDecoder.LastRegions;
+        if (regions.Count == 0)
+        {
+            surface.BlitBgra(bgra, drawW, drawH, left, top);
+        }
+        else
+        {
+            foreach (var region in regions)
+            {
+                // 源坐标 = 目标坐标(都在解码帧的坐标系里)。
+                // 解码帧的原点对应 destRect 的原点(left, top),
+                // 所以帧内坐标 = region 坐标 - destRect 原点。
+                var srcX = region.X - left;
+                var srcY = region.Y - top;
+                if (srcX < 0 || srcY < 0 || srcX + region.Width > drawW || srcY + region.Height > drawH)
+                    continue;
+
+                surface.BlitBgraRegion(bgra, drawW, srcX, srcY, region.Width, region.Height, region.X, region.Y);
+            }
+        }
+
+        Stats.AvcBlocks++;
+    }
+
+    /// <summary>
+    /// UNCOMPRESSED(0x0000)块 —— 裸像素,一行不用解码。
+    ///
+    /// 规范(MS-RDPEGFX 2.2.2.1):像素从左到右、从上到下排列,
+    /// pixelFormat 是 PIXEL_FORMAT_XRGB_8888(0x20)时每个像素 4 字节、小端 B、G、R、X,
+    /// 其中 X 不参与运算(MUST be ignored)。
+    ///
+    /// 【为什么以前把它跳过了】它长得最简单,反而最容易被忽略 —— 反正跳过了也只有一小块
+    /// 停在旧内容上,不致命。但那正是「打开某个程序,右下角一小块永远是旧画面」这种
+    /// 说不清的毛病。真机上确实出现过(48×16 的一小块)。
+    ///
+    /// 【X 字节要改成不透明】XRGB 的 X 是「不用」的,照抄下来就是 alpha=0,
+    /// 上屏时透过 WPF 的 alpha 合成露出底色(黑)—— 表现出来又是「一块黑」。
+    /// 处理办法在 <see cref="RdpGfxSurface.BlitBgrx"/> 里。
+    ///
+    /// PDU_2 没有 destRect,没地方落料 —— 但裸像素自己带不了几何,跳过。
+    /// </summary>
+    private void ApplyUncompressed(
+        RdpGfxSurface surface, ReadOnlySpan<byte> body, int header, int dataLength, bool pdu2)
+    {
+        if (pdu2)
+        {
+            Stats.SkipCodec(RdpGfxWire.CodecUncompressed);
+            return;
+        }
+
+        var pixelFormat = body[4];
+        if (pixelFormat != PixelFormatXrgb8888 && pixelFormat != PixelFormatArgb8888)
+        {
+            Stats.RawFailures++;
+            Stats.RawNote = $"像素格式不认识 0x{pixelFormat:X2}";
+            return;
+        }
+
+        var left = ReadUInt16(body, 5);
+        var top = ReadUInt16(body, 7);
+        var right = ReadUInt16(body, 9);
+        var bottom = ReadUInt16(body, 11);
+        var width = right - left;
+        var height = bottom - top;
+        if (width <= 0 || height <= 0)
+        {
+            Stats.BrokenMessages++;
+            return;
+        }
+
+        // 长度必须正好够一张图。短了就是坏流,多了是别的格式 —— 两种都不该往上贴。
+        var expected = width * height * 4;
+        if (dataLength < expected)
+        {
+            Stats.RawFailures++;
+            Stats.RawNote = $"{width}x{height}@{left},{top}: 数据 {dataLength} 字节,需要 {expected}";
+            return;
+        }
+
+        surface.BlitBgrx(body.Slice(header, expected), width, height, left, top);
+        Stats.RawBlocks++;
+    }
+
     private void SolidFill(ReadOnlySpan<byte> body)
     {
         // surfaceId(2) fillPixel(4) rectCount(2) rects[](left,top,right,bottom 各 2)
@@ -362,7 +601,10 @@ public sealed class RdpGfxRenderer
         }
 
         if (!_surfaces.TryGetValue(ReadUInt16(body, 0), out var surface))
+        {
+            Stats.SurfaceMisses++;
             return;
+        }
 
         var pixel = ReadUInt32(body, 2);
         var count = ReadUInt16(body, 6);
@@ -382,6 +624,72 @@ public sealed class RdpGfxRenderer
         }
     }
 
+    /// <summary>
+    /// SURFACE_TO_SURFACE(MS-RDPEGFX 2.2.2.4):surfaceIdSrc(2) surfaceIdDest(2) rectSrc(8)
+    /// destPtsCount(2) destPts[](x(2), y(2))。
+    ///
+    /// 服务端用它「把一块画面原样搬到别处」省重传 —— 拖窗口、滚动列表都走这条路。
+    /// 以前它落在 default 分支,只涨一个「未知命令」计数然后静默丢掉:目标位置永远画不出来,
+    /// 屏幕上就是内容停在旧帧的残影(窗口阴影最明显)。
+    /// </summary>
+    private void SurfaceToSurface(ReadOnlySpan<byte> body)
+    {
+        if (body.Length < 14)
+        {
+            Stats.BrokenMessages++;
+            return;
+        }
+
+        if (!_surfaces.TryGetValue(ReadUInt16(body, 0), out var source))
+        {
+            Stats.SurfaceMisses++;
+            return;
+        }
+
+        if (!_surfaces.TryGetValue(ReadUInt16(body, 2), out var target))
+        {
+            Stats.SurfaceMisses++;
+            return;
+        }
+
+        // rectSrc 同样是 RECTANGLE_16(left,top,right,bottom),宽高得减出来。
+        var left = ReadUInt16(body, 4);
+        var top = ReadUInt16(body, 6);
+        var right = ReadUInt16(body, 8);
+        var bottom = ReadUInt16(body, 10);
+        var rect = new GfxRect(left, top, right - left, bottom - top);
+
+        var count = ReadUInt16(body, 12);
+        var offset = 14;
+
+        if (_traceS2S)
+        {
+            var first = body.Length >= offset + 4
+                ? $"{ReadUInt16(body, offset)},{ReadUInt16(body, offset + 2)}"
+                : "?";
+            AppLog.Write(
+                $"RDP S2S src={ReadUInt16(body, 0)} dst={ReadUInt16(body, 2)} " +
+                $"rect={left},{top} {rect.Width}x{rect.Height} pts={count} first={first}");
+        }
+
+        for (var i = 0; i < count; i++, offset += 4)
+        {
+            if (offset + 4 > body.Length)
+                break;
+
+            // destPts 协议写的是 UINT16(FreeRDP 也按无符号读),这里读成有符号纯属防御:
+            // 万一哪个服务端实现真把负偏移以补码塞进来(65535 = −1),按无符号读会把它当
+            // 65535 整块丢弃,窗口就停在旧位置;读成有符号至少能按规矩裁对。
+            // 桌面坐标不会超过 32767,所以这种读法不会把合法坐标误判成负数。
+            var dx = (short)ReadUInt16(body, offset);
+            var dy = (short)ReadUInt16(body, offset + 2);
+            if (target.BlitFrom(source, rect, dx, dy))
+                Stats.SurfaceBlits++;
+            else
+                Stats.SurfaceBlitDrops++;
+        }
+    }
+
     /// <summary>SURFACE_TO_CACHE:surfaceId(2) cacheKey(8) cacheSlot(2) destRect(8)。</summary>
     private void SurfaceToCache(ReadOnlySpan<byte> body)
     {
@@ -392,7 +700,11 @@ public sealed class RdpGfxRenderer
         }
 
         if (!_surfaces.TryGetValue(ReadUInt16(body, 0), out var surface))
+        {
+            Stats.SurfaceMisses++;
+            Stats.CacheStoreFailures++;
             return;
+        }
 
         var slot = ReadUInt16(body, 10);
 
@@ -409,6 +721,11 @@ public sealed class RdpGfxRenderer
             _cache[slot] = bitmap;
             Stats.CacheStores++;
         }
+        else
+        {
+            // 矩形裁完为空(或 surface 尺寸对不上):后面 CACHE_TO_SURFACE 就贴不到东西。
+            Stats.CacheStoreFailures++;
+        }
     }
 
     /// <summary>
@@ -424,9 +741,18 @@ public sealed class RdpGfxRenderer
         }
 
         var slot = ReadUInt16(body, 0);
-        if (!_cache.TryGetValue(slot, out var bitmap) ||
-            !_surfaces.TryGetValue(ReadUInt16(body, 2), out var surface))
+        if (!_cache.TryGetValue(slot, out var bitmap))
+        {
+            // 槽不在:这条 PDU 的所有目标点一起丢 —— 屏幕上一整片 64 对齐的黑。
+            Stats.CacheMisses++;
             return;
+        }
+
+        if (!_surfaces.TryGetValue(ReadUInt16(body, 2), out var surface))
+        {
+            Stats.SurfaceMisses++;
+            return;
+        }
 
         var count = ReadUInt16(body, 4);
         var offset = 6;
@@ -444,6 +770,15 @@ public sealed class RdpGfxRenderer
     /// <summary>把所有 surface 的脏区贴到画布,返回画布上动过的总区域。</summary>
     private GfxRect Flush()
     {
+        // 【先提交精化层】渐进解码(FIRST/UPGRADE)的结果一直攒在精化层里,
+        // 到帧边界才一次性提交 —— 服务端一轮「糊→清」因此只上屏一次。
+        //
+        // 提交的时机放在 Flush 之前是有讲究的:Flush 读的是 surface 的 Dirty,
+        // 而 CommitRefined 会把精化区的内容搬进 Pixels 并标脏。
+        // 顺序反了的话,这一帧的精化内容要到下一帧才上屏,会晚一拍。
+        foreach (var surface in _surfaces.Values)
+            surface.CommitRefined();
+
         var result = GfxRect.Empty;
         foreach (var surface in _surfaces.Values)
             surface.FlushTo(_canvas, _canvasWidth, _canvasHeight, ref result);

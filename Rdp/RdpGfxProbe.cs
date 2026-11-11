@@ -48,6 +48,9 @@ public static class RdpGfxProbe
     /// 从 10.3 起才有的 AVC 开关:置上 = 「H.264 一律别发」(只发 bitmap)。
     /// 不置 = 客户端能解 YUV444 的 H.264(AVC444)。8.0 里 0x20 不是这个意思,
     /// 所以下面只对 ≥10.3 的版本按这个口径解释。
+    ///
+    /// 【默认置上】我们没有 H.264 解码器,不能对服务端承诺这个能力。
+    /// 详见 <see cref="BuildCapsAdvertise"/> 的说明。
     /// </summary>
     private const uint AvcDisabled = 0x00000020;
 
@@ -57,8 +60,18 @@ public static class RdpGfxProbe
     ///
     /// 注意:10.3 的 flags 里 0x10 是保留位 —— 在 10.3 档上置它服务端会直接断链
     /// (实测,连 CAPS_CONFIRM 都不回)。所以要请求 AVC420 只能报 ≤10.2 的档。
+    ///
+    /// 【必须和 SMALL_CACHE 一起置】规范 2.2.3.2 规定 8.1 档的 flags
+    /// SHOULD 是 THINCLIENT / SMALL_CACHE / SMALL_CACHE|AVC420_ENABLED /
+    /// SMALL_CACHE|AVC420_ENABLED|THINCLIENT 这四种之一,「其它组合 SHOULD NOT」。
+    /// 只报 0x10(光秃秃一个 AVC420)是违规组合 —— 实测服务端干脆不建 GFX 通道,
+    /// 于是「报了 AVC 就退回位图」这个现象的真正原因被掩盖了:
+    /// 其实不是 AVC 的锅,是非法 flags 组合的锅。
     /// </summary>
     private const uint Avc420Enabled = 0x00000010;
+
+    /// <summary>8.1 档的 SMALL_CACHE。规范要求 AVC420_ENABLED 必须和它一起出现。</summary>
+    private const uint SmallCache = 0x00000002;
 
     /// <summary>
     /// 探针开关:改成只报「明说支持 AVC420」的两档(8.1 + 10.2),
@@ -69,10 +82,17 @@ public static class RdpGfxProbe
     public static bool AdvertiseAvc { get; set; }
 
     /// <summary>
-    /// <see cref="AdvertiseAvc"/> 打开时两档能力集的 flags。默认 AVC420_ENABLED;
+    /// <see cref="AdvertiseAvc"/> 打开时两档能力集的 flags。默认 AVC420_ENABLED | SMALL_CACHE。
+    ///
+    /// 【为什么必须带 SMALL_CACHE】规范 2.2.3.2 明确:8.1 档的 flags
+    /// SHOULD 只取 THINCLIENT / SMALL_CACHE / SMALL_CACHE|AVC420_ENABLED /
+    /// SMALL_CACHE|AVC420_ENABLED|THINCLIENT 四种之一。
+    /// 之前这里默认是光秃秃的 0x10(只有 AVC420),属于「其它组合」——
+    /// 实测服务端直接不建 GFX 通道,现象看起来像「报 AVC 就退回位图」。
+    ///
     /// 置 0 就是对照组 —— 用来分清「服务端装死」是因为版本档位还是因为 AVC 声明。
     /// </summary>
-    public static uint AvcFlags { get; set; } = Avc420Enabled;
+    public static uint AvcFlags { get; set; } = Avc420Enabled | SmallCache;
 
     /// <summary>
     /// 非 null 时把每条解开压缩后的 GFX 报文原样写成 <c>msg-NNNN.bin</c>,
@@ -96,16 +116,51 @@ public static class RdpGfxProbe
     private static readonly RdpGfxWire Wire = new();
 
     /// <summary>
+    /// 非 null 时按这个清单拼 CAPS_ADVERTISE,覆盖默认的两档。
+    ///
+    /// 【为什么需要它】规范里 AVC420_ENABLED(0x10)只出现在 8.1 档:
+    /// 10.2/10.3 档的 flags 定义只有 SMALL_CACHE 和 AVC_DISABLED。
+    /// 在 10.2 档上置 0x10 等于报了一个这档不认识的位 —— 服务端的反应
+    /// 是干脆不建 GFX 通道,退回旧位图路径(实测 5.6 fps → 100+ fps,
+    /// 看着像「变快了」,其实是画面整个换了编码路径)。
+    ///
+    /// 所以要单独试每一档,只能让调用方直接给清单。
+    /// </summary>
+    public static (uint Version, uint Flags)[]? CapsSetsOverride { get; set; }
+
+    /// <summary>
     /// 拼一条 CAPS_ADVERTISE,两档让服务端自己挑。
     ///
-    /// 默认:8.0 + 10.3,flags 都是 0。实测服务端回 10.3、flags=0(没说禁用 AVC),
-    /// 但实际发的是 CA_PROGRESSIVE 位图。
+    /// 默认:8.0 + 10.3。
+    ///
+    /// 【flags 必须是 0x20(AVC_DISABLED),不能是 0 —— 这是协议合规问题】
+    ///
+    /// MS-RDPEGFX 2.2.3.6:10.3 档的 flags 里,
+    /// RDPGFX_CAPS_FLAG_AVC_DISABLED(0x20)**不置**时,
+    /// 客户端 **MUST** capable of processing the MPEG-4 AVC/H.264 Codec in YUV444 mode。
+    /// 换句话说:不置这一位 = 正式向服务端承诺「我�� H.264」。
+    ///
+    /// 我们原来报 flags=0,等于签了这份承诺 —— 而实际上 AVC420/AVC444
+    /// 在 RdpGfxRenderer 里只计数跳过(SkipCodec),压根没有解码实现。
+    /// 承诺了做不到的事,服务端真发过来时那几块矩形就会空着。
+    ///
+    /// 现在默认置 AVC_DISABLED,明确告诉服务端「别发 H.264」——
+    /// 服务端于是改发 CA_PROGRESSIVE,实测一切照常(10.3 档照常确认、照常发渐进帧)。
     ///
     /// <see cref="AdvertiseAvc"/> 打开:改成 8.1 + 10.2,两档 flags 都置 AVC420_ENABLED,
     /// 这是唯一合法的「我要 H.264」说法(10.3 的 flags 里没有这个位)。
     /// </summary>
     public static byte[] BuildCapsAdvertise()
     {
+        var sets = CapsSetsOverride;
+        if (sets is not null)
+        {
+            var custom = new RdpWriter().UInt16((ushort)sets.Length);
+            foreach (var (version, flags) in sets)
+                custom.UInt32(version).UInt32(4).UInt32(flags);
+            return WithHeader(CmdCapsAdvertise, custom.ToArray());
+        }
+
         var body = AdvertiseAvc
             ? new RdpWriter()
                 .UInt16(2)
@@ -113,8 +168,8 @@ public static class RdpGfxProbe
                 .UInt32(Version102).UInt32(4).UInt32(AvcFlags)
             : new RdpWriter()
                 .UInt16(2)
-                .UInt32(Version8).UInt32(4).UInt32(0)         // 8.0:不用 thin client,缓存按默认
-                .UInt32(Version103).UInt32(4).UInt32(0);      // 10.3:不禁用 AVC444
+                .UInt32(Version8).UInt32(4).UInt32(0)                // 8.0:不用 thin client,缓存按默认
+                .UInt32(Version103).UInt32(4).UInt32(AvcDisabled);     // 10.3:明说「不支持 H.264」
 
         return WithHeader(CmdCapsAdvertise, body.ToArray());
     }

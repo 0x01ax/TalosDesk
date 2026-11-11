@@ -47,9 +47,16 @@ public static class RdpPointerCodec
         var xor = data.AsSpan(16 + andLen, xorLen);
 
         // 32bpp BGRA 最常见;16bpp 和单色是降级路,按 xorLen 反推是哪一种。
+        //
+        // 【24bpp 也要认】实测这台服务端在某些会话里发的是 24bpp(BGR,无 alpha):
+        //   32×32 光标 → AND 128 字节 + XOR 3072 字节 + 16 字节头 = 3216 字节。
+        // 之前只认 4/2/1 字节每像素,24bpp 一律落到「解不开,丢弃」,
+        // 于是远端光标形状永远拿不到,只能退回本端箭头镜像 —— 表现就是
+        // 「远端的光标形状不对,而且不跟手」。
         var bytesPerPixel = xorLen switch
         {
             var n when n == xorW * xorH * 4 => 4,
+            var n when n == xorW * xorH * 3 => 3,
             var n when n == xorW * xorH * 2 => 2,
             var n when n == XorRowBytes1bpp(xorW) * xorH => 1,
             _ => 0,
@@ -57,7 +64,10 @@ public static class RdpPointerCodec
         if (bytesPerPixel == 0)
             return false;
 
-        var andRowBytes = ((width + 7) / 8 + 3) & ~3;
+        // AND 掩码的行宽按 **xorWidth** 算(规范:TS_COLORATTRIBUTE 的 andMask
+        // 每行 ceil(xorWidth/8) 字节,再对齐到 4 字节)。不是 width ——
+        // width 是光标的逻辑宽度,掩码是按位图的 xorWidth 逐行铺的。
+        var andRowBytes = ((xorW + 7) / 8 + 3) & ~3;
 
         var bgra = new byte[xorW * xorH * 4];
         for (var y = 0; y < xorH; y++)
@@ -77,6 +87,12 @@ public static class RdpPointerCodec
                 {
                     var p = srcRow + x * 4;
                     b = xor[p]; g = xor[p + 1]; r = xor[p + 2]; a = xor[p + 3];
+                }
+                else if (bytesPerPixel == 3)
+                {
+                    // 24bpp BGR,没有 alpha 通道 —— 透明度完全交给 AND 位。
+                    var p = srcRow + x * 3;
+                    b = xor[p]; g = xor[p + 1]; r = xor[p + 2]; a = 255;
                 }
                 else if (bytesPerPixel == 2)
                 {

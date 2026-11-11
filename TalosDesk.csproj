@@ -11,7 +11,8 @@
     <AssemblyName>TalosDesk</AssemblyName>
     <RootNamespace>TalosDesk</RootNamespace>
     <ApplicationIcon>Assets\TalosDesk.ico</ApplicationIcon>
-    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- 警告即错误:没门禁的话警告只会越积越多,等想看的时候已经淹没在里面了。 -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
 
   <!-- tools 下是打包用的脚本和安装器源码(单独用 csc 编),不参与应用编译 -->
@@ -30,10 +31,35 @@
     <Resource Include="Assets\TalosDesk.ico" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Windows.CsWin32" Version="0.3.371">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
     <PackageReference Include="System.IO.Ports" Version="10.0.14" />
     <!-- Ed25519 签名:.NET 10 只给了复合的 MLDsa44WithEd25519,没有独立的 Ed25519 曲线。 -->
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
   </ItemGroup>
+
+  <!--
+    CsWin32:自动生成 Windows API 的互操作代码。
+
+    【为什么用它而不是手写 ComImport】Media Foundation 的接口(IMFTransform、
+    IMFMediaBuffer、IMFAttributes …)方法很多,vtable 顺序必须一字不差。
+    手写错一个位置,轻则 Marshal 抛异常,重则直接进程崩溃 —— 而且这类错
+    只在真正调用时才暴露,测试根本盖不到。
+    CsWin32 直接从 Windows SDK 的元数据生成,顺序和签名都是权威的。
+
+    要生成哪些 API 列在 NativeMethods.txt 里(那个文件在项目根目录)。
+  -->
+  <PropertyGroup>
+    <CsWin32Enabled>true</CsWin32Enabled>
+    <CsWin32UseWindowsSdk>true</CsWin32UseWindowsSdk>
+    <!-- CsWin32 生成的 COM 互操作代码要用指针,必须开 unsafe。 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- 把 CsWin32 生成的代码落盘,方便查它的实际签名(vtable 顺序这类东西不能猜)。 -->
+    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
+    <CompilerGeneratedFilesOutputPath>obj\cswin32</CompilerGeneratedFilesOutputPath>
+  </PropertyGroup>
 
   <!-- 口令加解密(DPAPI)是 internal 的,测试要直接验证它能原样解回来 -->
   <ItemGroup>

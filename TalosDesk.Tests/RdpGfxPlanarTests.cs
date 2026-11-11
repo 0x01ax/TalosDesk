@@ -16,7 +16,12 @@ namespace TalosDesk.Tests;
 /// 2. GFX 那层把 destRect 当尺寸、把解出来的 BGRA 贴到正确位置 —— 别的用例。
 ///
 /// 真机上服务端只用 CA_PROGRESSIVE,PLANAR 一个块都没发过,所以这里没有能回放的真报文。
+///
+/// 【不能和其他类并行跑】<see cref="RdpPlanarDecoder"/> 的 LastStop / LastBytesConsumed /
+/// LastPlanes 是进程级静态字段,解完就得马上断言;并行跑会被别的用例覆写,
+/// 报出来的是一个「值不对但代码没错」的假失败。它们和 RdpBitmapDecodeTests 同属一族,放同一个集合里串行。
 /// </summary>
+[Collection("RdpPlanarDecoder 诊断字段")]
 public class RdpGfxPlanarTests
 {
     private const ushort CodecPlanar = 0x000A;

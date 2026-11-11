@@ -211,7 +211,7 @@ public static class RdpMcs
             // 同机实测:老位图 12 秒 1428 条 PDU / 11 MB,GFX 约 20 条 / 80 KB。
             // TALOS_CS_EARLY_FLAGS 可整体覆盖;TALOS_GFX_OFF=1 时退回不带 GFX 的 0x0043。
             .UInt16(RdpDiagnostics.EarlyCapabilityFlagsOverride ??
-                (RdpDiagnostics.GfxDisabled ? (ushort)0x0043 : (ushort)0x0143));
+                (RdpDiagnostics.GfxOff ? (ushort)0x0043 : (ushort)0x0143));
         WriteFixedWide(writer, "", 32);            // clientDigProductId:固定 64 字节(32 个 WCHAR)
         writer
             .Byte(0x00)                // connectionType

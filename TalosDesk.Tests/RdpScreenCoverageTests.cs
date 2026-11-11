@@ -316,8 +316,31 @@ public class RdpScreenCoverageTests
         coverage.Mark(0, 0, 63, 63, 1_000 + (long)(60 * Stopwatch.Frequency));
 
         var adaptive = coverage.AdaptiveQuietTicks(100);
-        var cap = (long)(1.2 * Stopwatch.Frequency);
+        var cap = (long)(0.5 * Stopwatch.Frequency);
         Assert.True(adaptive <= cap, $"静默期 {adaptive} 不该超过上限 {cap}");
+    }
+
+    [Fact]
+    public void AdaptiveQuietCapDoesNotGetPushedUpByContinuousRedraw()
+    {
+        // 【本次修复的核心场景】用户一直动鼠标,服务端就持续重画整屏。
+        // 单格两次重画之间隔七八百毫秒很常见 ——
+        // 静默期要是跟着涨到 1200ms,首屏判据就变成「1200ms 内一格都不许动」,
+        // 而服务端一直在重画 → 永远不满足 → 首屏干等到超时兜底(实测 9 秒)。
+        var coverage = new RdpScreenCoverage(1024, 768);
+
+        for (var round = 0; round < 10; round++)
+        {
+            var baseTick = 1_000 + round * 800;
+            for (var y = 0; y < 768; y += 64)
+                for (var x = 0; x < 1024; x += 64)
+                    coverage.Mark(x, y, x + 63, y + 63, baseTick);
+        }
+
+        var adaptive = coverage.AdaptiveQuietTicks(100);
+        var cap = (long)(0.5 * Stopwatch.Frequency);
+        Assert.True(adaptive <= cap,
+            $"持续重画不该把静默期顶到 {cap} 之上(实测 {adaptive})");
     }
 
     [Fact]
@@ -330,5 +353,80 @@ public class RdpScreenCoverageTests
             coverage.Mark(0, 0, 63, 63, 1_000 + i);
 
         Assert.Equal(2000, coverage.AdaptiveQuietTicks(2000));
+    }
+
+    // ---- 画遍数:不看时间的「内容已就位」判据 ----
+
+    [Fact]
+    public void RedrawnBlocksIsZeroAfterFirstPass()
+    {
+        var coverage = new RdpScreenCoverage(1024, 768);
+
+        // 只铺了一遍(纯色占位):每格只画过一次。
+        for (var y = 0; y < 768; y += 64)
+            for (var x = 0; x < 1024; x += 64)
+                coverage.Mark(x, y, x + 63, y + 63, 1_000);
+
+        Assert.True(coverage.Complete);
+        Assert.Equal(0, coverage.RedrawnBlocks);
+    }
+
+    [Fact]
+    public void RedrawnBlocksCountsBlocksDrawnTwice()
+    {
+        var coverage = new RdpScreenCoverage(1024, 768);
+
+        // 第一遍:纯色占位铺满全屏。
+        for (var y = 0; y < 768; y += 64)
+            for (var x = 0; x < 1024; x += 64)
+                coverage.Mark(x, y, x + 63, y + 63, 1_000);
+
+        // 第二遍:真内容盖回来 —— 这一遍就是「内容就位」的信号。
+        for (var y = 0; y < 768; y += 64)
+            for (var x = 0; x < 1024; x += 64)
+                coverage.Mark(x, y, x + 63, y + 63, 2_000);
+
+        Assert.Equal(coverage.TotalBlocks, coverage.RedrawnBlocks);
+    }
+
+    [Fact]
+    public void RedrawnBlocksIgnoresTimeGaps()
+    {
+        // 【本次修复的核心场景】
+        // 真内容隔很久才盖回来(中间是批次空档),但只要画过第二遍,
+        // 就说明内容已经就位 —— 不该因为「时间上还没静止」而继续拦着。
+        var coverage = new RdpScreenCoverage(1024, 768);
+
+        for (var y = 0; y < 768; y += 64)
+            for (var x = 0; x < 1024; x += 64)
+                coverage.Mark(x, y, x + 63, y + 63, 1_000);
+
+        // 第二遍隔了整整 5 秒。
+        for (var y = 0; y < 768; y += 64)
+            for (var x = 0; x < 1024; x += 64)
+                coverage.Mark(x, y, x + 63, y + 63, 6_000);
+
+        // 覆盖满了、绝大多数格子画过两遍 —— 即使此刻画面正在动。
+        Assert.True(coverage.Complete);
+        Assert.True(coverage.RedrawnBlocks * 5 >= coverage.TotalBlocks * 4);
+        Assert.False(coverage.IsQuiet(6_100, 150));   // 时间上确实还在动
+    }
+
+    [Fact]
+    public void ResetClearsDrawCounts()
+    {
+        var coverage = new RdpScreenCoverage(1024, 768);
+
+        for (var round = 0; round < 2; round++)
+            for (var y = 0; y < 768; y += 64)
+                for (var x = 0; x < 1024; x += 64)
+                    coverage.Mark(x, y, x + 63, y + 63, 1_000 + round);
+
+        Assert.True(coverage.RedrawnBlocks > 0);
+
+        coverage.Reset(1024, 768);
+
+        // 重置之后画遍数要清零,否则新会话一上来就被判成「内容早就就位」。
+        Assert.Equal(0, coverage.RedrawnBlocks);
     }
 }
