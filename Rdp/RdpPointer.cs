@@ -5,110 +5,149 @@ namespace TalosDesk.Rdp;
 /// <summary>
 /// FastPath 指针更新(0x5~0xC)的载荷解码。
 ///
-/// 格式不是照抄慢路径 TS_POINTER_* —— 用 --ptrdump 在 192.0.2.10 和
-/// 198.51.100.59 实连抓过字节钉死:
+/// 对照 MS-RDPBCGR 2.2.9.1.2.1.7/8/11(实测服务端三种都发):
 ///   0x5 Hidden / 0x6 Default : 0 字节;
-///   0x8 Position             : x(2) y(2) —— 这两台服务端从不发,光标位置
-///                              跟着本端鼠标走(mstsc 同逻辑),但照单支持;
+///   0x8 Position             : x(2) y(2);
 ///   0xA Cached               : cacheIndex(2);
-///   0xB New / 0x9 Color / 0xC Large:
-///        width(2) cacheIndex(2) hotspotX(2) hotspotY(2)
-///        xorWidth(2) xorHeight(2) andLength(2) xorLength(2)
-///        + AND(1bpp,行长 4 字节对齐) + XOR(xorLength 字节)
-///      实测 32×32 彩色:16 + 128 + 4096 = 4240 字节,AND 全 0、透明靠
-///      XOR 自带的 alpha 通道。XOR 位图行序自下而上(实测箭头朝下,翻过来才对)。
+///   0x9 Color: cache(2) hotX(2) hotY(2) w(2) h(2) andLen(2) xorLen(2)
+///              + XOR(xorLen) + AND(andLen),XOR 固定 24bpp;
+///   0xB New  : xorBpp(2) + 上面 14 字节 + XOR + AND,XOR 位深由 xorBpp 定(1/8/16/24/32);
+///   0xC Large: xorBpp(2) cache(2) hotX(2) hotY(2) w(2) h(2)
+///              andLen(4) xorLen(4) + XOR + AND,最大 384×384。
+/// 掩码顺序都是 **XOR 在前、AND 在后**(和慢路径 TS_COLORPOINTERATTRIBUTE 一致),
+/// 行序自下而上,两种掩码每行都 padded 到 2 字节边界(不是 4 字节)。
+/// 之前解码器把 AND/XOR 顺序弄反、AND 按 4 字节对齐、三种类型共用 16 字节头,
+/// 透明背景被画成不透明黑色 —— Excel 表格里的细光标(窄宽/单色)直接变黑块。
 /// </summary>
 public static class RdpPointerCodec
 {
-    /// <summary>解一条 New/Color/Large 形状。返回 false = 载荷对不上,调用方丢弃并记日志。</summary>
-    public static bool TryParseShape(byte[] data, out RemotePointerShape shape, out ushort cacheIndex)
+    /// <summary>解一条 Color/New/Large 形状。返回 false = 载荷对不上,调用方丢弃并记日志。</summary>
+    public static bool TryParseShape(byte[] data, int updateCode, out RemotePointerShape shape, out ushort cacheIndex)
     {
         shape = null!;
         cacheIndex = 0;
 
-        if (data.Length < 16)
-            return false;
-
-        var width = ReadU16(data, 0);
-        cacheIndex = ReadU16(data, 2);
-        var hotspotX = ReadU16(data, 4);
-        var hotspotY = ReadU16(data, 6);
-        var xorW = ReadU16(data, 8);
-        var xorH = ReadU16(data, 10);
-        var andLen = ReadU16(data, 12);
-        var xorLen = ReadU16(data, 14);
-
-        // 头部字段和总长必须自洽,否则后面全按错位解,宁可丢。
-        if (xorW == 0 || xorH == 0 || width == 0 ||
-            16 + (long)andLen + xorLen != data.Length)
-            return false;
-
-        var and = data.AsSpan(16, andLen);
-        var xor = data.AsSpan(16 + andLen, xorLen);
-
-        // 32bpp BGRA 最常见;16bpp 和单色是降级路,按 xorLen 反推是哪一种。
-        //
-        // 【24bpp 也要认】实测这台服务端在某些会话里发的是 24bpp(BGR,无 alpha):
-        //   32×32 光标 → AND 128 字节 + XOR 3072 字节 + 16 字节头 = 3216 字节。
-        // 之前只认 4/2/1 字节每像素,24bpp 一律落到「解不开,丢弃」,
-        // 于是远端光标形状永远拿不到,只能退回本端箭头镜像 —— 表现就是
-        // 「远端的光标形状不对,而且不跟手」。
-        var bytesPerPixel = xorLen switch
+        var headerLen = updateCode switch
         {
-            var n when n == xorW * xorH * 4 => 4,
-            var n when n == xorW * xorH * 3 => 3,
-            var n when n == xorW * xorH * 2 => 2,
-            var n when n == XorRowBytes1bpp(xorW) * xorH => 1,
+            RdpFastPath.UpdateTypeColorPointer => 14,
+            RdpFastPath.UpdateTypeNewPointer => 16,
+            RdpFastPath.UpdateTypeLargePointer => 20,
             _ => 0,
         };
-        if (bytesPerPixel == 0)
+        if (headerLen == 0 || data.Length < headerLen)
             return false;
 
-        // AND 掩码的行宽按 **xorWidth** 算(规范:TS_COLORATTRIBUTE 的 andMask
-        // 每行 ceil(xorWidth/8) 字节,再对齐到 4 字节)。不是 width ——
-        // width 是光标的逻辑宽度,掩码是按位图的 xorWidth 逐行铺的。
-        var andRowBytes = ((xorW + 7) / 8 + 3) & ~3;
-
-        var bgra = new byte[xorW * xorH * 4];
-        for (var y = 0; y < xorH; y++)
+        int bpp;
+        int pos;
+        if (updateCode == RdpFastPath.UpdateTypeColorPointer)
         {
-            // 行序自下而上:目的行 y 取源行 (xorH-1-y),AND 和 XOR 同一方向。
-            var srcY = xorH - 1 - y;
-            var srcRow = srcY * (bytesPerPixel == 1 ? XorRowBytes1bpp(xorW) : xorW * bytesPerPixel);
-            var dstRow = y * xorW * 4;
+            bpp = 24;
+            pos = 0;
+        }
+        else
+        {
+            bpp = ReadU16(data, 0);
+            if (bpp is not (1 or 8 or 16 or 24 or 32))
+                return false;
+            pos = 2;
+        }
 
-            for (var x = 0; x < xorW; x++)
+        cacheIndex = ReadU16(data, pos);
+        var hotspotX = ReadU16(data, pos + 2);
+        var hotspotY = ReadU16(data, pos + 4);
+        var width = ReadU16(data, pos + 6);
+        var height = ReadU16(data, pos + 8);
+        long andLen, xorLen;
+        if (updateCode == RdpFastPath.UpdateTypeLargePointer)
+        {
+            andLen = ReadU32(data, pos + 10);
+            xorLen = ReadU32(data, pos + 14);
+        }
+        else
+        {
+            andLen = ReadU16(data, pos + 10);
+            xorLen = ReadU16(data, pos + 12);
+        }
+
+        if (width == 0 || height == 0 || width > 384 || height > 384)
+            return false;
+
+        // 尾部允许多 1 字节 pad(规范明确说要忽略)。
+        var bodyLen = (long)data.Length - headerLen;
+        if (bodyLen != andLen + xorLen && bodyLen != andLen + xorLen + 1)
+            return false;
+        if (headerLen + xorLen > data.Length)
+            return false;
+
+        // 掩码顺序:XOR 在前,AND 在后。
+        var xor = data.AsSpan(headerLen, (int)xorLen);
+        var and = data.AsSpan(headerLen + (int)xorLen, (int)Math.Min(andLen, bodyLen - xorLen));
+
+        // 每行 2 字节对齐(规范原话,3×3@24bpp 每行 10 字节就是这么来的)。
+        var xorRowBytes = (((long)width * bpp + 7) / 8 + 1) & ~1L;
+        var andRowBytes = (((long)width + 7) / 8 + 1) & ~1L;
+        if (xorLen != xorRowBytes * height || andLen != andRowBytes * height)
+            return false;
+
+        var bgra = new byte[width * height * 4];
+        for (var y = 0; y < height; y++)
+        {
+            // 行序自下而上:目的行 y 取源行 (height-1-y)。
+            var srcY = height - 1 - y;
+            var srcXorRow = srcY * (int)xorRowBytes;
+            var srcAndRow = srcY * (int)andRowBytes;
+            var dstRow = y * width * 4;
+
+            for (var x = 0; x < width; x++)
             {
-                var andBit = (and[srcY * andRowBytes + (x >> 3)] & (0x80 >> (x & 7))) != 0;
+                var andBit = (and[srcAndRow + (x >> 3)] & (0x80 >> (x & 7))) != 0;
 
                 int b, g, r;
                 byte a;
-                if (bytesPerPixel == 4)
+                switch (bpp)
                 {
-                    var p = srcRow + x * 4;
-                    b = xor[p]; g = xor[p + 1]; r = xor[p + 2]; a = xor[p + 3];
-                }
-                else if (bytesPerPixel == 3)
-                {
-                    // 24bpp BGR,没有 alpha 通道 —— 透明度完全交给 AND 位。
-                    var p = srcRow + x * 3;
-                    b = xor[p]; g = xor[p + 1]; r = xor[p + 2]; a = 255;
-                }
-                else if (bytesPerPixel == 2)
-                {
-                    // 15bpp 高位入(R5G5B5)。
-                    var v = (ushort)(xor[srcRow + x * 2] | (xor[srcRow + x * 2 + 1] << 8));
-                    b = (v & 0x1F) << 3;
-                    g = ((v >> 5) & 0x1F) << 3;
-                    r = ((v >> 10) & 0x1F) << 3;
-                    a = 255;
-                }
-                else
-                {
-                    // 单色:XOR 位 1 = 白,0 = 黑;透明完全交给 AND。
-                    var bit = (xor[srcRow + (x >> 3)] & (0x80 >> (x & 7))) != 0;
-                    b = g = r = bit ? (byte)255 : (byte)0;
-                    a = 255;
+                    case 32:
+                    {
+                        var p = srcXorRow + x * 4;
+                        b = xor[p]; g = xor[p + 1]; r = xor[p + 2]; a = xor[p + 3];
+                        // 有些服务端发的是 XRGB(alpha 恒 0):不透明点不能变全透明,
+                        // 否则光标直接隐身。这里只在 AND 说不透明时把 0 抬成 255。
+                        if (a == 0 && !andBit)
+                            a = 255;
+                        break;
+                    }
+                    case 24:
+                    {
+                        var p = srcXorRow + x * 3;
+                        b = xor[p]; g = xor[p + 1]; r = xor[p + 2]; a = 255;
+                        break;
+                    }
+                    case 16:
+                    {
+                        // R5G6B5。
+                        var v = (ushort)(xor[srcXorRow + x * 2] | (xor[srcXorRow + x * 2 + 1] << 8));
+                        b = (v & 0x1F) << 3;
+                        g = ((v >> 5) & 0x3F) << 2;
+                        r = ((v >> 11) & 0x1F) << 3;
+                        a = 255;
+                        break;
+                    }
+                    case 8:
+                    {
+                        // 8bpp 是调色板索引,本端没调色板,按灰度兜底,总比黑块强。
+                        var v = xor[srcXorRow + x];
+                        b = g = r = v;
+                        a = 255;
+                        break;
+                    }
+                    default:
+                    {
+                        // 单色:XOR 位 1 = 白,0 = 黑;透明完全交给 AND。
+                        var bit = (xor[srcXorRow + (x >> 3)] & (0x80 >> (x & 7))) != 0;
+                        b = g = r = bit ? (byte)255 : (byte)0;
+                        a = 255;
+                        break;
+                    }
                 }
 
                 // AND 位 1 = 该点透明(经典 Win32 光标规则),盖过 alpha。
@@ -123,19 +162,17 @@ public static class RdpPointerCodec
             }
         }
 
-        // 服务端抓光标的 bug:两台的每一帧形状里,wire 最后一行(翻转后是
-        // 顶行)都是整行不透明的彩色渐变垃圾,画出来就是箭头旁边那条"小彩条"
-        // (--ptrdump 实连抓包 + analyze_ptr.ps1 逐行统计钉死:8.10 的箭头、
-        // 59 的忙碌圈 6 帧全中)。mstsc 不画它,客户端侧直接丢掉顶行。
-        for (var x = 0; x < xorW; x++)
-            bgra[x * 4 + 3] = 0;
-
-        shape = new RemotePointerShape(bgra, xorW, xorH, hotspotX, hotspotY);
+        shape = new RemotePointerShape(bgra, width, height, hotspotX, hotspotY);
         return true;
     }
 
-    private static int XorRowBytes1bpp(int width) => (width + 7) / 8;
+    /// <summary>兼容旧调用(测试/工具):默认按 New(0xB)解。</summary>
+    public static bool TryParseShape(byte[] data, out RemotePointerShape shape, out ushort cacheIndex) =>
+        TryParseShape(data, RdpFastPath.UpdateTypeNewPointer, out shape, out cacheIndex);
 
     private static ushort ReadU16(byte[] data, int offset) =>
         (ushort)(data[offset] | (data[offset + 1] << 8));
+
+    private static uint ReadU32(byte[] data, int offset) =>
+        (uint)(data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16) | (data[offset + 3] << 24));
 }
