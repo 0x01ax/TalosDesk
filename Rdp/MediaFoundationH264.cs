@@ -410,7 +410,11 @@ internal static class MediaFoundationH264
     }
 
     /// <summary>
-    /// 向解码器要它支持的输出类型并设置上去。
+    /// 问解码器要它支持的输出类型并设置上去。
+    ///
+    /// 【★ 必须显式设 MF_MT_DEFAULT_STRIDE】不设的话解码器按宽度取行距,
+    /// 而实际行距可能比宽度大(每行补齐到 16/32 的倍数)——
+    /// 于是取出来的字节每行错开几个像素,满屏噪点。
     /// </summary>
     internal static bool TrySetOutputType(IMFTransform transform, out string note)
     {
@@ -445,6 +449,85 @@ internal static class MediaFoundationH264
 
         note = "解码器没有可用的输出类型";
         return false;
+    }
+
+    /// <summary>
+    /// 从**当前输出类型**里读行距(MF_MT_DEFAULT_STRIDE)。
+    ///
+    /// 返回 0 表示「没有这一项」—— 那就退回用画面宽度当行距
+    /// (大多数解码器在宽度 16 对齐时就是这样)。
+    /// </summary>
+    internal static int GetOutputStride(IMFTransform transform)
+    {
+        try
+        {
+            transform.GetOutputCurrentType(0, out var type);
+            if (type is null)
+                return 0;
+
+            try
+            {
+                type.GetUINT32(MfMtDefaultStride, out var stride);
+
+                // 行距可能是负的(某些解码器用负数表示「从后往前」)。
+                return (int)stride;
+            }
+            finally
+            {
+                _ = Marshal.ReleaseComObject(type);
+            }
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// 从**当前输出类型**里读画幅尺寸(MF_MT_FRAME_SIZE)。
+    ///
+    /// 【★ 为什么必须读】MF 的解码器输出的是**裁剪后**的尺寸,
+    /// 不是「按 16 对齐」的尺寸。
+    /// H.264 的 SPS 里带裁剪参数(frame_cropping_offset),
+    /// 编码器可以把 1460×850 编码成 1472×864 的宏块画幅,
+    /// 但显示尺寸只有 1460×850。
+    ///
+    /// 我们之前按「对齐尺寸」去取字节(以为输出是 1472×864),
+    /// 实际输出只有 1460×850 —— 于是色度平面整体偏移,
+    /// **每行的色度都取自错误的位置** → 横向条纹。
+    ///
+    /// 规范:mfapi.h,`MF_MT_FRAME_SIZE`(高 32 位是宽,低 32 位是高)。
+    /// </summary>
+    internal static (int Width, int Height) GetOutputSize(IMFTransform transform)
+    {
+        try
+        {
+            transform.GetOutputCurrentType(0, out var type);
+            if (type is null)
+                return (0, 0);
+
+            try
+            {
+                // 【★ MF_MT_FRAME_SIZE 是 UINT64,不是 UINT32】
+                // 规范:mfapi.h —— `MF_MT_FRAME_SIZE {UINT64 (HI32(Width),LO32(Height))}`。
+                // 高 32 位是宽、低 32 位是高。
+                //
+                // 用 GetUINT32 读它 → 属性类型不匹配 → 直接抛异常 →
+                // 尺寸永远读不到(被 catch 吞掉返回 0,0)。
+                type.GetUINT64(PInvoke.MF_MT_FRAME_SIZE, out var size);
+                var w = (int)(size >> 32);
+                var h = (int)(size & 0xFFFFFFFF);
+                return (w, h);
+            }
+            finally
+            {
+                _ = Marshal.ReleaseComObject(type);
+            }
+        }
+        catch
+        {
+            return (0, 0);
+        }
     }
 
     /// <summary>
@@ -637,6 +720,31 @@ internal static class MediaFoundationH264
     /// </summary>
     private static readonly Guid CodecApiAvLowLatencyMode =
         new("9C27891A-ED7A-40E1-88E8-B22727A024EE");
+
+    /// <summary>
+    /// MF_MT_DEFAULT_STRIDE:解码输出的**行距**(每行多少字节)。
+    ///
+    /// 【为什么必须读它】NV12 的行距不一定等于画面宽度 ——
+    /// 解码器常把每行补齐到 16 或 32 的倍数(1440 这种不对齐的
+    /// 宽度尤其明显)。按宽度算行距去取字节,每行就会错开几个像素,
+    /// 逐行累积下来画面被斜着切开 —— **表现是满屏噪点**,
+    /// 而且解码日志会显示「成功、零失败」,极难定位。
+    ///
+    /// 规范:mfapi.h,`MF_MT_DEFAULT_STRIDE`。
+    /// </summary>
+    private static readonly Guid MfMtDefaultStride =
+        new("644B4E48-1E02-4516-B0EB-C01CA9D49AC6");
+
+    /// <summary>
+    /// 行距属性的 GUID —— 暴露成 internal 让测试能跟 SDK 的权威值比对。
+    ///
+    /// 【为什么必须暴露】GUID 写错一个字符,MF **不会报错**:
+    /// GetUINT32 只是「查不到这个属性」,抛异常,被 catch 吞掉,
+    /// 于是行距静悄悄变成 0 → 按宽度取字节 → 逐行累积剪切 → 满屏噪点,
+    /// 而解码统计显示「成功、零失败」。
+    /// 这种错肉眼根本看不出来,所以让测试钉住。
+    /// </summary>
+    internal static Guid MfMtDefaultStrideGuid => MfMtDefaultStride;
 
     /// <summary>
     /// 打开解码器的低延迟模式。
@@ -911,7 +1019,29 @@ internal static class MediaFoundationH264
                     // 这个 bug 表现为「跑解码测试时测试宿主进程崩溃」,
                     // 堆栈里只有 ProcessOutput,非常难定位 ——
                     // 因为崩的是原生代码,C# 侧的 try/finally 完全拦不住。
-                    if (!TryExtract(outputs[0].pSample, alignedWidth, alignedHeight, out frame, out note))
+                    // 【★★ 尺寸和行距都必须问 MF,不能想当然】
+                    //
+                    // MF 的解码器输出的是**裁剪后**的尺寸(1460×850),
+                    // 不是「按 16 对齐」的尺寸(1472×864)。
+                    // SPS 里有 frame_cropping_offset,编码器把 1460×850
+                    // 编码成 1472×864 的宏块画幅,显示时裁回 1460×850。
+                    //
+                    // 之前按对齐尺寸取字节 → 色度平面整体错位 →
+                    // 每行色度取自错误位置 → **横向条纹**。
+                    //
+                    // 所以这里:先问 MF 真实输出多大、行距多少,再按那个取。
+                    var (mfW, mfH) = GetOutputSize(transform);
+                    var stride = GetOutputStride(transform);
+                    LastOutputStride = stride;
+                    LastOutputWidth = mfW;
+                    LastOutputHeight = mfH;
+
+                    // MF 报的尺寸优先;报不出来才用调用方传的。
+                    var outW = mfW > 0 ? mfW : alignedWidth;
+                    var outH = mfH > 0 ? mfH : alignedHeight;
+
+                    if (!TryExtract(outputs[0].pSample, outW, outH, stride,
+                            out frame, out note))
                         return false;
 
                     return frame.Length > 0;
@@ -931,12 +1061,28 @@ internal static class MediaFoundationH264
     }
 
     /// <summary>
-    /// 从输出样本里把像素抠出来。
+    /// 从输出样本里把像素抠出来,整理成**紧凑的 NV12**。
     ///
-    /// 输出是 NV12:Y 平面 w×h,紧接着 U 平面(w/2)×(h/2),再是 V 平面(w/2)×(h/2)。
+    /// 【★★ 行距(stride)必须逐行处理,不能整块 memcpy】
+    /// MF 的 NV12 输出,每行的实际字节数是 **stride**,不一定等于画面宽度 ——
+    /// 解码器常把每行补齐到 16/32 的倍数。
+    ///
+    /// 整块 memcpy 的后果:色度平面整体偏移了 (stride-width)×行数 字节,
+    /// 于是每行的色度都取自上一行 —— **画面被横向撕裂成彩色条纹**,
+    /// 表现就是满屏噪点。而解码日志显示「成功、零失败」。
+    ///
+    /// 所以这里按 stride 逐行拷:
+    ///   · Y 平面:每行取 width 字节,跳到下一行时跳过 (stride-width) 字节;
+    ///   · UV 平面:同理,每行取 width 字节(一半 U 一半 V 交错)。
+    ///
+    /// 输出的紧凑 NV12 布局是 [Y w×h][UV 交错 w×h/2],后续代码按这个读。
     /// </summary>
+    /// <param name="sample">输出样本。</param>
+    /// <param name="width">画面宽(按 16 对齐)。</param>
+    /// <param name="height">画面高(按 16 对齐)。</param>
+    /// <param name="stride">解码器给的行距;0 或负数表示「等于宽度」。</param>
     private static bool TryExtract(
-        IMFSample sample, int width, int height, out byte[] nv12, out string note)
+        IMFSample sample, int width, int height, int stride, out byte[] nv12, out string note)
     {
         nv12 = [];
         note = "";
@@ -964,17 +1110,52 @@ internal static class MediaFoundationH264
 
                 try
                 {
-                    var expected = width * height * 3 / 2;
-                    if (curLen < expected)
+                    // 行距:负数表示「从后往前」(有些解码器这么干),取绝对值。
+                    var lumaStride = Math.Abs(stride);
+                    if (lumaStride < width)
+                        lumaStride = width;
+
+                    var ySize = (long)lumaStride * height;
+                    var uvSize = (long)lumaStride * height / 2;
+                    var need = ySize + uvSize;
+                    if (curLen < need)
                     {
-                        note = $"输出数据不足 {curLen} 字节,需要 {expected}";
-                        return false;
+                        // 解码器给的字节数比「按行距算出来的」少 ——
+                        // 说明行距猜错了,退回按宽度算(宁可少也不要错位)。
+                        lumaStride = width;
+                        ySize = (long)lumaStride * height;
+                        uvSize = (long)lumaStride * height / 2;
+                        need = ySize + uvSize;
+                        if (curLen < need)
+                        {
+                            note = $"输出数据不足 {curLen} 字节,需要 {need}";
+                            return false;
+                        }
                     }
 
-                    nv12 = new byte[expected];
-                    fixed (byte* dst = nv12)
+                    var yLen = width * height;
+                    var uvLen = width * height / 2;
+                    nv12 = new byte[yLen + uvLen];
+
+                    // Y 平面:逐行拷,每行 width 字节。
+                    for (var y = 0; y < height; y++)
                     {
-                        Buffer.MemoryCopy(ptr, dst, expected, expected);
+                        var src = (long)y * lumaStride;
+                        var dst = (long)y * width;
+                        new ReadOnlySpan<byte>(ptr + src, width)
+                            .CopyTo(new Span<byte>(nv12, (int)dst, width));
+                    }
+
+                    // UV 平面:紧跟 Y 平面之后,同样逐行拷。
+                    // NV12 里 UV 是交错的,一行 width 字节(= width/2 对 U/V)。
+                    var uvSrcBase = ySize;
+                    var uvDstBase = (long)yLen;
+                    for (var y = 0; y < height / 2; y++)
+                    {
+                        var src = uvSrcBase + (long)y * lumaStride;
+                        var dst = uvDstBase + (long)y * width;
+                        new ReadOnlySpan<byte>(ptr + src, width)
+                            .CopyTo(new Span<byte>(nv12, (int)dst, width));
                     }
                 }
                 finally
@@ -1092,6 +1273,12 @@ internal static class MediaFoundationH264
     ///   G = Y - 0.1873 * U - 0.4681 * V
     ///   B = Y + 1.8556 * U
     /// 其中 U、V 已经减掉了 128 的中心值。
+    ///
+    /// 【★★ NV12 的色度是**交错**的】
+    /// 布局是 [ Y 平面 w×h ][ U0 V0 U1 V1 … ],
+    /// 不是 I420 的 [Y][U 平面][V 平面]。
+    /// 按 I420 读会拿到「U、V 交替」的字节,色度彻底串掉 ——
+    /// 表现是满屏彩色噪点。判据见 tools/rdp-check/AvcLayout.cs。
     /// </summary>
     public static byte[] Yuv420ToBgra(byte[] nv12, int width, int height)
     {
@@ -1099,20 +1286,21 @@ internal static class MediaFoundationH264
         if (nv12.Length < width * height * 3 / 2)
             return bgra;
 
-        var uOffset = width * height;
-        var vOffset = uOffset + width * height / 4;
+        var uvOffset = width * height;
         var chromaWidth = width / 2;
 
         for (var y = 0; y < height; y++)
         {
             var row = y * width;
-            var chromaRow = (y / 2) * chromaWidth;
+            // NV12 里一行色度是 chromaWidth 对(U,V 成对)。
+            var chromaRow = (y / 2) * chromaWidth * 2;
 
             for (var x = 0; x < width; x++)
             {
                 var yy = nv12[row + x];
-                var u = nv12[uOffset + chromaRow + x / 2] - 128;
-                var v = nv12[vOffset + chromaRow + x / 2] - 128;
+                var chroma = uvOffset + chromaRow + (x / 2) * 2;
+                var u = nv12[chroma] - 128;
+                var v = nv12[chroma + 1] - 128;
 
                 var r = yy + 1.5748 * v;
                 var g = yy - 0.1873 * u - 0.4681 * v;
@@ -1164,6 +1352,21 @@ internal static class MediaFoundationH264
     /// START_OF_STREAM。只看 note 里的中文描述会丢掉这个信息。
     /// </summary>
     public static int LastOutputHResult { get; private set; }
+
+    /// <summary>
+    /// 最近一次输出帧的行距(0 = 解码器没给,按宽度算)。
+    ///
+    /// 【为什么记】行距不等于宽度时,按宽度取字节会逐行错位 →
+    /// 满屏彩色噪点。记下来才能在出问题时第一时间判断
+    /// 「是不是行距和宽度不等」。
+    /// </summary>
+    public static int LastOutputStride { get; private set; }
+
+    /// <summary>最近一次输出帧的真实宽度(MF 报告的裁剪后尺寸)。</summary>
+    public static int LastOutputWidth { get; private set; }
+
+    /// <summary>最近一次输出帧的真实高度(MF 报告的裁剪后尺寸)。</summary>
+    public static int LastOutputHeight { get; private set; }
 }
 
 /// <summary>

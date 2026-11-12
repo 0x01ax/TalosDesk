@@ -90,6 +90,66 @@ internal static class Program
         if (args.Length >= 2 && args[0] == "--avcpump")
             return AvcPump.Run(args[1]);
 
+        // --avcdiag2 <码流目录> [输出目录] [块序号]:把一帧拆成 Y/U/V/RGB 四张图落盘,
+        // 定位「噪点是哪一层带进来的」。
+        if (args.Length >= 2 && args[0] == "--avcdiag2")
+        {
+            var outDir = args.Length >= 3 ? args[2] : Path.Combine(Path.GetTempPath(), "avcdiag2");
+            var block = args.Length >= 4 ? int.Parse(args[3]) : 0;
+            return AvcDiag2.Run(args[1], outDir, block);
+        }
+
+        // --avcmf <码流目录> [输出目录]:隔离验证 MF 的 H.264 解码本身。
+        if (args.Length >= 2 && args[0] == "--avcmf")
+        {
+            var outDir = args.Length >= 3 ? args[2] : Path.Combine(Path.GetTempPath(), "avcmf");
+            return AvcMf.Run(args[1], outDir);
+        }
+
+        // --avccontent <码流目录> [输出目录]:逐块看画面内容(Y 均值/最大/非零占比)。
+        if (args.Length >= 2 && args[0] == "--avccontent")
+        {
+            var outDir = args.Length >= 3 ? args[2] : Path.Combine(Path.GetTempPath(), "avccontent");
+            return AvcContent.Run(args[1], outDir);
+        }
+
+        // --avcmis <码流目录> [输出目录] [块序号]:验证「码流画幅 vs destRect 尺寸」错配。
+        if (args.Length >= 2 && args[0] == "--avcmis")
+        {
+            var outDir = args.Length >= 3 ? args[2] : Path.Combine(Path.GetTempPath(), "avcmis");
+            var block = args.Length >= 4 ? int.Parse(args[3]) : 42;
+            return AvcMis.Run(args[1], outDir, block);
+        }
+
+        // --avclayout <码流目录> [输出目录] [块序号]:A/B 对照色度布局
+        // (I420 平面 vs NV12 交错)。满屏彩色噪点的头号嫌疑。
+        if (args.Length >= 2 && args[0] == "--avclayout")
+        {
+            var outDir = args.Length >= 3 ? args[2] : Path.Combine(Path.GetTempPath(), "avclayout");
+            var block = args.Length >= 4 ? int.Parse(args[3]) : 0;
+            return AvcLayout.Run(args[1], outDir, block);
+        }
+
+        // --avcshot <host> <port> <user> <pass> [秒] [输出目录] [宽] [高]:
+        // 实机连一次,把最终画面落成 PNG —— 验收「画面对不对」的硬证据。
+        if (args.Length >= 5 && args[0] == "--avcshot")
+        {
+            var outDir = args.Length >= 7 ? args[6] : Path.Combine(Path.GetTempPath(), "avcshot");
+            var shotW = args.Length >= 8 ? int.Parse(args[7]) : 1460;
+            var shotH = args.Length >= 9 ? int.Parse(args[8]) : 850;
+            return AvcShot.Run(args[1], int.Parse(args[2]), args[3], args[4],
+                args.Length >= 6 ? int.Parse(args[5]) : 12, outDir, shotW, shotH);
+        }
+
+        // --pngstats <png...>:给任意 PNG 算「噪点指纹」,用于 A/B 对比。
+        if (args.Length >= 2 && args[0] == "--pngstats")
+            return PngStats.Run(args[1..]);
+
+        // --avcmatch <图A> <图B> [宽度]:逐像素相关性对比 ——
+        // 回答「我们的解码结果和 mstsc 渲染的是不是同一幅画面」。
+        if (args.Length >= 3 && args[0] == "--avcmatch")
+            return AvcMatch.Run(args[1], args[2], args.Length >= 4 ? int.Parse(args[3]) : 1460);
+
         // --framerate <host> <port> <user> <pass> [秒] [avc]:固定窗口逐秒统计帧率。
         // 用来做「GFX 渐进路径 vs 旧位图路径」的严格对照 ——
         // 退出条件只看时间,不看「有没有新帧」(否则两条路径的退出时机不同,没法比)。

@@ -649,12 +649,32 @@ public sealed class RdpGfxRenderer
             return;
         }
 
-        // 【为什么贴整块,而不是按 regionRects 逐块贴】
-        // AVC444v2 的辅助视图布局是按**整个帧宽**算的(FreeRDP 注释:
-        // "in AVC444v2 the auxiliary view is laid out by the frame width,
-        //  not by screen position"),只贴 regionRects 会漏掉画面。
-        // 而且 regionRects 是「哪些区域变了」,不是「要贴哪块」。
-        surface.BlitBgra(bgra, session.Width, session.Height, left, top);
+        // 【★★ 贴图必须用「行距」,不能用 destRect 的宽度】
+        //
+        // AVC444 的 BGRA 是按**按 16 对齐的画幅**生成的:
+        //   桌面 1460×850 → 对齐 1472×864 → BGRA 行距 = 1472。
+        //
+        // 而 destRect 给的是 1460×850(真实画幅)。如果拿 1460 当行距,
+        // 每行都会少 12 像素,逐行累积剪切 —— 画面被斜着切开,
+        // **表现就是满屏噪点**,而且解码统计显示「零失败」,
+        // 数据全对、只是贴错了行距,极难定位。
+        //
+        // 所以这里分两步:
+        //   1. 用 Stride(对齐宽度)当行距把整块搬过去;
+        //   2. 只画真实画幅(Width×Height)那部分,多出来的对齐边不要。
+        var stride = session.Stride > 0 ? session.Stride : width;
+        var drawW = session.Width > 0 ? session.Width : width;
+        var drawH = session.Height > 0 ? session.Height : height;
+
+        if (stride == drawW && drawW == drawH)
+        {
+            // 不用裁剪(对齐值刚好等于真实值)。
+            surface.BlitBgra(bgra, stride, drawH, left, top);
+        }
+        else
+        {
+            surface.BlitBgraCrop(bgra, stride, drawW, drawH, left, top);
+        }
 
         Stats.AvcBlocks++;
     }
