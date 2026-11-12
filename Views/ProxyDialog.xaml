@@ -1,19 +1,29 @@
 <Window x:Class="TalosDesk.Views.ProxyDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Width="452" SizeToContent="Height"
+        xmlns:chrome="clr-namespace:TalosDesk.Chrome"
+        Title="代理" Width="452" SizeToContent="Height"
         Icon="pack://application:,,,/Assets/TalosDesk.ico"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         ShowInTaskbar="False"
-        Background="{StaticResource BgBrush}"
+        Background="{DynamicResource BgBrush}"
         FontFamily="{StaticResource UiFont}">
 
-    <StackPanel Margin="20,18,20,16">
-        <TextBlock Text="名称" Foreground="{StaticResource TextDimBrush}"
+    <!-- 单层外壳:自绘标题栏 + 内容。 -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <chrome:ChromeBar Grid.Row="0" ShowMaximize="False" />
+
+        <StackPanel Grid.Row="1" Margin="20,18,20,16">
+        <TextBlock Text="名称" Foreground="{DynamicResource TextDimBrush}"
                    FontSize="11.5" Margin="0,0,0,6" />
         <TextBox x:Name="NameBox" Style="{StaticResource FieldBox}" />
 
-        <TextBlock Text="类型" Foreground="{StaticResource TextDimBrush}"
+        <TextBlock Text="类型" Foreground="{DynamicResource TextDimBrush}"
                    FontSize="11.5" Margin="0,14,0,6" />
         <StackPanel Orientation="Horizontal">
             <Button x:Name="JumpButton" Style="{StaticResource ViewTab}" Content="跳板机"
@@ -25,7 +35,7 @@
         </StackPanel>
 
         <StackPanel x:Name="JumpPanel" Margin="0,14,0,0">
-            <TextBlock Text="经哪台设备跳" Foreground="{StaticResource TextDimBrush}"
+            <TextBlock Text="经哪台设备跳" Foreground="{DynamicResource TextDimBrush}"
                        FontSize="11.5" Margin="0,0,0,6" />
             <Button x:Name="DeviceButton" Style="{StaticResource OutlineButton}" Height="32"
                     HorizontalContentAlignment="Left" HorizontalAlignment="Stretch"
@@ -40,13 +50,13 @@
                 </Grid.ColumnDefinitions>
 
                 <StackPanel>
-                    <TextBlock Text="代理地址" Foreground="{StaticResource TextDimBrush}"
+                    <TextBlock Text="代理地址" Foreground="{DynamicResource TextDimBrush}"
                                FontSize="11.5" Margin="0,0,0,6" />
                     <TextBox x:Name="HostBox" Style="{StaticResource FieldBox}" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Margin="10,0,0,0">
-                    <TextBlock Text="端口" Foreground="{StaticResource TextDimBrush}"
+                    <TextBlock Text="端口" Foreground="{DynamicResource TextDimBrush}"
                                FontSize="11.5" Margin="0,0,0,6" />
                     <TextBox x:Name="PortBox" Style="{StaticResource FieldBox}" />
                 </StackPanel>
@@ -59,13 +69,13 @@
                 </Grid.ColumnDefinitions>
 
                 <StackPanel>
-                    <TextBlock Text="用户名(可空)" Foreground="{StaticResource TextDimBrush}"
+                    <TextBlock Text="用户名(可空)" Foreground="{DynamicResource TextDimBrush}"
                                FontSize="11.5" Margin="0,0,0,6" />
                     <TextBox x:Name="UserBox" Style="{StaticResource FieldBox}" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Margin="10,0,0,0">
-                    <TextBlock Text="口令(可空)" Foreground="{StaticResource TextDimBrush}"
+                    <TextBlock Text="口令(可空)" Foreground="{DynamicResource TextDimBrush}"
                                FontSize="11.5" Margin="0,0,0,6" />
                     <PasswordBox x:Name="PasswordBox" Style="{StaticResource SecretBox}" />
                 </StackPanel>
@@ -73,15 +83,16 @@
         </StackPanel>
 
         <TextBlock x:Name="HintText" FontSize="11" Margin="0,12,0,0"
-                   TextWrapping="Wrap" Foreground="{StaticResource TextFaintBrush}" />
+                   TextWrapping="Wrap" Foreground="{DynamicResource TextFaintBrush}" />
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
             <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"
-                    Foreground="{StaticResource TextDimBrush}" Margin="0,0,6,0" />
+                    Foreground="{DynamicResource TextDimBrush}" Margin="0,0,6,0" />
             <Button x:Name="SaveButton" Style="{StaticResource FlatButton}" Content="保存"
                     IsDefault="True" Click="OnSave"
-                    Background="{StaticResource AccentFillBrush}"
-                    Foreground="{StaticResource TextBrush}" />
+                    Background="{DynamicResource AccentFillBrush}"
+                    Foreground="{DynamicResource TextBrush}" />
         </StackPanel>
-    </StackPanel>
+        </StackPanel>
+    </Grid>
 </Window>

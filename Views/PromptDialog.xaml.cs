@@ -1,5 +1,5 @@
 using System.Windows;
-using TalosDesk.Theming;
+using TalosDesk.Chrome;
 
 namespace TalosDesk.Views;
 
@@ -14,6 +14,9 @@ public partial class PromptDialog : Window
     private PromptDialog(string title, string caption, string initial, string confirmText, string hint)
     {
         InitializeComponent();
+
+        // 单层外壳:去掉系统标题栏,我们自己画一层。
+        ChromeHost.Apply(this);
 
         Title = title;
         CaptionText.Text = caption;
@@ -33,12 +36,6 @@ public partial class PromptDialog : Window
             // 重命名时预填原名,全选后直接敲新名字就能覆盖。
             Input.SelectAll();
         };
-    }
-
-    protected override void OnSourceInitialized(EventArgs e)
-    {
-        base.OnSourceInitialized(e);
-        DarkTitleBar.Apply(this);
     }
 
     private void OnConfirm(object sender, RoutedEventArgs e) => DialogResult = true;
