@@ -62,6 +62,7 @@ internal static class PresentProbe
         var gate = new object();
         var sw = Stopwatch.StartNew();
         var tiles = 0;
+        var frames = 0;
         var screenW = 0;
         var screenH = 0;
         var seen = new HashSet<(int X, int Y)>();
@@ -114,6 +115,28 @@ internal static class PresentProbe
                             screenH = Math.Max(screenH, r.DestBottom + 1);
                             for (var by = r.DestTop / 64; by <= r.DestBottom / 64; by++)
                                 for (var bx = r.DestLeft / 64; bx <= r.DestRight / 64; bx++)
+                                    seen.Add((bx, by));
+                        }
+                    };
+
+                    // 【★ H.264 整帧路径不产生 tile,只订阅 TileReceived 会让覆盖率恒为 0】
+                    //
+                    // 走 AVC444v2 时服务端发的是整帧(H.264 码块),一次 Frame 就是一整幅画面;
+                    // TileReceived 一次都不触发 → 「贴片到达 0 次、覆盖 0.0%」——
+                    // 那是**探针的判据不适用**,不是画面真的没画出来。
+                    //
+                    // 所以这里把 Frame 也计进来,并单独记 frames,
+                    // 输出时明确说清走的是哪条路径,免得把失效判据当成缺陷。
+                    c.Frame += f =>
+                    {
+                        lock (gate)
+                        {
+                            frames++;
+                            screenW = Math.Max(screenW, f.X + f.Width);
+                            screenH = Math.Max(screenH, f.Y + f.Height);
+                            // 整帧:一次就覆盖整幅画面。
+                            for (var by = f.Y / 64; by <= (f.Y + f.Height - 1) / 64; by++)
+                                for (var bx = f.X / 64; bx <= (f.X + f.Width - 1) / 64; bx++)
                                     seen.Add((bx, by));
                         }
                     };
@@ -321,9 +344,16 @@ internal static class PresentProbe
         {
             Console.WriteLine($"=== {host}:{port} {width}x{height} 采集 {seconds} 秒 ===");
             var presents = pane.Presents;
-            Console.WriteLine($"贴片到达 {tiles} 次   上屏 {presents} 次   屏幕 {screenW}x{screenH}");
-            Console.WriteLine($"上屏/贴片 = {(tiles > 0 ? presents / (double)tiles : 0):F3}" +
-                              $"   (越小说明合并越好;1.0 就是每块都上屏一次)");
+            Console.WriteLine($"贴片到达 {tiles} 次   整帧到达 {frames} 次   上屏 {presents} 次   屏幕 {screenW}x{screenH}");
+
+            // 【分母要说清楚】tile 路径用贴片数,整帧路径用帧数。
+            // 两个都用会得出乱七八糟的比值 —— 混着算等于没有判据。
+            var units = frames > 0 ? frames : tiles;
+            var unitName = frames > 0 ? "整帧" : "贴片";
+            Console.WriteLine($"上屏/{unitName} = {(units > 0 ? presents / (double)units : 0):F3}" +
+                              $"   (越小说明合并越好;1.0 就是每{unitName}都上屏一次)");
+            if (frames > 0 && tiles == 0)
+                Console.WriteLine("   (走的是 H.264 整帧路径,没有 tile —— 贴片数为 0 是正常的)");
 
             // 首屏判定:第一次上屏时画面是不是已经齐了。
             // 齐了 → 整屏一次呈现,和 mstsc 一个样子;
