@@ -1,15 +1,19 @@
-using System.IO;
+﻿using System.IO;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using TalosDesk.Hosts;
+using TalosDesk.Chrome;
 using TalosDesk.Rdp;
 using TalosDesk.Remote;
 using TalosDesk.Sessions;
+using TalosDesk.Terminal;
 using TalosDesk.Theming;
+using TalosDesk.Views;
 using TalosDesk.Vnc;
 
 namespace TalosDesk;
@@ -32,8 +36,21 @@ public partial class MainWindow : Window
 
     private readonly List<SessionTab> _tabs = new();
     private readonly Dictionary<string, int> _kindSerial = new();
+
+    /// <summary>被剥离到独立窗口的会话:标签 → 窗口。</summary>
+    private readonly Dictionary<SessionTab, DetachedSessionWindow> _detached = new();
+
     private SessionTab? _active;
     private AppViewKind _view = AppViewKind.Vault;
+
+    /// <summary>
+    /// 左树里当前选中的工具页面。
+    ///
+    /// 初始就是「主机」—— 启动时内容区显示的就是主机页,树上也该把它点亮,
+    /// 状态栏也该写「主机」而不是笼统的「工作区」。
+    /// </summary>
+    private SessionTree.ToolKind? _tool = SessionTree.ToolKind.Hosts;
+
     private bool _agentOpen;
 
     /// <summary>本机剪贴板 ↔ 远端会话的桥。整个应用一个,挂在主窗口句柄上。</summary>
@@ -73,14 +90,26 @@ public partial class MainWindow : Window
         ForwardStore.Instance.Load();
         ProxyStore.Instance.Load();
 
+        // 界面偏好要早于界面创建:主题决定颜色,字号决定终端格子大小。
+        AppPreferences.Load();
+
         InitializeComponent();
+
+        // 主题字典挂在**窗口级**,不是应用级 —— 实测挂应用级时换主题不会生效
+        // (见 ThemeProbeTests)。每个独立窗口都要各自挂一份。
+        ThemeController.Attach(this);
+        ThemeController.Apply(ThemePalette.ById(AppPreferences.Instance.Theme), pump: false);
 
         // 状态栏右下角放版本号:用户确认装的是哪个包,不用去翻 exe 属性。
         StatusVersion.Text = "v" + AppVersion();
 
         // 智能体只认当前活动的窗格:切标签、分屏之后不用再通知它。
         AgentHost.PaneProvider = () => _active?.ActivePane;
+
+        // 会话清单也只列还在主窗口里的:分离出去的会话在独立窗口上,
+        // 主窗口这边碰不到它,列出来只会让用户以为助手能管它。
         AgentHost.SessionProvider = () => _tabs
+            .Where(t => !_detached.ContainsKey(t))
             .Select(t => t.IsSplit ? $"{t.Title} (分屏)" : t.Title)
             .ToList();
 
@@ -88,8 +117,18 @@ public partial class MainWindow : Window
         VaultViewHost.ConnectRequested += ConnectDevice;
         VaultViewHost.EditHostRequested += EditDevice;
         VaultViewHost.LocalShellRequested += NewTab;
-        VaultViewHost.SettingsRequested += () => AgentHost.ShowSettingsDialog();
 
+        // 视图里删了设备(或者改了分组),左树的主机组也得跟着变。
+        VaultViewHost.HostsChanged += RebuildTree;
+
+        // 左树:点哪项右边的内容区就换什么;双击主机直接连。
+        Tree.SelectionChanged += OnTreeSelectionChanged;
+        Tree.HostActivated += ConnectDevice;
+        Tree.NewSessionRequested += () => NewTab("powershell");
+        Tree.ColumnWidthChanged += collapsed =>
+            TreeColumn.Width = new GridLength(collapsed ? 46 : 232);
+
+        ApplyShortcuts();
         ShowView(AppViewKind.Vault);
 
         // 顶栏自己当标题栏(见 MainWindow.xaml 的 WindowChrome):窗口状态变了要换图标 ——
@@ -109,6 +148,21 @@ public partial class MainWindow : Window
         if (App.RdpVerify is { } verify)
             Dispatcher.InvokeAsync(() => OpenRdpPane(verify.Host, verify.Port, verify.User, verify.Password),
                 DispatcherPriority.ApplicationIdle);
+
+        // 验收开关(--settings):直接开设置窗口,方便截它那三页。
+        if (App.OpenSettings)
+            Dispatcher.InvokeAsync(() =>
+            {
+                try
+                {
+                    OpenSettingsDialog();
+                }
+                catch (Exception ex)
+                {
+                    // 验收开关是开发期用的,这里挂了要看得见 —— 不能被调度器静默吞掉。
+                    AppLog.Write($"打开设置窗口失败: {ex}");
+                }
+            }, DispatcherPriority.ApplicationIdle);
     }
 
     private void OpenRdpPane(string host, int port, string user, string password)
@@ -153,14 +207,14 @@ public partial class MainWindow : Window
         MaximizeButton.ToolTip = maximized ? "还原" : "最大化";
     }
 
-    // ---- 视图切换 ----
+    // ---- 内容区切换 ----
 
-    private void OnShowVault(object sender, RoutedEventArgs e) => ShowView(AppViewKind.Vault);
-
-    private void OnShowTerminal(object sender, RoutedEventArgs e) => ShowView(AppViewKind.Terminal);
-
-    private void OnShowSftp(object sender, RoutedEventArgs e) => ShowView(AppViewKind.Sftp);
-
+    /// <summary>
+    /// 切到某个页面。
+    ///
+    /// 【单壳】中间那列只有一个内容区,工作区/会话/文件传输叠在一起,
+    /// 靠这个方法决定显示哪一个。树上点了哪项就调它。
+    /// </summary>
     private void ShowView(AppViewKind kind)
     {
         _view = kind;
@@ -169,22 +223,118 @@ public partial class MainWindow : Window
         TerminalViewHost.Visibility = Vis(kind == AppViewKind.Terminal);
         SftpViewHost.Visibility = Vis(kind == AppViewKind.Sftp);
 
-        ViewVaultButton.Tag = kind == AppViewKind.Vault ? "active" : null;
-        ViewTerminalButton.Tag = kind == AppViewKind.Terminal ? "active" : null;
-        ViewSftpButton.Tag = kind == AppViewKind.Sftp ? "active" : null;
-
-        // 标签条/分屏只在终端视图里有意义;其它视图这一栏留空,顶栏按钮自己就是当前视图的标识。
+        // 标签条是会话的导航,只在会话视图里有意义。
         var terminal = kind == AppViewKind.Terminal;
         TabScroll.Visibility = Vis(terminal);
 
-        // 分屏绑在当前窗格上,出了终端视图就没对象可绑;助手是全局的,一直都在。
+        // 分屏绑在当前窗格上,别的页面没对象可绑;助手是全局的,一直都在。
         SplitButton.Visibility = Vis(terminal);
         ApplyAgentWidth();
 
-        // 终端视图里一个会话都没有时,把新建入口露出来。
+        // 会话视图里一个会话都没有时,把新建入口露出来。
         PaneEmpty.Visibility = Vis(terminal && _active is null);
 
+        // 树上高亮的那一项必须跟右边显示的页面对得上:
+        //   · 看会话      → 树上是那个会话(工具不高亮)
+        //   · 看文件传输  → 树上高亮「文件传输」
+        //   · 看工作区    → 树高亮工作区当前那一页
+        //
+        // 第三条靠 VaultView 自己记着当前分区 —— 它切页的时候树也得跟着切。
+        _tool = kind switch
+        {
+            AppViewKind.Sftp => SessionTree.ToolKind.Sftp,
+            AppViewKind.Vault => ToToolKind(VaultViewHost.CurrentSection),
+            _ => null,
+        };
+
         UpdateStatus();
+        RebuildTree();
+    }
+
+    /// <summary>工作区的分区 ↔ 树上用的工具种类。</summary>
+    private static SessionTree.ToolKind ToToolKind(VaultSection section) => section switch
+    {
+        VaultSection.Hosts => SessionTree.ToolKind.Hosts,
+        VaultSection.Monitor => SessionTree.ToolKind.Monitor,
+        VaultSection.Keys => SessionTree.ToolKind.Keys,
+        VaultSection.Proxies => SessionTree.ToolKind.Proxies,
+        VaultSection.Snippets => SessionTree.ToolKind.Snippets,
+        VaultSection.Notes => SessionTree.ToolKind.Notes,
+        VaultSection.PortForwarding => SessionTree.ToolKind.PortForwarding,
+        VaultSection.KnownHosts => SessionTree.ToolKind.KnownHosts,
+        _ => SessionTree.ToolKind.Logs,
+    };
+
+    /// <summary>
+    /// 树上选中了什么。
+    ///
+    /// 会话 → 切到那个会话的画面;工具 → 切到对应页面。
+    /// </summary>
+    private void OnTreeSelectionChanged(SessionTree.TreeSelection selection)
+    {
+        switch (selection)
+        {
+            case SessionTree.TreeSelection.Session s:
+                // 分离出去的会话在独立窗口里,主窗口切不过去 —— 那就把它收回来看。
+                if (_detached.ContainsKey(s.Tab))
+                {
+                    ReattachTab(s.Tab);
+                    return;
+                }
+
+                ActivateTab(s.Tab);
+                break;
+
+            case SessionTree.TreeSelection.Tool t:
+                ShowTool(t.Kind);
+                break;
+        }
+    }
+
+    /// <summary>切到某个工具页面。</summary>
+    private void ShowTool(SessionTree.ToolKind kind)
+    {
+        _tool = kind;
+
+        if (kind == SessionTree.ToolKind.Sftp)
+        {
+            ShowView(AppViewKind.Sftp);
+            return;
+        }
+
+        // 工作区的页面要跟着树上的选中项一起换。
+        VaultViewHost.ShowSection(ToVaultSection(kind));
+        ShowView(AppViewKind.Vault);
+    }
+
+    /// <summary>树上用的工具种类 ↔ 工作区的分区。</summary>
+    private static VaultSection ToVaultSection(SessionTree.ToolKind kind) => kind switch
+    {
+        SessionTree.ToolKind.Hosts => VaultSection.Hosts,
+        SessionTree.ToolKind.Monitor => VaultSection.Monitor,
+        SessionTree.ToolKind.Keys => VaultSection.Keys,
+        SessionTree.ToolKind.Proxies => VaultSection.Proxies,
+        SessionTree.ToolKind.Snippets => VaultSection.Snippets,
+        SessionTree.ToolKind.Notes => VaultSection.Notes,
+        SessionTree.ToolKind.PortForwarding => VaultSection.PortForwarding,
+        SessionTree.ToolKind.KnownHosts => VaultSection.KnownHosts,
+        _ => VaultSection.Logs,
+    };
+
+    /// <summary>重建左树。树的规模不大,全量重建最省心。</summary>
+    private void RebuildTree()
+    {
+        Tree.Rebuild(_tabs, _detached.Keys.ToList(), _active, _tool);
+    }
+
+    /// <summary>
+    /// 设备清单变了:工作区的主机页要重画,左树的主机组也要重画。
+    /// 两边都得跟着变,不然树上还挂着已经删掉的机器。
+    /// </summary>
+    private void RefreshHosts()
+    {
+        VaultViewHost.ReloadHosts();
+        RebuildTree();
     }
 
     private static Visibility Vis(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
@@ -203,7 +353,213 @@ public partial class MainWindow : Window
         AgentToggleButton.Tag = _agentOpen ? "active" : null;
     }
 
-    private void OnOpenSettings(object sender, RoutedEventArgs e) => AgentHost.ShowSettingsDialog();
+    private void OnOpenSettings(object sender, RoutedEventArgs e) => OpenSettingsDialog();
+
+    // ---- 设置 ----
+
+    /// <summary>
+    /// 打开设置窗口。
+    ///
+    /// 外观和快捷键是**即时生效**的:设置页改了之后,这边的终端和按键立刻跟着变。
+    /// 所以设置页要拿到回调,改完当场通知。
+    /// </summary>
+    private void OpenSettingsDialog()
+    {
+        AppLog.Write("打开设置窗口");
+        var window = new Agent.SettingsWindow(AgentHost.ModelSettings, AppPreferences.Instance)
+        {
+            Owner = this,
+        };
+        AppLog.Write("设置窗口已构造");
+
+        window.AppearanceChanged = ApplyAppearanceToTerminals;
+        window.ShortcutsChanged = ApplyShortcuts;
+
+        window.ShowDialog();
+    }
+
+    /// <summary>把外观偏好套到所有开着的终端上。</summary>
+    private void ApplyAppearanceToTerminals()
+    {
+        foreach (var tab in _tabs)
+        {
+            foreach (var pane in tab.Panes)
+            {
+                pane.ApplyAppearance();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 按当前偏好重新绑定快捷键。
+    ///
+    /// 【★ 为什么用 PreviewKeyDown 而不是 InputBinding】
+    /// <see cref="InputBinding"/> 是在事件**冒泡完之后**才被 CommandManager 捡走的,
+    /// 终端一旦把按键标成 Handled,窗口级的绑定就永远收不到。
+    ///
+    /// 实测踩到的坑:
+    ///   · 终端把 Ctrl+D 吃成 \x04(EOF),于是「左右分屏」在终端里按不动;
+    ///   · 焦点在终端里时,Ctrl+1/2/3 切视图也完全没反应。
+    ///
+    /// <c>PreviewKeyDown</c> 是**隧道**事件,从窗口往焦点元素走,
+    /// 比终端的 OnKeyDown 先到 —— 窗口级快捷键总能抢在终端前面。
+    ///
+    /// 终端自己的那几个(复制/粘贴/查找/清屏)不走这里,它们由 TerminalControl 处理。
+    /// </summary>
+    private void ApplyShortcuts()
+    {
+        var prefs = AppPreferences.Instance;
+
+        _shortcutMap = new Dictionary<Key, List<(ModifierKeys Mods, Action Action)>>();
+
+        Bind("tab.new", () => NewTab("powershell"));
+        Bind("tab.close", CloseActiveTab);
+        Bind("tab.next", () => CycleTab(1));
+        Bind("tab.prev", () => CycleTab(-1));
+        Bind("tab.detach", ToggleDetachActive);
+        Bind("pane.split", () => OnSplit(this, new RoutedEventArgs()));
+        Bind("view.vault", () => ShowTool(SessionTree.ToolKind.Hosts));
+        Bind("view.terminal", () => ShowView(AppViewKind.Terminal));
+        Bind("view.sftp", () => ShowTool(SessionTree.ToolKind.Sftp));
+        Bind("app.agent", () => OnToggleAgent(this, new RoutedEventArgs()));
+        Bind("app.settings", OpenSettingsDialog);
+
+        // 终端的几个:把用户改过的键位交给终端自己。
+        var terminalShortcuts = BuildTerminalShortcuts(prefs);
+        foreach (var tab in _tabs)
+        {
+            foreach (var pane in tab.Panes)
+            {
+                pane.Terminal.SetCustomShortcuts(terminalShortcuts);
+            }
+        }
+
+        void Bind(string actionId, Action action)
+        {
+            var catalog = ShortcutCatalog.Find(actionId);
+            if (catalog is null)
+                return;
+
+            var gesture = AppPreferences.ParseGesture(prefs.GetShortcut(actionId, catalog.DefaultGesture));
+            if (gesture is null)
+                return;
+
+            if (!_shortcutMap.TryGetValue(gesture.Key, out var list))
+            {
+                list = new List<(ModifierKeys, Action)>();
+                _shortcutMap[gesture.Key] = list;
+            }
+            list.Add((gesture.Modifiers, action));
+        }
+    }
+
+    /// <summary>窗口级快捷键:主键 -> (修饰键, 动作)。</summary>
+    private Dictionary<Key, List<(ModifierKeys Mods, Action Action)>>? _shortcutMap;
+
+    /// <summary>
+    /// 窗口级快捷键的入口。
+    ///
+    /// 隧道事件,比终端的 OnKeyDown 先到 —— 所以终端把 Ctrl+D 吃成 EOF 之前,
+    /// 窗口就已经把「左右分屏」执行掉了。
+    /// </summary>
+    protected override void OnPreviewKeyDown(KeyEventArgs e)
+    {
+        base.OnPreviewKeyDown(e);
+
+        if (_shortcutMap is null || e.Handled)
+            return;
+
+        // 只按修饰键不算(用户可能只是按着 Ctrl 想按字母)。
+        if (e.Key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift
+            or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin)
+            return;
+
+        if (!_shortcutMap.TryGetValue(e.Key, out var list))
+            return;
+
+        // 修饰键要**完全一致**:Ctrl+1 在 Shift 也按着的时候不该触发。
+        foreach (var (mods, action) in list)
+        {
+            if (mods != Keyboard.Modifiers)
+                continue;
+
+            action();
+            e.Handled = true;
+            return;
+        }
+    }
+
+    /// <summary>
+    /// 收集用户改过的终端快捷键。
+    ///
+    /// 只收**改过的**:默认的那些在 <c>TerminalControl</c> 里硬编码着
+    /// (Ctrl+C 没选区时是中断,这约定不能被改掉)。
+    /// </summary>
+    private static Dictionary<KeyGesture, TerminalControl.TerminalShortcut> BuildTerminalShortcuts(AppPreferences prefs)
+    {
+        var map = new Dictionary<KeyGesture, TerminalControl.TerminalShortcut>
+        {
+            [new KeyGesture(Key.C, ModifierKeys.Control)] = TerminalControl.TerminalShortcut.Copy,
+            [new KeyGesture(Key.V, ModifierKeys.Control)] = TerminalControl.TerminalShortcut.Paste,
+            [new KeyGesture(Key.F, ModifierKeys.Control)] = TerminalControl.TerminalShortcut.Search,
+            [new KeyGesture(Key.L, ModifierKeys.Control)] = TerminalControl.TerminalShortcut.Clear,
+        };
+
+        var result = new Dictionary<KeyGesture, TerminalControl.TerminalShortcut>();
+
+        foreach (var (actionId, action) in new (string, TerminalControl.TerminalShortcut)[]
+                 {
+                     ("term.copy", TerminalControl.TerminalShortcut.Copy),
+                     ("term.paste", TerminalControl.TerminalShortcut.Paste),
+                     ("term.search", TerminalControl.TerminalShortcut.Search),
+                     ("term.clear", TerminalControl.TerminalShortcut.Clear),
+                 })
+        {
+            var catalog = ShortcutCatalog.Find(actionId);
+            if (catalog is null)
+                continue;
+
+            var text = prefs.GetShortcut(actionId, catalog.DefaultGesture);
+
+            // 用户没改过就跳过 —— 默认键位由终端自己处理,不用重复登记。
+            if (text == catalog.DefaultGesture)
+                continue;
+
+            var gesture = AppPreferences.ParseGesture(text);
+            if (gesture is null)
+                continue;
+
+            result[gesture] = action;
+        }
+
+        return result;
+    }
+
+    /// <summary>关掉当前标签。</summary>
+    private void CloseActiveTab()
+    {
+        if (_active is { } tab)
+            CloseTab(tab);
+    }
+
+    /// <summary>在标签之间循环。delta 是方向。</summary>
+    private void CycleTab(int delta)
+    {
+        // 【只循环还在主窗口里的会话】
+        //
+        // 分离出去的会话不在主窗口显示,循环到它就等于「按了没反应」。
+        // 这一列是主窗口的可见标签(顺序跟 _tabs 一致)。
+        var visible = _tabs.Where(t => !_detached.ContainsKey(t)).ToList();
+        if (visible.Count == 0)
+            return;
+
+        var index = _active is null ? 0 : visible.IndexOf(_active);
+        if (index < 0)
+            index = 0;
+
+        index = (index + delta + visible.Count) % visible.Count;
+        ActivateTab(visible[index]);
+    }
 
     // ---- 会话 ----
 
@@ -283,6 +639,12 @@ public partial class MainWindow : Window
         };
 
         _tabs.Add(tab);
+
+        // 新开的窗格要跟得上当前的界面偏好(字号、字体、改过的终端快捷键)。
+        // 窗格自己构造时已经套了一次外观,这里补上快捷键那一半。
+        foreach (var pane in tab.Panes)
+            pane.Terminal.SetCustomShortcuts(BuildTerminalShortcuts(AppPreferences.Instance));
+
         // 先切视图再挂窗格:窗格量到的就是真实尺寸,不然会先按 0 宽算一遍。
         ShowView(AppViewKind.Terminal);
         ActivateTab(tab);
@@ -299,7 +661,7 @@ public partial class MainWindow : Window
         {
             AddTab(new SessionTab(title, () => TerminalPane.Serial(device.Host, device.BaudRate, title)));
             DeviceStore.Instance.Touch(device);
-            VaultViewHost.ReloadHosts();
+            RefreshHosts();
             return;
         }
 
@@ -308,7 +670,7 @@ public partial class MainWindow : Window
             AddTab(new SessionTab(title,
                 () => TerminalPane.Telnet(device.Host, device.Port, title, ProxyStore.Instance.Find(device.ProxyId))));
             DeviceStore.Instance.Touch(device);
-            VaultViewHost.ReloadHosts();
+            RefreshHosts();
             return;
         }
 
@@ -322,7 +684,7 @@ public partial class MainWindow : Window
             AddTab(new SessionTab(title, MakeVncPane(title, $"{device.Host}:{device.Port}", device.Host, device.Port, vncPassword,
                 ProxyStore.Instance.Find(device.ProxyId))));
             DeviceStore.Instance.Touch(device);
-            VaultViewHost.ReloadHosts();
+            RefreshHosts();
             return;
         }
 
@@ -336,7 +698,7 @@ public partial class MainWindow : Window
             AddTab(new SessionTab(title, MakeRdpPane(title, $"{device.Host}:{device.Port}",
                 device.Host, device.Port, device.User, rdpPassword, ProxyStore.Instance.Find(device.ProxyId))));
             DeviceStore.Instance.Touch(device);
-            VaultViewHost.ReloadHosts();
+            RefreshHosts();
             return;
         }
 
@@ -348,7 +710,7 @@ public partial class MainWindow : Window
         AddTab(new SessionTab(title, () => TerminalPane.Ssh(device, title, captured)));
 
         DeviceStore.Instance.Touch(device);
-        VaultViewHost.ReloadHosts();
+        RefreshHosts();
     }
 
     /// <summary>
@@ -380,7 +742,7 @@ public partial class MainWindow : Window
 
         AddTab(tab);
         dialog.SaveIfRequested();
-        VaultViewHost.ReloadHosts();
+        RefreshHosts();
     }
 
     /// <summary>
@@ -434,19 +796,149 @@ public partial class MainWindow : Window
             return;
 
         DeviceStore.Instance.Upsert(dialog.Record);
-        VaultViewHost.ReloadHosts();
+        RefreshHosts();
     }
 
     private void ActivateTab(SessionTab tab)
     {
+        // 【分离出去的会话不在主窗口显示】
+        //
+        // 它已经有了自己的独立窗口,主窗口再显示一份就是「同一个会话出现两次」。
+        // 标签条里也已经把它摘掉了(见 RebuildTabStrip),这里再挡一道:
+        // 万一有什么路径把一个已分离的会话设成当前,主窗口就落到还留在主窗口的那个上,
+        // 而不是停在一块看不见的空白里。
+        if (_detached.ContainsKey(tab))
+        {
+            var visible = _tabs.FirstOrDefault(t => !_detached.ContainsKey(t));
+            if (visible is not null)
+            {
+                ActivateTab(visible);
+                return;
+            }
+
+            _active = null;
+            PaneHost.Children.Clear();
+            PaneEmpty.Visibility = Visibility.Visible;
+            UpdateStatus();
+            RebuildTabStrip();
+            return;
+        }
+
         _active = tab;
+
         PaneHost.Children.Clear();
         PaneHost.Children.Add(tab.Root);
         PaneEmpty.Visibility = Visibility.Collapsed;
 
+        // 选会话就切到会话画面 —— 单壳里内容区只有一个,
+        // 在树上点一个会话,右边就得显示那个会话。
+        if (_view != AppViewKind.Terminal)
+            ShowView(AppViewKind.Terminal);
+        else
+        {
+            UpdateStatus();
+            RebuildTabStrip();
+        }
+
+        Dispatcher.InvokeAsync(tab.FocusActive, DispatcherPriority.Input);
+    }
+
+    // ---- 剥离 / 收回 ----
+
+    /// <summary>
+    /// 把会话剥离到独立窗口。
+    ///
+    /// 【★ 会话不会重建】
+    /// 底下的连接、终端缓冲、远端会话全都还是原来那一份 ——
+    /// 这里只是把 <c>SessionTab.Root</c> 这个 UI 元素从主窗口挪到新窗口里。
+    /// 所以画面不会闪、SSH 不会重连、正在跑的进程不受影响。
+    ///
+    /// （反过来「收回主窗口」也一样:还是同一个元素挪回去。）
+    /// </summary>
+    private void DetachTab(SessionTab tab)
+    {
+        if (_detached.ContainsKey(tab))
+            return;
+
+        // 主窗口这边先把画面摘掉 —— 一个 UI 元素不能同时挂在两个父节点下。
+        //
+        // 【顺序很重要】必须在 new DetachedSessionWindow(...) 之前摘:
+        // 那个构造函数会把 tab.Root 挂进新窗口,而一个 UI 元素同时只能有一个父节点。
+        // 先挂后摘会抛 "指定的元素已经是另一个元素的逻辑子级"。
+        //
+        // 清空整个 PaneHost 而不是只 Remove —— 里面可能还有别的残留。
+        PaneHost.Children.Clear();
+
+        var window = new DetachedSessionWindow(tab);
+
+        // 关掉独立窗口 = 把会话收回主窗口,而不是断开它。
+        // 用户关窗口的直觉是「这块我先收起来」,不是「把连接杀了」。
+        window.Closed += (_, _) => ReattachTab(tab);
+
+        _detached[tab] = window;
+
+        window.Show();
+
+        // 【主窗口这边把位置腾出来】
+        //
+        // 被分离走的正好是当前会话时,主窗口不能就这么空着 —— 落到还留在主窗口的那个上。
+        // 一个都不剩就显示空状态(「没有会话」)。
+        if (ReferenceEquals(_active, tab))
+        {
+            var visible = _tabs.FirstOrDefault(t => !_detached.ContainsKey(t));
+            if (visible is not null)
+            {
+                ActivateTab(visible);
+                return;
+            }
+
+            _active = null;
+            PaneHost.Children.Clear();
+            PaneEmpty.Visibility = Visibility.Visible;
+            UpdateStatus();
+            RebuildTabStrip();
+            return;
+        }
+
         UpdateStatus();
         RebuildTabStrip();
-        Dispatcher.InvokeAsync(tab.FocusActive, DispatcherPriority.Input);
+    }
+
+    /// <summary>
+    /// 快捷键:分离 / 收回当前会话。
+    ///
+    /// 已经是分离状态的就收回,不然就分离出去。
+    /// </summary>
+    private void ToggleDetachActive()
+    {
+        if (_active is not { } tab)
+            return;
+
+        if (_detached.ContainsKey(tab))
+            ReattachTab(tab);
+        else
+            DetachTab(tab);
+    }
+
+    /// <summary>把独立窗口里的会话收回主窗口的标签栏。</summary>
+    private void ReattachTab(SessionTab tab)    {
+        // 找不到登记 = 这个会话已经被彻底关掉了(不是「关小窗」而是「关会话」)。
+        // 这时不能再把画面塞回主窗口 —— 会话已经 Close 了。
+        if (!_detached.Remove(tab, out var window))
+            return;
+
+        window.DetachContent();
+
+        // 会话已经被主窗口关掉了的话,就别往回捞。
+        if (!_tabs.Contains(tab))
+            return;
+
+        // 【收回来的会话直接显示出来】
+        //
+        // 用户刚点的「关掉那个小窗」,就是想让它回到眼前。
+        // 分离期间它不在主窗口的标签条上、不在画面区里,收回时它就是新出现的一个标签 ——
+        // 自然要切过去,不然用户看到的是「标签多了一个但画面没变」。
+        ActivateTab(tab);
     }
 
     private void CloseTab(SessionTab tab)
@@ -454,6 +946,15 @@ public partial class MainWindow : Window
         var index = _tabs.IndexOf(tab);
         if (index < 0)
             return;
+
+        // 已分离到独立窗口的会话:先把那个小窗关掉。
+        // 注意顺序 —— 关窗会触发 Closed → ReattachTab,所以要在 remove 之前做,
+        // 不然 ReattachTab 里的 Remove 会找不到它。
+        if (_detached.Remove(tab, out var window))
+        {
+            window.DetachContent();
+            window.Close();
+        }
 
         tab.Close();
         _tabs.RemoveAt(index);
@@ -467,9 +968,20 @@ public partial class MainWindow : Window
         // 关掉当前标签后落到相邻的那个;一个都不剩就回工作区,窗口不留一块空白。
         PaneHost.Children.Clear();
         _active = null;
-        if (_tabs.Count > 0)
+
+        // 【落到还留在主窗口的那个】
+        //
+        // 相邻位置的那个可能正好是分离出去的 —— 它不在主窗口显示,
+        // 切过去就等于「画面空着但状态栏说有个会话」。
+        // 挑离关闭掉位置最近的那个可见标签。
+        var visible = _tabs
+            .Where(t => !_detached.ContainsKey(t))
+            .OrderBy(t => Math.Abs(_tabs.IndexOf(t) - index))
+            .FirstOrDefault();
+
+        if (visible is not null)
         {
-            ActivateTab(_tabs[Math.Min(index, _tabs.Count - 1)]);
+            ActivateTab(visible);
             return;
         }
 
@@ -479,6 +991,19 @@ public partial class MainWindow : Window
 
     private void CloseAllTabs()
     {
+        // 独立窗口也得关 —— 它们属于这个会话,主窗口退出时不能留在后台。
+        //
+        // 先把登记清掉再关窗:关窗会触发 Closed → ReattachTab,
+        // 那边的 Remove 就找不到条目了,自然什么也不做(不会把会话又塞回主窗口)。
+        var windows = _detached.Values.ToList();
+        _detached.Clear();
+
+        foreach (var window in windows)
+        {
+            window.DetachContent();
+            window.Close();
+        }
+
         foreach (var tab in _tabs)
             tab.Close();
         _tabs.Clear();
@@ -632,8 +1157,26 @@ public partial class MainWindow : Window
     private void RebuildTabStrip()
     {
         TabStrip.Children.Clear();
+
+        // 【左树跟着一起重建】
+        //
+        // 树上的「会话」组和标签条是同一批会话的两种画法,它们必须同步。
+        // 会话的所有变化(开/关/激活/分离)最后都会走到 RebuildTabStrip,
+        // 所以把树的重建挂在这儿,不用在每个地方都记得补一句。
+        RebuildTree();
+
+        // 【分离出去的会话不在主窗口的标签条上】
+        //
+        // 它已经有了自己的独立窗口,主窗口再留一个标签就是「同一个会话出现两次」——
+        // 用户在两边都看得到它,关哪边都像是关了一半。
+        // 主窗口这一边彻底不显示,收回(关掉独立窗口)时再回来。
         foreach (var tab in _tabs)
+        {
+            if (_detached.ContainsKey(tab))
+                continue;
+
             TabStrip.Children.Add(BuildTabChip(tab));
+        }
 
         // 标签条末尾那个“+”:菜单里选要开什么。手动连接也在这里,
         // 因为它和本机会话一样,属于「开一个新的」。
@@ -681,6 +1224,13 @@ public partial class MainWindow : Window
         };
         title.SetResourceReference(TextBlock.ForegroundProperty, active ? "TextBrush" : "TextDimBrush");
 
+        // 【给标签一个稳定的 UIA 标识】
+        //
+        // 标签是代码拼出来的 Border,UIA 里没有名字,自动化脚本分不清
+        // 「标签条上的那个标签」和「终端画面里恰好有同样文字的一行」。
+        // 打个 AutomationId,脚本就能精确地问「标签条上还有没有这个会话」。
+        AutomationProperties.SetAutomationId(title, "TabTitle:" + tab.Title);
+
         var close = new Button
         {
             Content = "×",
@@ -716,9 +1266,105 @@ public partial class MainWindow : Window
         };
         // 选中的标签用淡色块表示,和顶栏的视图按钮同一套语言。
         chip.SetResourceReference(Border.BackgroundProperty, active ? "AccentFillBrush" : "Transparent");
-        chip.MouseLeftButtonDown += (_, _) => ActivateTab(tab);
+
+        // Border 不是 Control,没有 MouseDoubleClick 事件 —— 自己数点击次数。
+        chip.MouseLeftButtonDown += (_, e) => ActivateTab(tab);
+
+        // 分离出去的会话根本不在标签条上(见 RebuildTabStrip),
+        // 所以这里不需要再处理「双击收回」那套 —— 收回的入口在独立窗口自己身上。
+        chip.ToolTip = $"{tab.Title}(拖出标签条可单独开窗,右键有更多操作)";
+
+        // 右键菜单:分离到独立窗口,和拖出来的效果一样。
+        chip.MouseRightButtonUp += (_, _) => ShowTabMenu(chip, tab);
+
+        // 【浏览器式拖出】按住标签往外拖,拖出标签条就单独开一个窗口。
+        //
+        // 这跟双击标签开新窗口不一样:双击是「复制一份」,拖出是「把这一份搬走」——
+        // 会话不重建,连接不断。
+        AttachTabDrag(chip, tab);
+
         return chip;
     }
+
+    /// <summary>标签的右键菜单。</summary>
+    private void ShowTabMenu(UIElement target, SessionTab tab)
+    {
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = target };
+
+        menu.Items.Add(BuildMenuEntry("分离到独立窗口", () => DetachTab(tab)));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(BuildMenuEntry("关闭会话", () => CloseTab(tab)));
+
+        menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 给标签装上「拖出即分离」的交互。
+    ///
+    /// 判定:按下之后鼠标移动到标签条**外面**,并且确实拖动了一段距离
+    /// (超过 6px,免得只是手抖就算拖),就把它分离出去。
+    /// </summary>
+    private void AttachTabDrag(Border chip, SessionTab tab)
+    {
+        var origin = new Point();
+        var dragging = false;
+
+        chip.MouseLeftButtonDown += (_, e) =>
+        {
+            origin = e.GetPosition(null);
+            dragging = false;
+            chip.CaptureMouse();
+        };
+
+        chip.MouseMove += (_, e) =>
+        {
+            if (e.LeftButton != MouseButtonState.Pressed)
+                return;
+
+            var now = e.GetPosition(null);
+
+            // 还没超过阈值:可能只是点一下,别急着拖。
+            if (!dragging)
+            {
+                if (Math.Abs(now.X - origin.X) < 6 && Math.Abs(now.Y - origin.Y) < 6)
+                    return;
+
+                dragging = true;
+            }
+
+            // 必须拖出标签条才算「撕下来」。还在标签条里挪动就是普通拖动,不管。
+            if (TabStrip.IsMouseDirectlyOver)
+                return;
+
+            chip.ReleaseMouseCapture();
+            dragging = false;
+
+            DetachTab(tab);
+        };
+
+        chip.MouseLeftButtonUp += (_, _) => chip.ReleaseMouseCapture();
+    }
+
+    /// <summary>
+    /// 状态栏左侧显示当前页面的名字。
+    ///
+    /// 单壳之后内容区里有好几页,状态栏得告诉用户「我现在看的是哪一页」——
+    /// 顶栏没有视图切换按钮了,这个位置就是那个信息。
+    /// </summary>
+    private string CurrentPageName() => _tool switch
+    {
+        SessionTree.ToolKind.Hosts => "主机",
+        SessionTree.ToolKind.Monitor => "监控",
+        SessionTree.ToolKind.Keys => "密钥",
+        SessionTree.ToolKind.Proxies => "代理档",
+        SessionTree.ToolKind.Snippets => "代码片段",
+        SessionTree.ToolKind.Notes => "笔记",
+        SessionTree.ToolKind.PortForwarding => "端口转发",
+        SessionTree.ToolKind.KnownHosts => "主机指纹",
+        SessionTree.ToolKind.Logs => "运行日志",
+        SessionTree.ToolKind.Sftp => "文件传输",
+        _ => "工作区",
+    };
 
     private void UpdateStatus()
     {
@@ -730,7 +1376,7 @@ public partial class MainWindow : Window
 
         if (_view != AppViewKind.Terminal)
         {
-            StatusSession.Text = _view == AppViewKind.Vault ? "工作区" : "SFTP";
+            StatusSession.Text = _view == AppViewKind.Vault ? CurrentPageName() : "文件传输";
             StatusSize.Text = "— × —";
             return;
         }
