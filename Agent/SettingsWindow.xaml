@@ -1,36 +1,174 @@
 <Window x:Class="TalosDesk.Agent.SettingsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="模型设置" Width="480" SizeToContent="Height"
+        xmlns:chrome="clr-namespace:TalosDesk.Chrome"
+        Title="设置" Width="620" Height="560"
         Icon="pack://application:,,,/Assets/TalosDesk.ico"
-        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
-        Background="{StaticResource BgBrush}"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource BgBrush}"
         FontFamily="{StaticResource UiFont}">
 
-    <StackPanel Margin="20,18,20,16">
-        <TextBlock Text="接口地址" Foreground="{StaticResource TextDimBrush}"
-                   FontSize="11.5" Margin="0,0,0,6" />
-        <TextBox x:Name="BaseUrlBox" Style="{StaticResource FieldBox}" />
+    <!--
+        单层外壳:WindowStyle=None 去掉系统那条标题栏,WindowChrome 把拖动/双击最大化
+        接管到我们自己的标题栏上。少一栏,内容区多出来一行的高度。
+    -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
 
-        <TextBlock Text="密钥" Foreground="{StaticResource TextDimBrush}"
-                   FontSize="11.5" Margin="0,14,0,6" />
-        <TextBox x:Name="ApiKeyBox" Style="{StaticResource FieldBox}" />
+        <!--
+            一层标题栏:标题 + 三页切换 + 窗口按钮。
 
-        <TextBlock Text="模型" Foreground="{StaticResource TextDimBrush}"
-                   FontSize="11.5" Margin="0,14,0,6" />
-        <TextBox x:Name="ModelBox" Style="{StaticResource FieldBox}" />
+            页签那一排在代码里建(见 BuildTabStrip):放在 UserControl 的内容属性里,
+            x:Name 进不了外层的名字作用域,后面切页就没法改它们的 Tag。
+        -->
+        <chrome:ChromeBar x:Name="Chrome" Grid.Row="0" ShowMaximize="False" />
 
-        <TextBlock Text="单轮最多工具往返次数" Foreground="{StaticResource TextDimBrush}"
-                   FontSize="11.5" Margin="0,14,0,6" />
-        <TextBox x:Name="StepsBox" Style="{StaticResource FieldBox}" Width="90"
-                 HorizontalAlignment="Left" />
+        <!-- ================= 外观 ================= -->
+        <ScrollViewer x:Name="AppearanceScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                      Padding="20,18,20,12">
+            <StackPanel>
+                <TextBlock Text="配色主题" Style="{StaticResource SectionLabel}" Margin="0,0,0,8" />
+                <ItemsControl x:Name="ThemeList">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Cursor="Hand" Margin="0,0,0,8"
+                                    Background="{DynamicResource BgInsetBrush}"
+                                    BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                                    CornerRadius="8" Padding="14,12">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
 
-        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
-            <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"
-                    Foreground="{StaticResource TextDimBrush}" Margin="0,0,6,0" />
-            <Button Style="{StaticResource FlatButton}" Content="保存" Click="OnSave"
-                    Background="{StaticResource AccentFillBrush}"
-                    Foreground="{StaticResource TextBrush}" />
-        </StackPanel>
-    </StackPanel>
+                                    <!-- 配色预览:四块颜色拼的小样,一眼就知道这主题长什么样。 -->
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Border Width="26" Height="34" CornerRadius="4"
+                                                Background="{Binding Preview.Bg}" Margin="0,0,3,0" />
+                                        <Border Width="14" Height="34" CornerRadius="4"
+                                                Background="{Binding Preview.Accent}" Margin="0,0,3,0" />
+                                        <Border Width="14" Height="34" CornerRadius="4"
+                                                Background="{Binding Preview.Text}" />
+                                    </StackPanel>
+
+                                    <StackPanel Grid.Column="1" Margin="14,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextBrush}" />
+                                        <TextBlock Text="{Binding Description}" FontSize="11.5"
+                                                   Foreground="{DynamicResource TextDimBrush}"
+                                                   Margin="0,3,0,0" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <TextBlock Text="终端字体" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
+                <ComboBox x:Name="FontFamilyBox" Style="{StaticResource FieldCombo}"
+                          ItemContainerStyle="{StaticResource FieldComboItem}"
+                          Height="34" SelectionChanged="OnFontFamilyChanged" />
+
+                <TextBlock Text="终端字号" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
+                <StackPanel Orientation="Horizontal">
+                    <Slider x:Name="FontSizeSlider" Width="240" Minimum="9" Maximum="28"
+                            TickFrequency="1" IsSnapToTickEnabled="True"
+                            VerticalAlignment="Center" ValueChanged="OnFontSizeChanged" />
+                    <TextBlock x:Name="FontSizeValue" Width="44" Margin="12,0,0,0"
+                               VerticalAlignment="Center" FontSize="12.5"
+                               Foreground="{DynamicResource TextBrush}" />
+                </StackPanel>
+
+                <!-- 预览:改字号时这里跟着变,不用真去终端里试。 -->
+                <Border Background="{DynamicResource BgInsetBrush}"
+                        BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                        CornerRadius="6" Margin="0,14,0,0" Padding="12,10" Height="62">
+                    <TextBlock x:Name="FontPreview" Text="ls -la  /var/log&#10;user@host:~$ tail -f syslog"
+                               VerticalAlignment="Center" TextWrapping="Wrap" />
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- ================= 快捷键 ================= -->
+        <Grid x:Name="ShortcutPanelHost" Grid.Row="1" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <TextBlock Grid.Row="0" Text="点右边那格,直接按下想要的组合键。按 Esc 取消录制。"
+                       Style="{StaticResource SectionLabel}" Margin="20,14,20,0" TextWrapping="Wrap" />
+
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="20,8,20,12">
+                <ItemsControl x:Name="ShortcutList">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Grid Margin="0,0,0,2">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Name}" FontSize="12.5"
+                                               Foreground="{DynamicResource TextBrush}" />
+                                    <TextBlock Text="{Binding Category}" FontSize="10.5"
+                                               Foreground="{DynamicResource TextFaintBrush}"
+                                               Margin="0,2,0,0" />
+                                </StackPanel>
+                                <Border Grid.Column="1" x:Name="GestureBox" Cursor="Hand"
+                                        Background="{DynamicResource BgInsetBrush}"
+                                        BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                                        CornerRadius="5" Padding="10,4" MinWidth="130">
+                                    <TextBlock x:Name="GestureText" Text="{Binding Gesture}"
+                                               FontSize="11.5" HorizontalAlignment="Center"
+                                               Foreground="{DynamicResource TextBrush}" />
+                                </Border>
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- ================= 模型 ================= -->
+        <ScrollViewer x:Name="ModelScroll" Grid.Row="1" Visibility="Collapsed"
+                      VerticalScrollBarVisibility="Auto" Padding="20,18,20,12">
+            <StackPanel>
+                <TextBlock Text="接口地址" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+                <TextBox x:Name="BaseUrlBox" Style="{StaticResource FieldBox}" />
+
+                <TextBlock Text="密钥" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
+                <TextBox x:Name="ApiKeyBox" Style="{StaticResource FieldBox}" />
+
+                <TextBlock Text="模型" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
+                <TextBox x:Name="ModelBox" Style="{StaticResource FieldBox}" />
+
+                <TextBlock Text="单轮最多工具往返次数" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
+                <TextBox x:Name="StepsBox" Style="{StaticResource FieldBox}" Width="90"
+                         HorizontalAlignment="Left" />
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- 底部按钮 -->
+        <Border Grid.Row="2" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0"
+                Padding="20,12,20,14">
+            <Grid>
+                <TextBlock x:Name="HintText" VerticalAlignment="Center" FontSize="11.5"
+                           Foreground="{DynamicResource TextFaintBrush}" HorizontalAlignment="Left" />
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button Style="{StaticResource FlatButton}" Content="恢复默认" Click="OnResetDefaults"
+                            Foreground="{DynamicResource TextDimBrush}" Margin="0,0,8,0" />
+                    <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"
+                            Foreground="{DynamicResource TextDimBrush}" Margin="0,0,6,0" />
+                    <Button Style="{StaticResource FlatButton}" Content="保存" Click="OnSave"
+                            Background="{DynamicResource AccentFillBrush}"
+                            Foreground="{DynamicResource TextBrush}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
 </Window>
