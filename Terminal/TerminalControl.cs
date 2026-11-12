@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text;
 using System.Windows;
 using System.Windows.Input;
@@ -242,7 +242,7 @@ public sealed class TerminalControl : FrameworkElement
         get => _fontSize;
         set
         {
-            if (value <= 0 || Math.Abs(value - _fontSize) < 0.01)
+        if (value <= 0 || Math.Abs(value - _fontSize) < 0.01)
                 return;
             _fontSize = value;
             _metricsReady = false;
@@ -284,6 +284,72 @@ public sealed class TerminalControl : FrameworkElement
 
     private static Typeface BuildTypeface(FontFamily family) =>
         new(family, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+
+    /// <summary>
+    /// 16 色的 ANSI 调色板(下标 → RGB)。
+    ///
+    /// 主题换了,这套色也要跟着换 —— 否则 ANSI 的白色画在浅色背景上就看不见了。
+    /// 存的是**下标**,渲染时才去调色板取值,所以换主题不需要重跑 ANSI 解析。
+    /// </summary>
+    private uint[] _ansiPalette = BuildDefaultAnsiPalette();
+
+    /// <summary>深色主题下的默认 16 色。</summary>
+    public static uint[] BuildDefaultAnsiPalette() => new uint[]
+    {
+        0x1C1F26, 0xE06C75, 0x98C379, 0xE5C07B, 0x61AFEF, 0xC678DD, 0x56B6C2, 0xD7DAE0,
+        0x5C6370, 0xFF7B86, 0xB5E890, 0xFFD68A, 0x7CC4FF, 0xDDA0F0, 0x6FD6E0, 0xFFFFFF,
+    };
+
+    /// <summary>浅色主题下的 16 色。</summary>
+    public static uint[] BuildLightAnsiPalette() => new uint[]
+    {
+        0x2E3338, 0xC0392B, 0x4E8C3A, 0x9A6D0A, 0x2C5FB8, 0x8E44AD, 0x177A78, 0x4A5158,
+        0x6B7280, 0xD64541, 0x5FA34B, 0xB07C12, 0x3A72D0, 0x9B59B6, 0x1F8C88, 0x1E2226,
+    };
+
+    /// <summary>高对比主题下的 16 色。</summary>
+    public static uint[] BuildContrastAnsiPalette() => new uint[]
+    {
+        0x000000, 0xFF5F5F, 0x00FF9C, 0xFFD700, 0x00D7FF, 0xFF9CFF, 0x00FFD7, 0xFFFFFF,
+        0x808080, 0xFF8080, 0x80FFBC, 0xFFE680, 0x80E6FF, 0xFFC6FF, 0x80FFE6, 0xFFFFFF,
+    };
+
+    /// <summary>换成另一套 ANSI 调色板,并让整屏重画。</summary>
+    public void SetAnsiPalette(uint[] palette)
+    {
+        if (palette.Length < 16)
+            return;
+
+        _ansiPalette = palette;
+        InvalidateAllRows();
+    }
+
+    /// <summary>
+    /// 把格子里的颜色值翻成实际 RGB。
+    ///
+    /// 带 ANSI 标记的是调色板下标,要去当前调色板取;其余是真彩,直接用。
+    /// </summary>
+    private Color ResolveColor(uint value)
+    {
+        if (value == 0)
+            return Colors.Transparent;
+
+        if (VtScreen.IsAnsiColor(value))
+        {
+            var index = VtScreen.AnsiIndex(value);
+            return ColorOf(index < _ansiPalette.Length ? _ansiPalette[index] : 0);
+        }
+
+        return ColorOf(value);
+    }
+
+    /// <summary>
+    /// 主题变了:重画一遍。
+    ///
+    /// 颜色是用 <c>DynamicResource</c> 注入的,资源换了之后依赖属性会自动更新,
+    /// 但**已经画进行缓存的像素不会自动重画** —— 所以这里显式作废一次。
+    /// </summary>
+    public void RefreshTheme() => InvalidateAllRows();
 
     private Color ThemeForeground =>
         (Foreground as SolidColorBrush)?.Color ?? Colors.Gainsboro;
@@ -470,8 +536,8 @@ public sealed class TerminalControl : FrameworkElement
             var cell = x < row.Length ? row[x] : Cell.Blank;
             var has = cell.Inverse || cell.Bg != 0;
             var color = cell.Inverse
-                ? (cell.Fg != 0 ? ColorOf(cell.Fg) : defFg)
-                : ColorOf(cell.Bg);
+                ? (cell.Fg != 0 ? ResolveColor(cell.Fg) : defFg)
+                : ResolveColor(cell.Bg);
             if (has && color == defBg)
                 has = false;
 
@@ -529,8 +595,8 @@ public sealed class TerminalControl : FrameworkElement
             }
 
             var color = cell.Inverse
-                ? (cell.Bg != 0 ? ColorOf(cell.Bg) : defBg)
-                : (cell.Fg != 0 ? ColorOf(cell.Fg) : defFg);
+                ? (cell.Bg != 0 ? ResolveColor(cell.Bg) : defBg)
+                : (cell.Fg != 0 ? ResolveColor(cell.Fg) : defFg);
 
             var wide = x + 1 < row.Length && row[x + 1].IsContinuation;
             if (wide)

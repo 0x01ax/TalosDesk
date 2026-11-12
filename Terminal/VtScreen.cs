@@ -50,11 +50,38 @@ public sealed class VtScreen
     }
 
     // Linux 终端的 16 色在深色背景下的常用取值,与主题保持同一色系。
+    //
+    // 【★ 这里存的是「调色板下标」,不是最终 RGB】
+    // 以前 SGR 颜色在解析时就烘成了 RGB 存进格子,渲染时直接用。
+    // 那样一来 ANSI 的白色(0xFFFFFF)就固定是白的 —— 换到浅色主题,
+    // 白字画在白底上,整屏看不见东西。
+    //
+    // 所以这里存下标,渲染时才去当前主题的调色板里取色。
+    // 主题一换,已经画在屏幕上的内容也跟着变 —— 这才是换主题该有的样子。
     private static readonly uint[] Ansi =
     {
         0x1C1F26, 0xE06C75, 0x98C379, 0xE5C07B, 0x61AFEF, 0xC678DD, 0x56B6C2, 0xD7DAE0,
         0x5C6370, 0xFF7B86, 0xB5E890, 0xFFD68A, 0x7CC4FF, 0xDDA0F0, 0x6FD6E0, 0xFFFFFF,
     };
+
+    /// <summary>
+    /// 标記「这个颜色是调色板下标,不是直接 RGB」的高位。
+    ///
+    /// 真彩(38;2;r;g;b)和 256 色的立方部分都是直接 RGB,不带这个标记。
+    /// </summary>
+    private const uint AnsiFlag = 0x8000_0000;
+
+    /// <summary>把 16 色里的下标编码成「带标记的颜色值」。</summary>
+    public static uint AnsiColor(int index) => AnsiFlag | (uint)index;
+
+    /// <summary>这个颜色值是不是「16 色调色板下标」。</summary>
+    public static bool IsAnsiColor(uint color) => (color & AnsiFlag) != 0;
+
+    /// <summary>取出调色板下标。</summary>
+    public static int AnsiIndex(uint color) => (int)(color & ~AnsiFlag);
+
+    /// <summary>16 色调色板的下标 → RGB(不含标记)。</summary>
+    public static uint AnsiRgb(int index) => Ansi[index];
 
     private Cell[] _cells = Array.Empty<Cell>();
     private int _cols = 80;
@@ -475,22 +502,22 @@ public sealed class VtScreen
                     break;
                 case >= 30 and <= 37:
                     // 粗体把 8 色提亮一档,这是传统终端的约定。
-                    _fg = Ansi[(_bold ? 8 : 0) + (code - 30)];
+                    _fg = AnsiColor((_bold ? 8 : 0) + (code - 30));
                     break;
                 case 39:
                     _fg = 0;
                     break;
                 case >= 40 and <= 47:
-                    _bg = Ansi[code - 40];
+                    _bg = AnsiColor(code - 40);
                     break;
                 case 49:
                     _bg = 0;
                     break;
                 case >= 90 and <= 97:
-                    _fg = Ansi[8 + (code - 90)];
+                    _fg = AnsiColor(8 + (code - 90));
                     break;
                 case >= 100 and <= 107:
-                    _bg = Ansi[8 + (code - 100)];
+                    _bg = AnsiColor(8 + (code - 100));
                     break;
             }
         }
@@ -532,8 +559,9 @@ public sealed class VtScreen
     {
         if (n < 0)
             return 0;
+        // 前 16 个走调色板下标,后面的立方/灰阶是算出来的固定 RGB。
         if (n < 16)
-            return Ansi[n];
+            return AnsiColor(n);
         if (n < 232)
         {
             n -= 16;

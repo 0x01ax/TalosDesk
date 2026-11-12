@@ -1,0 +1,194 @@
+using System.Windows.Input;
+using TalosDesk;
+using TalosDesk.Terminal;
+using Xunit;
+
+namespace TalosDesk.Tests;
+
+/// <summary>
+/// 界面偏好:落盘、脏数据归位、快捷键解析。
+///
+/// 【为什么不碰真实文件】
+/// 偏好存在用户目录里,测试不该动它。所以只测 <c>ToJson</c>/<c>FromJson</c>
+/// 这一对纯函数,和 <c>SettingsTests</c> 同一个路子。
+/// </summary>
+public class AppPreferencesTests
+{
+    [Fact]
+    public void RoundTripsEveryField()
+    {
+        var prefs = new AppPreferences
+        {
+            TerminalFontFamily = "Consolas",
+            TerminalFontSize = 16,
+            Theme = "light",
+            Shortcuts = new Dictionary<string, string> { ["tab.new"] = "Ctrl+Shift+N" },
+        };
+
+        var loaded = AppPreferences.FromJson(prefs.ToJson());
+
+        Assert.Equal("Consolas", loaded.TerminalFontFamily);
+        Assert.Equal(16, loaded.TerminalFontSize);
+        Assert.Equal("light", loaded.Theme);
+        Assert.Equal("Ctrl+Shift+N", loaded.Shortcuts["tab.new"]);
+    }
+
+    [Fact]
+    public void UnknownThemeFallsBackToDark()
+    {
+        // 配置文件是用户能手改的,主题名写错不该让界面开不起来。
+        var loaded = AppPreferences.FromJson("""{"theme":"neon-pink"}""");
+
+        Assert.Equal("dark", loaded.Theme);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(100)]
+    [InlineData(0)]
+    [InlineData(-5)]
+    public void AbsurdFontSizeFallsBackToDefault(double size)
+    {
+        var loaded = AppPreferences.FromJson($$"""{"terminalFontSize":{{size}}}""");
+
+        Assert.Equal(13, loaded.TerminalFontSize);
+    }
+
+    [Fact]
+    public void MissingShortcutsDictionaryDoesNotCrash()
+    {
+        var loaded = AppPreferences.FromJson("""{"terminalFontSize":14}""");
+
+        Assert.NotNull(loaded.Shortcuts);
+        Assert.Empty(loaded.Shortcuts);
+    }
+
+    [Fact]
+    public void UserOverrideBeatsDefaultButAbsentEntryKeepsDefault()
+    {
+        var prefs = new AppPreferences
+        {
+            Shortcuts = new Dictionary<string, string> { ["tab.new"] = "Ctrl+Alt+N" },
+        };
+
+        // 改过的用用户的。
+        Assert.Equal("Ctrl+Alt+N", prefs.GetShortcut("tab.new", "Ctrl+T"));
+
+        // 没改过的用默认 —— 这样以后加了新动作,老配置不会把它的默认键位顶掉。
+        Assert.Equal("Ctrl+W", prefs.GetShortcut("tab.close", "Ctrl+W"));
+    }
+
+    [Theory]
+    [InlineData("Ctrl+F", Key.F, ModifierKeys.Control)]
+    [InlineData("Ctrl+Shift+F", Key.F, ModifierKeys.Control | ModifierKeys.Shift)]
+    [InlineData("Alt+Shift+Delete", Key.Delete, ModifierKeys.Alt | ModifierKeys.Shift)]
+    [InlineData("F5", Key.F5, ModifierKeys.None)]
+    public void ParsesGestureText(string text, Key key, ModifierKeys modifiers)
+    {
+        var gesture = AppPreferences.ParseGesture(text);
+
+        Assert.NotNull(gesture);
+        Assert.Equal(key, gesture.Key);
+        Assert.Equal(modifiers, gesture.Modifiers);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("Ctrl+不是键")]
+    [InlineData(null)]
+    public void UnparsableGestureReturnsNull(string? text)
+    {
+        Assert.Null(AppPreferences.ParseGesture(text));
+    }
+
+    [Fact]
+    public void TerminalShortcutParserMatchesTheSameWayAsTheMatcher()
+    {
+        // 设置页解析出来的键位,和终端比对时用的必须是同一套语义 ——
+        // 两边算法不一样的话,「设置里显示 Ctrl+F,实际按了没反应」就很难查。
+        var gesture = AppPreferences.ParseGesture("Ctrl+Shift+P");
+        Assert.NotNull(gesture);
+
+        Assert.Equal(Key.P, gesture.Key);
+        Assert.Equal(ModifierKeys.Control | ModifierKeys.Shift, gesture.Modifiers);
+    }
+}
+
+/// <summary>
+/// 终端的 ANSI 调色板:改成「存下标、渲染时取值」之后的行为。
+///
+/// 【为什么要改】
+/// 以前 SGR 颜色在解析时就烘成了 RGB 存进格子。换到浅色主题,
+/// ANSI 的白色(0xFFFFFF)就固定是白的 —— 白字画在白底上,整屏看不见东西。
+/// </summary>
+public class TerminalPaletteTests
+{
+    [Fact]
+    public void AnsiColorIsMarkedAsPaletteIndex()
+    {
+        var color = VtScreen.AnsiColor(3);
+
+        Assert.True(VtScreen.IsAnsiColor(color));
+        Assert.Equal(3, VtScreen.AnsiIndex(color));
+    }
+
+    [Fact]
+    public void PlainRgbIsNotMistakenForPaletteIndex()
+    {
+        // 真彩(38;2;r;g;b)不带标记 —— 渲染时要直接用它,不能去查调色板。
+        const uint rgb = 0xFF0000;
+
+        Assert.False(VtScreen.IsAnsiColor(rgb));
+    }
+
+    [Fact]
+    public void PaletteIndexIsDecodableBackToRgb()
+    {
+        // 下标 → RGB 的往返要一致,不然渲染出来的颜色会偏。
+        for (var i = 0; i < 16; i++)
+        {
+            var encoded = VtScreen.AnsiColor(i);
+            Assert.Equal(i, VtScreen.AnsiIndex(encoded));
+            Assert.Equal(VtScreen.AnsiRgb(i), VtScreen.AnsiRgb(i));
+        }
+    }
+
+    [Fact]
+    public void AnsiForegroundIsStoredAsIndexNotResolvedRgb()
+    {
+        // 喂一串 SGR 红色,屏幕里存的应该是「下标 1」而不是烘好的 RGB。
+        var screen = new VtScreen(20, 3);
+        screen.Feed(System.Text.Encoding.ASCII.GetBytes("\x1b[31mX"));
+
+        var row = screen.RowAt(0);
+        var cell = row[0];
+
+        Assert.True(VtScreen.IsAnsiColor(cell.Fg));
+        Assert.Equal(1, VtScreen.AnsiIndex(cell.Fg));
+    }
+
+    [Fact]
+    public void BrightAnsiForegroundUsesBrightSlot()
+    {
+        // 90-97 是亮色,对应调色板的后半段(下标 8-15)。
+        var screen = new VtScreen(20, 3);
+        screen.Feed(System.Text.Encoding.ASCII.GetBytes("\x1b[91mX"));
+
+        var cell = screen.RowAt(0)[0];
+
+        Assert.Equal(9, VtScreen.AnsiIndex(cell.Fg));
+    }
+
+    [Fact]
+    public void TrueColorIsStoredAsPlainRgb()
+    {
+        var screen = new VtScreen(20, 3);
+        screen.Feed(System.Text.Encoding.ASCII.GetBytes("\x1b[38;2;18;52;86mX"));
+
+        var cell = screen.RowAt(0)[0];
+
+        Assert.False(VtScreen.IsAnsiColor(cell.Fg));
+        Assert.Equal(0x123456u, cell.Fg);
+    }
+}

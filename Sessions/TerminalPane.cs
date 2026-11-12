@@ -69,6 +69,9 @@ public sealed class TerminalPane : Grid, IDisposable
         Terminal.SetResourceReference(TerminalControl.SelectionBrushProperty, "TermSelectionBrush");
         Terminal.SetResourceReference(TerminalControl.MonoFontProperty, "MonoFont");
 
+        // 字体/字号来自界面偏好,应用一次就够 —— 之后改了走 ApplyAppearance 热更新。
+        TerminalAppearance.Apply(Terminal);
+
         Terminal.Input += seq => _session?.Write(seq);
         Terminal.GridResized += OnGridResized;
         Terminal.GotKeyboardFocus += (_, _) => Activated?.Invoke(this);
@@ -111,6 +114,14 @@ public sealed class TerminalPane : Grid, IDisposable
 
     /// <summary>键盘焦点交给本窗格。切换标签/分屏后都走这里。</summary>
     public void FocusTerminal() => Terminal.Focus();
+
+    /// <summary>
+    /// 重新套用界面偏好(字体、字号、ANSI 调色板)。
+    ///
+    /// 设置页改了之后要立刻生效,不用重开会话 —— 换字号会重算网格,
+    /// 但会话内容不动,正在跑的命令也不会被打断。
+    /// </summary>
+    public void ApplyAppearance() => TerminalAppearance.Apply(Terminal);
 
     /// <summary>把文本写进会话(命令回显、粘贴都以这个入口)。</summary>
     public void Send(string text) => _session?.Write(text);
