@@ -1,7 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
+using TalosDesk.Chrome;
 using TalosDesk.Hosts;
-using TalosDesk.Theming;
 
 namespace TalosDesk.Views;
 
@@ -22,6 +22,9 @@ public partial class ProxyDialog : Window
     {
         InitializeComponent();
 
+        // 单层外壳:去掉系统标题栏,我们自己画一层。
+        ChromeHost.Apply(this);
+
         _proxy = existing is null ? new ProxyRecord() : Clone(existing);
         _kind = _proxy.Kind;
         _device = DeviceStore.Instance.Devices.FirstOrDefault(d => d.Id == _proxy.DeviceId);
@@ -40,12 +43,6 @@ public partial class ProxyDialog : Window
         RefreshDeviceButton();
 
         Loaded += (_, _) => NameBox.Focus();
-    }
-
-    protected override void OnSourceInitialized(EventArgs e)
-    {
-        base.OnSourceInitialized(e);
-        DarkTitleBar.Apply(this);
     }
 
     private static ProxyRecord Clone(ProxyRecord source) => new()

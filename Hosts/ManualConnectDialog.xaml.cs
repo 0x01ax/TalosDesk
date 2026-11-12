@@ -1,6 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
-using TalosDesk.Theming;
+using TalosDesk.Chrome;
 
 namespace TalosDesk.Hosts;
 
@@ -21,15 +21,13 @@ public partial class ManualConnectDialog : Window
     public bool SaveToVault => SaveCheck.IsChecked == true;
     public HostProtocol Protocol => _protocol;
 
-    protected override void OnSourceInitialized(EventArgs e)
-    {
-        base.OnSourceInitialized(e);
-        DarkTitleBar.Apply(this);
-    }
-
     public ManualConnectDialog()
     {
         InitializeComponent();
+
+        // 单层外壳:去掉系统标题栏,我们自己画一层。
+        ChromeHost.Apply(this);
+
         ApplyProtocol();
         Loaded += (_, _) => HostBox.Focus();
     }

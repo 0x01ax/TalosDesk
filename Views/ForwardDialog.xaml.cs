@@ -1,7 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
+using TalosDesk.Chrome;
 using TalosDesk.Hosts;
-using TalosDesk.Theming;
 
 namespace TalosDesk.Views;
 
@@ -22,6 +22,9 @@ public partial class ForwardDialog : Window
     {
         InitializeComponent();
 
+        // 单层外壳:去掉系统标题栏,我们自己画一层。
+        ChromeHost.Apply(this);
+
         _rule = existing is null ? new ForwardRule() : Clone(existing);
         _direction = _rule.Direction;
         _device = ForwardStore.Instance.FindDevice(_rule)
@@ -38,12 +41,6 @@ public partial class ForwardDialog : Window
         RefreshDeviceButton();
 
         Loaded += (_, _) => NameBox.Focus();
-    }
-
-    protected override void OnSourceInitialized(EventArgs e)
-    {
-        base.OnSourceInitialized(e);
-        DarkTitleBar.Apply(this);
     }
 
     private static ForwardRule Clone(ForwardRule source) => new()

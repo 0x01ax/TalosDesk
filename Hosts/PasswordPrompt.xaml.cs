@@ -1,5 +1,5 @@
 using System.Windows;
-using TalosDesk.Theming;
+using TalosDesk.Chrome;
 
 namespace TalosDesk.Hosts;
 
@@ -8,15 +8,13 @@ public partial class PasswordPrompt : Window
 {
     public string Password => Input.Password;
 
-    protected override void OnSourceInitialized(EventArgs e)
-    {
-        base.OnSourceInitialized(e);
-        DarkTitleBar.Apply(this);
-    }
-
     public PasswordPrompt(DeviceRecord device)
     {
         InitializeComponent();
+
+        // 单层外壳:去掉系统标题栏,我们自己画一层。
+        ChromeHost.Apply(this);
+
         TargetText.Text = $"{device.Target}:{device.Port}";
         Loaded += (_, _) => Input.Focus();
     }
