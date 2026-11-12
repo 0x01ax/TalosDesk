@@ -1,0 +1,161 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Windows.Input;
+
+namespace TalosDesk;
+
+/// <summary>
+/// 应用的界面偏好:终端字体/字号、配色主题、快捷键。
+///
+/// 【为什么和 <see cref="Agent.Settings"/> 分开】
+/// 模型地址和密钥是「agent 那一块」的属性;这些是「整个窗口」的属性。
+/// 混在一个文件里,以后 agent 面板重构就会牵连到界面偏好。
+///
+/// 【为什么落盘在用户目录】
+/// 免安装版可能被放在只读路径下,而且字体/主题是跟着人走的,不该跟着程序走。
+///
+/// 【★ 快捷键存的是「动作 id → 键位」,不是「键位 → 动作」】
+/// 一个动作可以有多套键位(比如查找既有 Ctrl+F 也有 Ctrl+Shift+F),
+/// 而一个键位只能对应一个动作。存反了就没法支持「一个动作多个键」。
+/// </summary>
+public sealed class AppPreferences
+{
+    /// <summary>终端字体族(等宽)。空表示用主题里的默认 MonoFont。</summary>
+    public string TerminalFontFamily { get; set; } = "";
+
+    /// <summary>终端字号(逻辑像素)。</summary>
+    public double TerminalFontSize { get; set; } = 13;
+
+    /// <summary>配色主题 id,见 <see cref="ThemePalette"/>。</summary>
+    public string Theme { get; set; } = "dark";
+
+    /// <summary>
+    /// 快捷键覆盖表:动作 id → 键位文本(比如 "Ctrl+Shift+F")。
+    ///
+    /// 只有**用户改过**的动作才进这张表;没进的就用动作自己的默认键位。
+    /// 这样以后加了新动作、老配置里没有,也不会把新动作的默认键位顶掉。
+    /// </summary>
+    public Dictionary<string, string> Shortcuts { get; set; } = new();
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    /// <summary>全局唯一实例。应用起来的时候读一次,改完存一次。</summary>
+    public static AppPreferences Instance { get; private set; } = new();
+
+    public static string Directory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TalosDesk");
+
+    public static string FilePath => Path.Combine(Directory, "preferences.json");
+
+    /// <summary>读偏好。读不出来就用默认值,不该因为配置坏了就开不了窗口。</summary>
+    public static AppPreferences Load()
+    {
+        try
+        {
+            if (!File.Exists(FilePath))
+                return new AppPreferences();
+
+            var prefs = FromJson(File.ReadAllText(FilePath));
+            Instance = prefs;
+            return prefs;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"读取界面偏好失败: {ex.Message}");
+            return new AppPreferences();
+        }
+    }
+
+    public void Save()
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(Directory);
+            File.WriteAllText(FilePath, ToJson());
+            Instance = this;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"保存界面偏好失败: {ex.Message}");
+        }
+    }
+
+    internal static AppPreferences FromJson(string json)
+    {
+        var prefs = JsonSerializer.Deserialize<AppPreferences>(json, JsonOptions) ?? new AppPreferences();
+
+        // 配置文件是用户能改的,脏数据一律归位,别让它把界面弄坏。
+        if (prefs.TerminalFontSize < 8 || prefs.TerminalFontSize > 40)
+            prefs.TerminalFontSize = 13;
+        if (!ThemePalette.IsKnown(prefs.Theme))
+            prefs.Theme = "dark";
+        prefs.Shortcuts ??= new Dictionary<string, string>();
+
+        return prefs;
+    }
+
+    internal string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
+
+    /// <summary>取动作当前的键位:用户改过就用用户的,否则用默认。</summary>
+    public string GetShortcut(string actionId, string fallback)
+    {
+        if (Shortcuts.TryGetValue(actionId, out var value) && !string.IsNullOrWhiteSpace(value))
+            return value;
+        return fallback;
+    }
+
+    /// <summary>把「Ctrl+Shift+F」这样的文本翻成 WPF 的 KeyGesture。翻不了就返回 null。</summary>
+    public static KeyGesture? ParseGesture(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return null;
+
+        try
+        {
+            // 【★ 必须走 KeyNames 而不是 Enum.Parse】
+            // Enum.Parse(typeof(Key), "3") 不报错 —— 它按数值解析,而 3 正好是 Key.Tab。
+            // 于是「Ctrl+3」会静悄悄变成「Ctrl+Tab」,按下去切标签页,谁也看不出来。
+            if (!KeyNames.TryParse(text.Split('+').Last().Trim(), out var key))
+                return null;
+
+            return new KeyGesture(key, ParseModifiers(text));
+        }
+        catch (Exception)
+        {
+            // 用户手改配置文件写了个看不懂的键位 —— 当它没配,别让整个设置页起不来。
+            return null;
+        }
+    }
+
+    private static ModifierKeys ParseModifiers(string text)
+    {
+        var mods = ModifierKeys.None;
+        foreach (var part in text.Split('+', StringSplitOptions.RemoveEmptyEntries))
+        {
+            switch (part.Trim().ToLowerInvariant())
+            {
+                case "ctrl" or "control":
+                    mods |= ModifierKeys.Control;
+                    break;
+                case "shift":
+                    mods |= ModifierKeys.Shift;
+                    break;
+                case "alt":
+                    mods |= ModifierKeys.Alt;
+                    break;
+                case "win" or "windows" or "meta":
+                    mods |= ModifierKeys.Windows;
+                    break;
+            }
+        }
+
+        return mods;
+    }
+}
