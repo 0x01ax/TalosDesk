@@ -6,23 +6,26 @@
     <!--
         SFTP:左边本机、右边远端,中间可拖的分隔条。
         底下的传输区常驻,传完也留着记录 —— 运维要看的是"刚才那份到底传没传上去"。
+
+        【单壳】这一页现在跟工作区的页面共用同一个内容区,
+        所以工具栏的高度跟 VaultView 一样(54px),两页来回切的时候标题栏不跳。
     -->
-    <Grid Background="{StaticResource BgBrush}">
+    <Grid Background="{DynamicResource BgBrush}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="44" />
+            <RowDefinition Height="54" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <!-- 工具栏 -->
-        <Border Grid.Row="0" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1">
-            <Grid Margin="14,0">
+        <Border Grid.Row="0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <Grid Margin="18,0">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="SFTP" FontSize="13" FontWeight="SemiBold"
-                               Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" />
+                    <TextBlock Text="文件传输" FontSize="15" FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
 
                     <Button x:Name="HostPickerButton" Style="{StaticResource ChromeButton}"
-                            Margin="10,0,0,0" Height="26" Click="OnPickHost" ToolTip="选已保存的主机,或手动输入一台">
+                            Margin="14,0,0,0" Height="26" Click="OnPickHost" ToolTip="选已保存的主机,或手动输入一台">
                         <StackPanel Orientation="Horizontal">
                             <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconHosts}"
                                   Width="12" Height="12" Margin="0,0,6,0"
@@ -31,7 +34,7 @@
                                        VerticalAlignment="Center" />
                             <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconChevronDown}"
                                   Width="10" Height="10" Margin="6,1,0,0"
-                                  Stroke="{StaticResource TextFaintBrush}" />
+                                  Stroke="{DynamicResource TextFaintBrush}" />
                         </StackPanel>
                     </Button>
 
@@ -41,15 +44,15 @@
                             Click="OnDisconnect" IsEnabled="False" Content="断开" />
 
                     <TextBlock x:Name="StatusText" Text="未连接" FontSize="11.5" Margin="12,0,0,0"
-                               Foreground="{StaticResource TextFaintBrush}" VerticalAlignment="Center" />
+                               Foreground="{DynamicResource TextFaintBrush}" VerticalAlignment="Center" />
                 </StackPanel>
 
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <Button x:Name="UploadButton" Style="{StaticResource FlatButton}" Padding="10,5"
-                            Click="OnUpload" Foreground="{StaticResource TextDimBrush}" Content="上传到远端" />
+                            Click="OnUpload" Foreground="{DynamicResource TextDimBrush}" Content="上传到远端" />
                     <Button x:Name="DownloadButton" Style="{StaticResource FlatButton}" Padding="10,5"
                             Margin="4,0,0,0" Click="OnDownload"
-                            Foreground="{StaticResource TextDimBrush}" Content="下载到本机" />
+                            Foreground="{DynamicResource TextDimBrush}" Content="下载到本机" />
                 </StackPanel>
             </Grid>
         </Border>
@@ -69,11 +72,11 @@
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <Border Grid.Row="0" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1">
+                <Border Grid.Row="0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
                     <Grid Margin="12,0,8,0">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBlock Text="本机" FontSize="11.5" VerticalAlignment="Center"
-                                       Foreground="{StaticResource TextFaintBrush}" />
+                                       Foreground="{DynamicResource TextFaintBrush}" />
                             <TextBox x:Name="LocalPathBox" Style="{StaticResource GhostText}"
                                      Width="200" Margin="8,0,0,0" FontSize="11.5"
                                      AcceptsReturn="False" TextWrapping="NoWrap"
@@ -81,7 +84,7 @@
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                             <Button Style="{StaticResource ChromeButton}" FontSize="11.5" Click="OnNewLocalFolder"
-                                    Foreground="{StaticResource TextDimBrush}" Content="新建文件夹" Margin="0,0,2,0" />
+                                    Foreground="{DynamicResource TextDimBrush}" Content="新建文件夹" Margin="0,0,2,0" />
                             <Button Style="{StaticResource ChromeButton}"
                                     Click="OnLocalUp" ToolTip="上一级">
                                 <Path Style="{StaticResource Glyph}" Data="{StaticResource IconUp}" Width="14" Height="14" />
@@ -95,7 +98,7 @@
                 </ScrollViewer>
             </Grid>
 
-            <GridSplitter Grid.Column="1" HorizontalAlignment="Stretch" Background="{StaticResource BgElevBrush}" />
+            <GridSplitter Grid.Column="1" HorizontalAlignment="Stretch" Background="{DynamicResource BgElevBrush}" />
 
             <!-- 远端 -->
             <Grid Grid.Column="2">
@@ -104,23 +107,23 @@
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <Border Grid.Row="0" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1">
+                <Border Grid.Row="0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
                     <Grid Margin="12,0,8,0">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBlock x:Name="RemoteTitle" Text="远端" FontSize="11.5" VerticalAlignment="Center"
-                                       Foreground="{StaticResource TextFaintBrush}" />
+                                       Foreground="{DynamicResource TextFaintBrush}" />
                             <TextBlock x:Name="RemotePathText" Text="/" FontSize="11.5" Margin="8,0,0,0"
                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="240"
-                                       Foreground="{StaticResource TextDimBrush}" />
+                                       Foreground="{DynamicResource TextDimBrush}" />
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                             <Button Style="{StaticResource ChromeButton}" FontSize="11.5" Click="OnNewRemoteFolder"
-                                    Foreground="{StaticResource TextDimBrush}" Content="新建目录" Margin="0,0,2,0" />
+                                    Foreground="{DynamicResource TextDimBrush}" Content="新建目录" Margin="0,0,2,0" />
                             <Button Style="{StaticResource ChromeButton}" Click="OnRemoteUp" ToolTip="上一级">
                                 <Path Style="{StaticResource Glyph}" Data="{StaticResource IconUp}" Width="14" Height="14" />
                             </Button>
                             <Button Style="{StaticResource ChromeButton}" FontSize="11.5" Click="OnRemoteRefresh"
-                                    Foreground="{StaticResource TextDimBrush}" Content="刷新" Margin="2,0,0,0" />
+                                    Foreground="{DynamicResource TextDimBrush}" Content="刷新" Margin="2,0,0,0" />
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -132,8 +135,8 @@
         </Grid>
 
         <!-- 传输区 -->
-        <Border Grid.Row="2" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0"
-                Background="{StaticResource BgElevBrush}">
+        <Border Grid.Row="2" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0"
+                Background="{DynamicResource BgElevBrush}">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="28" />
@@ -142,9 +145,9 @@
 
                 <Grid Grid.Row="0" Margin="12,0,10,0">
                     <TextBlock Text="传输" FontSize="11.5" VerticalAlignment="Center"
-                               Foreground="{StaticResource TextDimBrush}" />
+                               Foreground="{DynamicResource TextDimBrush}" />
                     <Button Style="{StaticResource ChromeButton}" HorizontalAlignment="Right" Click="OnClearTransfers"
-                            FontSize="11" Foreground="{StaticResource TextFaintBrush}" Content="清空已完成" />
+                            FontSize="11" Foreground="{DynamicResource TextFaintBrush}" Content="清空已完成" />
                 </Grid>
 
                 <ScrollViewer Grid.Row="1" MaxHeight="132" VerticalScrollBarVisibility="Auto">

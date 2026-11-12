@@ -1,0 +1,66 @@
+<UserControl x:Class="TalosDesk.Chrome.SessionTree"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="{StaticResource UiFont}"
+             Background="Transparent">
+
+    <!--
+        左边常驻的那棵树。
+
+        三段:
+          会话 —— 已经开着的会话
+          主机 —— 主机树(按分组),单击打开主机页,双击直接连
+          工具 —— 监控/密钥/代理档/片段/笔记/转发/指纹/日志/SFTP
+
+        树里没有「视图切换」那三个按钮 —— 选中哪一项,右边的内容区就换成什么。
+        折叠后文字全藏掉,只剩图标,树收窄,内容区变宽。
+    -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- 树自己的标题行 -->
+        <Grid Grid.Row="0" Margin="14,12,10,4">
+            <TextBlock Text="TALOS" FontSize="10.5" FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextFaintBrush}"
+                       VerticalAlignment="Center" />
+            <Button x:Name="CollapseButton" Style="{StaticResource ChromeButton}"
+                    HorizontalAlignment="Right" VerticalAlignment="Center"
+                    Click="OnToggleCollapse" ToolTip="折叠这棵树"
+                    AutomationProperties.Name="折叠树">
+                <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconTree}" Width="13" Height="13" />
+            </Button>
+        </Grid>
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Margin="10,2,6,12">
+
+                <!-- 会话 -->
+                <Grid Margin="4,10,2,0">
+                    <TextBlock x:Name="SessionHeader" Text="会话"
+                               Style="{StaticResource TreeSectionLabel}" />
+                    <Button x:Name="NewSessionButton" Style="{StaticResource ChromeButton}"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Click="OnNewSession" ToolTip="新建会话"
+                            AutomationProperties.Name="新建会话">
+                        <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconPlus}"
+                              Width="12" Height="12" />
+                    </Button>
+                </Grid>
+                <StackPanel x:Name="SessionList" />
+
+                <!-- 主机 -->
+                <TextBlock x:Name="HostHeader" Text="主机"
+                           Style="{StaticResource TreeSectionLabel}" />
+                <StackPanel x:Name="HostList" />
+
+                <!-- 工具 -->
+                <TextBlock x:Name="ToolHeader" Text="工具"
+                           Style="{StaticResource TreeSectionLabel}" />
+                <StackPanel x:Name="ToolList" />
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

@@ -27,36 +27,21 @@ public enum VaultSection
 }
 
 /// <summary>
-/// 左侧工作区视图。分成三块:分区导航、页面、右侧详情面板。
+/// 工作区视图。纯内容区:工具栏 + 页面 + 右侧详情面板。
 ///
 /// 这里只负责"看"和"选",连接与新建交给窗口 —— 会话的生死归 MainWindow 管,
 /// 视图不该持有会话。
+///
+/// 【原来左边那根分区导航没了】
+/// 那些分区(主机/监控/密钥/…)挪到主窗口左侧那棵树里了(见 Chrome/SessionTree)。
+/// 这里只管渲染页面,当前显示哪一页由外部调 <see cref="ShowSection"/> 决定。
 /// </summary>
 public partial class VaultView : UserControl
 {
-    private sealed record NavEntry(VaultSection Section, string Label, string IconKey);
-
-    private static readonly NavEntry[] Entries =
-    {
-        new(VaultSection.Hosts, "主机", "IconHosts"),
-        new(VaultSection.Monitor, "监控", "IconMonitor"),
-        new(VaultSection.Keys, "密钥", "IconKey"),
-        new(VaultSection.Proxies, "代理档", "IconProxy"),
-        new(VaultSection.Snippets, "代码片段", "IconSnippet"),
-        new(VaultSection.Notes, "笔记", "IconNote"),
-        new(VaultSection.PortForwarding, "端口转发", "IconPort"),
-        new(VaultSection.KnownHosts, "主机指纹", "IconShield"),
-        new(VaultSection.Logs, "运行日志", "IconLogs"),
-    };
-
-    private readonly Dictionary<VaultSection, Button> _navButtons = new();
-    private readonly List<TextBlock> _navLabels = new();
-
     private HostViewMode _hostView = HostViewMode.Grid;
     private HostSort _hostSort = HostSort.Name;
     private string _hostFilter = "";
     private DeviceRecord? _selectedHost;
-    private bool _navCollapsed;
 
     public VaultSection CurrentSection { get; private set; } = VaultSection.Hosts;
 
@@ -69,12 +54,9 @@ public partial class VaultView : UserControl
     /// <summary>要打开本机 shell。参数是 powershell / cmd。</summary>
     public event Action<string>? LocalShellRequested;
 
-    public event Action? SettingsRequested;
-
     public VaultView()
     {
         InitializeComponent();
-        BuildNav();
         Select(VaultSection.Hosts);
 
         // 转发隧道在后台建连/断开,状态回来说不准用户正停在这一页,统一由它重画。
@@ -83,50 +65,11 @@ public partial class VaultView : UserControl
 
     // ---- 导航 ----
 
-    private void BuildNav()
-    {
-        foreach (var entry in Entries)
-        {
-            var icon = new Path { Style = GlyphStyle() };
-            icon.SetResourceReference(Path.DataProperty, entry.IconKey);
-
-            var label = new TextBlock
-            {
-                Text = entry.Label,
-                FontSize = 12.5,
-                Margin = new Thickness(10, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            _navLabels.Add(label);
-
-            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            row.Children.Add(icon);
-            row.Children.Add(label);
-
-            var button = new Button { Style = (Style)FindResource("NavItem"), Content = row };
-            // 内容本身是「图标 + 文本」的组合,不给名字的话 UIA(以及屏幕阅读器)读到的是空字符串。
-            AutomationProperties.SetName(button, entry.Label);
-            button.Click += (_, _) => Select(entry.Section);
-
-            // 图标跟着按钮前景色走:选中时按钮前景变亮,图标也跟着亮。
-            icon.SetBinding(Shape.StrokeProperty, new Binding(nameof(Control.Foreground)) { Source = button });
-
-            _navButtons[entry.Section] = button;
-            NavPanel.Children.Add(button);
-        }
-
-        _navLabels.Add(NavSettingsLabel);
-    }
-
     private Style GlyphStyle() => (Style)FindResource("Glyph");
 
     private void Select(VaultSection section)
     {
         CurrentSection = section;
-
-        foreach (var (key, button) in _navButtons)
-            button.Tag = key == section ? "active" : null;
-        NavSettingsButton.Tag = null;
 
         CloseAside();
         BuildToolbar();
@@ -165,24 +108,6 @@ public partial class VaultView : UserControl
                 break;
         }
     }
-
-    private void OnToggleNav(object sender, RoutedEventArgs e)
-    {
-        _navCollapsed = !_navCollapsed;
-        NavColumn.Width = new GridLength(_navCollapsed ? 56 : 208);
-
-        foreach (var label in _navLabels)
-            label.Visibility = _navCollapsed ? Visibility.Collapsed : Visibility.Visible;
-
-        NavTitlePanel.Visibility = _navCollapsed ? Visibility.Collapsed : Visibility.Visible;
-        // 折叠后标题让位,折叠按钮改成靠左,不然 56px 里会挤成一团。
-        NavCollapseButton.HorizontalAlignment = _navCollapsed ? HorizontalAlignment.Center : HorizontalAlignment.Right;
-        NavSettingsButton.HorizontalContentAlignment = _navCollapsed
-            ? HorizontalAlignment.Center
-            : HorizontalAlignment.Left;
-    }
-
-    private void OnOpenSettings(object sender, RoutedEventArgs e) => SettingsRequested?.Invoke();
 
     // ---- 工具栏 ----
 
@@ -658,7 +583,12 @@ public partial class VaultView : UserControl
 
     // ---- 对外 ----
 
-    /// <summary>设备清单变了(新建/编辑/删除/连接过)之后调,重建当前页面。</summary>
+    /// <summary>
+    /// 设备清单变了(新建/编辑/删除/连接过)之后调,重建当前页面。
+    ///
+    /// 内部自己改设备清单(比如删除)时也会走这里 —— 外面得知道清单变了,
+    /// 好把左树的主机组一起重画。
+    /// </summary>
     public void ReloadHosts()
     {
         BuildToolbar();
@@ -670,7 +600,12 @@ public partial class VaultView : UserControl
         // 详情面板是叠在列表旁的独立区,RenderHostsPage 不会碰它。编辑后若不重刷,
         // 用户眼前的详情还是旧值 —— 从详情面板点「编辑」保存,看着就像「没生效」。
         RefreshAside();
+
+        HostsChanged?.Invoke();
     }
+
+    /// <summary>设备清单变了。外部据此重建左树的主机组。</summary>
+    public event Action? HostsChanged;
 
     public void ShowSection(VaultSection section) => Select(section);
 }
