@@ -12,15 +12,27 @@ public partial class App : Application
     /// </summary>
     public static (string Host, int Port, string User, string Password)? RdpVerify { get; private set; }
 
+    /// <summary>
+    /// 验收用的命令行开关:<c>--settings</c> 启动就直接打开设置窗口。
+    /// 只在开发期手工敲,正常启动不带这个参数,窗口行为一点不受影响。
+    /// </summary>
+    public static bool OpenSettings { get; private set; }
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
         // 日志是队列 + 后台批量写的(见 AppLog)。进程真要倒下时得把队列里剩下的行抢出来,
         // 否则崩溃现场恰好是“最后 250 毫秒”——也就是最想看的那段。
-        AppDomain.CurrentDomain.UnhandledException += (_, _) => AppLog.Flush();
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            var e0 = args.ExceptionObject as Exception;
+            AppLog.Write($"未处理异常: {e0}");
+            AppLog.Flush();
+        };
 
         RdpVerify = ParseRdpVerify(e.Args);
+        OpenSettings = Array.IndexOf(e.Args, "--settings") >= 0;
 
         // 启动就把运行环境的判断依据记下来:本机终端点不开时,先看这一行是谁拉起的、权限到哪一级。
         // 日志位置也一并写,免得事后去猜它到底写到哪个文件里了。

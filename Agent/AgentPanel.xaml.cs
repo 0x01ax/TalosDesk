@@ -41,6 +41,9 @@ public partial class AgentPanel : UserControl
     /// <summary>当前活动终端窗格。窗口切换标签/分屏时要更新它。</summary>
     public Func<TerminalPane?>? PaneProvider { get; set; }
 
+    /// <summary>模型配置。设置窗口要改的就是这一份 —— 别处再 Load 一份就成了两份了。</summary>
+    public Settings ModelSettings => _settings;
+
     /// <summary>所有会话标题,给 list_sessions 用。</summary>
     public Func<IReadOnlyList<string>>? SessionProvider { get; set; }
 
@@ -69,10 +72,19 @@ public partial class AgentPanel : UserControl
 
     private void OnOpenSettings(object sender, RoutedEventArgs e) => ShowSettingsDialog();
 
-    /// <summary>顶栏的设置入口也走这里:模型地址和密钥只存在这一个地方。</summary>
+    /// <summary>
+    /// 顶栏的设置入口也走这里:模型地址和密钥只存在这一个地方。
+    ///
+    /// 设置窗口现在有外观/快捷键/模型三页,外观和快捷键是即时生效的。
+    /// 这个入口在助手面板里,拿不到主窗口的回调 —— 那就让主窗口那边自己挂。
+    /// </summary>
     public void ShowSettingsDialog()
     {
-        var window = new SettingsWindow(_settings) { Owner = Window.GetWindow(this) };
+        var window = new SettingsWindow(_settings, AppPreferences.Instance)
+        {
+            Owner = Window.GetWindow(this),
+        };
+
         window.ShowDialog();
     }
 
