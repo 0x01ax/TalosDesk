@@ -412,7 +412,7 @@ internal static class MediaFoundationH264
     /// <summary>
     /// 向解码器要它支持的输出类型并设置上去。
     /// </summary>
-    private static bool TrySetOutputType(IMFTransform transform, out string note)
+    internal static bool TrySetOutputType(IMFTransform transform, out string note)
     {
         note = "";
 
@@ -448,9 +448,292 @@ internal static class MediaFoundationH264
     }
 
     /// <summary>
+    /// 按 **AUD(NAL type 9)** 把码流分组为「访问单元」(AU)。
+    ///
+    /// 【★ 为什么必须按 AUD 切,不能按 VCL NAL 切】
+    /// 一帧画面在 H.264 里可能被编码成**多个 slice**(实测服务端每个画面都发 4 个 slice)。
+    /// 解码器要收齐这一帧的所有 slice 才吐一帧 —— 只喂 1/4 帧的话,
+    /// ProcessOutput 会一直返回 MF_E_TRANSFORM_NEED_MORE_INPUT,永远出不来画面。
+    ///
+    /// 旧的 <see cref="SplitAccessUnits"/> 按「遇到一个 VCL NAL(type 1/5)就切一刀」,
+    /// 于是把一帧的 4 个 slice 拆成 4 个 AU —— 这正是之前 AVC444 帧帧失败的直接原因。
+    ///
+    /// 【★ 切分规则:AUD 到下一个 AUD 之间 = 一个完整 AU】
+    /// AUD(Access Unit Delimiter)是 H.264 专门用来标记「访问单元边界」的 NAL。
+    /// 一个 AU 可能含多个 slice,也可能含 SEI/SPS/PPS —— 全部归在一起。
+    /// 所以正确规则是:**遇到 AUD 就开一个新 AU,遇到下一个 AUD 才收尾**,
+    /// 而不是遇到 slice 就收尾。
+    ///
+    /// 实测服务端每块码流的结构:
+    ///   块 000 = AUD, SPS, PPS, SEI×2, IDR×4   → 1 个 AU
+    ///   块 001 = AUD, P×4                       → 1 个 AU
+    /// 每块开头都有 AUD,正好对齐「一块 = 一帧」。
+    ///
+    /// 【兼容性】没有 AUD 的码流(比如老服务器的 AVC420)退回按 VCL 切,
+    /// 保持和以前一致的行为。
+    /// </summary>
+    public static List<byte[]> SplitAccessUnitsByAud(byte[] data)
+    {
+        var nals = SplitAnnexB(data);
+        if (!nals.Any(n => n.Type == 9))
+            return SplitAccessUnits(data);
+
+        var result = new List<byte[]>();
+        var current = new List<byte>();
+        var seenAud = false;
+
+        foreach (var nal in nals)
+        {
+            if (nal.Type == 9)
+            {
+                // AUD 是分界符:上一个 AU 到此结束(含它的参数集)。
+                if (seenAud && current.Count > 0)
+                {
+                    result.Add(current.ToArray());
+                    current.Clear();
+                }
+
+                current.AddRange(nal.Data);
+                seenAud = true;
+                continue;
+            }
+
+            current.AddRange(nal.Data);
+        }
+
+        if (current.Count > 0)
+            result.Add(current.ToArray());
+
+        return result;
+    }
+
+    /// <summary>
+    /// 开一个常驻的解码会话:枚举解码器 → 激活 → 设置输入/输出类型 → BEGIN_STREAMING。
+    ///
+    /// 【和 TryDecodeAnnexB 的区别】那个是「一次性」的:解完一整段就 END_OF_STREAM+DRAIN
+    /// 把解码器丢掉。这个是给 AVC444 用的 —— 那边的码块是一条**连续的**码流,
+    /// P 帧要引用前一帧,解码器必须跨块存活。
+    ///
+    /// 返回 null 表示开不出来(硬件和软解都试过了),原因在 <paramref name="note"/>。
+    /// </summary>
+    public static IMFTransform? TryCreateSession(out string note)
+    {
+        return TryCreateSession(hardwareFirst: true, out note);
+    }
+
+    /// <summary>
+    /// 开一个常驻的解码会话,可指定优先用硬件还是软件解码。
+    ///
+    /// 【为什么有时要指定软件】硬件解码器(DXVA)有较深的流水线:
+    /// 实测它要攒够约 22 帧才吐第一帧,之后才稳定成一帧一帧出。
+    /// 软件解码器没有这个攒批行为,延迟低得多。
+    /// </summary>
+    public static unsafe IMFTransform? TryCreateSession(bool hardwareFirst, out string note)
+    {
+        note = "";
+
+        if (!EnsureStarted(out note))
+            return null;
+
+        var inputType = new MFT_REGISTER_TYPE_INFO
+        {
+            guidMajorType = PInvoke.MFMediaType_Video,
+            guidSubtype = PInvoke.MFVideoFormat_H264,
+        };
+
+        var lastNote = "";
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var useHardware = hardwareFirst ? attempt == 0 : attempt == 1;
+            var flags = useHardware
+                ? MFT_ENUM_FLAG.MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG.MFT_ENUM_FLAG_SORTANDFILTER
+                : MFT_ENUM_FLAG.MFT_ENUM_FLAG_SORTANDFILTER;
+
+            var hr = PInvoke.MFTEnumEx(
+                PInvoke.MFT_CATEGORY_VIDEO_DECODER,
+                flags,
+                inputType,
+                null,
+                out var activates,
+                out var count);
+            if (hr.Failed || count == 0 || activates == null)
+                continue;
+
+            for (var i = 0; i < (int)count; i++)
+            {
+                var transform = TryActivate(activates[i], out var activateNote);
+                if (transform is null)
+                {
+                    lastNote = activateNote;
+                    continue;
+                }
+
+                if (TryPrepare(transform, out var prepareNote))
+                {
+                    ReleaseAll(activates, count);
+                    return transform;
+                }
+
+                lastNote = prepareNote;
+                _ = Marshal.ReleaseComObject(transform);
+            }
+
+            ReleaseAll(activates, count);
+        }
+
+        note = lastNote.Length > 0 ? lastNote : "找不到可用的 H.264 解码器(硬件和软解都没有)";
+        return null;
+    }
+
+    /// <summary>激活一个 IMFActivate,拿到 IMFTransform。</summary>
+    private static unsafe IMFTransform? TryActivate(IMFActivate_unmanaged* activate, out string note)
+    {
+        note = "";
+
+        void* raw = activate->ActivateObject(IID_IMFTransform);
+        if (raw == null)
+        {
+            note = "ActivateObject(IMFTransform) 失败";
+            return null;
+        }
+
+        try
+        {
+            return (IMFTransform)Marshal.GetObjectForIUnknown((nint)raw);
+        }
+        catch (Exception ex)
+        {
+            note = ex.Message;
+            Marshal.Release((nint)raw);
+            return null;
+        }
+    }
+
+    /// <summary>设置输入/输出类型并开始流式处理。</summary>
+    internal static bool TryPrepareSession(IMFTransform transform, out string note)
+    {
+        return TryPrepare(transform, out note);
+    }
+
+    /// <summary>
+    /// CODECAPI_AVLowLatencyMode 的属性 GUID。
+    ///
+    /// 【这是本项目 H.264 实时解码的**关键开关**】
+    /// Media Foundation 自带的 H.264 解码器内部有一个**重排序缓冲**,
+    /// 默认要攒够约 25 帧才吐出第一帧,之后才稳定成一帧一帧出。
+    ///
+    /// 实测(192.0.2.10 抓的 43 块真实 AVC444v2 码流):
+    ///   · 不设这个开关:前 22 块一块画面都不出,第 22 块起才正常,
+    ///     而且**轮询 5 秒也催不出来**(说明不是后台线程没被唤醒,
+    ///     是解码器按自己的节奏攒批)。
+    ///   · 线上表现:20 秒 52 帧(2.6 fps),其中 23 块直接失败。
+    ///
+    /// 设上之后解码器不再为重排序攒帧,喂一帧出一帧 —— 这正是
+    /// 远程桌面这种「实时、低延迟」场景要的。
+    ///
+    /// 规范:MSDN「CODECAPI_AVLowLatencyMode property (Codecapi.h)」。
+    /// 注意 **MF 的 H.264 解码器这一项用的是 VT_UI4**,不是 VT_BOOL ——
+    /// 所以要用 SetUINT32(而不是 SetBool),设错类型解码器会忽略掉。
+    /// </summary>
+    private static readonly Guid CodecApiAvLowLatencyMode =
+        new("9C27891A-ED7A-40E1-88E8-B22727A024EE");
+
+    /// <summary>
+    /// 打开解码器的低延迟模式。
+    ///
+    /// 【失败不致命】有的解码器不支持这一项(硬解的 DXVA 管线有时会拒),
+    /// 那就退回默认行为(攒够一批再吐)—— 画面会晚一点出来,但不会错。
+    /// </summary>
+    private static bool TryEnableLowLatency(IMFTransform transform)
+    {
+        try
+        {
+            transform.GetAttributes(out var attributes);
+            if (attributes is null)
+                return false;
+
+            try
+            {
+                attributes.SetUINT32(CodecApiAvLowLatencyMode, 1);
+                return true;
+            }
+            finally
+            {
+                _ = Marshal.ReleaseComObject(attributes);
+            }
+        }
+        catch (Exception)
+        {
+            // 这个接口是可选的(MFT 可以不实现 GetAttributes),
+            // 不支持就当没开,不影响别的。
+            return false;
+        }
+    }
+
+    private static bool TryPrepare(IMFTransform transform, out string note)
+    {
+        note = "";
+
+        // 【顺序很重要】低延迟模式要在 SetInputType **之前**设上 ——
+        // 解码器是照着输入类型来配自己的流水线的,事后改来不及。
+        var lowLatency = TryEnableLowLatency(transform);
+
+        var hr = PInvoke.MFCreateMediaType(out var inputType);
+        if (hr.Failed || inputType is null)
+        {
+            note = $"创建 H.264 输入类型失败 0x{hr.Value:X8}";
+            return false;
+        }
+
+        try
+        {
+            inputType.SetGUID(PInvoke.MF_MT_MAJOR_TYPE, PInvoke.MFMediaType_Video);
+            inputType.SetGUID(PInvoke.MF_MT_SUBTYPE, PInvoke.MFVideoFormat_H264);
+
+            try
+            {
+                transform.SetInputType(0, inputType, 0);
+            }
+            catch (Exception ex)
+            {
+                note = $"设置 H.264 输入类型失败: {ex.Message}";
+                return false;
+            }
+        }
+        finally
+        {
+            _ = Marshal.ReleaseComObject(inputType);
+        }
+
+        if (!TrySetOutputType(transform, out note))
+            return false;
+
+        try
+        {
+            transform.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        }
+        catch (Exception ex)
+        {
+            note = $"BEGIN_STREAMING 失败: {ex.Message}";
+            return false;
+        }
+
+        LastLowLatencyEnabled = lowLatency;
+        return true;
+    }
+
+    /// <summary>
+    /// 最近一次开出来的解码器有没有成功打开低延迟模式。
+    ///
+    /// 【为什么要记】低延迟模式打不开的话,解码器会攒够约 25 帧才吐第一帧 ——
+    /// 现象是「连上后前几秒画面空白」。这个标记让日志能一眼看出是不是这个原因。
+    /// </summary>
+    public static bool LastLowLatencyEnabled { get; private set; }
+
+    /// <summary>
     /// 喂一个访问单元给解码器。
     /// </summary>
-    private static bool Feed(
+    internal static unsafe bool Feed(
         IMFTransform transform, byte[] au, long time, long duration, out string note)
     {
         note = "";
@@ -511,10 +794,18 @@ internal static class MediaFoundationH264
                 }
                 catch (Exception ex)
                 {
-                    note = $"喂输入失败: {ex.Message}";
+                    // 【为什么要带 HRESULT】
+                    // MF_E_NOTACCEPTING(0xC00D36B5)= 解码器输入队列满了,
+                    // MF_E_INVALIDREQUEST(0xC00D36B5 附近的码)= 流状态不对。
+                    // 这两个错误的区别决定了策略:
+                    //   · 队列满 → 要先把输出取出来(流控)
+                    //   · 状态不对 → 解码器已经进入 drain 状态,得重新 START_OF_STREAM
+                    LastInputHResult = ex.HResult;
+                    note = $"喂输入失败 0x{ex.HResult:X8}: {ex.Message}";
                     return false;
                 }
 
+                LastInputHResult = 0;
                 return true;
             }
             finally
@@ -535,7 +826,7 @@ internal static class MediaFoundationH264
     /// 返回 false 表示暂时没有帧 —— **这不是错误**,解码器可能还在攒数据。
     /// 真出错了原因在 <paramref name="note"/> 里。
     /// </summary>
-    private static bool TryTakeOutput(
+    internal static bool TryTakeOutput(
         IMFTransform transform, int alignedWidth, int alignedHeight,
         out byte[] frame, out string note)
     {
@@ -585,6 +876,11 @@ internal static class MediaFoundationH264
                     {
                         var hrCode = ex.HResult;
 
+                        // 【诊断用】记下每次取输出的 HRESULT。
+                        // 异步 MFT 的行为很反直觉:喂完不取 → 一帧都取不到;
+                        // 边喂边取 → 隔二十几帧才开始出。这个序列是定位问题的关键线索。
+                        LastOutputHResult = hrCode;
+
                         // STREAM_CHANGE:解码器读完 SPS 才知道真实尺寸,
                         // 于是要求重新协商输出类型。必须响应它,否则永远出不来画面。
                         if (hrCode == HResultStreamChange)
@@ -598,9 +894,11 @@ internal static class MediaFoundationH264
                         if (hrCode == HResultNeedMoreInput)
                             return false;
 
-                        note = $"取输出失败: {ex.Message}";
+                        note = $"取输出失败 0x{hrCode:X8}: {ex.Message}";
                         return false;
                     }
+
+                    LastOutputHResult = 0;
 
                     if (outputs[0].pSample is null)
                         return false;
@@ -848,6 +1146,24 @@ internal static class MediaFoundationH264
 
     /// <summary>MF_E_TRANSFORM_STREAM_CHANGE:输出类型要重新协商。</summary>
     private const int HResultStreamChange = unchecked((int)0xC00D6D61);
+
+    /// <summary>
+    /// 最近一次 ProcessInput 的 HRESULT(0 表示成功)。
+    ///
+    /// 【为什么要单独记】ProcessInput 失败时,CsWin32 抛的异常消息是
+    /// 「喂输入失败 0x…:…」这种套话,真正的错误码藏在 ex.HResult 里,
+    /// 不单独记下来就没法区分「队列满」和「流状态不对」这两种完全不同的故障。
+    /// </summary>
+    public static int LastInputHResult { get; private set; }
+
+    /// <summary>
+    /// 最近一次 ProcessOutput 的 HRESULT(0 表示成功)。
+    ///
+    /// 【为什么要单独记】区分「暂时没有帧」(MF_E_TRANSFORM_NEED_MORE_INPUT)
+    /// 和「流状态不对」这两类完全不同的返回 —— 前者是正常的,后者要重新
+    /// START_OF_STREAM。只看 note 里的中文描述会丢掉这个信息。
+    /// </summary>
+    public static int LastOutputHResult { get; private set; }
 }
 
 /// <summary>

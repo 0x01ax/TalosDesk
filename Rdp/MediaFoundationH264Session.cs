@@ -1,0 +1,149 @@
+using System.Runtime.InteropServices;
+using Windows.Win32.Media.MediaFoundation;
+
+namespace TalosDesk.Rdp;
+
+/// <summary>
+/// 常驻的 H.264 解码会话 —— 一个 IMFTransform 连续解码**一条**码流。
+///
+/// 【为什么不能每块开一个新解码器】
+/// AVC444 的码块是一条**连续的**码流(实测 frame_num 从 0 到 37 严格连续),
+/// H.264 的 P 帧(非 IDR)要引用前一帧做参考,这个参考帧放在解码器的
+/// DPB(Decoded Picture Buffer)里。每块新开一个解码器 → DPB 是空的 → P 帧解不出来。
+///
+/// 【★ 访问单元(AU)必须按 AUD 切,不能按 VCL NAL 切】
+/// 一帧可能被编码成**多个 slice**(实测每个画面都是 4 个 slice)。
+/// H.264 里「一帧」= 一组 slice,而解码器要收齐这一组才吐一帧。
+/// 如果按「遇到一个 VCL NAL(type 1/5)就切一刀」的方式切,
+/// 一帧就被拆成 4 个 AU 喂进去 —— 解码器每次只拿到 1/4 帧,
+/// 永远拼不完整 → ProcessOutput 一直返回 MF_E_TRANSFORM_NEED_MORE_INPUT。
+///
+/// 正确的切分依据是 **AUD(NAL type 9,访问单元分隔符)**:
+/// AUD 到下一个 AUD 之间,就是完整的一帧(一个 AU)。
+///
+/// 【★ Media Foundation 的 H.264 解码器是异步的】
+/// 解码在**后台线程**做,ProcessOutput 只能拿到「已经解好」的帧。
+/// 实测(38 块真实码流):
+///   · 喂完 38 块立刻 DRAIN → 只出 15 帧(后台没解完,DRAIN 把剩下的丢了)
+///   · 喂的过程中每块之间停 2ms → 38 帧**一帧不差**全部出齐
+/// → 所以必须「持续喂 + 持续取」的流水线。
+///   实测边喂边取:第 22 块起每块稳定出一帧,此后就一直跟得上。
+///
+/// 【为什么 AVC420 还是老样子】
+/// MS-RDPEGFX 2.2.4.4 规定 AVC420 的每个码块 MUST 自包含(自带 SPS/PPS),
+/// 所以 AVC420 仍然走「一块一次 DecodeCore」的老路(见 MediaFoundationH264)。
+/// </summary>
+internal sealed class MediaFoundationH264Session : IDisposable
+{
+    private IMFTransform? _transform;
+    private int _width;
+    private int _height;
+    private long _time;
+    private bool _disposed;
+
+    /// <summary>最近一帧的画面。</summary>
+    private byte[] _lastFrame = [];
+
+    /// <summary>
+    /// 开一个会话。
+    /// </summary>
+    /// <param name="note">开不出来的原因。</param>
+    public static MediaFoundationH264Session? TryOpen(out string note)
+    {
+        var transform = MediaFoundationH264.TryCreateSession(out note);
+        if (transform is null)
+            return null;
+
+        return new MediaFoundationH264Session(transform);
+    }
+
+    private MediaFoundationH264Session(IMFTransform transform)
+    {
+        _transform = transform;
+    }
+
+    /// <summary>
+    /// 喂一段 Annex B 码流。会按 AUD 切成访问单元,逐个喂给解码器,
+    /// 每喂一个就把解码器吐出的帧取走(流控)。
+    ///
+    /// 解出来的帧通过 <see cref="TryTakeFrame"/> 取走。
+    /// </summary>
+    public void Push(byte[] annexB)
+    {
+        var transform = _transform;
+        if (transform is null || _disposed)
+            return;
+
+        foreach (var au in MediaFoundationH264.SplitAccessUnitsByAud(annexB))
+        {
+            if (!MediaFoundationH264.Feed(transform, au, _time, FrameDuration, out _))
+                break;
+
+            _time += FrameDuration;
+
+            // 流控:把这一帧解出来的画面取走,别让解码器的输入队列堆满。
+            // (队列满了 ProcessInput 会返回 MF_E_NOTACCEPTING,画面就断了。)
+            DrainOutput();
+        }
+    }
+
+    /// <summary>把解码器攒着的输出全部取走,只留最后一帧。</summary>
+    private void DrainOutput()
+    {
+        var transform = _transform;
+        if (transform is null)
+            return;
+
+        for (var i = 0; i < 8; i++)
+        {
+            if (!MediaFoundationH264.TryTakeOutput(
+                transform, _width, _height, out var frame, out _))
+                break;
+
+            _lastFrame = frame;
+        }
+    }
+
+    /// <summary>
+    /// 取最近一帧解码结果。
+    ///
+    /// 返回 false 表示这一帧还没解出来(后台线程还在解)。
+    /// </summary>
+    public bool TryTakeFrame(out byte[] nv12)
+    {
+        nv12 = _lastFrame;
+        return nv12.Length > 0;
+    }
+
+    /// <summary>记录画幅 —— SPS 只在 IDR 帧里出现,后面的 P 帧要用缓存的画幅。</summary>
+    public void SetSize(int width, int height)
+    {
+        if (width > 0)
+            _width = width;
+        if (height > 0)
+            _height = height;
+    }
+
+    /// <summary>解码输出的画幅宽(按 16 对齐)。</summary>
+    public int Width => _width;
+
+    /// <summary>解码输出的画幅高(按 16 对齐)。</summary>
+    public int Height => _height;
+
+    /// <summary>一帧的时长(100ns 单位),按 30fps 算。</summary>
+    private const long FrameDuration = 10000000L / 30;
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+
+        if (_transform is not null)
+        {
+            _ = Marshal.ReleaseComObject(_transform);
+            _transform = null;
+        }
+    }
+}

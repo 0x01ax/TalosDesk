@@ -17,6 +17,8 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <!-- present 探针要跑真实的 WPF 渲染路径。 -->
     <UseWPF>true</UseWPF>
+    <!-- H.264 解码诊断要直接摸 Media Foundation 的 COM 接口(指针传参)。 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <!-- net10.0-windows 的隐式 using 不含 System.IO,补上。 -->
@@ -96,6 +98,18 @@
     <Compile Include="ProgressivePass.cs" />
     <Compile Include="ProgressiveDepth.cs" />
     <Compile Include="FrameRate.cs" />
+    <Compile Include="GfxMotion.cs" />
+    <Compile Include="AvcDump.cs" />
+    <Compile Include="AvcAnalyze.cs" />
+    <Compile Include="AvcDecode.cs" />
+    <Compile Include="AvcSession.cs" />
+    <Compile Include="AvcBench.cs" />
+    <Compile Include="AvcDiag.cs" />
+    <Compile Include="AvcNals.cs" />
+    <Compile Include="AvcLat.cs" />
+    <Compile Include="AvcSps.cs" />
+    <Compile Include="AvcDrain.cs" />
+    <Compile Include="AvcPump.cs" />
     <Compile Include="AsciiView.cs" />
     <Compile Include="Crop.cs" />
     <Compile Include="VerifyPng.cs" />

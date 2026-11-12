@@ -20,6 +20,11 @@ internal static class FrameRate
 {
     internal static int Run(string host, int port, string user, string password, int seconds, string mode)
     {
+        // 【必须开 trace】解码耗时只在 trace 打开时才计(免得正常跑多一次取时钟),
+        // 而「帧率是实时指标、瓶颈在谁身上」这个判定恰恰依赖它。
+        // 这里显式打开,而不是指望调用方记得设环境变量。
+        Environment.SetEnvironmentVariable("TALOS_GFX_TRACE", "1");
+
         var requested = RdpProtocol.Tls | RdpProtocol.CredSsp | RdpProtocol.HybridEx;
 
         // 口令传 "-" 时从设备清单取(和主探针同一条路)。
@@ -37,7 +42,7 @@ internal static class FrameRate
         }
 
         // 三种能力集口径,用来做单变量对照:
-        //   default —— 8.0 + 10.3,flags=0(产品默认)
+        //   default —— 8.0 + 10.4(10.4 档置 AVC_THINCLIENT=0x40,产品默认)
         //   avc     —— 8.1 + 10.2,flags=AVC420_ENABLED(明说支持 H.264)
         //   avc0    —— 8.1 + 10.2,flags=0(同版本档位、只去掉 AVC 声明)
         // avc0 是关键那一格:它和 avc 只差一个 flags 位,
@@ -95,9 +100,13 @@ internal static class FrameRate
 
         using var client = RdpClient.Connect(
             host, port, user, password,
-            line => { if (line.Contains("gfx") || line.Contains("Graphics") || line.Contains("通道") ||
-                         line.Contains("能力") || line.Contains("解码统计"))
-                        Console.WriteLine($"  {line}"); },
+            // trace 打开了,每条 GFX 报文都会打一行 —— 全打出来能把屏幕刷爆,
+            // 这里只留「成帧」和「能力集」两类,其余的丢回。
+            line =>
+            {
+                if (line.Contains("成帧") || line.Contains("能力集已确认"))
+                    Console.WriteLine($"  {line}");
+            },
             width: width, height: height,
             requestedProtocols: requested);
 
@@ -112,19 +121,27 @@ internal static class FrameRate
 
         // 【必须持续产生输入】静止的远端桌面本来就不发帧,
         // 只量「没人动的时候的帧率」量的是屏幕静止,不是交互手感。
-        // 这里让鼠标一直在画,服务端才持续重绘 —— 这才是「操作时」的帧率。
+        //
+        // 【为什么是「按住左键拖选」而不是「只移动光标」】
+        // 光标本身走的是指针形状流(FASTPATH/POINTER_POSITION),
+        // 不产生 GFX 帧 —— 只挪光标时服务端认为画面没变,一帧都不重发。
+        // 按住左键在桌面空白处拖,Windows 会画一个跟随光标的选择矩形,
+        // 那一块像素每时每刻都在变,服务端才会持续重绘。
+        // 这才是「操作时」的帧率,也是 H.264 帧间编码真正的主场。
         var input = new Thread(() =>
         {
-            var x = 400;
-            var y = 300;
-            var buttons = 0;
+            var t = 0.0;
             while (clock.Elapsed.TotalSeconds < seconds)
             {
-                x = 400 + (int)(300 * Math.Sin(clock.Elapsed.TotalSeconds * 2));
-                y = 300 + (int)(200 * Math.Cos(clock.Elapsed.TotalSeconds * 3));
-                try { client.SendPointer(x, y, buttons); } catch { }
+                // 一个来回约 1.1 秒,中间每 16ms 报一次位置。
+                t += 0.016;
+                var phase = (t % 2.2) / 2.2;              // 0→1→0 的三角波
+                var x = (int)(150 + 700 * phase);
+                var y = (int)(150 + 400 * phase);
+                try { client.SendPointer(x, y, 1); } catch { }   // 1 = 左键按住
                 Thread.Sleep(16);
             }
+            try { client.SendPointer(400, 300, 0); } catch { }   // 松开
         })
         { IsBackground = true };
         input.Start();
@@ -139,7 +156,7 @@ internal static class FrameRate
             "avc" => "gfxavc (8.1+10.2, AVC420_ENABLED)",
             "avc0" => "gfxavc0 (8.1+10.2, flags=0)",
             _ when mode.StartsWith("caps:", StringComparison.Ordinal) => $"gfx {mode}",
-            _ => "gfx (8.0+10.3)",
+            _ => "gfx (8.0+10.4, AVC_THINCLIENT)",
         }} ===");
         Console.WriteLine($"固定窗口 {seconds}s,共 {frameCount} 帧,平均 {frameCount / (double)seconds:F1} fps");
 
@@ -147,6 +164,32 @@ internal static class FrameRate
         for (var i = 0; i < perSecond.Length; i++)
             sb.Append($"{perSecond[i]} ");
         Console.WriteLine(sb.ToString());
+
+        // 【帧率是实时指标,不能只看一个数】
+        // 服务端按「画面有没有变」决定发不发帧,画面一动帧率就飙、屏幕一静就掉到个位数。
+        // 所以判定「管线有没有成为瓶颈」不能看 fps,要看得解码耗时占掉了多少时间:
+        //
+        //   解码占用 < 50%  → 我们还有一倍以上的余裕,帧率低是服务端没发帧;
+        //   解码占用 ≈ 100% → 是我们解得慢,再怎么优化服务端也救不了。
+        //
+        // 逐秒帧数要一起看:它天然是波动的,某个低谷说明那一刻服务端没发帧而已。
+        if (client.GfxStats is { DecodeMilliseconds: > 0 } stats)
+        {
+            var windowMs = seconds * 1000.0;
+            var busy = stats.DecodeMilliseconds / windowMs;
+            var peakFps = perSecond.Length == 0 ? 0 : perSecond.Max();
+            var meanMs = stats.FramesDecoded > 0
+                ? stats.DecodeMilliseconds / stats.FramesDecoded
+                : 0;
+            var ceiling = meanMs > 0 ? 1000.0 / meanMs : 0;
+
+            Console.WriteLine($"解码耗时: 累计 {stats.DecodeMilliseconds:F0}ms / 窗口 {windowMs:F0}ms " +
+                              $"= 占用 {busy:P0}(平均 {meanMs:F1}ms/帧,峰值 {stats.DecodeMillisecondsMax:F1}ms)");
+            Console.WriteLine($"客户端侧上限: {ceiling:F0} fps(按平均解码耗时算)· 窗口内峰值 {peakFps} fps");
+            Console.WriteLine(busy < 0.5
+                ? "判定: 管线有余裕 —— 帧率受限于服务端发帧节奏,不是我们解得慢。"
+                : "判定: 管线占用偏高 —— 帧率受限于我们的解码速度,需要继续优化。");
+        }
 
         Console.WriteLine($"画面路径: {client.FramePath}");
         Console.WriteLine($"位图路径: PDU {client.DecodePduCount} 批 / {client.DecodeBlockCount} 块");

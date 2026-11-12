@@ -241,6 +241,14 @@ public sealed class RdpClient : IRemoteSession
     public event Action<string>? Status;
     public event Action<int>? Closed;
 
+    /// <summary>
+    /// 每收到一块 H.264 码块(AVC420/AVC444/AVC444v2)就回调一次(codec + 原始字节)。
+    ///
+    /// 只用于诊断:AVC444 的线格式必须对着真字节验(两个子流怎么切、
+    /// 辅助视图能不能单独解),光看规范那张插图定不下来。
+    /// </summary>
+    public event Action<ushort, byte[]>? H264BlockReceived;
+
     /// <summary>远端光标形状/可见性变化。可能在接收线程触发,窗格自己回 UI 线程。</summary>
     public event Action<RemotePointerState>? Pointer;
 
@@ -1026,6 +1034,7 @@ public sealed class RdpClient : IRemoteSession
         {
             // 改分辨率会换掉整个帧缓冲;旧 surface 的尺寸也随之作废,服务端会重发 CREATE_SURFACE。
             _gfx = new RdpGfxRenderer(_frame.Pixels, _frame.Width, _frame.Height);
+            _gfx.H264BlockReceived = (codec, bytes) => H264BlockReceived?.Invoke(codec, bytes);
             _gfxLoggedFrame = 0;
             _gfxCapsLogged = false;
         }
@@ -1104,10 +1113,17 @@ public sealed class RdpClient : IRemoteSession
         // 查「为什么这条报文没回 ack」时看这行:没成帧只能是半帧、或者命令走岔了。
         // 耗时一列用来分清帧率低是「服务端不发」还是「我们解得慢」—— 累加值接近总时长就是后者。
         if (RdpDiagnostics.GfxTrace)
+        {
+            var spent = GfxClock.Elapsed.TotalMilliseconds - started;
+            _gfx.Stats.DecodeMilliseconds += spent;
+            if (spent > _gfx.Stats.DecodeMillisecondsMax)
+                _gfx.Stats.DecodeMillisecondsMax = spent;
+
             _log($"RDP gfx 成帧 {_gfx.Stats.Messages - 1}: " + (completed
                 ? $"是 帧号 {ackFrame} 脏区 {dirty} 解出 {_gfx.FramesDecoded}"
                 : $"否 坏报文累计 {_gfx.Stats.BrokenMessages} 未知命令 {_gfx.Stats.UnknownCommands}") +
-                $" 解码 {GfxClock.Elapsed.TotalMilliseconds - started:F1}ms");
+                $" 解码 {spent:F1}ms");
+        }
 
         if (!completed)
             return;

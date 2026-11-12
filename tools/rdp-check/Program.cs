@@ -39,6 +39,57 @@ internal static class Program
         if (args.Length >= 2 && args[0] == "--progdepth")
             return ProgressiveDepth.Run(args[1]);
 
+        // --avcdump <host> <port> <user> <pass> [输出目录]:抓 H.264 码流落盘。
+        // AVC444 的两视图合成必须对着真字节验 —— 规范那张插图说不清细节。
+        if (args.Length >= 5 && args[0] == "--avcdump")
+        {
+            var outDir = args.Length >= 6 ? args[5] : Path.Combine(Path.GetTempPath(), "avcdump");
+            return AvcDump.Run(args[1], int.Parse(args[2]), args[3], args[4], outDir);
+        }
+
+        // --avcanalyze <目录>:离线分析抓下来的 AVC444 码流结构。
+        if (args.Length >= 2 && args[0] == "--avcanalyze")
+            return AvcAnalyze.Run(args[1]);
+
+        // --avcdecode <目录> [文件名片段]:离线解 AVC444 码流,定位是哪一步解不了。
+        if (args.Length >= 2 && args[0] == "--avcdecode")
+            return AvcDecode.Run(args[1], args.Length >= 3 ? args[2] : "000");
+
+        // --avcsession <目录>:看 AVC444 各块的 NAL 类型分布,验证「P 帧要跨块会话」假设。
+        if (args.Length >= 2 && args[0] == "--avcsession")
+            return AvcSession.Run(args[1]);
+
+        // --avcbench <目录>:测 AVC444v2 每一块的**本端处理耗时** ——
+        // 回答「帧率低是服务端慢还是我们慢」。
+        if (args.Length >= 2 && args[0] == "--avcbench")
+            return AvcBench.Run(args[1]);
+
+        // --avcdiag <目录>:逐块诊断 AVC444v2 解码流水线 ——
+        // 硬解 vs 软解、第一帧出现在第几块、HRESULT 分布。
+        if (args.Length >= 2 && args[0] == "--avcdiag")
+            return AvcDiag.Run(args[1]);
+
+        // --avcnals <目录>:扫全部块的 NAL 类型分布,找 IDR/SPS 在哪一块。
+        if (args.Length >= 2 && args[0] == "--avcnals")
+            return AvcNals.Run(args[1]);
+
+        // --avclat <目录>:量「喂一帧后多久吐出这一帧」——
+        // 分清是时间延迟(解码慢)还是块数延迟(攒批)。
+        if (args.Length >= 2 && args[0] == "--avclat")
+            return AvcLat.Run(args[1]);
+
+        // --avcsps <目录>:打印 SPS 细节(chromaFormatIdc / profile / maxNumRefFrames)。
+        if (args.Length >= 2 && args[0] == "--avcsps")
+            return AvcSps.Run(args[1]);
+
+        // --avcdrain <目录>:决定性实验 —— 输出延迟是时间型还是块数型。
+        if (args.Length >= 2 && args[0] == "--avcdrain")
+            return AvcDrain.Run(args[1]);
+
+        // --avcpump <目录>:判定「前 22 块不出画面」是队列深度还是后台没被驱动。
+        if (args.Length >= 2 && args[0] == "--avcpump")
+            return AvcPump.Run(args[1]);
+
         // --framerate <host> <port> <user> <pass> [秒] [avc]:固定窗口逐秒统计帧率。
         // 用来做「GFX 渐进路径 vs 旧位图路径」的严格对照 ——
         // 退出条件只看时间,不看「有没有新帧」(否则两条路径的退出时机不同,没法比)。
@@ -47,6 +98,17 @@ internal static class Program
             var seconds = args.Length >= 6 ? int.Parse(args[5]) : 20;
             var mode = args.Length >= 7 ? args[6] : "default";
             return FrameRate.Run(args[1], int.Parse(args[2]), args[3], args[4], seconds, mode);
+        }
+
+        // --gfxmotion <host> <port> <user> <pass> [秒] [宽] [高]:
+        // 让远端屏幕真的持续变化(Win+R 起一个不停打行的控制台),再量帧率。
+        // 远端静止时量到的只是「屏幕有多静」,量不出管线上限。
+        if (args.Length >= 5 && args[0] == "--gfxmotion")
+        {
+            var seconds = args.Length >= 6 ? int.Parse(args[5]) : 20;
+            var motionWidth = args.Length >= 7 ? int.Parse(args[6]) : 1280;
+            var motionHeight = args.Length >= 8 ? int.Parse(args[7]) : 720;
+            return GfxMotion.Run(args[1], int.Parse(args[2]), args[3], args[4], seconds, motionWidth, motionHeight);
         }
 
         // gfx:声明 DYNVC_GFX,接受 Graphics 通道,回一遭能力集,再把服务端发来的
@@ -67,7 +129,8 @@ internal static class Program
             if (Array.IndexOf(args, "gfxavc0") > 0)
                 RdpGfxProbe.AvcFlags = 0;
 
-            // gfxdump:能力集走默认那两档(8.0 + 10.3),但把服务端发来的每条 GFX 报文
+            // gfxdump:能力集走默认那两档(8.0 + 10.4,10.4 档置 AVC_THINCLIENT=0x40),
+            // 但把服务端发来的每条 GFX 报文
             // 拆完信封、解完 RDP8 之后原样写成 gfxdump\msg-NNNN.bin,
             // 给 CA_PROGRESSIVE 解码器的离线实验当 golden 数据。
             if (Array.IndexOf(args, "gfxdump") > 0)
@@ -80,7 +143,7 @@ internal static class Program
                 "接受 Graphics 通道,报" +
                 (RdpGfxProbe.AdvertiseAvc
                     ? $"8.1 + 10.2 两档能力,flags=0x{RdpGfxProbe.AvcFlags:X}。"
-                    : "8.0 + 10.3 两档能力,flags=0。"));
+                    : "8.0 + 10.4 两档能力,10.4 档 flags=0x40(AVC_THINCLIENT)。"));
         }
 
         // 全局诊断标记:nopers = 抹掉 PERSISTENT,noenc = 抹掉 ENCRYPT_RDP。
