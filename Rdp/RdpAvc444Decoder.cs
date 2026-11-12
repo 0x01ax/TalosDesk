@@ -238,8 +238,22 @@ internal static class RdpAvc444Decoder
     ///   · B1:主视图的 Y 平面直接就是 Y444。
     ///   · B2/B3:主视图的色度是 4:2:0 的,每个样点要铺满 2×2。
     ///
-    /// 【NV12 的平面布局】Y 平面 w×h 在前,接着是 U 平面 (w/2)×(h/2),
-    /// 再接着是 V 平面 (w/2)×(h/2)。
+    /// 【★★ NV12 的色度是**交错**的,不是两张平面】
+    /// NV12 的布局是:
+    ///     [ Y 平面 w×h ][ U0 V0 U1 V1 … U(n-1) V(n-1) ]
+    /// 也就是 U 和 V **逐对交错**放在同一块里,总共 w×h/2 字节。
+    ///
+    /// 而 I420 的布局是:
+    ///     [ Y 平面 w×h ][ U 平面 w/2×h/2 ][ V 平面 w/2×h/2 ]
+    ///
+    /// 这两种布局**字节完全不同**。按 I420 去读 NV12,
+    /// 拿到的「U 平面」其实是 U、V 交替的字节,
+    /// 拿到的「V 平面」是后半截的 U/V 交替 ——
+    /// 色度彻底串了,表现就是**满屏彩色噪点**。
+    ///
+    /// 实测(判据见 tools/rdp-check/AvcLayout.cs):
+    ///   按 I420 读 → U 平面相邻元素差 63.25、RGB 相邻差 21.87(噪点)
+    ///   按 NV12 读 → U 平面相邻元素差  0.33、RGB 相邻差  0.96(正常画面)
     /// </summary>
     internal static void LumaToYuv444(
         byte[] nv12, byte[] y444, byte[] u444, byte[] v444, int width, int height)
@@ -247,8 +261,8 @@ internal static class RdpAvc444Decoder
         var halfWidth = (width + 1) / 2;
         var halfHeight = (height + 1) / 2;
 
-        var uOffset = width * height;
-        var vOffset = uOffset + halfWidth * halfHeight;
+        // NV12:色度紧跟在 Y 平面之后,UV 交错,共 halfWidth×halfHeight 对。
+        var uvOffset = width * height;
 
         // B1:亮度。
         var yLen = Math.Min(width * height, nv12.Length);
@@ -262,18 +276,21 @@ internal static class RdpAvc444Decoder
         // GC 压力直接把这一步拖到 6.9ms。改成手写两行,零分配。
         for (var y = 0; y < halfHeight; y++)
         {
-            var srcU = uOffset + y * halfWidth;
-            var srcV = vOffset + y * halfWidth;
+            // 一行色度对应一行 NV12 的 UV(halfWidth 对 = halfWidth×2 字节)。
+            var srcUv = uvOffset + y * halfWidth * 2;
             var dstEven = 2 * y * width;
             var dstOdd = (2 * y + 1) * width;
 
             for (var x = 0; x < halfWidth; x++)
             {
-                if (srcU + x >= nv12.Length || srcV + x >= nv12.Length)
+                // NV12 交错:U、V 成对。
+                var srcU = srcUv + x * 2;
+                var srcV = srcU + 1;
+                if (srcV >= nv12.Length)
                     break;
 
-                var u = nv12[srcU + x];
-                var v = nv12[srcV + x];
+                var u = nv12[srcU];
+                var v = nv12[srcV];
                 var dstX = 2 * x;
 
                 var rowEven = dstEven + dstX;
@@ -318,8 +335,8 @@ internal static class RdpAvc444Decoder
         // 辅助帧按 16×16 对齐,B4/B5 要用补齐后的高度。
         var padHeight = height + 16 - height % 16;
 
-        var uOffset = width * height;
-        var vOffset = uOffset + halfWidth * halfHeight;
+        // NV12 的色度是 UV 交错的,紧跟在 Y 平面之后。
+        var uvOffset = width * height;
 
         // B4/B5:辅助视图的 Y 平面 → 奇数行。
         var uY = 0u;
@@ -358,13 +375,13 @@ internal static class RdpAvc444Decoder
             Array.Copy(nv12, (int)srcRow, plane, (int)dstRow, count);
         }
 
-        // B6/B7:辅助视图的 U/V 平面 → 偶数行的奇数列。
+        // B6/B7:辅助视图的 U/V → 偶数行的奇数列。
+        // 【NV12 交错】色度是 U,V 成对:U 在偶数位,V 在奇数位。
         for (uint y = 0; y < halfHeight; y++)
         {
-            var srcU = uOffset + (long)y * halfWidth;
-            var srcV = vOffset + (long)y * halfWidth;
+            var srcUv = uvOffset + (long)y * halfWidth * 2;
             var dstRow = (long)(2 * y) * width;
-            if (srcU + halfWidth > nv12.Length || srcV + halfWidth > nv12.Length)
+            if (srcUv + halfWidth * 2 > nv12.Length)
                 break;
 
             for (uint x = 0; x < halfWidth; x++)
@@ -373,8 +390,9 @@ internal static class RdpAvc444Decoder
                 if (dstRow + dstX >= u444.Length)
                     break;
 
-                u444[dstRow + dstX] = nv12[srcU + x];
-                v444[dstRow + dstX] = nv12[srcV + x];
+                var src = srcUv + (long)x * 2;
+                u444[dstRow + dstX] = nv12[src];
+                v444[dstRow + dstX] = nv12[src + 1];
             }
         }
     }
@@ -399,8 +417,7 @@ internal static class RdpAvc444Decoder
         var halfHeight = (height + 1) / 2;
         var quarterWidth = (width + 3) / 4;
 
-        var uOffset = width * height;
-        var vOffset = uOffset + halfWidth * halfHeight;
+        var uvOffset = width * height;
 
         // B4/B5:辅助视图 Y 平面 → 奇数列(左半 U、右半 V)。
         for (uint y = 0; y < height; y++)
@@ -427,38 +444,37 @@ internal static class RdpAvc444Decoder
             }
         }
 
-        // B6~B9:辅助视图的 U/V 平面 → 奇数行的偶数列。
+        // B6~B9:辅助视图的 U/V → 奇数行的偶数列。
+        //
+        // 【NV12 交错】色度是 U,V 成对:U 在偶数位,V 在奇数位。
+        // 每一行色度有 halfWidth 对,拆成两半:
+        //   前 quarterWidth 对 → 偶数列
+        //   后 quarterWidth 对 → 偶数列 + 2
         for (uint y = 0; y < halfHeight; y++)
         {
-            var srcU = uOffset + (long)y * halfWidth;
-            var srcV = vOffset + (long)y * halfWidth;
-            if (srcU + halfWidth > nv12.Length || srcV + halfWidth > nv12.Length)
-                break;
-
-            // U 平面的左半给偶数列,右半给更靠右的位置;V 平面同理。
-            var srcUaU = srcU;
-            var srcUaV = srcU + width / 4;
-            var srcVaU = srcV;
-            var srcVaV = srcV + width / 4;
-
+            var srcUv = uvOffset + (long)y * halfWidth * 2;
             var dstRow = (long)(2 * y + 1) * width;
-            if (dstRow >= u444.Length)
+            if (srcUv + halfWidth * 2 > nv12.Length || dstRow >= u444.Length)
                 break;
 
             for (uint x = 0; x < quarterWidth; x++)
             {
                 var dstX = 4 * x;
-                if (dstRow + dstX >= u444.Length)
+                if (dstRow + dstX + 2 >= u444.Length)
                     break;
 
-                if (srcUaU + x < nv12.Length)
-                    u444[dstRow + dstX] = nv12[srcUaU + x];
-                if (srcVaU + x < nv12.Length)
-                    v444[dstRow + dstX] = nv12[srcVaU + x];
-                if (srcUaV + x < nv12.Length)
-                    u444[dstRow + dstX + 2] = nv12[srcUaV + x];
-                if (srcVaV + x < nv12.Length)
-                    v444[dstRow + dstX + 2] = nv12[srcVaV + x];
+                // 前半段的 U/V 对。
+                var srcA = srcUv + (long)x * 2;
+                u444[dstRow + dstX] = nv12[srcA];
+                v444[dstRow + dstX] = nv12[srcA + 1];
+
+                // 后半段的 U/V 对(偏移 quarterWidth 对)。
+                var srcB = srcUv + ((long)quarterWidth + x) * 2;
+                if (srcB + 1 < nv12.Length)
+                {
+                    u444[dstRow + dstX + 2] = nv12[srcB];
+                    v444[dstRow + dstX + 2] = nv12[srcB + 1];
+                }
             }
         }
     }
@@ -466,7 +482,13 @@ internal static class RdpAvc444Decoder
     /// <summary>
     /// YUV444 → BGRA(BT.709 全范围,规范 3.3.8.3.1)。
     ///
-    /// 【★ 为什么用整数定点 + 查表,不用浮点】
+    /// 【★ 行距(width)必须和贴图时用的宽度一致,否则满屏噪点】
+    /// 这里的 <paramref name="width"/> 既是「平面宽度」也是「输出 BGRA 的行距」。
+    /// 调用方贴图时必须用**同一个** width 当行距 —— 用别的值,
+    /// 每行就会少/多几个像素,逐行累积剪切,画面被斜着切开,
+    /// 表现出来就是「满屏噪点」(每一行都是上一行错位的残片)。
+    ///
+    /// 【为什么用整数定点 + 查表,不用浮点】
     /// 原来是每像素三次浮点乘加。2560×1440 = 368 万像素,实测 **24.9ms/帧** ——
     /// 这是整条 AVC444 链路里最慢的一步(解码本身才 6ms)。
     /// 而这一步跑在**收包线程**上:它一慢,socket 读取就停,服务端被反压,

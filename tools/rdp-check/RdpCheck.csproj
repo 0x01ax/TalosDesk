@@ -110,6 +110,14 @@
     <Compile Include="AvcSps.cs" />
     <Compile Include="AvcDrain.cs" />
     <Compile Include="AvcPump.cs" />
+    <Compile Include="AvcDiag2.cs" />
+    <Compile Include="AvcMf.cs" />
+    <Compile Include="AvcContent.cs" />
+    <Compile Include="AvcMis.cs" />
+    <Compile Include="AvcLayout.cs" />
+    <Compile Include="AvcShot.cs" />
+    <Compile Include="AvcMatch.cs" />
+    <Compile Include="PngStats.cs" />
     <Compile Include="AsciiView.cs" />
     <Compile Include="Crop.cs" />
     <Compile Include="VerifyPng.cs" />

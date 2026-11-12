@@ -968,6 +968,52 @@ public sealed class RdpGfxSurface
     }
 
     /// <summary>
+    /// 把一块 BGRA 贴到 surface 的 (x,y),**源的行距和要贴的宽度可以不同**。
+    ///
+    /// 【为什么需要这条】AVC444 的 BGRA 是按「按 16 对齐的画幅」生成的
+    /// (1460×850 的桌面对齐成 1472×864),所以:
+    ///   · 源的行距是 1472(每行 1472 个像素)
+    ///   · 但真正要贴出去的只有 1460×850(真实画幅)
+    ///
+    /// 之前是拿 1460 当行距去贴 1472 行距的缓冲,
+    /// 每行少 12 像素、逐行累积剪切 —— **画面被斜着切开,满屏噪点**,
+    /// 而且解码统计「零失败」,完全看不出哪里错了。
+    ///
+    /// 这条路径把两者分开:按 stride 取源、按 drawW×drawH 决定画多少。
+    /// </summary>
+    /// <param name="bgra">源像素。</param>
+    /// <param name="stride">源的行距(像素数)。</param>
+    /// <param name="drawW">要贴的宽。</param>
+    /// <param name="drawH">要高。</param>
+    /// <param name="x">目标左上角 x。</param>
+    /// <param name="y">目标左上角 y。</param>
+    public void BlitBgraCrop(
+        ReadOnlySpan<byte> bgra, int stride, int drawW, int drawH, int x, int y)
+    {
+        if (stride <= 0 || drawW <= 0 || drawH <= 0)
+            return;
+        if (bgra.Length < stride * drawH * 4)
+            return;
+
+        var area = new GfxRect(x, y, drawW, drawH).Clip(Width, Height);
+        if (area.IsEmpty)
+            return;
+
+        var srcX = area.X - x;
+        var srcY = area.Y - y;
+
+        for (var row = 0; row < area.Height; row++)
+        {
+            var src = ((srcY + row) * stride + srcX) * 4;
+            var dst = ((area.Y + row) * Width + area.X) * 4;
+
+            bgra.Slice(src, area.Width * 4).CopyTo(Pixels.AsSpan(dst));
+        }
+
+        Dirty = Dirty.Union(area);
+    }
+
+    /// <summary>
     /// 把一块任意尺寸的 BGRA(行距 width×4)贴到 surface 的 (x,y)。
     ///
     /// CA_PROGRESSIVE 是按 64×64 tile 落的,直接写 Pixels 即可;而 ClearCodec 解出来的是

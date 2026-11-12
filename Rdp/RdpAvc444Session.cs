@@ -64,6 +64,10 @@ internal sealed class RdpAvc444Session : IDisposable
     private int _width;
     private int _height;
 
+    /// <summary>三张平面的实际尺寸(按 16 对齐后)。</summary>
+    private int _planeWidth;
+    private int _planeHeight;
+
     private readonly bool _v2Mode;
     private bool _disposed;
 
@@ -75,6 +79,45 @@ internal sealed class RdpAvc444Session : IDisposable
 
     /// <summary>最近一次解出来的画面高(未对齐)。</summary>
     public int Height => _height;
+
+    /// <summary>
+    /// 解出来的 BGRA 的**行距**(每行多少像素)。
+    ///
+    /// 【★★ 贴图时必须用这个宽度,不能用 <see cref="Width"/>】
+    /// BGRA 是按「按 16 对齐的画幅」生成的(比如 1460×850 → 1472×864),
+    /// 它的行距就是 1472。而 <see cref="Width"/> 是 1460(真实画幅)。
+    ///
+    /// 贴图时若按 1460 当行距,每行就会少 12 像素,
+    /// 逐行累积剪切 —— 画面被斜着切开,表现为**满屏噪点**。
+    /// 而且解码统计会显示「零失败」,极难定位:
+    /// 数据全是对的,只是贴的时候行距算错了。
+    ///
+    /// 规范 2.2.4.4:H.264 码流的宽高 MUST 按 16 对齐 ——
+    /// 对齐出来的那部分画面本来就不该贴出去。
+    /// </summary>
+    public int Stride => _planeWidth;
+
+    /// <summary>解出来的 BGRA 的高度(对齐后)。</summary>
+    public int AlignedHeight => _planeHeight;
+
+    /// <summary>
+    /// 解码器**实际输出**的画幅(MF 报告的裁剪后尺寸)。
+    ///
+    /// 【★★ 平面尺寸必须跟着它走,不能自己算】
+    /// MF 的 H.264 解码器输出的是**裁剪后**的尺寸 ——
+    /// 1460×850 的画面被编码成 1472×864 的宏块画幅,
+    /// 但 SPS 里带 frame_cropping_offset,解码后裁回 1460×850。
+    ///
+    /// 我们之前按「对齐尺寸」分配平面、按「对齐尺寸」取字节,
+    /// 实际输出却只有 1460×850 —— 色度平面整体错位,
+    /// 每行色度取自错误位置 → **横向条纹**。
+    ///
+    /// 所以:解码完拿到帧之后,要用 MF 报告的真实尺寸来铺 YUV444。
+    /// </summary>
+    public int DecodedWidth { get; private set; }
+
+    /// <summary>解码器实际输出的画幅高。</summary>
+    public int DecodedHeight { get; private set; }
 
     /// <summary>
     /// 开一个 AVC444 解码会话。
@@ -203,8 +246,26 @@ internal sealed class RdpAvc444Session : IDisposable
             }
 
             // ---- 合成 YUV444 ----
-            var width = alignedW;
-            var height = alignedH;
+            //
+            // 【★★ 画幅必须用解码器**实际输出**的尺寸,不能用对齐尺寸】
+            // MF 的 H.264 解码器输出的是**裁剪后**的尺寸:
+            // 1460×850 的桌面被编码成 1472×864 的宏块画幅,
+            // SPS 里的 frame_cropping_offset 让解码器裁回 1460×850。
+            //
+            // 我们如果按 1472×864 去取字节(以为输出是那个尺寸),
+            // 色度平面就整体错位 → 每行色度取自错误位置 → **横向条纹**。
+            //
+            // 所以这里从解码器问出真实尺寸。
+            var width = _luma?.DecodedWidth ?? 0;
+            var height = _luma?.DecodedHeight ?? 0;
+            if (width <= 0 || height <= 0)
+            {
+                width = alignedW;
+                height = alignedH;
+            }
+
+            DecodedWidth = width;
+            DecodedHeight = height;
 
             // 主视图和辅助视图合成到**同一张** YUV444 上:
             // 主视图给 B1/B2/B3,辅助视图给 B4/B5/B6(+/B7/B8/B9)。
@@ -236,6 +297,7 @@ internal sealed class RdpAvc444Session : IDisposable
             }
 
             bgra = RdpAvc444Decoder.Yuv444ToBgra(_y444!, _u444!, _v444!, width, height);
+            LastFrame = bgra;
             _width = destWidth;
             _height = destHeight;
             regions = lumaRegions.Count > 0 ? lumaRegions : chromaRegions;
@@ -247,6 +309,31 @@ internal sealed class RdpAvc444Session : IDisposable
             return false;
         }
     }
+
+    /// <summary>
+    /// 把当前的三张 YUV444 平面交出去(诊断用)。
+    ///
+    /// 【为什么要有】屏幕上全是噪点时,光看最终画面分不清是哪一层带进来的:
+    ///   · Y 平面就是花的  → MF 解码本身就错了;
+    ///   · Y 正常、U/V 是花的 → YUV444 展开写错了;
+    ///   · 三张都正常、只有 RGB 花 → YUV444→BGRA 转错了。
+    /// 把三张平面分别落成 PNG,对着看就能一步定位。
+    /// </summary>
+    public (byte[] Y, byte[] U, byte[] V, int Width, int Height)? DumpPlanes()
+    {
+        if (_y444 is null || _u444 is null || _v444 is null)
+            return null;
+
+        return (_y444, _u444, _v444, _planeWidth, _planeHeight);
+    }
+
+    /// <summary>最近一次解出来的 BGRA(诊断用)。</summary>
+    public byte[] LastFrame { get; private set; } = [];
+
+    /// <summary>
+    /// 直接把一段 Annex B 码流喂给主视图解码器(诊断用,不合成 YUV444)。
+    /// </summary>
+    public void Feed(byte[] annexB) => _luma?.Push(annexB);
 
     /// <summary>
     /// 确保三张 YUV444 平面缓冲存在且尺寸对得上。
@@ -267,6 +354,9 @@ internal sealed class RdpAvc444Session : IDisposable
             _u444 = new byte[need];
             _v444 = new byte[need];
         }
+
+        _planeWidth = width;
+        _planeHeight = height;
     }
 
     /// <summary>
@@ -335,7 +425,6 @@ internal sealed class RdpAvc444Session : IDisposable
 
         return true;
     }
-
     public void Dispose()
     {
         if (_disposed)

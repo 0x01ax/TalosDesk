@@ -101,6 +101,18 @@ internal sealed class MediaFoundationH264Session : IDisposable
                 break;
 
             _lastFrame = frame;
+
+            // 【★ 记下这一帧的真实输出尺寸】
+            // MF 的解码器输出的是**裁剪后**的尺寸(SPS 的 frame_cropping_offset),
+            // 不是「按 16 对齐」的尺寸 —— 两者可能差 12~14 像素。
+            // 后面拼 YUV444 必须按这个真实尺寸来,否则色度平面整体错位。
+            var w = MediaFoundationH264.LastOutputWidth;
+            var h = MediaFoundationH264.LastOutputHeight;
+            if (w > 0 && h > 0)
+            {
+                _decodedWidth = w;
+                _decodedHeight = h;
+            }
         }
     }
 
@@ -129,6 +141,28 @@ internal sealed class MediaFoundationH264Session : IDisposable
 
     /// <summary>解码输出的画幅高(按 16 对齐)。</summary>
     public int Height => _height;
+
+    /// <summary>
+    /// 解码器**实际输出**的画幅宽 —— MF 报告的裁剪后尺寸。
+    ///
+    /// 【★★ 必须用它,不能用自己算的对齐尺寸】
+    /// H.264 的 SPS 里带裁剪参数(frame_cropping_offset):
+    /// 编码器可以把 1460×850 的画面编码成 1472×864 的宏块画幅,
+    /// 解码器读完 SPS 后按裁剪参数裁回 1460×850 才输出。
+    ///
+    /// 我们按对齐尺寸去取字节 → 色度平面整体错位 →
+    /// 每行色度取自错误位置 → **满屏横向条纹**。
+    /// </summary>
+    public int DecodedWidth => _decodedWidth;
+
+    /// <summary>解码器实际输出的画幅高(MF 报告的裁剪后尺寸)。</summary>
+    public int DecodedHeight => _decodedHeight;
+
+    /// <summary>本会话最近一帧的真实输出宽。</summary>
+    private int _decodedWidth;
+
+    /// <summary>本会话最近一帧的真实输出高。</summary>
+    private int _decodedHeight;
 
     /// <summary>一帧的时长(100ns 单位),按 30fps 算。</summary>
     private const long FrameDuration = 10000000L / 30;
