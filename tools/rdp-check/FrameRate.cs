@@ -41,6 +41,10 @@ internal static class FrameRate
             password = storedPassword;
         }
 
+        // 【★ 先确认构建配置】Debug 下 JIT 不优化,解码耗时是 Release 的 3~5 倍,
+        // 「管线占用 77%」这种结论会被凭空造出来。必须用 -c Release 测。
+        BuildInfo.Warn();
+
         // 三种能力集口径,用来做单变量对照:
         //   default —— 8.0 + 10.4(10.4 档置 AVC_THINCLIENT=0x40,产品默认)
         //   avc     —— 8.1 + 10.2,flags=AVC420_ENABLED(明说支持 H.264)

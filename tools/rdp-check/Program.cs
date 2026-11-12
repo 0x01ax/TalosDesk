@@ -141,6 +141,19 @@ internal static class Program
                 args.Length >= 6 ? int.Parse(args[5]) : 12, outDir, shotW, shotH);
         }
 
+        // --convbench2 [宽] [高]:对比 YUV444→BGRA 的几种实现(现状/无分支/定点乘法/AVX2)。
+        //if (args.Length >= 1 && args[0] == "--convbench2")
+        //    return AvcConvBench2.Run(
+        //        args.Length >= 2 ? int.Parse(args[1]) : 1472,
+        //        args.Length >= 3 ? int.Parse(args[2]) : 864);
+
+        // --convbench [宽] [高]:把 YUV444→BGRA 拆成「分配」与「算术」分别计时。
+        // 用来判断那 22ms 到底是 LOH 分配 / GC,还是像素算术本身。
+        if (args.Length >= 1 && args[0] == "--convbench")
+            return AvcConvBench.Run(
+                args.Length >= 2 ? int.Parse(args[1]) : 1472,
+                args.Length >= 3 ? int.Parse(args[2]) : 864);
+
         // --pngstats <png...>:给任意 PNG 算「噪点指纹」,用于 A/B 对比。
         if (args.Length >= 2 && args[0] == "--pngstats")
             return PngStats.Run(args[1..]);

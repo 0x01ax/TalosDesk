@@ -117,6 +117,9 @@
     <Compile Include="AvcLayout.cs" />
     <Compile Include="AvcShot.cs" />
     <Compile Include="AvcMatch.cs" />
+    <Compile Include="AvcConvBench.cs" />
+    <Compile Include="BuildInfo.cs" />
+    <!-- AvcConvBench2.cs:AVX2 变体对比,还在调,先不进编译。 -->
     <Compile Include="PngStats.cs" />
     <Compile Include="AsciiView.cs" />
     <Compile Include="Crop.cs" />
