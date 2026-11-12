@@ -847,7 +847,24 @@ internal static class Program
             var h2 = args.Length > 8 ? int.Parse(args[8]) : 768;
             var dir = args.Length > 9 ? args[9] : "artifacts/resize";
             Directory.CreateDirectory(dir);
-            return ResizeRepro.Run(args[1], int.Parse(args[2]), args[3], args[4], w1, h1, w2, h2, dir);
+
+            // 口令给 - 时从设备清单取已存的那份,不让它出现在命令行里。
+            var resizeUser = args[3];
+            var resizePassword = args[4];
+            if (resizeUser == "-" || resizePassword == "-")
+            {
+                if (!StoredCredential.TryGet(args[1], out var storedUser, out var storedPassword))
+                {
+                    Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号口令。");
+                    return 2;
+                }
+
+                if (string.IsNullOrEmpty(resizeUser) || resizeUser == "-")
+                    resizeUser = storedUser;
+                resizePassword = storedPassword;
+            }
+
+            return ResizeRepro.Run(args[1], int.Parse(args[2]), resizeUser, resizePassword, w1, h1, w2, h2, dir);
         }
 
         if (args.Length >= 1 && args[0] == "--input")

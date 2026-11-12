@@ -88,11 +88,35 @@ public sealed class RemotePane : Grid, IDisposable
     /// <summary>窗口拖动时尺寸一直在变,攒一下再发改分辨率,不然每帧一条。</summary>
     private readonly DispatcherTimer _resizeTimer;
 
+    /// <summary>尺寸变化后多久还没等到远端的新分辨率,就放行缩放比。</summary>
+    private static readonly TimeSpan SizeLockTimeout = TimeSpan.FromSeconds(1.5);
+
+    /// <summary>
+    /// 兜底计时器:远端一直没换分辨率(VNC 不支持改尺寸、服务端拒绝、或它就是没动),
+    /// 锁不能一直拿着 —— 那画面就永远按老比例摆,新的窗格尺寸用不上了。
+    /// 超时后放行,画面重新按当前窗格尺寸摆(可能糊一下,但能用)。
+    /// </summary>
+    private readonly DispatcherTimer _sizeLockTimer;
+
     private IRemoteSession? _session;
     private WriteableBitmap? _bitmap;
     private int _width;
     private int _height;
     private int _buttons;
+
+    /// <summary>
+    /// 本地尺寸已经变了、但远端还没确认新分辨率。
+    ///
+    /// 这段时间里缩放比是**锁住**的:画面继续按老比例显示(可能露边),
+    /// 但始终是清晰的。等远端把新尺寸的帧送回来,再一次性把缩放比换掉。
+    ///
+    /// 【为什么要锁】
+    /// 助手面板一开一合,窗格宽度就变一次。不锁的话:
+    ///   尺寸变 → 立刻换缩放比(旧分辨率的图被拉伸,糊) → 400ms 后远端才换分辨率
+    ///   → 又换一次缩放比(再糊一次)
+    /// 用户看到的就是「画面在闪 / 变形」。锁住之后只有一次变化,而且那一刻是清晰的。
+    /// </summary>
+    private bool _awaitingRemoteSize;
 
     /// <summary>
     /// 当前在远端处于按下状态的键(keysym)。
@@ -476,6 +500,20 @@ public sealed class RemotePane : Grid, IDisposable
         {
             _resizeTimer.Stop();
             RequestResize();
+        };
+
+        // 锁的兜底:远端一直不回新尺寸,就自己放行。
+        _sizeLockTimer = new DispatcherTimer { Interval = SizeLockTimeout };
+        _sizeLockTimer.Tick += (_, _) =>
+        {
+            _sizeLockTimer.Stop();
+            if (!_awaitingRemoteSize)
+                return;
+
+            // 远端没换分辨率(或者换了但没走重建画布那条路),放行缩放比。
+            _awaitingRemoteSize = false;
+            UpdateViewTransform();
+            UpdateCursorOverlay();
         };
 
         // 上屏节流用的计时器。空闲时它是停的,只有真有脏区才走。
@@ -935,12 +973,20 @@ public sealed class RemotePane : Grid, IDisposable
         if (ActualWidth < 1 || ActualHeight < 1)
             return;
 
-        // 画面缩放比变了,光标叠加层跟着重摆一次。
+        // [DIAG] 临时:窗格尺寸变化的时间点和尺寸。
+        AppLog.Write($"[DIAG] 窗格尺寸变了 {ActualWidth:F0}x{ActualHeight:F0} " +
+            $"宿主={_host.ActualWidth:F0}x{_host.ActualHeight:F0} 远端={_width}x{_height}");
+
+        // 尺寸变了,远端还没跟上:这段时间里**锁住缩放比**,等远端确认新尺寸再换。
+        // 不锁的话,画面会先被按新比例拉一下(糊),远端换完分辨率又拉一次(再糊一次)。
+        _awaitingRemoteSize = true;
+
+        // 光标叠加层跟着重摆一次(它的位置依赖缩放比)。
         UpdateCursorOverlay();
 
-        // 窗口尺寸变了,画面要重新按新比例摆(Canvas.SetLeft/Top + ScaleTransform)。
-        // 远端分辨率还没跟上的时候,这一步保证画面是缩放显示而不是被裁掉。
-        UpdateViewTransform();
+        // 兜底:远端要是不换分辨率,1.5 秒后自己放行。
+        _sizeLockTimer.Stop();
+        _sizeLockTimer.Start();
 
         _resizeTimer.Stop();
         _resizeTimer.Start();
@@ -1165,6 +1211,10 @@ public sealed class RemotePane : Grid, IDisposable
             _view.Width = _width;
             _view.Height = _height;
 
+            // 远端确认了新分辨率 —— 解锁缩放比,这一次性换到新的比例上。
+            _awaitingRemoteSize = false;
+            _sizeLockTimer.Stop();
+
             GridChanged?.Invoke(this);
             UpdateViewTransform();
         }
@@ -1361,6 +1411,17 @@ public sealed class RemotePane : Grid, IDisposable
     private const double PlaceholderColorRatio = PlaceholderDetector.PlaceholderRatio;
 
     /// <summary>
+    /// 画面当前**实际摆上去**的缩放比和留白。
+    ///
+    /// 画面摆好了之后,这套值就是权威的:鼠标换算、光标叠加层都必须按它来,
+    /// 不能重新按当前窗格尺寸算一遍 —— 锁定期里(等远端换分辨率)两者是不一致的,
+    /// 按「理想值」算就会点偏。
+    /// </summary>
+    private double _appliedScale;
+    private double _appliedOffsetX;
+    private double _appliedOffsetY;
+
+    /// <summary>
     /// 把画面按「等比缩放 + 居中留白」摆到宿主画布上。
     ///
     /// 缩放用 <see cref="ScaleTransform"/> 而不是 Image 的 Stretch:
@@ -1375,8 +1436,33 @@ public sealed class RemotePane : Grid, IDisposable
         if (_width <= 0 || _height <= 0)
             return;
 
+        // 【★ 尺寸在「变」的时候,先别换缩放比】
+        //
+        // 助手面板一开一合,窗格宽度就变了。流程是:
+        //   尺寸变了 → 立刻换缩放比(画面按新的比例摆)→ 400ms 后才通知远端改分辨率
+        //   → 远端回了新尺寸的帧 → 位图重建 → 画面又按新的比例摆
+        //
+        // 中间那 400ms 里,远端位图还是老分辨率,却被 GPU 按新比例拉了一下 ——
+        // 用户看到的就是「画面糊了 / 错位了一下」。等远端换了分辨率,又是一次突变。
+        //
+        // 所以:等远端确认了新尺寸再换缩放比。这期间画面按老比例显示,
+        // 可能露出边,但**始终是清晰的**——露边比糊掉好。
+        if (_awaitingRemoteSize)
+            return;
+
         if (!TryGetScale(out var scale, out var offsetX, out var offsetY))
             return;
+
+        // 记下实际摆上去的值:鼠标换算和光标叠加层都以它为准。
+        _appliedScale = scale;
+        _appliedOffsetX = offsetX;
+        _appliedOffsetY = offsetY;
+
+        // [DIAG] 临时:把缩放口径和远端尺寸都打出来,用来核对画面有没有被拉变形。
+        AppLog.Write($"[DIAG] 摆画面 宿主={_host.ActualWidth:F0}x{_host.ActualHeight:F0} " +
+            $"远端={_width}x{_height} 缩放={scale:F4} 留白=({offsetX:F1},{offsetY:F1}) " +
+            $"呈现={_width * scale:F0}x{_height * scale:F0} " +
+            $"远端比={_width / (double)_height:F4} 呈现比={(_width * scale) / (_height * scale):F4}");
 
         // 画面按原始像素摆,靠 ScaleTransform 放大/缩小。
         if (_view.RenderTransform is not ScaleTransform st)
@@ -1667,13 +1753,36 @@ public sealed class RemotePane : Grid, IDisposable
     /// 画面按原始像素摆(Stretch.None),再整体缩放 s 倍,所以去掉留白、
     /// 除以缩放比就是远端像素 —— 位图是 96dpi 建的,1 远端像素 = 1 局部单位。
     /// </summary>
-    private bool TryMapPoint(Point point, out int x, out int y) =>
-        RemoteFit.TryToRemote(_host.ActualWidth, _host.ActualHeight,
+    private bool TryMapPoint(Point point, out int x, out int y)
+    {
+        // 用「实际摆上去的」缩放比,不是按当前窗格尺寸现算的理想值。
+        // 锁定期里(等远端换分辨率)两者不一样,用理想值算会点偏。
+        if (_appliedScale > 0)
+        {
+            return RemoteFit.TryToRemoteScaled(_appliedScale, _appliedOffsetX, _appliedOffsetY,
+                _width, _height, point.X, point.Y, out x, out y);
+        }
+
+        return RemoteFit.TryToRemote(_host.ActualWidth, _host.ActualHeight,
             _width, _height, point.X, point.Y, out x, out y);
+    }
 
     /// <summary>远端像素坐标 → 宿主画布坐标,和 <see cref="TryMapPoint"/> 互逆。</summary>
     private bool TryMapPointBack(int x, int y, out Point point)
     {
+        if (_appliedScale > 0)
+        {
+            if (!RemoteFit.TryToLocalScaled(_appliedScale, _appliedOffsetX, _appliedOffsetY,
+                    x, y, out var lx, out var ly))
+            {
+                point = default;
+                return false;
+            }
+
+            point = new Point(lx, ly);
+            return true;
+        }
+
         if (!RemoteFit.TryToLocal(_host.ActualWidth, _host.ActualHeight,
                 _width, _height, x, y, out var px, out var py))
         {
@@ -1723,9 +1832,14 @@ public sealed class RemotePane : Grid, IDisposable
             return;
         }
 
-        // 缩放口径和画面共用 TryGetScale,别两套。
-        if (!TryGetScale(out var scale, out _, out _))
-            return;
+        // 缩放口径和画面共用:用**实际摆上去的**那套缩放比,
+        // 不按当前窗格尺寸现算 —— 锁定期里画面是老比例,光标必须跟着老比例。
+        var scale = _appliedScale;
+        if (scale <= 0)
+        {
+            if (!TryGetScale(out scale, out _, out _))
+                return;
+        }
 
         _cursorImage.Width = shape.Width * scale;
         _cursorImage.Height = shape.Height * scale;
@@ -1764,6 +1878,7 @@ public sealed class RemotePane : Grid, IDisposable
 
         _disposed = true;
         _resizeTimer.Stop();
+        _sizeLockTimer.Stop();
         _presentTimer.Stop();
         _firstScreenTimer.Stop();
         _pointerFlushTimer.Stop();

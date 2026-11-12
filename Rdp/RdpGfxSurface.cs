@@ -353,6 +353,24 @@ public sealed class RdpGfxSurface
 
     public int OutputY { get; set; }
 
+    /// <summary>
+    /// 这个 surface 有没有被显式映射到输出。
+    ///
+    /// 【为什么要有这个标记】没映射过的 surface,OutputX/OutputY 都还是 0 ——
+    /// 和「映射到输出原点(0,0)」长得一模一样。输出尺寸是拿 surface 的覆盖范围推的,
+    /// 不区分这两个就会把服务端拿来当中间缓冲的 surface 也算进去,尺寸算错。
+    /// </summary>
+    public bool MappedToOutput { get; set; }
+
+    /// <summary>
+    /// 它在输出上占多大(MAP_SURFACE_TO_SCALED_OUTPUT 的缩放目标)。
+    /// 普通映射时等于自身尺寸。
+    /// </summary>
+    public int ScaleWidth { get; set; }
+
+    /// <inheritdoc cref="ScaleWidth"/>
+    public int ScaleHeight { get; set; }
+
     /// <summary>自上次 flush 之后动过的像素区域(surface 本地坐标)。</summary>
     public GfxRect Dirty { get; set; }
 
@@ -1150,6 +1168,18 @@ public sealed class RdpGfxSurface
         if (area.IsEmpty)
             return;
 
+        // 【缩放映射】MAP_SURFACE_TO_SCALED_OUTPUT 让服务端按 targetWidth×targetHeight
+        // 把 surface 缩放后贴到输出。输出尺寸是按缩放后的尺寸算的,
+        // 这里不缩放的话画面就比输出小一块(右下角空出来)。
+        var scaleX = ScaleWidth > 0 ? ScaleWidth / (double)Width : 1.0;
+        var scaleY = ScaleHeight > 0 ? ScaleHeight / (double)Height : 1.0;
+
+        if (Math.Abs(scaleX - 1.0) > 0.001 || Math.Abs(scaleY - 1.0) > 0.001)
+        {
+            FlushScaled(canvas, canvasWidth, canvasHeight, area, scaleX, scaleY, ref output);
+            return;
+        }
+
         // 目标矩形 = surface 本地矩形平移到输出坐标,再裁进画布。
         var dst = new GfxRect(OutputX + area.X, OutputY + area.Y, area.Width, area.Height)
             .Clip(canvasWidth, canvasHeight);
@@ -1166,6 +1196,55 @@ public sealed class RdpGfxSurface
                 dst.Width * 4);
 
         output = output.Union(dst);
+    }
+
+    /// <summary>
+    /// 按缩放比例把脏区搬到输出画布上(最近邻)。
+    ///
+    /// 【为什么用最近邻】这是「服务端让客户端缩放」的兜底路径,不是主路径 ——
+    /// 主路径是服务端直接按目标尺寸发像素过来。只有服务端明确要求缩放时才走这里,
+    /// 画面清晰度差一点也比尺寸对不上强。
+    /// </summary>
+    private void FlushScaled(
+        byte[] canvas, int canvasWidth, int canvasHeight, GfxRect area,
+        double scaleX, double scaleY, ref GfxRect output)
+    {
+        // 脏区按缩放比例放大,再平移到输出坐标。
+        var scaled = new GfxRect(
+            OutputX + (int)Math.Floor(area.X * scaleX),
+            OutputY + (int)Math.Floor(area.Y * scaleY),
+            (int)Math.Ceiling(area.Width * scaleX),
+            (int)Math.Ceiling(area.Height * scaleY))
+            .Clip(canvasWidth, canvasHeight);
+        if (scaled.IsEmpty)
+            return;
+
+        for (var row = 0; row < scaled.Height; row++)
+        {
+            // 目标行对应的源行:反算回去,取最近的一行。
+            var srcY = area.Y + (int)((scaled.Y + row - OutputY) / scaleY);
+            if (srcY < 0) srcY = 0;
+            if (srcY >= Height) srcY = Height - 1;
+
+            var dstRow = (scaled.Y + row) * canvasWidth + scaled.X;
+            var srcRow = srcY * Width;
+
+            for (var col = 0; col < scaled.Width; col++)
+            {
+                var srcX = area.X + (int)((scaled.X + col - OutputX) / scaleX);
+                if (srcX < 0) srcX = 0;
+                if (srcX >= Width) srcX = Width - 1;
+
+                var src = (srcRow + srcX) * 4;
+                var dst = (dstRow + col) * 4;
+                canvas[dst] = Pixels[src];
+                canvas[dst + 1] = Pixels[src + 1];
+                canvas[dst + 2] = Pixels[src + 2];
+                canvas[dst + 3] = Pixels[src + 3];
+            }
+        }
+
+        output = output.Union(scaled);
     }
 
     private static ushort ReadUInt16(ReadOnlySpan<byte> data, int offset) =>
