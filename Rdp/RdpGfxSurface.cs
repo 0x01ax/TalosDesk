@@ -214,6 +214,21 @@ public sealed class RdpGfxRenderStats
 
     public int BrokenMessages { get; set; }
 
+    /// <summary>
+    /// 解码累计耗时(毫秒)。只有 <c>TALOS_GFX_TRACE</c> 打开时才计 ——
+    /// 正常跑不需要它,而它会多一次取时钟。
+    ///
+    /// 【为什么要有它】帧率本身是**实时指标**,会随服务端内容变化剧烈波动,
+    /// 单看一个 fps 数字没法回答「瓶颈在谁身上」。
+    /// 拿它和窗口时长比就能分清:
+    /// 累加耗时远小于窗口时长 → 我们还有大量余裕,帧率低是服务端没发帧;
+    /// 累加耗时接近窗口时长 → 是我们解得慢,得优化管线。
+    /// </summary>
+    public double DecodeMilliseconds { get; set; }
+
+    /// <summary>单帧解码耗时的峰值(毫秒)。抖动大说明有偶发的重活。</summary>
+    public double DecodeMillisecondsMax { get; set; }
+
     public override string ToString() =>
         $"帧={Frames}(解出 {FramesDecoded}) tile={TilesFirst}(增量 {TilesDifference},UPGRADE {TilesUpgrade}/精化 {UpgradeRefined}) " +
         $"失败={TileFailures} 越界={TileOutOfRange} 整块填={SolidFills} 缓存入={CacheStores} " +

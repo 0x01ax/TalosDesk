@@ -32,6 +32,19 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
 - Telnet 与串口会话:与 SSH 共用同一套窗格 / 标签生命周期
 - 远程图形会话:VNC(RFB 3.8)与 RDP(纯 TLS + 自研 MCS + FastPath)各自实现同一套
   `IRemoteSession`,画面进独立标签页,键鼠按远端坐标换算后回送
+- RDP 画面编解码:GFX 通道一条龙,自己解的不依赖系统解码器
+  - CA_PROGRESSIVE(RemoteFX 渐进):容器解析 → RLGR1 熵解码 → 逆量化 → 逆 DWT → YCbCr→RGB,
+    含 UPGRADE 遍的位平面精化
+  - CLEARCODEC:残差 / 条带 / 子编码三层解压,带 vBar 与字形缓存
+  - PLANAR(RDP 6.0 平面编码)、裸像素、交错 RLE
+  - H.264:AVC420(4:2:0)、AVC444、AVC444v2(YUV444 / YUV444v2)
+    走 Media Foundation 的 H.264 硬解,常驻会话跨块保留参考帧,
+    低延迟模式关掉解码器内部的重排序缓冲(否则前 25 帧不出画面)
+  - 能力集默认报 8.0 + 10.4 并置 `AVC_THINCLIENT`(0x40)—— 服务端于是直接发 H.264,
+    不再退回到 CA_PROGRESSIVE 那条慢路径
+  - YUV444→BGRA 用 16.16 定点查表,不用浮点;平面缓冲跨帧复用,不每帧重新分配
+- RDP 光标形状:Color / New / Large 三种都解,支持指针缓存(0xB 装填、0xA 引用)与
+  形状内反色像素(棋盘黑白),远端换光标形状时实时跟上
 - RDP 剪贴板共享:文本与文件都是双向(MS-RDPECLIP,长格式名模式)。文件走
   FileGroupDescriptorW 清单 + FILECONTENTS 分块:远端按 lindex 要、本端回一段,
   取回方向落临时目录后写回本机剪贴板。真机(198.51.100.59)往返验过 ——
@@ -64,10 +77,12 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
   接口密钥只在内存里是明文,`settings.json` 里存的是 DPAPI 密文(跟设备口令同一套),
   老版本留下的明文会在读入时自动换成密文
 - 深色主题集中在 `Themes/Dark.xaml`,XAML 里不写十六进制;标题栏跟随深色
-- 测试:`TalosDesk.Tests` 是 xunit 工程,279 项盖住屏幕网格、终端查找的列号映射、SSH 报文逐字节、
+- 测试:`TalosDesk.Tests` 是 xunit 工程,395 项盖住屏幕网格、终端查找的列号映射、SSH 报文逐字节、
   私钥解析、DPAPI、代理握手与跳板链路(含 RDP/VNC/Telnet 走的那个协议无关入口)、
   连路的拆解顺序、转发探活与退避、RDP 诊断开关的默认值与通道声明位、
   以及三层位图解码(更新解析、未压缩行序与 5/5/5~5/6/5 展开、交错 RLE、RDP 6.0 平面编码)、
+  GFX 能力集与绘图命令(CA_PROGRESSIVE、CLEARCODEC、PLANAR、AVC420/AVC444/AVC444v2
+  的线格式解析与跨块配对)、光标形状(Color/New/Large 三种与反色像素)、
   日志队列的并发不丢行与后台自落盘、终端逐行重绘的比对边界、模型密钥的落盘形态;
   `tools/test.ps1` 一条命令跑完。
   其中 8 项实机验证(203.0.113.27),靠环境变量开关
@@ -109,7 +124,7 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
 
 - 带口令的 OpenSSH 新格式私钥:要 bcrypt_pbkdf,选中时直接提示转 PEM,不在连接时才失败
 - RDP 的 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响)
-- RDP 位图的色度二次采样(AYCoCg + CS)与部分 FastPath 更新类型(光标形状、调色板)
+- RDP 位图的色度二次采样(AYCoCg + CS)与部分 FastPath 更新类型(调色板)
 
 **工程欠账**
 
@@ -194,7 +209,12 @@ TalosDesk/
     RdpClearCodec.cs     CLEARCODEC 解压(残差/条带/子编码三层 + vBar/字形缓存)
     RdpPlanarDecoder.cs  RDP 6.0 位图压缩(MS-RDPEGDI)解码;GFX 的 PLANAR 也走它
     RdpRleDecoder.cs     交错 RLE 位图解码
-    RdpPointer.cs        FastPath 指针更新
+    RdpPointer.cs        FastPath 指针更新 + 光标形状(Color/New/Large)解析
+    RdpAvc444Session.cs  常驻 AVC444/AVC444v2 解码会话:跨块参考帧、LC=0/1/2 配对
+    RdpAvc444Decoder.cs  AVC444 线格式拆分 + YUV444→BGRA(16.16 定点查表)
+    MediaFoundationH264.cs / MediaFoundationH264Session.cs
+                         Media Foundation H.264 硬解封装;低延迟模式关掉内部重排序缓冲
+    RdpGfxProbe.cs       GFX 能力集(默认 8.0 + 10.4 / AVC_THINCLIENT)与命令速读
     RdpInput.cs / RdpKeymap.cs  键鼠事件编码与扫描码换算
     RdpChannelChunker.cs 静态虚拟通道的分块/重组(MS-RDPBCGR 2.2.6.1)
     RdpDynamicChannel.cs 动态虚拟通道(MS-RDPEDYC)
@@ -334,7 +354,7 @@ apphost:工作目录正好等于程序目录时(双击就是这种)宿主会判�
 | 跳板机 | 203.0.113.27 当跳板,经 `direct-tcpip` 连它自己的 22 | exec 命令与 SFTP 都通;通道空闲 1.5 秒后再发请求仍正常 |
 | SOCKS5 / HTTP 代理 | 本机起会真转发的 SOCKS5 与 HTTP CONNECT,目标 203.0.113.27:22 | SSH 完整握手并执行命令;代理侧收到的目标就是原样地址 |
 | 跳板链成环 | A 经 B、B 经 A(纯数据,不建连) | 建连前就报“跳板链成环了:又回到了「乙」” |
-| 单元测试 | `tools/test.ps1` | 98 项全过,5 秒;开 `TALOS_LIVE=1` 连真机时 22 秒。其中 3 项起本机假 SSH 服务端,8 项连 203.0.113.27 |
+| 单元测试 | `tools/test.ps1` | 395 项全过,6 秒;开 `TALOS_LIVE=1` 连真机时 22 秒。其中 3 项起本机假 SSH 服务端,8 项连 203.0.113.27 |
 | 代理档页面 | 启动免安装目录里的 exe → 点「代理档」→ 新建 | 空状态文案与计数正确(`artifacts/ui-proxy-page.png`);类型切到 SOCKS5 时端口自动变 1080(`ui-proxy-socks.png`) |
 | 终端查找 | `tools/shot-term-search.ps1`:开会话、echo 三行、Ctrl+F 找 hello | 计数 1/6(`artifacts/ui-term-search.png`);按两次 Enter 变 3/12,当前高亮跟着走(`ui-term-search-next.png`) |
 | 转发探活 | 假 SSH 服务端 + 冻结网关(两端不报错、字节不再流动) | 心跳判定成立:3 秒后上报「心跳超时:N 秒没有收到任何数据」 |
@@ -343,8 +363,18 @@ apphost:工作目录正好等于程序目录时(双击就是这种)宿主会判�
 | 实机 -R 过字节 | 真机 + `RemoteForwardReachesLocalTarget`:动态端口 + 服务端侧 `/dev/tcp` 回连本机 echo | 12 字节 `talos-r-mark` 原样带回,走另一条 exec 连接也成立 |
 | 实机心跳 | 真机 + `SilentLinkIsCaughtByHeartbeat`:本机 SOCKS5 冻结(字节不再流动) | 3 秒后上报「心跳超时:N 秒没有收到任何数据」 |
 | 实机断线重连 | `tools/shot-forward-live.ps1`:真机在 relay 后面,杀 relay → 再拉起 | 卡片「运行中 本机:63340」→「重连中 第 2 次重连 2 秒后重试 · 连不上 127.0.0.1:63339」→ 恢复「运行中」,同一个 63340 上重新读到 `SSH-2.0-OpenSSH_9.9`(`artifacts/ui-forward-live-{running,reconnecting,recovered}.png`) |
+| AVC444v2 协商 | `rdpcheck --framerate <host> … default`(能力集 8.0 + 10.4 / `AVC_THINCLIENT`) | 服务端确认 `version=0x000A0400 flags=0x00000040`,随后全部走 `codec=AVC444v2`,统计里 `H264=N(失败 0)`、`未知命令=0`、`坏报文=0` |
+| AVC444v2 离线解码 | `rdpcheck --avcbench <码流目录>` | 43 块全解出(失败 0),整条 `TryDecode` 23.3ms/帧(2560×1440),理论上限 42.9 fps |
+| AVC444v2 实机帧率 | `rdpcheck --framerate … default`(远端画面持续变化时) | 逐秒帧数随画面变化实时波动(峰值 23 fps);**解码耗时累计 901ms / 窗口 15000ms = 占用 6%**,平均 10.7ms/帧 → 客户端侧上限 93 fps。判定:管线有余裕,帧率受限于服务端发帧节奏,不是我们解得慢 |
 
 ## 踩过的坑
+
+- **帧率是实时指标,不能拿它当固定值判对错**:服务端按「画面有没有变」决定发不发帧,
+  画面一动帧率就飙、屏幕一静就掉到个位数。判定瓶颈在谁身上要看**解码耗时占掉了多少时间**
+  (累加耗时 / 窗口时长),而不是看 fps 的绝对值。
+- **量帧率之前得先让远端画面真的在动**:光标移动走的是指针流,根本不产生 GFX 帧;
+  实机静止桌面上量到的是「屏幕有多静」,不是「管线能跑多快」。
+  可行的办法是让远端起一个不停打行的控制台(`--gfxmotion`),或按住左键在桌面拖选。
 
 - **`CreatePipe` 偶发返回错误 5**:从受限进程环境(沙箱、安全软件钩子)里拉起时会遇到。
   现在做了 4 次退避重试。从普通桌面会话直接启动不会触发。
@@ -392,3 +422,12 @@ apphost:工作目录正好等于程序目录时(双击就是这种)宿主会判�
   始终是真 sshd —— 重连要真的重新握手、重新认证、重新要转发,不是对着假服务端自说自话。
   它测的是"连接真断了";"链路静默、字节不流动"那种半死状态得另造(冻结网关 / 冻结代理),
   两者不能互相代替。
+- **Media Foundation 的 H.264 解码器默认会攒够约 25 帧才吐第一帧**:不配
+  `CODECAPI_AVLowLatencyMode`(`{9C27891A-ED7A-40E1-88E8-B22727A024EE}`,`VT_UI4` 值 1,
+  设在 `IMFTransform.GetAttributes()` 上)的话,前面二十几块全解不出画面,
+  症状是「解码器暂时没有可用的画面」。配成低延迟后 43 块全出。
+- **每帧重新分配 YUV444 平面缓冲会被 GC 打死**:2560×1440 的 Y/U/V 三个平面合计 10.5MB,
+  30fps 就是 300MB/s 的垃圾,Gen0 GC 连续触发。平面缓冲改成跨帧复用之后没有了。
+- **YUV444→BGRA 别用浮点**:2560×1440 每帧 368 万像素,`yy + 1.5748 * vv` 配 `Math.Clamp`
+  要 24.9ms/帧。换成 16.16 定点查表(`rTable` / `gTableU` / `gTableV` / `bTable`,
+  按原始色度值直接索引)之后降到 12ms/帧,浮点运算全部消失。

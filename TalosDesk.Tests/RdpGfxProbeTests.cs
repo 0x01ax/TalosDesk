@@ -34,22 +34,27 @@ public class RdpGfxProbeTests
         Assert.Equal(4u, BitConverter.ToUInt32(pdu, 14));   // capsDataLength
         Assert.Equal(0u, BitConverter.ToUInt32(pdu, 18));   // 不用 thin client
 
-        // 第二套:10.3,flags=0x20 即「明说禁用 AVC(AVC_DISABLED)」
+        // 第二套:10.4,flags=0x40 即 AVC_THINCLIENT
         //
-        // 【为什么不是 0】规范 2.2.3.6:10.3 档上不置 AVC_DISABLED,
-        // 客户端就等于正式承诺「我能解 H.264」。我们 AVC420 之外不支持,
-        // 承诺了做不到的事,服务端真发过来时那几块矩形就会空着。
-        // 所以默认报 0x20,明确告诉服务端「别发 H.264」。
-        Assert.Equal(0x000A0301u, BitConverter.ToUInt32(pdu, 22));
+        // 【★ 1.0.18 改版】默认档从 8.0+10.3(AVC_DISABLED=0x20)换成 8.0+10.4(AVC_THINCLIENT=0x40)。
+        // 之前 10.3 档置 AVC_DISABLED = 明说「别发 H.264」,服务端于是只发 CA_PROGRESSIVE 位图。
+        // 现在 AVC444/AVC444v2 的常驻解码会话已落地(见 RdpAvc444Session),
+        // 可以正式签这份承诺:10.4 档置 AVC_THINCLIENT = 「我优先要 YUV444 的 H.264」。
+        //
+        // 规范依据(MS-RDPEGFX):
+        //   2.2.3.7 RDPGFX_CAPSET_VERSION104 的 flags 含 SMALL_CACHE/AVC_DISABLED/AVC_THINCLIENT。
+        //   2.2.3.6 AVC_THINCLIENT 置上时 MUST NOT 同时置 AVC_DISABLED。
+        Assert.Equal(0x000A0400u, BitConverter.ToUInt32(pdu, 22));
         Assert.Equal(4u, BitConverter.ToUInt32(pdu, 26));
-        Assert.Equal(0x20u, BitConverter.ToUInt32(pdu, 30));
+        Assert.Equal(0x40u, BitConverter.ToUInt32(pdu, 30));
     }
 
     [Fact]
     public void AvcSwitchAdvertisesThe420CapableSets()
     {
-        // 单变量对照的钉子:请求 H.264 必须把 10.3 换成 ≤10.2 的档 ——
-        // 10.3 的 flags 里 0x10 是保留位,置上去服务端会直接断链(实测)。
+        // 单变量对照的钉子:请求 H.264 的「AVC420_ENABLED(0x10)」只出现在 8.1 档。
+        // 10.2 档的 flags 只定义了 SMALL_CACHE(0x02)和 AVC_DISABLED(0x20),
+        // 0x10 在那档不是合法位,报上去服务端会直接停发(实测 0 帧,连 CAPS_CONFIRM 都不回)。
         //
         // 【flags 必须是 AVC420_ENABLED|SMALL_CACHE,不能只有 AVC420】
         // 规范 2.2.3.2:8.1 档的 flags SHOULD 只取 THINCLIENT / SMALL_CACHE /
@@ -62,12 +67,12 @@ public class RdpGfxProbeTests
             RdpGfxProbe.AdvertiseAvc = true;
             var pdu = RdpGfxProbe.BuildCapsAdvertise();
 
-            Assert.Equal(34, pdu.Length);
-            Assert.Equal(2, BitConverter.ToUInt16(pdu, 8));
+            // 只报一档 8.1:8 字节头 + 2 字节套数 + 一套 12 字节 = 22 字节
+            Assert.Equal(22, pdu.Length);
+            Assert.Equal(1, BitConverter.ToUInt16(pdu, 8));
             Assert.Equal(0x00080105u, BitConverter.ToUInt32(pdu, 10));   // 8.1
+            Assert.Equal(4u, BitConverter.ToUInt32(pdu, 14));           // capsDataLength
             Assert.Equal(0x12u, BitConverter.ToUInt32(pdu, 18));         // AVC420_ENABLED | SMALL_CACHE
-            Assert.Equal(0x000A0200u, BitConverter.ToUInt32(pdu, 22));   // 10.2,不是 10.3
-            Assert.Equal(0x12u, BitConverter.ToUInt32(pdu, 30));
         }
         finally
         {
@@ -86,10 +91,9 @@ public class RdpGfxProbeTests
             RdpGfxProbe.AvcFlags = 0;
             var pdu = RdpGfxProbe.BuildCapsAdvertise();
 
+            Assert.Equal(22, pdu.Length);
             Assert.Equal(0x00080105u, BitConverter.ToUInt32(pdu, 10));
             Assert.Equal(0u, BitConverter.ToUInt32(pdu, 18));
-            Assert.Equal(0x000A0200u, BitConverter.ToUInt32(pdu, 22));
-            Assert.Equal(0u, BitConverter.ToUInt32(pdu, 30));
         }
         finally
         {
@@ -123,6 +127,18 @@ public class RdpGfxProbeTests
 
         Assert.Contains("没有 AVC444 概念", text);
         Assert.DoesNotContain("H.264 被禁用", text);
+    }
+
+    [Fact]
+    public void CapsConfirmWithThinClientMeansServerPrefersYuv444()
+    {
+        // 0x40 = RDPGFX_CAPS_FLAG_AVC_THINCLIENT(10.3+):
+        // 「服务端也偏好 YUV444 模式的 H.264」。这个位 MUST NOT 与 AVC_DISABLED 同置。
+        var text = RdpGfxProbe.Describe(Confirm(0x000A0400u, 0x40u));
+
+        Assert.Contains("10.4", text);
+        Assert.Contains("H.264 可用", text);
+        Assert.Contains("YUV444", text);
     }
 
     [Fact]

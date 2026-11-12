@@ -15,11 +15,32 @@ namespace TalosDesk.Rdp;
 /// 所以「帧」的状态必须跨报文留着。
 ///
 /// 目前解 CA_PROGRESSIVE(0x0009/0x000D)、CLEARCODEC(0x0008)、PLANAR(0x000A)、
-/// UNCOMPRESSED(0x0000)、AVC420(0x000B,H.264)与 ALPHACODEC(0x000C);
-/// AVC444(0x000E/0x000F)只计数(名字会出现在统计的「未解编码」那一栏)。
+/// UNCOMPRESSED(0x0000)、AVC420(0x000B,H.264)、ALPHACODEC(0x000C)
+/// 与 AVC444/AVC444v2(0x000E/0x000F,H.264 的 YUV444 模式)。
 /// </summary>
 public sealed class RdpGfxRenderer
 {
+    /// <summary>
+    /// 每收到一块 H.264 码块就回调一次(codec + 原始 bitmapData)。
+    ///
+    /// 【为什么要有】AVC444 的线格式要靠真字节才能验:两个子流怎么切、
+    /// LC 字段怎么算、辅助视图的码流能不能单独解 —— 这些都得对着真数据看。
+    /// 只在诊断时挂上,平时为 null,不影响热路径。
+    /// </summary>
+    public Action<ushort, byte[]>? H264BlockReceived;
+
+    /// <summary>
+    /// AVC444/AVC444v2 的常驻解码会话。
+    ///
+    /// 【为什么必须缓存】AVC444 的码块是一条**连续的**码流
+    /// (实测 frame_num 从 0 到 37 严格连续),P 帧要引用前一帧。
+    /// 每块新开一个解码器 → DPB(参考帧缓存)是空的 → P 帧全解不出来。
+    /// </summary>
+    private RdpAvc444Session? _avcSession;
+
+    /// <summary>当前会话对应的是不是 AVC444v2(辅助视图布局不同,不能混用)。</summary>
+    private bool _avcSessionV2;
+
     private readonly byte[] _canvas;
     private readonly int _canvasWidth;
     private readonly int _canvasHeight;
@@ -375,6 +396,12 @@ public sealed class RdpGfxRenderer
             return;
         }
 
+        if (codec is RdpGfxWire.CodecAvc444 or RdpGfxWire.CodecAvc444v2)
+        {
+            ApplyAvc444(surface, body, header, dataLength, pdu2, codec);
+            return;
+        }
+
         if (codec == RdpGfxWire.CodecAlpha)
         {
             ApplyAlpha(surface, body, header, dataLength, pdu2);
@@ -566,6 +593,93 @@ public sealed class RdpGfxRenderer
         }
 
         Stats.AvcBlocks++;
+    }
+
+    /// <summary>
+    /// AVC444(0x000E)/ AVC444v2(0x000F)块:H.264 的 YUV444 模式。
+    ///
+    /// 【为什么必须有】实测(报 10.4 档 + AVC_THINCLIENT):服务端一发 H.264
+    /// 就是发 AVC444v2 —— 不解它,画面整块空着,帧率是 0。
+    /// 合成算法见 <see cref="RdpAvc444Decoder"/>。
+    ///
+    /// 【和 AVC420 的差别】AVC444 的码流里有两个子流(主视图 + 辅助视图),
+    /// 要合成为 YUV444 再转 RGB;AVC420 只有一个流,直接 YUV420p 转 RGB。
+    /// 贴图规则一样:按 regionRects 逐块贴,源=目标坐标。
+    /// </summary>
+    private void ApplyAvc444(
+        RdpGfxSurface surface, ReadOnlySpan<byte> body, int header, int dataLength,
+        bool pdu2, ushort codec)
+    {
+        if (pdu2)
+        {
+            Stats.SkipCodec(codec);
+            return;
+        }
+
+        var left = ReadUInt16(body, 5);
+        var top = ReadUInt16(body, 7);
+        var right = ReadUInt16(body, 9);
+        var bottom = ReadUInt16(body, 11);
+        var width = right - left;
+        var height = bottom - top;
+        if (width <= 0 || height <= 0)
+        {
+            Stats.BrokenMessages++;
+            return;
+        }
+
+        var v2 = codec == RdpGfxWire.CodecAvc444v2;
+        H264BlockReceived?.Invoke(codec, body.Slice(header, dataLength).ToArray());
+
+        // AVC444 的码块是一条**连续的**码流(P 帧要引用前一帧),
+        // 所以必须用一个跨块存活的解码会话,不能每块新开一个解码器。
+        var session = GetAvc444Session(v2);
+        if (session is null)
+        {
+            Stats.AvcFailures++;
+            Stats.AvcNote = $"{Name(v2)}: 开不出解码会话";
+            return;
+        }
+
+        if (!session.TryDecode(
+                body.Slice(header, dataLength), width, height, out var bgra, out _))
+        {
+            Stats.AvcFailures++;
+            Stats.AvcNote = $"{Name(v2)} {width}x{height}@{left},{top}: {session.LastStop}";
+            return;
+        }
+
+        // 【为什么贴整块,而不是按 regionRects 逐块贴】
+        // AVC444v2 的辅助视图布局是按**整个帧宽**算的(FreeRDP 注释:
+        // "in AVC444v2 the auxiliary view is laid out by the frame width,
+        //  not by screen position"),只贴 regionRects 会漏掉画面。
+        // 而且 regionRects 是「哪些区域变了」,不是「要贴哪块」。
+        surface.BlitBgra(bgra, session.Width, session.Height, left, top);
+
+        Stats.AvcBlocks++;
+    }
+
+    /// <summary>AVC444v2 的会话和 AVC444 的不同(辅助视图布局不一样),要分开。.</summary>
+    private static string Name(bool v2) => v2 ? "AVC444v2" : "AVC444";
+
+    /// <summary>
+    /// 拿到(必要时创建)对应模式的 AVC444 解码会话。
+    ///
+    /// 【为什么要缓存】AVC444 的码流是连续的,会话必须跨块存活。
+    /// 每块新开一个解码器 → DPB 是空的 → P 帧全解不出来。
+    /// </summary>
+    private RdpAvc444Session? GetAvc444Session(bool v2)
+    {
+        if (_avcSession is not null && _avcSessionV2 == v2)
+            return _avcSession;
+
+        _avcSession?.Dispose();
+        _avcSession = RdpAvc444Session.TryOpen(v2, out var note);
+        _avcSessionV2 = v2;
+        if (_avcSession is null)
+            Stats.AvcNote = $"{Name(v2)}: 开不出解码会话({note})";
+
+        return _avcSession;
     }
 
     /// <summary>

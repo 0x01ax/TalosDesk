@@ -18,6 +18,148 @@ namespace TalosDesk.Rdp;
 internal static class H264Sps
 {
     /// <summary>
+    /// SPS 里的关键参数(排查解码行为时要看)。
+    /// </summary>
+    public readonly record struct Details(
+        int Width,
+        int Height,
+        int ProfileIdc,
+        int LevelIdc,
+        int ChromaFormatIdc,
+        int MaxNumRefFrames,
+        int PicOrderCntType,
+        int Log2MaxFrameNum);
+
+    /// <summary>
+    /// 解析 SPS 的关键参数(除了宽高之外的)。
+    ///
+    /// 【为什么要看 max_num_ref_frames】
+    /// AVC444 的 P 帧要引用参考帧,参考帧存在解码器的 DPB 里。
+    /// 实测解码器要攒够约 22 帧才吐第一帧 —— 如果 max_num_ref_frames
+    /// 正好接近这个数,就能解释:解码器要等 DPB 填满才开始输出。
+    /// </summary>
+    public static bool TryParseDetails(byte[] annexB, out Details details)
+    {
+        details = default;
+
+        foreach (var nal in MediaFoundationH264.SplitAnnexB(annexB))
+        {
+            if (nal.Type != 7)
+                continue;
+
+            if (TryParseDetailsNal(nal, out details))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryParseDetailsNal(H264Nal nal, out Details details)
+    {
+        details = default;
+
+        var rbsp = Unescape(nal.Data, nal.HeaderOffset);
+        if (rbsp.Length < 4)
+            return false;
+
+        var br = new BitReader(rbsp);
+        br.ReadBits(8);
+        var profileIdc = br.ReadBits(8);
+        br.ReadBits(8);
+        var levelIdc = br.ReadBits(8);
+        br.ReadUe();
+
+        var chromaFormatIdc = 1;
+        if (profileIdc is 100 or 110 or 122 or 244 or 44 or 83 or 86 or 118 or 128 or 138 or 139 or 134 or 135)
+        {
+            chromaFormatIdc = br.ReadUe();
+            if (chromaFormatIdc == 3)
+                br.ReadBits(1);
+
+            br.ReadUe();
+            br.ReadUe();
+            br.ReadBits(1);
+
+            if (br.ReadBits(1) == 1)
+            {
+                var count = chromaFormatIdc != 3 ? 8 : 12;
+                for (var i = 0; i < count; i++)
+                {
+                    if (br.ReadBits(1) == 1)
+                        SkipScalingList(br, i < 6 ? 16 : 64);
+                }
+            }
+        }
+
+        var log2MaxFrameNum = br.ReadUe() + 4;
+
+        var picOrderCntType = br.ReadUe();
+        if (picOrderCntType == 0)
+        {
+            br.ReadUe();
+        }
+        else if (picOrderCntType == 1)
+        {
+            br.ReadBits(1);
+            br.ReadSe();
+            br.ReadSe();
+            var cycle = br.ReadUe();
+            for (var i = 0; i < cycle; i++)
+                br.ReadSe();
+        }
+
+        var maxNumRefFrames = br.ReadUe();
+        br.ReadBits(1);
+
+        var picWidthInMbsMinus1 = br.ReadUe();
+        var picHeightInMapUnitsMinus1 = br.ReadUe();
+
+        var frameMbsOnlyFlag = br.ReadBits(1);
+        if (frameMbsOnlyFlag == 0)
+            br.ReadBits(1);
+
+        br.ReadBits(1);
+
+        var cropLeft = 0;
+        var cropRight = 0;
+        var cropTop = 0;
+        var cropBottom = 0;
+        if (br.ReadBits(1) == 1)
+        {
+            cropLeft = br.ReadUe();
+            cropRight = br.ReadUe();
+            cropTop = br.ReadUe();
+            cropBottom = br.ReadUe();
+        }
+
+        var frameHeightInMbs = (2 - frameMbsOnlyFlag) * (picHeightInMapUnitsMinus1 + 1);
+        var picWidth = (picWidthInMbsMinus1 + 1) * 16;
+        var picHeight = frameHeightInMbs * 16;
+
+        var subWidthC = chromaFormatIdc == 3 ? 1 : 2;
+        var subHeightC = chromaFormatIdc == 1 ? 2 : 1;
+        var cropUnitX = chromaFormatIdc == 0 ? 1 : subWidthC;
+        var cropUnitY = (chromaFormatIdc == 0 ? 1 : subHeightC) * (frameMbsOnlyFlag == 0 ? 2 : 1);
+
+        picWidth -= cropUnitX * (cropLeft + cropRight);
+        picHeight -= cropUnitY * (cropTop + cropBottom);
+
+        if (picWidth <= 0 || picHeight <= 0)
+            return false;
+
+        details = new Details(
+            Math.Min(picWidth, 16384),
+            Math.Min(picHeight, 16384),
+            profileIdc,
+            levelIdc,
+            chromaFormatIdc,
+            maxNumRefFrames,
+            picOrderCntType,
+            log2MaxFrameNum);
+        return true;
+    }
+
+    /// <summary>
     /// 从一段 Annex B 码流里找 SPS 并解析出宽高。
     /// </summary>
     /// <param name="annexB">Annex B 码流。</param>
