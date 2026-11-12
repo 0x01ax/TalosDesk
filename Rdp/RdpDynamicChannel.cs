@@ -34,6 +34,10 @@ public static class RdpDynamicChannel
     public const byte CmdCapability = 0x05;
 
     private const uint DisplayControlMonitorLayout = 0x00000002;
+
+    /// <summary>显示器布局通道上服务端发来的能力集(CAPS)。</summary>
+    private const uint DisplayControlCaps = 0x00000005;
+
     private const uint MonitorPrimary = 0x00000001;
     private const uint MonitorLayoutSize = 40;
 
@@ -84,10 +88,22 @@ public static class RdpDynamicChannel
 
     /// <summary>
     /// MS-RDPEDISP 的显示器布局请求:告诉服务端「我要这么大一块桌面」。
-    /// 服务端收到后自己走一次 Deactivate/Reactivate,客户端在 Confirm Active 里确认新尺寸。
     ///
     /// 头部是 <c>type + length</c> —— 和 RDP 其它 PDU 反着来,
     /// 写反了服务端会把长度当类型,默默丢掉(实测过:一点反应都没有)。
+    ///
+    /// 【服务端会不会执行,不取决于客户端回什么】
+    /// MS-RDPEDISP 里服务端只会发两种报文:能力集(CAPS,0x00000005)给客户端看,
+    /// 和布局请求(MONITOR_LAYOUT,0x00000002)给客户端发。
+    /// **没有「能力集确认」这一种** —— 之前这里编过一个 type=0x00000006 的确认报文,
+    /// 那是规范里不存在的,发出去只会让服务端按未知报文丢弃。
+    ///
+    /// 服务端收到布局请求后的行为,按 [MS-RDPEDISP] 1.3:
+    ///   - 不用图形管线扩展(RDPEGFX):服务端走一次「Deactivate All + 新的 Demand Active」;
+    ///   - 用了 RDPEGFX:服务端用「重启动画管线」的方式改尺寸
+    ///     (RESET_GRAPHICS + 新 CREATE_SURFACE),**不会**发 Demand Active。
+    /// 后一条正是画面缩放坏掉的根源 —— 客户端只在 Confirm Active 里换帧缓冲,
+    /// GFX 模式下那条路根本不会走。
     /// </summary>
     public static byte[] BuildMonitorLayout(int width, int height)
     {
@@ -116,6 +132,33 @@ public static class RdpDynamicChannel
             .Raw(monitor)
             .ToArray();
     }
+
+    /// <summary>
+    /// 解析服务端发来的显示器布局能力集(CAPS)。
+    /// 认不出来就返回 false —— 那种情况不该硬发一条确认出去。
+    /// </summary>
+    public static bool TryParseDisplayControlCaps(byte[] payload, out uint maxNumMonitors, out uint areaA, out uint areaB)
+    {
+        maxNumMonitors = 0;
+        areaA = 0;
+        areaB = 0;
+
+        // 最短要有:type(4) + length(4) + 三个 UINT32(12) = 20 字节。
+        if (payload.Length < 20)
+            return false;
+
+        var type = ReadUInt32(payload, 0);
+        if (type != DisplayControlCaps)
+            return false;
+
+        maxNumMonitors = ReadUInt32(payload, 8);
+        areaA = ReadUInt32(payload, 12);
+        areaB = ReadUInt32(payload, 16);
+        return true;
+    }
+
+    private static uint ReadUInt32(byte[] data, int offset) =>
+        (uint)(data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16) | (data[offset + 3] << 24));
 
     /// <summary>能力请求/应答里带的协议版本;读不出来就按 2 处理。</summary>
     public static ushort ReadVersion(byte[] payload) =>

@@ -41,11 +41,29 @@ public sealed class RdpGfxRenderer
     /// <summary>当前会话对应的是不是 AVC444v2(辅助视图布局不同,不能混用)。</summary>
     private bool _avcSessionV2;
 
-    private readonly byte[] _canvas;
-    private readonly int _canvasWidth;
-    private readonly int _canvasHeight;
+    /// <summary>
+    /// 渲染画布。**可以换** —— 见 <see cref="CanvasResize"/>。
+    ///
+    /// 【为什么要能换】GFX 模式下服务端改分辨率不会发 Demand Active,
+    /// 它只会 RESET_GRAPHICS + 重建 surface(MS-RDPEDISP 1.3)。新 surface 的尺寸
+    /// 就是新的桌面尺寸,画布必须跟着换 —— 不换的话新画面会被塞进老画布的左上角,
+    /// 右边留一条老帧的脏像素,窗格再按老尺寸缩放,整幅画面就是「左边清楚、右边花」。
+    /// </summary>
+    private byte[] _canvas;
+    private int _canvasWidth;
+    private int _canvasHeight;
+
     private readonly Dictionary<ushort, RdpGfxSurface> _surfaces = [];
     private readonly Dictionary<ushort, GfxCachedBitmap> _cache = [];
+
+    /// <summary>
+    /// 输出画布的尺寸:所有「映射到输出」的 surface 的覆盖范围并起来。
+    ///
+    /// 【口径】MAP_SURFACE_TO_OUTPUT 给的是 surface 在输出上的原点,输出本身没有尺寸字段;
+    /// 输出尺寸得由 surface 的尺寸推出来(单显示器全桌面会话下 surface 就是整块桌面)。
+    /// </summary>
+    private int _outputWidth;
+    private int _outputHeight;
 
     /// <summary>渐进块解码前的暂存区(并行段只能用数组，进不去 span)。按需扩容，不回收。</summary>
     private byte[] _progressiveBuffer = new byte[64 * 1024];
@@ -92,6 +110,35 @@ public sealed class RdpGfxRenderer
     public int Width => _canvasWidth;
 
     public int Height => _canvasHeight;
+
+    /// <summary>输出画布的尺寸(由映射到输出的 surface 推出来)。0 表示还没映射过。</summary>
+    public int OutputWidth => _outputWidth;
+
+    /// <summary>输出画布的尺寸(由映射到输出的 surface 推出来)。0 表示还没映射过。</summary>
+    public int OutputHeight => _outputHeight;
+
+    /// <summary>
+    /// 输出尺寸变了、要换画布时回调一次:传新宽高,返回新的画布数组。
+    ///
+    /// 返回 null 表示不换(调用方拒绝了这个尺寸)—— 这时老画布留着,画面照旧按老尺寸上屏,
+    /// 顶多糊一点,不会崩。回调在 <see cref="Process"/> 内部、flush 之前触发,
+    /// 所以 surface 上刚解出来的像素会直接落进新画布,不会白丢一帧。
+    ///
+    /// 【为什么要回调而不是渲染器自己 new】帧缓冲是 <see cref="RdpFramebuffer"/>,
+    /// 换掉它得让 <see cref="RdpClient"/> 知道 —— 只有那边知道新的帧缓冲该给谁看。
+    /// </summary>
+    public Func<int, int, byte[]?>? CanvasResize { get; set; }
+
+    /// <summary>上一次换画布时用掉的尺寸(给调用方判断「确实换过了」)。</summary>
+    public bool CanvasResized { get; private set; }
+
+    /// <summary>取走「画布换过尺寸」这个标记(取过就复位)。</summary>
+    public bool TakeCanvasResized()
+    {
+        var value = CanvasResized;
+        CanvasResized = false;
+        return value;
+    }
 
     public RdpGfxRenderStats Stats { get; } = new();
 
@@ -142,6 +189,18 @@ public sealed class RdpGfxRenderer
             Handle(cmd, plain.Slice(offset + RdpGfxWire.HeaderSize, length - RdpGfxWire.HeaderSize));
             offset += length;
         }
+
+        // 【flush 之前先对齐画布尺寸】
+        //
+        // 服务端改分辨率(GFX 模式)只发 RESET_GRAPHICS + 新 CREATE_SURFACE,
+        // 不会重发 Demand Active —— 老代码里换帧缓冲只挂在 ConfirmActive 上,
+        // 于是画布一直停在老尺寸。flush 在后面,先换画布,surface 上刚解出来的
+        // 像素就直接落进新画布,一帧都不用浪费。
+        //
+        // 【放在半帧判断之前】CREATE_SURFACE / MAP_SURFACE_TO_OUTPUT 未必跟着 END_FRAME,
+        // 半帧时下面会直接返回、不 flush。尺寸得在这里就换掉 ——
+        // 换晚了,这一批像素就落进老画布,新画布左边留一条老帧的脏像素。
+        SyncCanvasToOutput();
 
         // 半帧(收过 START_FRAME、还没等到 END_FRAME)不往外推,等下一报。
         if (_frameOpen && !_frameEnded)
@@ -211,17 +270,25 @@ public sealed class RdpGfxRenderer
                 return;
 
             // MAP_SURFACE_TO_SCALED_OUTPUT(0x0017): surfaceId(2) + reserved(2) +
-            // outputOriginX(4) + outputOriginY(4) + targetWidth(4) + targetHeight(4)。
-            // 全桌面会话里缩放目标就是输出本身,按普通映射处理即可 ——
-            // 之前它落在 default 里,整块 surface 一直没映射,画面停在旧帧。
+            // outputOriginX(4) + outputOriginY(4) + targetWidth(4) + targetHeight(4) —— 20 字节。
+            //
+            // 【和普通映射的区别】服务端把 surface 按 targetWidth×targetHeight 缩放后贴到输出。
+            // 之前它按普通映射处理(缩放参数直接丢掉),画面就是按 surface 原始尺寸贴的 ——
+            // 服务端要的是缩放后的尺寸,我们给的是原尺寸,尺寸对不上,画布尺寸也就算错。
+            // 这里把缩放目标记下来,flush 时按它缩放,输出尺寸也按它算。
             case RdpGfxWire.CmdMapSurfaceToScaledOutput:
-                if (body.Length < 12)
+                if (body.Length < 20)
                 {
                     Stats.BrokenMessages++;
                     return;
                 }
 
-                MapSurface(ReadUInt16(body, 0), (int)ReadUInt32(body, 4), (int)ReadUInt32(body, 8));
+                MapSurface(
+                    ReadUInt16(body, 0),
+                    (int)ReadUInt32(body, 4),
+                    (int)ReadUInt32(body, 8),
+                    (int)ReadUInt32(body, 12),
+                    (int)ReadUInt32(body, 16));
                 return;
 
             // MAP_SURFACE_TO_WINDOW(0x0015) / SCALED_WINDOW(0x0018) 是 RemoteApp 才用的:
@@ -285,8 +352,14 @@ public sealed class RdpGfxRenderer
                 return;
 
             case RdpGfxWire.CmdResetGraphics:
+                // 服务端重启动画管线:surface 和缓存全作废,输出尺寸也跟着作废 ——
+                // 新的 CREATE_SURFACE + MAP_SURFACE_TO_OUTPUT 会重新把它定下来。
+                // 这里必须把输出尺寸清零,否则老尺寸会被当成「当前尺寸」,新 surface
+                // 来了也不会触发换画布 —— 那正是「画面停在老分辨率」的老毛病。
                 _surfaces.Clear();
                 _cache.Clear();
+                _outputWidth = 0;
+                _outputHeight = 0;
                 return;
 
             // 渐进编码上下文的删除不影响系数基准(基准按 surface 存,参考实现同样不动),
@@ -330,7 +403,7 @@ public sealed class RdpGfxRenderer
         _surfaces[id] = new RdpGfxSurface(id, width, height);
     }
 
-    private void MapSurface(ushort id, int x, int y)
+    private void MapSurface(ushort id, int x, int y, int targetWidth = 0, int targetHeight = 0)
     {
         if (!_surfaces.TryGetValue(id, out var surface))
         {
@@ -340,6 +413,88 @@ public sealed class RdpGfxRenderer
 
         surface.OutputX = x;
         surface.OutputY = y;
+        surface.MappedToOutput = true;
+
+        // 缩放映射(MAP_SURFACE_TO_SCALED_OUTPUT)的目标尺寸才是它在输出上占多大;
+        // 普通映射就是 surface 自己的尺寸。
+        if (targetWidth > 0 && targetHeight > 0)
+        {
+            surface.ScaleWidth = targetWidth;
+            surface.ScaleHeight = targetHeight;
+        }
+        else
+        {
+            surface.ScaleWidth = surface.Width;
+            surface.ScaleHeight = surface.Height;
+        }
+
+        // 输出尺寸 = 所有映射到输出的 surface 的覆盖范围并起来。
+        // 单显示器全桌面会话里只有一个 surface,它的尺寸就是桌面尺寸 ——
+        // 服务端改分辨率后新建的 surface 带着新尺寸,这里就把输出尺寸顶上去。
+        RecomputeOutputSize();
+    }
+
+    /// <summary>
+    /// 重新算输出画布的尺寸:所有「映射到输出」的 surface 的覆盖范围并起来。
+    ///
+    /// 只有映射过的 surface 才算 —— 没映射的 surface(服务端拿来做中间缓冲的)
+    /// 尺寸再大也不影响输出画面。
+    /// </summary>
+    private void RecomputeOutputSize()
+    {
+        var width = 0;
+        var height = 0;
+
+        foreach (var surface in _surfaces.Values)
+        {
+            // 没映射过的 surface OutputX/OutputY 都是 0,和映射到原点(0,0)没法区分。
+            // 这里靠 surface 是不是「被显式映射过」来判断。
+            if (!surface.MappedToOutput)
+                continue;
+
+            width = Math.Max(width, surface.OutputX + surface.ScaleWidth);
+            height = Math.Max(height, surface.OutputY + surface.ScaleHeight);
+        }
+
+        _outputWidth = width;
+        _outputHeight = height;
+    }
+
+    /// <summary>
+    /// 输出尺寸和画布尺寸对不上时换画布。
+    ///
+    /// 【为什么必须在这里换】flush 把 surface 的像素贴到画布上,贴之前画布得是对的大小:
+    /// 画布比输出小,新画面右边被裁掉;画布比输出大,右边留一条老帧的脏像素。
+    /// 两种都会让窗格按老尺寸缩放,把「清楚的左边 + 花掉的右边」一起缩小,看着像糊了。
+    ///
+    /// 换画布的时机在 flush 之前 —— surface 上刚解出来的像素直接落进新画布,
+    /// 不用等下一帧才补上。
+    /// </summary>
+    private void SyncCanvasToOutput()
+    {
+        // 还没映射过任何 surface:输出尺寸未知,不动画布。
+        if (_outputWidth <= 0 || _outputHeight <= 0)
+            return;
+
+        if (_outputWidth == _canvasWidth && _outputHeight == _canvasHeight)
+            return;
+
+        var oldWidth = _canvasWidth;
+        var oldHeight = _canvasHeight;
+
+        var canvas = CanvasResize?.Invoke(_outputWidth, _outputHeight);
+        if (canvas is null || canvas.Length < _outputWidth * _outputHeight * 4)
+        {
+            // 换不了就维持原样:画面按老尺寸上屏,顶多糊一点,不会崩。
+            return;
+        }
+
+        _canvas = canvas;
+        _canvasWidth = _outputWidth;
+        _canvasHeight = _outputHeight;
+        CanvasResized = true;
+
+        AppLog.Write($"RDP gfx 画布换到 {_canvasWidth}x{_canvasHeight}(原 {oldWidth}x{oldHeight})");
     }
 
     /// <summary>

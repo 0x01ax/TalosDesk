@@ -971,11 +971,43 @@ public sealed class RdpClient : IRemoteSession
                     break;
                 }
 
-                // 显示器布局通道上服务端也可能回数据(比如它自己的能力通告),先只记录下来。
+                // 显示器布局通道:服务端发来的是它的能力集(CAPS)。
+                // MS-RDPEDISP 里没有「能力集确认」这一种报文,所以只记一笔、不回什么。
+                if (_displayChannel == pdu.ChannelId)
+                {
+                    OnDisplayControlData(drdynvc, pdu);
+                    break;
+                }
+
+                // 其它通道:只记录下来。
                 _log($"RDP 动态通道 {pdu.ChannelId} 回数据 {pdu.Payload.Length} 字节: " +
                     Convert.ToHexString(pdu.Payload.AsSpan(0, Math.Min(24, pdu.Payload.Length))));
                 break;
         }
+    }
+
+    /// <summary>
+    /// 收显示器布局通道上的数据。
+    ///
+    /// 服务端建好这条通道后会先发一条能力集(CAPS),告诉客户端
+    /// 「我支持几个显示器、区域多大」—— 客户端发 MONITOR_LAYOUT 时得照这个上限来。
+    ///
+    /// 【不用回任何确认】MS-RDPEDISP 只定义了两种报文:能力集(CAPS,服务端→客户端)
+    /// 和布局请求(MONITOR_LAYOUT,客户端→服务端)。**没有「能力集确认」** ——
+    /// 之前这里编过一个 type=0x00000006 的报文发出去,那是规范里没有的,
+    /// 服务端只会当成未知报文丢掉。现在只记一笔,不动手。
+    /// </summary>
+    private void OnDisplayControlData(ushort drdynvc, RdpDynamicChannel.Pdu pdu)
+    {
+        if (!RdpDynamicChannel.TryParseDisplayControlCaps(
+                pdu.Payload, out var maxMonitors, out var areaA, out var areaB))
+        {
+            _log($"RDP 显示器布局通道收到认不出的报文 {pdu.Payload.Length} 字节: " +
+                Convert.ToHexString(pdu.Payload.AsSpan(0, Math.Min(24, pdu.Payload.Length))));
+            return;
+        }
+
+        _log($"RDP 显示器布局 服务端能力集: 显示器数 {maxMonitors} 区域 {areaA}x{areaB}");
     }
 
     /// <summary>
@@ -1035,6 +1067,7 @@ public sealed class RdpClient : IRemoteSession
             // 改分辨率会换掉整个帧缓冲;旧 surface 的尺寸也随之作废,服务端会重发 CREATE_SURFACE。
             _gfx = new RdpGfxRenderer(_frame.Pixels, _frame.Width, _frame.Height);
             _gfx.H264BlockReceived = (codec, bytes) => H264BlockReceived?.Invoke(codec, bytes);
+            _gfx.CanvasResize = OnGfxCanvasResize;
             _gfxLoggedFrame = 0;
             _gfxCapsLogged = false;
         }
@@ -1166,8 +1199,21 @@ public sealed class RdpClient : IRemoteSession
             SendChannelData(drdynvc, RdpDynamicChannel.BuildData(gfx, ack));
         }
 
+        // 画布刚换过尺寸:这一帧要按「换了尺寸」推出去,窗格才会重建位图、
+        // 换缩放比(否则它按老比例拉,新画面又被缩小一次)。
+        //
+        // 【先取出来再判空】换画布可能发生在这条报文里,但如果 flush 出来是空的
+        // (服务端只重建了 surface、还没画东西),早退会把「换过尺寸」这个标记丢掉 ——
+        // 下一帧是空的,标记一没,窗格就永远不知道尺寸变了。
+        var resized = _gfx.TakeCanvasResized();
+
         if (dirty.IsEmpty)
+        {
+            // 尺寸换了但这一帧没像素:照样推一帧空画面,把新尺寸告诉窗格。
+            if (resized)
+                Emit(0, 0, _frame.Width, _frame.Height, resized: true);
             return;
+        }
 
         if (_gfxLoggedFrame == 0)
             _log($"RDP gfx 首帧 {_frame.Width}x{_frame.Height} 脏区 {dirty} {note} 统计 {_gfx.Stats}");
@@ -1176,7 +1222,36 @@ public sealed class RdpClient : IRemoteSession
 
         _gfxLoggedFrame = _gfx.Frames;
 
-        Emit(dirty.X, dirty.Y, dirty.Width, dirty.Height);
+        Emit(dirty.X, dirty.Y, dirty.Width, dirty.Height, resized);
+    }
+
+    /// <summary>
+    /// GFX 的输出尺寸变了,换一块新画布。
+    ///
+    /// 【为什么 GFX 模式下要在这里换】服务端改分辨率不会重发 Demand Active ——
+    /// 它只发 RESET_GRAPHICS + 重建 surface(MS-RDPEDISP 1.3)。原来换帧缓冲只挂在
+    /// ConfirmActive 上,GFX 模式下那条路根本不会走,画布就一直停在老尺寸。
+    ///
+    /// 换完之后:
+    ///   - 帧缓冲的尺寸变了,Emit 出去的 ScreenWidth/ScreenHeight 跟着变;
+    ///   - 窗格看到尺寸变了会重建后备缓冲和 WriteableBitmap,换掉缩放比。
+    ///
+    /// 返回 null 表示不换(尺寸不可信)—— 老画布留着,画面顶多糊一点。
+    /// </summary>
+    private byte[]? OnGfxCanvasResize(int width, int height)
+    {
+        // 上限护栏:服务端给个离谱尺寸不该把本机内存吃光。
+        if (width <= 0 || height <= 0 || width > 8192 || height > 8192)
+            return null;
+
+        if (width == _frame.Width && height == _frame.Height)
+            return _frame.Pixels;
+
+        _log($"RDP gfx 远端桌面尺寸改成 {width}x{height}(原 {_frame.Width}x{_frame.Height})");
+
+        // 换帧缓冲:旧的那块像素全作废(新尺寸下没意义),新的从零开始。
+        _frame = new RdpFramebuffer(width, height);
+        return _frame.Pixels;
     }
 
     /// <summary>

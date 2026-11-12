@@ -98,4 +98,54 @@ internal static class RemoteFit
         pointY = offsetY + remoteY * scale;
         return true;
     }
+
+    /// <summary>
+    /// 窗格坐标 → 远端像素坐标,但用**已经摆上去的那套**缩放比和留白。
+    ///
+    /// 为什么要有这个重载:
+    /// 画面摆好之后,缩放比会有一段时间和「按当前窗格尺寸算出来的理想缩放比」对不上
+    /// (等远端换分辨率的那段锁定期)。这段时间里画面是按旧比例摆的,
+    /// 鼠标点哪儿就得按旧比例换算 —— 用理想值算就会点偏。
+    /// </summary>
+    internal static bool TryToRemoteScaled(
+        double scale, double offsetX, double offsetY,
+        int contentWidth, int contentHeight,
+        double pointX, double pointY,
+        out int remoteX, out int remoteY)
+    {
+        remoteX = 0;
+        remoteY = 0;
+
+        if (scale <= 0 || contentWidth <= 0 || contentHeight <= 0)
+            return false;
+
+        var px = (pointX - offsetX) / scale;
+        var py = (pointY - offsetY) / scale;
+
+        if (px < 0 || py < 0 || px >= contentWidth || py >= contentHeight)
+            return false;
+
+        remoteX = (int)px;
+        remoteY = (int)py;
+        return true;
+    }
+
+    /// <summary>
+    /// 远端像素坐标 → 窗格坐标,用已经摆上去的那套缩放比和留白(见 <see cref="TryToRemoteScaled"/>)。
+    /// </summary>
+    internal static bool TryToLocalScaled(
+        double scale, double offsetX, double offsetY,
+        int remoteX, int remoteY,
+        out double pointX, out double pointY)
+    {
+        pointX = 0;
+        pointY = 0;
+
+        if (scale <= 0)
+            return false;
+
+        pointX = offsetX + remoteX * scale;
+        pointY = offsetY + remoteY * scale;
+        return true;
+    }
 }
