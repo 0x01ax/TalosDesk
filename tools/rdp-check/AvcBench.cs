@@ -29,6 +29,8 @@ internal static class AvcBench
 {
     internal static int Run(string dir)
     {
+        BuildInfo.Warn();
+
         var files = Directory.GetFiles(dir, "*.bin").OrderBy(f => f).ToArray();
         Console.WriteLine($"共 {files.Length} 块");
 
