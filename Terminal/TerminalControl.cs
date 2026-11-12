@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text;
 using System.Windows;
 using System.Windows.Input;
@@ -1014,6 +1014,10 @@ public sealed class TerminalControl : FrameworkElement
             return;
         }
 
+        // 自定义键位可能绑的就是 Ctrl+D / Ctrl+Z 这类 —— 得在下面把它们变成控制字符之前处理。
+        if (HandleCustomShortcut(e))
+            return;
+
         string? seq = e.Key switch
         {
             Key.Enter => "\r",
@@ -1073,5 +1077,88 @@ public sealed class TerminalControl : FrameworkElement
         // 终端里的换行是 CR;成段的 \r\n 原样送进去会被 shell 当成两行空命令。
         text = text.Replace("\r\n", "\r").Replace('\n', '\r');
         Send(text);
+    }
+
+    // ---- 自定义快捷键 ----
+
+    /// <summary>可自定义的终端动作。</summary>
+    public enum TerminalShortcut
+    {
+        /// <summary>复制。有选区就复制,没选区就什么都不做(让 Ctrl+C 继续去发中断)。</summary>
+        Copy,
+
+        /// <summary>粘贴。</summary>
+        Paste,
+
+        /// <summary>在回滚里查找。</summary>
+        Search,
+
+        /// <summary>清屏。</summary>
+        Clear,
+    }
+
+    /// <summary>
+    /// 用户在设置里改过的终端快捷键。键 → 动作。
+    ///
+    /// 只有**用户改过**的才在这儿;没改的走上面那些硬编码分支。
+    /// </summary>
+    private Dictionary<KeyGesture, TerminalShortcut>? _customShortcuts;
+
+    /// <summary>
+    /// 设置自定义键位。传 null 表示恢复默认。
+    ///
+    /// 只收**用户改过**的 —— 默认的那些在 <see cref="OnKeyDown"/> 里硬编码着,
+    /// 改动它们反而会让「Ctrl+C 到底是复制还是中断」这种约定变得不可预测。
+    /// </summary>
+    public void SetCustomShortcuts(Dictionary<KeyGesture, TerminalShortcut>? shortcuts)
+    {
+        _customShortcuts = shortcuts;
+    }
+
+    /// <summary>
+    /// 试一次自定义快捷键。命中就处理掉并返回 true。
+    ///
+    /// 放在硬编码分支**之后**是有意的:用户改的键位不应该抢走终端的默认约定
+    /// (比如 Ctrl+C 没选区时必须还是中断)。只有当用户把键位改成了
+    /// 默认之外的组合时,这里才会命中。
+    /// </summary>
+    private bool HandleCustomShortcut(KeyEventArgs e)
+    {
+        if (_customShortcuts is null || _customShortcuts.Count == 0)
+            return false;
+
+        foreach (var (gesture, action) in _customShortcuts)
+        {
+            if (e.Key != gesture.Key || Keyboard.Modifiers != gesture.Modifiers)
+                continue;
+
+            switch (action)
+            {
+                case TerminalShortcut.Copy:
+                    // 没选区时 Ctrl+C 仍然是中断,不能被「复制」抢走。
+                    if (!_hasSelection)
+                        return false;
+                    CopySelection();
+                    e.Handled = true;
+                    return true;
+
+                case TerminalShortcut.Paste:
+                    PasteFromClipboard();
+                    e.Handled = true;
+                    return true;
+
+                case TerminalShortcut.Search:
+                    SearchRequested?.Invoke();
+                    e.Handled = true;
+                    return true;
+
+                case TerminalShortcut.Clear:
+                    Feed(new byte[] { 0x0C });
+                    e.Handled = true;
+                    return true;
+            }
+        }
+
+        return false;
     }
 }
