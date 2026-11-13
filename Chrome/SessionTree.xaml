@@ -7,12 +7,11 @@
     <!--
         左边常驻的那棵树。
 
-        三段:
-          会话 —— 已经开着的会话
-          主机 —— 主机树(按分组),单击打开主机页,双击直接连
-          工具 —— 监控/密钥/代理档/片段/笔记/转发/指纹/日志/SFTP
+        【★ 工具组被搬走了】
+        原来这里有第三段「工具」(监控/密钥/代理档/…),2026-11 起挪到顶栏横幅上了 ——
+        工具是横向的,横幅是横向的位置;而且 10 项塞在树底要滚动才看得全。
+        树现在只管两件事:开着哪些会话、有哪些主机。
 
-        树里没有「视图切换」那三个按钮 —— 选中哪一项,右边的内容区就换成什么。
         折叠后文字全藏掉,只剩图标,树收窄,内容区变宽。
     -->
     <Grid>
@@ -55,11 +54,6 @@
                 <TextBlock x:Name="HostHeader" Text="主机"
                            Style="{StaticResource TreeSectionLabel}" />
                 <StackPanel x:Name="HostList" />
-
-                <!-- 工具 -->
-                <TextBlock x:Name="ToolHeader" Text="工具"
-                           Style="{StaticResource TreeSectionLabel}" />
-                <StackPanel x:Name="ToolList" />
             </StackPanel>
         </ScrollViewer>
     </Grid>
