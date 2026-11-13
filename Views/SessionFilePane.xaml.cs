@@ -78,7 +78,9 @@ public partial class SessionFilePane : UserControl
         }
         catch (Exception ex)
         {
-            AppLog.Write($"SFTP 连接失败 {options.Host}: {ex.Message}");
+            // 记完整堆栈 —— 只记 Message 的话,WPF 那个「另一个线程拥有」
+            // 的异常根本看不出是哪一行摸错了线程。
+            AppLog.Write($"SFTP 连接失败 {options.Host}: {ex}");
             _client = null;
             SetStatus($"未连接:{ex.Message}");
             return false;
