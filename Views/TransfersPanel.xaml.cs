@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using TalosDesk.Ssh;
 
 namespace TalosDesk.Views;
@@ -26,7 +27,24 @@ public partial class TransfersPanel : UserControl
         Unloaded += (_, _) => TransferJournal.Records.CollectionChanged -= OnRecordsChanged;
     }
 
-    private void OnRecordsChanged(object? sender, NotifyCollectionChangedEventArgs e) => Rebuild();
+    private void OnRecordsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        // 【★ 保险:重建要碰 WPF 元素,只能在 UI 线程上做】
+        //
+        // TransferJournal 现在自己会调度回 UI 线程,正常情况下这里已经在 UI 线程了。
+        // 但这一栏订阅的是全局集合 —— 万一还有别的路径从后台线程改了它,
+        // 摸 List.Children 就会抛「另一个线程拥有这个对象」,
+        // 而这个异常会顺着调用栈冒到发起传输的地方,变成一句莫名其妙的「下载失败」。
+        //
+        // 所以这里再挡一道:不在 UI 线程就调度过去,不碰任何 WPF 元素。
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(Rebuild, DispatcherPriority.Normal);
+            return;
+        }
+
+        Rebuild();
+    }
 
     /// <summary>整份流水重新画一遍。</summary>
     ///

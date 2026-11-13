@@ -458,6 +458,28 @@ public partial class SessionFilePane : UserControl
             await UploadFileAsync(client, file, RemoteJoin(remoteDir, Path.GetFileName(file)));
     }
 
+    /// <summary>
+    /// 报进度。进度回调是「锦上添花」,它出问题不能把传输本身带崩。
+    ///
+    /// 【★ 为什么这里要兜一层】
+    /// 进度回调是在 <c>client.Download</c> 的后台线程里被调用的,
+    /// 它一抛异常,整个下载就被当成「失败」——
+    /// 用户看到的是「下载失败:某个跟下载毫无关系的异常」。
+    /// 所以这里吞掉异常,只记日志:进度条少更新一次没人会怪它,
+    /// 但传输被误杀用户会直接放弃用这个功能。
+    /// </summary>
+    private static void ReportProgress(TransferRecord journal, long done, long total)
+    {
+        try
+        {
+            TransferJournal.Report(journal, done, total);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"报传输进度失败(忽略): {ex.Message}");
+        }
+    }
+
     private async Task UploadFileAsync(SftpClient client, string localPath, string remotePath)
     {
         var name = Path.GetFileName(localPath);
@@ -469,7 +491,7 @@ public partial class SessionFilePane : UserControl
         try
         {
             await Task.Run(() => client.Upload(localPath, remotePath,
-                done => TransferJournal.Report(journal, done, size), CancellationToken.None));
+                done => ReportProgress(journal, done, size), CancellationToken.None));
             TransferJournal.Finish(journal, ok: true);
             SetStatus($"已上传 {name}");
         }
@@ -522,13 +544,15 @@ public partial class SessionFilePane : UserControl
         try
         {
             await Task.Run(() => client.Download(entry.FullPath, target,
-                done => TransferJournal.Report(journal, done, entry.Size), CancellationToken.None));
+                done => ReportProgress(journal, done, entry.Size), CancellationToken.None));
+            AppLog.Write($"下载完成 {entry.FullPath} -> {target}");
             TransferJournal.Finish(journal, ok: true);
             SetStatus($"已下载 {entry.Name}");
             LoadLocal();
         }
         catch (Exception ex)
         {
+            AppLog.Write($"下载失败 {entry.FullPath} -> {target}: {ex}");
             TransferJournal.Finish(journal, ok: false, ex.Message);
             SetStatus($"下载失败:{ex.Message}");
         }
@@ -603,7 +627,7 @@ public partial class SessionFilePane : UserControl
         try
         {
             await Task.Run(() => client.Download(remotePath, localPath,
-                done => TransferJournal.Report(journal, done, size), CancellationToken.None));
+                done => ReportProgress(journal, done, size), CancellationToken.None));
             TransferJournal.Finish(journal, ok: true);
             SetStatus($"已下载 {name}");
         }

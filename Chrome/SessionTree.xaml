@@ -40,16 +40,58 @@
             </Button>
         </Grid>
 
-        <!-- 搜索框:过滤主机名 / IP / 分组名 -->
-        <Grid x:Name="SearchRow" Grid.Row="1" Margin="10,2,10,6">
-            <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconSearch}"
-                  Width="12" Height="12" HorizontalAlignment="Left" Margin="8,0,0,0"
-                  Stroke="{DynamicResource TextFaintBrush}" IsHitTestVisible="False" />
-            <TextBox x:Name="SearchBox" Style="{StaticResource TreeSearchBox}"
-                     KeyDown="OnSearchKeyDown"
-                     TextChanged="OnSearchChanged"
-                     ToolTip="按名字、地址或分组过滤主机"
-                     AutomationProperties.Name="搜索主机" />
+        <!--
+            搜索框:过滤主机名 / IP / 分组名。
+
+            【★ 这里现在是全应用唯一的「搜索主机」】
+            主机页的工具栏原来也有一个,两个框过滤同一批主机 ——
+            在一边敲字另一边不动,用户只会觉得「搜索坏了」。
+            所以那边撤掉了,只留这一个;主机页那边改成一个只读的回显条。
+
+            【外观上的几点】
+            · 外壳自己画(Border),TextBox 透明地铺在里面 ——
+              这样圆角、描边、聚焦变色都由外壳统一管,不用改控件模板。
+            · 占位文字用叠一层 TextBlock 实现(WPF 的 TextBox 没有 watermark)。
+              聚焦时占位文字让位,不然光标会压在字上。
+            · 右边那个「×」只在有内容时出现 —— 空框上挂个按钮是噪声。
+        -->
+        <Grid x:Name="SearchRow" Grid.Row="1" Margin="12,2,12,8">
+            <Border x:Name="SearchShell" Height="28" CornerRadius="8"
+                    BorderThickness="1" Background="{DynamicResource BgInsetBrush}"
+                    BorderBrush="{DynamicResource LineBrush}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconSearch}"
+                          Width="12" Height="12" Margin="9,0,0,0"
+                          VerticalAlignment="Center"
+                          Stroke="{DynamicResource TextFaintBrush}" IsHitTestVisible="False" />
+
+                    <TextBox x:Name="SearchBox" Grid.Column="1"
+                             Style="{StaticResource TreeSearchBox}"
+                             KeyDown="OnSearchKeyDown"
+                             TextChanged="OnSearchChanged"
+                             ToolTip="按名字、地址或分组过滤主机"
+                             AutomationProperties.Name="搜索主机" />
+
+                    <!-- 占位文字:聚焦时让位,免得光标压在字上 -->
+                    <TextBlock x:Name="SearchHint" Grid.Column="1" Text="搜索主机"
+                               FontSize="12" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextFaintBrush}"
+                               IsHitTestVisible="False" />
+
+                    <Button x:Name="SearchClear" Grid.Column="2" Content="×"
+                            FontSize="13" Width="22" Height="22"
+                            Margin="0,0,3,0" VerticalAlignment="Center"
+                            Focusable="False" ToolTip="清空"
+                            Visibility="Collapsed"
+                            AutomationProperties.Name="清空搜索" />
+                </Grid>
+            </Border>
         </Grid>
 
         <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">

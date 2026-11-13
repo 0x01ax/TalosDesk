@@ -102,6 +102,37 @@ public partial class SessionTree : UserControl
     public SessionTree()
     {
         InitializeComponent();
+
+        // 搜索框的外观:外壳自己画,这里只管「什么时候换什么样子」。
+        SearchBox.TextChanged += (_, _) => UpdateSearchChrome();
+        SearchBox.GotFocus += (_, _) => UpdateSearchChrome();
+        SearchBox.LostFocus += (_, _) => UpdateSearchChrome();
+        SearchClear.Click += (_, _) => ClearFilter();
+
+        UpdateSearchChrome();
+    }
+
+    /// <summary>
+    /// 搜索框的「当前状态」:占位文字要不要让位、清除按钮要不要露出来、
+    /// 外壳描边是不是强调色。
+    ///
+    /// 拆成单独一个方法,是因为这几件事全都在「文字变了 / 焦点变了」时变,
+    /// 分开写三处的话早晚会有一个地方忘了改。
+    /// </summary>
+    private void UpdateSearchChrome()
+    {
+        var hasText = !string.IsNullOrEmpty(SearchBox.Text);
+        var focused = SearchBox.IsKeyboardFocusWithin;
+
+        // 有内容 → 藏占位文字;没内容 → 显示(聚焦时也藏,免得光标压在字上)。
+        SearchHint.Visibility = hasText || focused ? Visibility.Collapsed : Visibility.Visible;
+
+        // 清除按钮只在有内容时出现 —— 空框上挂个按钮是噪声。
+        SearchClear.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
+
+        // 聚焦 → 描边转强调色。
+        SearchShell.SetResourceReference(Border.BorderBrushProperty,
+            focused ? "AccentLineBrush" : "LineBrush");
     }
 
     /// <summary>
@@ -505,11 +536,39 @@ public partial class SessionTree : UserControl
         if (!IsLoaded)
             return;   // InitializeComponent 期间也会触发,那时候还没有设备清单
 
+        // 【★ 这里必须先把 _filter 更新了再通知】
+        //
+        // _filter 原本只在 ApplyFilter 里赋值。而 ApplyFilter 是宿主
+        // 收到 FilterChanged 之后才调的 —— 于是事件传出去的是**上一次的**关键词。
+        //
+        // 后果:第一次敲字传出去的是空串,树和主机页都不过滤;
+        // 第二次敲字传出去的还是上一次的空串……
+        // 搜索框看着能打字,实际什么都没过滤掉。
+        //
+        // 所以先在这里把 _filter 设成框里的内容,再通知。
+        _filter = SearchBox.Text.Trim();
         FilterChanged?.Invoke(_filter);
     }
 
     /// <summary>过滤条件变了,通知宿主(状态栏要显示「匹配到几台」)。</summary>
     public event Action<string>? FilterChanged;
+
+    /// <summary>
+    /// 清掉搜索框里的关键词。
+    ///
+    /// 【为什么需要它】
+    /// 主机页工具栏上那个「清除过滤」按钮要能把左树这里的搜索框也清掉 ——
+    /// 否则两边就不一致了:右边显示「没在过滤」,左边还写着旧关键词。
+    /// </summary>
+    public void ClearFilter()
+    {
+        if (SearchBox.Text.Length == 0)
+            return;
+
+        // 直接改 Text 会触发 TextChanged,那边会把关键词通知出去,
+        // 宿主再灌回主机页 —— 一圈下来两边就同步了。
+        SearchBox.Text = "";
+    }
 
     /// <summary>
     /// 搜索框回车:把第一台匹配的主机连上。
