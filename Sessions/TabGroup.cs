@@ -1,0 +1,165 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+
+namespace TalosDesk.Sessions;
+
+/// <summary>一个组往哪个方向分裂。</summary>
+public enum GroupDirection
+{
+    /// <summary>左右排开(分裂成两块,左一块右一块)。</summary>
+    Horizontal,
+
+    /// <summary>上下排开(分裂成两块,上一块下一块)。</summary>
+    Vertical,
+}
+
+/// <summary>
+/// 一个「标签组」:一条自己的标签条 + 一块显示当前标签内容的区域。
+///
+/// 【它是什么】
+/// Xshell / MobaXterm 那种多窗格的工作区:屏幕上并排着若干个格子,
+/// 每个格子是一组会话(有自己的标签条)。同一组里的标签共享一块显示区,
+/// 切标签就是换这一块里的画面。
+///
+/// 【为什么标签条在组里而不在窗口顶层】
+/// 顶层只能有一条标签条的话,分屏之后用户分不清「哪个标签属于哪块屏幕」。
+/// 每组一条,归属就自明了 —— 标签条画在哪块屏幕上,那个标签就属于那块。
+///
+/// 【它不拥有会话】
+/// 组的生死归 <see cref="MainWindow"/>(它管整个工作区的结构)。
+/// 这里只管「这一组里有哪些标签、当前显示哪一个」。
+/// </summary>
+public sealed class TabGroup
+{
+    private readonly List<SessionTab> _tabs = new();
+
+    /// <summary>这一组往哪个方向分裂。左右分屏和上下分屏的区别就在这儿。</summary>
+    public GroupDirection Direction { get; internal set; } = GroupDirection.Horizontal;
+
+    /// <summary>这一组的标签条。外部往里填按钮。</summary>
+    public StackPanel StripHost { get; } = new();
+
+    /// <summary>这一组的显示区。当前标签的画面挂在这儿。</summary>
+    public Grid ContentHost { get; } = new();
+
+    /// <summary>这一组里有哪些标签。</summary>
+    public IReadOnlyList<SessionTab> Tabs => _tabs;
+
+    /// <summary>当前显示的是哪个标签。</summary>
+    public SessionTab? Active { get; private set; }
+
+    /// <summary>组的根:上面是标签条,下面是显示区。</summary>
+    public Grid Root { get; }
+
+    /// <summary>组的结构变了(加了标签、切了标签、标签没了)。</summary>
+    public event Action? Changed;
+
+    public TabGroup()
+    {
+        Root = new Grid();
+        Root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(28) });
+        Root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        var stripBorder = new Border
+        {
+            // 【用 Application.Current 找资源】
+            //
+            // TabGroup 不是 FrameworkElement,没有自己的 FindResource。
+            // 主题资源是应用级的,Application.Current 拿得到。
+            //
+            // 拿不到时(单元测试里没有 Application)就用透明色兜底 ——
+            // 布局测试只关心树的结构,颜色不重要。
+            Background = ThemeLookup.Brush("BgElevBrush") ?? Brushes.Transparent,
+            BorderBrush = ThemeLookup.Brush("LineBrush") ?? Brushes.Transparent,
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Child = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = StripHost,
+            },
+        };
+
+        Grid.SetRow(stripBorder, 0);
+        Grid.SetRow(ContentHost, 1);
+        Root.Children.Add(stripBorder);
+        Root.Children.Add(ContentHost);
+    }
+
+    /// <summary>往这一组里加一个标签,并把它变成当前显示的。</summary>
+    public void Add(SessionTab tab, bool activate = true)
+    {
+        if (_tabs.Contains(tab))
+            return;
+
+        _tabs.Add(tab);
+
+        if (activate || Active is null)
+            Active = tab;
+
+        Changed?.Invoke();
+    }
+
+    /// <summary>从这一组里拿掉一个标签。拿完的是最后一个就整组作废。</summary>
+    public void Remove(SessionTab tab)
+    {
+        if (!_tabs.Remove(tab))
+            return;
+
+        if (ReferenceEquals(Active, tab))
+            Active = _tabs.Count > 0 ? _tabs[^1] : null;
+
+        Changed?.Invoke();
+    }
+
+    /// <summary>切换当前显示的标签。</summary>
+    public void Activate(SessionTab tab)
+    {
+        if (!_tabs.Contains(tab))
+            return;
+
+        Active = tab;
+        Changed?.Invoke();
+    }
+
+    /// <summary>这一组里有没有这个标签。</summary>
+    public bool Contains(SessionTab tab) => _tabs.Contains(tab);
+
+    /// <summary>
+    /// 清空这一组的所有标签(不关会话,只是从这一组里摘掉)。
+    ///
+    /// 用来处理「主窗口退出」这类一次性清场。
+    /// </summary>
+    public void Clear()
+    {
+        if (_tabs.Count == 0)
+            return;
+
+        _tabs.Clear();
+        Active = null;
+        Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// 把当前显示的画面换成这个标签的。
+    ///
+    /// 【为什么内容要从 ContentHost 里摘下来】
+    /// 一个 UI 元素同时只能有一个父节点。标签的画面 (SessionTab.Root)
+    /// 从一块屏挪到另一块屏时,旧的那处必须先放手,不然会抛
+    /// 「指定的元素已经是另一个元素的逻辑子级」。
+    /// </summary>
+    public void ShowContent()
+    {
+        ContentHost.Children.Clear();
+
+        if (Active is not { } tab)
+            return;
+
+        // 先从旧父节点摘下来 —— 跨组拖拽标签时,它还挂在原来那组的显示区里。
+        if (tab.Root.Parent is Panel old)
+            old.Children.Remove(tab.Root);
+
+        ContentHost.Children.Add(tab.Root);
+    }
+}

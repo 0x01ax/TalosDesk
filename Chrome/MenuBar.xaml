@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl x:Class="TalosDesk.Chrome.MenuBar"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="{StaticResource UiFont}"
+             Background="Transparent">
+
+    <!--
+        菜单栏。
+
+        【为什么自己画,不用 WPF 的 Menu】
+        原生 Menu 的下拉是系统绘制的:边框、阴影、选中底色都不受资源字典控制。
+        在深色主题下点开就是一块白底系统控件,跟旁边的界面完全不是一回事。
+        项目里已经有一套自绘的菜单样式(ContextMenu 用的 MenuDark / MenuItemDark),
+        菜单栏直接复用同一套 —— 顶层项是按钮,点开用一个 Popup 装同样样式的菜单项。
+
+        【结构】
+        一级项 = 一个按钮;点它弹出一个 Popup,里面是该项的子项。
+        子项分三种:普通项(点了就执行)、分隔线、勾选项(视图菜单里那些开关)。
+        勾选项用 MenuItem 的 IsCheckable + 一个自绘的勾。
+    -->
+    <Grid>
+        <StackPanel x:Name="ItemsHost" Orientation="Horizontal" VerticalAlignment="Center" />
+    </Grid>
+</UserControl>

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl x:Class="TalosDesk.Chrome.QuickConnect"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="{StaticResource UiFont}"
+             Background="Transparent">
+
+    <!--
+        快捷连接条。
+
+        一个输入框 + 一个「连接」按钮。回车等同点按钮。
+
+        【为什么单独一行,而不是放进顶栏】
+        顶栏已经装了品牌、会话标签、几个动作按钮。快捷连接的价值是「一伸手就能输地址」,
+        挤在顶栏角落里它就变成了一个没人记得的小方框。单独一行给它完整宽度,
+        输入 IP 就走 —— 这是 Xshell 用户最顺手的那一行。
+
+        【历史】
+        下拉按钮列出最近连过的地址,点一条直接连。历史存在 AppPreferences 里,
+        跟着人走而不是跟着程序走。
+    -->
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+
+        <Path Grid.Column="0" Style="{StaticResource GlyphFit}" Data="{StaticResource IconSearch}"
+              Width="13" Height="13" Margin="0,0,7,0"
+              Stroke="{DynamicResource TextFaintBrush}" />
+
+        <TextBox x:Name="Input" Grid.Column="1"
+                 Style="{StaticResource QuickBarBox}"
+                 Height="26"
+                 KeyDown="OnKeyDown"
+                 ToolTip="主机、IP 或会话名,回车直接连" />
+
+        <!-- 历史下拉 -->
+        <Button x:Name="HistoryButton" Grid.Column="2" Style="{StaticResource ToolbarIcon}"
+                Width="24" Height="24" Margin="2,0,0,0" Click="OnShowHistory"
+                ToolTip="最近连接" AutomationProperties.Name="最近连接">
+            <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconChevronDown}" Width="11" Height="11"
+                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+        </Button>
+
+        <Button x:Name="GoButton" Grid.Column="3" Style="{StaticResource PrimaryButton}"
+                Margin="6,0,0,0" Height="26" Padding="14,0" Click="OnGo" Content="连接" />
+    </Grid>
+</UserControl>

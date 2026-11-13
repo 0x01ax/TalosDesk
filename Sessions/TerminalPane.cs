@@ -115,6 +115,9 @@ public sealed class TerminalPane : Grid, IDisposable
     /// <summary>键盘焦点交给本窗格。切换标签/分屏后都走这里。</summary>
     public void FocusTerminal() => Terminal.Focus();
 
+    /// <summary>当前选中的文本(没有选中就是空串)。</summary>
+    public string GetSelectedText() => Terminal.GetSelectedText();
+
     /// <summary>
     /// 重新套用界面偏好(字体、字号、ANSI 调色板)。
     ///
@@ -216,7 +219,8 @@ public sealed class TerminalPane : Grid, IDisposable
         return (bar, box, count);
     }
 
-    private void ShowSearch()
+    /// <summary>打开查找条。</summary>
+    public void ShowSearch()
     {
         // 选中的单行文本直接带进来:选一个 IP 或错号按 Ctrl+F 是最常见的用法。
         var selected = Terminal.GetSelectedText().Trim();
