@@ -54,6 +54,7 @@
                 <Grid Grid.Column="0" Margin="14,0,10,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
@@ -78,29 +79,48 @@
                                    VerticalAlignment="Center" />
                     </StackPanel>
 
+                    <!--
+                        工具图标组。
+
+                        【★ 工具从左树搬到了这里】
+                        原来工具排在左树最底下,10 项要滚动才看得全,而且跟会话、主机
+                        混在一棵树里,层级不对。工具是横向的一排东西,横幅就是横向的位置 ——
+                        挪上来之后树只剩「会话」和「主机」两段,清爽多了。
+
+                        纯图标 + ToolTip:10 项带文字的话横幅会占掉一半宽度,
+                        而左边还要留给会话标签条,挤在一起两边都读不下去。
+
+                        位置在品牌右边、标签条左边 —— 工具是「去哪一页」,
+                        标签条是「当前开着哪几个」,前者是导航,后者是状态。
+                    -->
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
+                                WindowChrome.IsHitTestVisibleInChrome="True">
+                        <StackPanel x:Name="ToolBar" Orientation="Horizontal" VerticalAlignment="Center" />
+
+                        <Border Style="{StaticResource ToolDivider}" />
+                    </StackPanel>
+
                     <!-- 会话标签条。开着的会话都在这,能拖出去单独开窗。 -->
-                    <ScrollViewer x:Name="TabScroll" Grid.Column="1"
+                    <ScrollViewer x:Name="TabScroll" Grid.Column="2"
                                   HorizontalScrollBarVisibility="Hidden"
-                                  VerticalScrollBarVisibility="Disabled" Margin="18,0,8,0"
+                                  VerticalScrollBarVisibility="Disabled" Margin="12,0,8,0"
                                   WindowChrome.IsHitTestVisibleInChrome="True">
                         <StackPanel x:Name="TabStrip" Orientation="Horizontal" VerticalAlignment="Center" />
                     </ScrollViewer>
 
-                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"
+                    <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center"
                                 WindowChrome.IsHitTestVisibleInChrome="True">
-                    <Button x:Name="SplitButton" Style="{StaticResource TopToolButton}" Click="OnSplit"
-                            ToolTip="左右分屏" AutomationProperties.Name="分屏">
-                        <TextBlock Text="分屏" FontSize="11.5" Foreground="{DynamicResource TextFaintBrush}"
-                                   VerticalAlignment="Center" />
-                    </Button>
-                    <Button Style="{StaticResource TopToolButton}" Click="OnOpenSettings"
-                            ToolTip="模型与密钥设置" AutomationProperties.Name="设置">
-                        <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconSliders}"
-                              Width="14" Height="14"
-                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
-                    </Button>
-
-                        <Border Style="{StaticResource ToolDivider}" />
+                        <Button x:Name="SplitButton" Style="{StaticResource TopToolButton}" Click="OnSplit"
+                                ToolTip="左右分屏" AutomationProperties.Name="分屏">
+                            <TextBlock Text="分屏" FontSize="11.5" Foreground="{DynamicResource TextFaintBrush}"
+                                       VerticalAlignment="Center" />
+                        </Button>
+                        <Button Style="{StaticResource TopToolButton}" Click="OnOpenSettings"
+                                ToolTip="模型与密钥设置" AutomationProperties.Name="设置">
+                            <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconSliders}"
+                                  Width="14" Height="14"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                        </Button>
 
                         <!--
                             助手是全局的:任何视图里都能开,不再只在终端视图露出来。

@@ -2,6 +2,7 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
@@ -125,10 +126,19 @@ public partial class MainWindow : Window
         Tree.SelectionChanged += OnTreeSelectionChanged;
         Tree.HostActivated += ConnectDevice;
         Tree.NewSessionRequested += () => NewTab("powershell");
+
+        // 会话行上的那两个动作:分离到独立窗口 / 收回主窗口。
+        // 以前这两个动作只挂在顶栏标签条的右键菜单上,标签条挪位置它们就得跟着搬;
+        // 现在它们属于会话本身 —— 会话在树上,动作也在树上。
+        Tree.DetachRequested += DetachTab;
+        Tree.ReattachRequested += ReattachFromTree;
+        Tree.CloseRequested += CloseTab;
+
         Tree.ColumnWidthChanged += collapsed =>
             TreeColumn.Width = new GridLength(collapsed ? 46 : 232);
 
         ApplyShortcuts();
+        BuildToolBar();
         ShowView(AppViewKind.Vault);
 
         // 顶栏自己当标题栏(见 MainWindow.xaml 的 WindowChrome):窗口状态变了要换图标 ——
@@ -249,6 +259,7 @@ public partial class MainWindow : Window
 
         UpdateStatus();
         RebuildTree();
+        RefreshToolBarState();
     }
 
     /// <summary>工作区的分区 ↔ 树上用的工具种类。</summary>
@@ -268,7 +279,7 @@ public partial class MainWindow : Window
     /// <summary>
     /// 树上选中了什么。
     ///
-    /// 会话 → 切到那个会话的画面;工具 → 切到对应页面。
+    /// 现在树上只有会话(工具已经搬到顶栏横幅上了),所以只剩这一种。
     /// </summary>
     private void OnTreeSelectionChanged(SessionTree.TreeSelection selection)
     {
@@ -286,6 +297,8 @@ public partial class MainWindow : Window
                 break;
 
             case SessionTree.TreeSelection.Tool t:
+                // 主机行的单击:打开主机页看详情。工具本身在顶栏横幅上,
+                // 但「点一台主机看它的详情」这个动作还是得从树上走。
                 ShowTool(t.Kind);
                 break;
         }
@@ -324,7 +337,82 @@ public partial class MainWindow : Window
     /// <summary>重建左树。树的规模不大,全量重建最省心。</summary>
     private void RebuildTree()
     {
-        Tree.Rebuild(_tabs, _detached.Keys.ToList(), _active, _tool);
+        Tree.Rebuild(_tabs, _detached.Keys.ToList(), _active);
+    }
+
+    // ---- 顶栏工具条 ----
+
+    /// <summary>
+    /// 顶栏工具条:工具从左树搬上来之后,它们住在这儿。
+    ///
+    /// 【为什么是代码拼的不是 XAML 写死】
+    /// 10 个按钮要按「工具种类 → 页面」的映射走,还要跟着当前选中项点亮/熄灭。
+    /// 写死在 XAML 里的话,点亮逻辑就得再写一遍映射 —— 两处映射迟早对不上。
+    /// 这里一处定义,点击和点亮都用它。
+    /// </summary>
+    private static readonly (SessionTree.ToolKind Kind, string Label, string IconKey)[] TopTools =
+    {
+        (SessionTree.ToolKind.Hosts, "主机", "IconHosts"),
+        (SessionTree.ToolKind.Monitor, "监控", "IconMonitor"),
+        (SessionTree.ToolKind.Keys, "密钥", "IconKey"),
+        (SessionTree.ToolKind.Proxies, "代理档", "IconProxy"),
+        (SessionTree.ToolKind.Snippets, "代码片段", "IconSnippet"),
+        (SessionTree.ToolKind.Notes, "笔记", "IconNote"),
+        (SessionTree.ToolKind.PortForwarding, "端口转发", "IconPort"),
+        (SessionTree.ToolKind.KnownHosts, "主机指纹", "IconShield"),
+        (SessionTree.ToolKind.Logs, "运行日志", "IconLogs"),
+        (SessionTree.ToolKind.Sftp, "文件传输", "IconSftp"),
+    };
+
+    /// <summary>工具按钮 → 它对应哪个工具种类。点亮时要用。</summary>
+    private readonly Dictionary<Button, SessionTree.ToolKind> _toolButtons = new();
+
+    private void BuildToolBar()
+    {
+        ToolBar.Children.Clear();
+        _toolButtons.Clear();
+
+        foreach (var (kind, label, iconKey) in TopTools)
+        {
+            var button = new Button
+            {
+                Style = (Style)FindResource("TopToolIcon"),
+                ToolTip = label,
+            };
+
+            var icon = new System.Windows.Shapes.Path
+            {
+                Style = (Style)FindResource("GlyphFit"),
+                Width = 15,
+                Height = 15,
+                // 【必须显式置空 Fill】Path 的 Fill 默认是黑色。
+                // IconHosts 这类几何是封闭路径(M...H...V...Z),不置空就会被填成黑块 ——
+                // 看着像一个实心方块,完全认不出是什么。
+                Fill = Brushes.Transparent,
+            };
+            icon.SetResourceReference(System.Windows.Shapes.Path.DataProperty, iconKey);
+            // 图标跟着按钮前景色走:按钮点亮时图标也跟着变亮。
+            icon.SetBinding(Shape.StrokeProperty,
+                new Binding(nameof(Control.Foreground)) { Source = button });
+            button.Content = icon;
+
+            AutomationProperties.SetName(button, label);
+            button.Click += (_, _) => ShowTool(kind);
+
+            _toolButtons[button] = kind;
+            ToolBar.Children.Add(button);
+        }
+    }
+
+    /// <summary>
+    /// 点亮当前正在看的那一页对应的工具按钮。
+    ///
+    /// 看会话的时候一个都不亮 —— 会话不是工具。
+    /// </summary>
+    private void RefreshToolBarState()
+    {
+        foreach (var (button, kind) in _toolButtons)
+            button.Tag = _tool == kind ? "active" : null;
     }
 
     /// <summary>
@@ -938,6 +1026,37 @@ public partial class MainWindow : Window
         // 用户刚点的「关掉那个小窗」,就是想让它回到眼前。
         // 分离期间它不在主窗口的标签条上、不在画面区里,收回时它就是新出现的一个标签 ——
         // 自然要切过去,不然用户看到的是「标签多了一个但画面没变」。
+        ActivateTab(tab);
+    }
+
+    /// <summary>
+    /// 从树上把一个独立窗口里的会话收回主窗口。
+    ///
+    /// 【和 <see cref="ReattachTab"/> 的区别】
+    /// <c>ReattachTab</c> 是「独立窗口被关掉了」的回调 —— 那时候窗口已经没了,
+    /// 只要把画面挪回来就行。
+    ///
+    /// 这里反过来了:窗口还开着,是用户主动点了树上的「收回」,
+    /// 所以**必须把那个窗口也关掉**,否则同一块画面会同时挂在两个窗口里。
+    ///
+    /// 关窗会触发 Closed → ReattachTab,所以要先摘登记 ——
+    /// 不然 ReattachTab 里的 Remove 找不到条目,会走错分支。
+    /// </summary>
+    private void ReattachFromTree(SessionTab tab)
+    {
+        if (!_detached.Remove(tab, out var window))
+        {
+            // 已经不在独立窗口里了(可能刚被关掉),走普通收回路径。
+            ReattachTab(tab);
+            return;
+        }
+
+        window.DetachContent();
+        window.Close();
+
+        if (!_tabs.Contains(tab))
+            return;
+
         ActivateTab(tab);
     }
 

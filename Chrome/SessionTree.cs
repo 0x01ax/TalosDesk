@@ -14,11 +14,15 @@ namespace TalosDesk.Chrome;
 /// 左侧常驻的那棵树。
 ///
 /// 【它是什么】
-/// MobaXterm 那种「左边一棵树,右边一片内容」的骨架。树上分三组:
-///   · 会话 —— 已经开着的会话
+/// MobaXterm 那种「左边一棵树,右边一片内容」的骨架。树上分两组:
+///   · 会话 —— 已经开着的会话(悬停出现「分离到独立窗口」按钮)
 ///   · 主机 —— 主机树(按分组),单击打开主机页,双击直接连
-///   · 工具 —— 监控/密钥/代理档/片段/笔记/转发/指纹/日志/SFTP
 /// 选中树上的一项,右边的内容区就跟着换。
+///
+/// 【★ 工具不再在树里】
+/// 工具(监控/密钥/代理档/…)原来排在树底,10 项要滚动才看得全,
+/// 而且跟会话、主机混在一棵树上,层级不对。2026-11 起挪到顶栏横幅,
+/// 工具是横向的,横幅就是横向的位置。树现在只管「会话」和「主机」。
 ///
 /// 【为什么自己画,不用 TreeView】
 /// TreeView 的默认样式跟这套界面不搭(缩进、连接线、选中态都要重新覆盖),
@@ -38,6 +42,15 @@ public partial class SessionTree : UserControl
 
     /// <summary>用户要求新建一个会话。</summary>
     public event Action? NewSessionRequested;
+
+    /// <summary>用户要求把某个会话分离到独立窗口。</summary>
+    public event Action<SessionTab>? DetachRequested;
+
+    /// <summary>用户要求把已经在独立窗口里的会话收回主窗口。</summary>
+    public event Action<SessionTab>? ReattachRequested;
+
+    /// <summary>用户要求关闭某个会话。</summary>
+    public event Action<SessionTab>? CloseRequested;
 
     /// <summary>树里选中的东西。</summary>
     public abstract class TreeSelection
@@ -77,55 +90,36 @@ public partial class SessionTree : UserControl
     private IReadOnlyList<SessionTab> _tabs = Array.Empty<SessionTab>();
     private IReadOnlyCollection<SessionTab> _detached = Array.Empty<SessionTab>();
     private SessionTab? _active;
-    private ToolKind? _tool;
 
     /// <summary>折叠时要藏起来的文字(折叠后只剩图标)。</summary>
     private readonly List<UIElement> _collapsible = new();
 
     private bool _collapsed;
 
-    private static readonly (ToolKind Kind, string Label, string IconKey)[] ToolSections =
-    {
-        (ToolKind.Hosts, "主机", "IconHosts"),
-        (ToolKind.Monitor, "监控", "IconMonitor"),
-        (ToolKind.Keys, "密钥", "IconKey"),
-        (ToolKind.Proxies, "代理档", "IconProxy"),
-        (ToolKind.Snippets, "代码片段", "IconSnippet"),
-        (ToolKind.Notes, "笔记", "IconNote"),
-        (ToolKind.PortForwarding, "端口转发", "IconPort"),
-        (ToolKind.KnownHosts, "主机指纹", "IconShield"),
-        (ToolKind.Logs, "运行日志", "IconLogs"),
-        (ToolKind.Sftp, "文件传输", "IconSftp"),
-    };
-
     public SessionTree()
     {
         InitializeComponent();
-        BuildToolRows();
     }
 
     /// <summary>
     /// 重建整棵树。
     ///
-    /// 树不大(会话 + 主机 + 10 个工具),每次全量重建比维护增量简单得多,
+    /// 树不大(会话 + 主机),每次全量重建比维护增量简单得多,
     /// 也不会出现「会话关了但树里还留着一条」这种不同步。
     /// </summary>
     /// <param name="tabs">所有会话(含分离出去的)。</param>
     /// <param name="detached">其中哪些已经被剥离到独立窗口了。</param>
     /// <param name="active">当前激活的会话。</param>
-    /// <param name="tool">当前选中的工具页面(没有就 null)。</param>
     public void Rebuild(IReadOnlyList<SessionTab> tabs, IReadOnlyCollection<SessionTab> detached,
-        SessionTab? active, ToolKind? tool)
+        SessionTab? active)
     {
         _tabs = tabs;
         _detached = detached;
         _active = active;
-        _tool = tool;
 
         _collapsible.Clear();
         BuildSessionRows();
         BuildHostRows();
-        BuildToolRows();
         ApplyCollapsed();
     }
 
@@ -153,8 +147,22 @@ public partial class SessionTree : UserControl
             SessionList.Children.Add(BuildSessionRow(tab));
     }
 
-    /// <summary>一个会话行:状态点 + 标题 + 分屏标记。</summary>
-    private Button BuildSessionRow(SessionTab tab)
+    /// <summary>
+    /// 一个会话行:状态点 + 标题 + 标记 + 「分离到独立窗口」按钮。
+    ///
+    /// 【★ 分离入口放在这儿,而不是顶栏标签条】
+    /// 「把这一块搬到独立窗口」是**关于这个会话**的动作。
+    /// 挂在会话自己身上,用户悬停到哪一行就知道能对哪一块动手;
+    /// 挂在顶栏标签条上就变成「先在标签条里找到它,再在标签条上右键」——
+    /// 两步,而且顶栏和树画的是同一批会话,两处入口反而分不清谁是谁。
+    ///
+    /// 按钮平时藏着(一行放不下三个字),悬停那一行才浮出来。
+    /// 已经分离出去的那一行显示「已在独立窗口」,按钮换成收回。
+    ///
+    /// 返回的是 Grid 而不是 Button:行里有两个可点的东西(整行 + 那个小按钮),
+    /// 而 Button 不能嵌套 Button —— 点了会触发两次。
+    /// </summary>
+    private Grid BuildSessionRow(SessionTab tab)
     {
         var detached = _detached.Contains(tab);
 
@@ -165,7 +173,7 @@ public partial class SessionTree : UserControl
 
         var title = new TextBlock
         {
-            Text = detached ? $"{tab.Title} · 独立窗口" : tab.Title,
+            Text = tab.Title,
             FontSize = 12.5,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -190,6 +198,21 @@ public partial class SessionTree : UserControl
             row.Children.Add(badge);
         }
 
+        // 分离出去的会话标一下 —— 它在另一个窗口里,树上的这一行点不动画面。
+        if (detached)
+        {
+            var badge = new TextBlock
+            {
+                Text = "独立窗口",
+                FontSize = 10,
+                Margin = new Thickness(6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = (Brush)FindResource("TextFaintBrush"),
+            };
+            _collapsible.Add(badge);
+            row.Children.Add(badge);
+        }
+
         var chip = new Button
         {
             Style = (Style)FindResource("TreeItem"),
@@ -206,7 +229,55 @@ public partial class SessionTree : UserControl
         AutomationProperties.SetName(chip, tab.Title);
         chip.Click += (_, _) => SelectionChanged?.Invoke(new TreeSelection.Session(tab));
 
-        return chip;
+        // 右键菜单:同一批动作,给习惯右键的人留一条路。
+        chip.MouseRightButtonUp += (_, _) => ShowSessionMenu(chip, tab, detached);
+
+        // 悬停浮出来的那个小按钮。
+        //
+        // 它不能是 chip 的子元素 —— chip 是 Button,里面再套 Button 在 WPF 里
+        // 事件会打架(点一下触发两次)。所以它跟 chip 平级放在一个 Grid 里,
+        // 用列宽对齐到右边。
+        var action = BuildSessionAction(tab, detached);
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(chip, 0);
+        Grid.SetColumn(action, 1);
+        grid.Children.Add(chip);
+        grid.Children.Add(action);
+
+        return grid;
+    }
+
+    /// <summary>会话行右边那个小动作按钮(分离 / 收回)。</summary>
+    private Button BuildSessionAction(SessionTab tab, bool detached)
+    {
+        var button = new Button
+        {
+            Style = (Style)FindResource("RowActionButton"),
+            Margin = new Thickness(0, 0, 4, 0),
+            ToolTip = detached ? "收回主窗口" : "分离到独立窗口",
+        };
+
+        var icon = new Path { Style = (Style)FindResource("GlyphFit") };
+        icon.SetResourceReference(Path.DataProperty, "IconDetach");
+        // 图标颜色跟着按钮前景色走:按钮换前景色,图标就跟着换。
+        icon.SetBinding(Shape.StrokeProperty,
+            new Binding(nameof(Control.Foreground)) { Source = button });
+        button.Content = icon;
+
+        AutomationProperties.SetName(button, detached ? "收回主窗口" : "分离到独立窗口");
+
+        button.Click += (_, _) =>
+        {
+            if (detached)
+                ReattachRequested?.Invoke(tab);
+            else
+                DetachRequested?.Invoke(tab);
+        };
+
+        return button;
     }
 
     // ---- 主机组 ----
@@ -340,51 +411,34 @@ public partial class SessionTree : UserControl
         };
     }
 
-    // ---- 工具组 ----
+    // ---- 会话行的右键菜单 ----
 
-    private void BuildToolRows()
+    /// <summary>
+    /// 会话行的右键菜单。
+    ///
+    /// 菜单里放的是「关于这个会话」的一串动作,跟顶栏标签条上那份是同一组 ——
+    /// 留着两份是为了两条路都通:习惯拖标签的人继续拖标签,习惯用树的人就地右键。
+    /// </summary>
+    private void ShowSessionMenu(UIElement target, SessionTab tab, bool detached)
     {
-        if (ToolList is null)
-            return;
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = target };
 
-        ToolList.Children.Clear();
+        if (detached)
+            menu.Items.Add(BuildMenuEntry("收回主窗口", () => ReattachRequested?.Invoke(tab)));
+        else
+            menu.Items.Add(BuildMenuEntry("分离到独立窗口", () => DetachRequested?.Invoke(tab)));
 
-        foreach (var (kind, label, iconKey) in ToolSections)
-        {
-            var chip = new Button
-            {
-                Style = (Style)FindResource("TreeItem"),
-                HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            };
+        menu.Items.Add(new Separator());
+        menu.Items.Add(BuildMenuEntry("关闭会话", () => CloseRequested?.Invoke(tab)));
 
-            var icon = new Path { Style = (Style)FindResource("GlyphFit") };
-            icon.SetResourceReference(Path.DataProperty, iconKey);
-            // 图标跟着按钮前景色走:选中时按钮前景变亮,图标也跟着亮。
-            icon.SetBinding(Shape.StrokeProperty,
-                new Binding(nameof(Control.Foreground)) { Source = chip });
+        menu.IsOpen = true;
+    }
 
-            var text = new TextBlock
-            {
-                Text = label,
-                FontSize = 12.5,
-                Margin = new Thickness(9, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            _collapsible.Add(text);
-
-            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            row.Children.Add(icon);
-            row.Children.Add(text);
-            chip.Content = row;
-
-            if (_tool == kind)
-                chip.Tag = "active";
-
-            AutomationProperties.SetName(chip, label);
-            chip.Click += (_, _) => SelectionChanged?.Invoke(new TreeSelection.Tool(kind));
-
-            ToolList.Children.Add(chip);
-        }
+    private MenuItem BuildMenuEntry(string header, Action action)
+    {
+        var item = new MenuItem { Header = header, Style = (Style)FindResource("MenuItemDark") };
+        item.Click += (_, _) => action();
+        return item;
     }
 
     // ---- 折叠 ----
@@ -405,10 +459,10 @@ public partial class SessionTree : UserControl
         foreach (var element in _collapsible)
             element.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;
 
-        // 折叠后:三个组标题和分组标题都藏掉,只留图标。
+        // 折叠后:两个组标题和分组标题都藏掉,只留图标。
         SessionHeader.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;
         HostHeader.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;
-        ToolHeader.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;    }
+    }
 
     /// <summary>折叠状态变了 —— 宿主据此改左列宽度。</summary>
     public event Action<bool>? ColumnWidthChanged;
