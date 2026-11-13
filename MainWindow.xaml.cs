@@ -174,9 +174,19 @@ public partial class MainWindow : Window
         };
 
         // 搜索框:过滤主机,状态栏报「匹配到几台」。
+        //
+        // 【★ 只有一个搜索框,在左树顶上】
+        // 之前主机页的工具栏里还有第二个「搜索主机」,两个框过滤同一批主机。
+        // 用户在一边敲字另一边不动,只会觉得「搜索坏了」——
+        // 所以主机页那边那个输入框撤了,改成只读的回显(见 VaultView.BuildFilterChip)。
+        // 这里的关键词同时灌给主机页,两边永远一致。
         Tree.FilterChanged += keyword =>
         {
             var count = Tree.ApplyFilter(keyword);
+
+            // 主机页跟着一起过滤。
+            VaultViewHost.ApplyHostFilter(keyword);
+            VaultViewHost.ReloadFilterChip();
 
             if (keyword.Length == 0)
             {
@@ -189,6 +199,9 @@ public partial class MainWindow : Window
                 StatusFilter.Visibility = Visibility.Visible;
             }
         };
+
+        // 主机页上那个「清除过滤」按钮:把左树的搜索框也清掉。
+        VaultViewHost.FilterCleared += () => Tree.ClearFilter();
 
         ApplyShortcuts();
         BuildMenuBar();

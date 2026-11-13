@@ -146,7 +146,7 @@ public partial class VaultView : UserControl
             };
             left.Children.Add(pill);
 
-            right.Children.Add(BuildSearchBox());
+            right.Children.Add(BuildFilterChip());
             right.Children.Add(new Border { Style = (Style)FindResource("ToolDivider") });
             right.Children.Add(BuildViewSwitch());
             right.Children.Add(BuildSortButton());
@@ -209,70 +209,128 @@ public partial class VaultView : UserControl
         _ => "",
     };
 
-    private FrameworkElement BuildSearchBox()
+    /// <summary>
+    /// 主机页的过滤条件。
+    ///
+    /// 【★ 为什么这里没有搜索框】
+    /// 左边那棵树顶上已经有一个「搜索主机」了,过滤的是同一批主机。
+    /// 两个框做同一件事,用户会:
+    ///   · 在左边敲了关键词,右边列表没动 —— 以为左边那个坏了;
+    ///   · 在右边敲了关键词,左树没动 —— 以为搜索没生效。
+    ///
+    /// 所以只留左边那一个。这边的过滤条件由外部灌进来
+    /// (见 <see cref="ApplyHostFilter"/>),两边永远一致。
+    /// </summary>
+    public void ApplyHostFilter(string keyword)
     {
-        var box = new TextBox
-        {
-            Width = 176,
-            Text = _hostFilter,
-            VerticalContentAlignment = VerticalAlignment.Center,
-            Background = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
-            FontFamily = (FontFamily)FindResource("UiFont"),
-            FontSize = 12,
-            Padding = new Thickness(0),
-        };
-        box.SetResourceReference(TextBox.ForegroundProperty, "TextBrush");
-        box.SetResourceReference(TextBox.CaretBrushProperty, "AccentBrush");
+        var next = keyword?.Trim() ?? string.Empty;
+        if (next == _hostFilter)
+            return;
 
-        // 占位文字:WPF 的 TextBox 没有 watermark,叠一层不可点的 TextBlock 自己画。
-        var hint = new TextBlock
-        {
-            Text = "搜索主机",
-            FontSize = 12,
-            VerticalAlignment = VerticalAlignment.Center,
-            IsHitTestVisible = false,
-        };
-        hint.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
-        hint.Visibility = string.IsNullOrEmpty(box.Text) ? Visibility.Visible : Visibility.Collapsed;
+        _hostFilter = next;
 
-        var field = new Grid();
-        field.Children.Add(box);
-        field.Children.Add(hint);
-
-        box.TextChanged += (_, _) =>
-        {
-            hint.Visibility = string.IsNullOrEmpty(box.Text) ? Visibility.Visible : Visibility.Collapsed;
-            _hostFilter = box.Text.Trim();
+        if (CurrentSection == VaultSection.Hosts)
             RenderHostsPage();
-        };
+    }
 
-        var icon = new Path { Style = GlyphStyle(), Margin = new Thickness(0, 0, 7, 0) };
-        icon.SetResourceReference(Path.DataProperty, "IconSearch");
-        icon.Width = 13;
-        icon.Height = 13;
+    /// <summary>当前生效的过滤关键词。给外部读(比如状态栏提示)。</summary>
+    public string HostFilter => _hostFilter;
 
-        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        row.Children.Add(icon);
-        row.Children.Add(field);
-
-        var shell = new Border
+    /// <summary>
+    /// 工具栏上那个「当前正在按什么过滤」的小条。
+    ///
+    /// 【★ 它替代了原来那个重复的搜索框】
+    /// 左边树顶上已经有一个搜索框了,过滤的是同一批主机。
+    /// 这里再放一个就是同一件事做两遍 —— 用户在一边敲字,
+    /// 另一边不动,只会觉得「搜索坏了」。
+    ///
+    /// 所以这里不再放输入框,只做一个**只读的回显**:
+    /// 有过滤时显示「按 X 过滤 · 清除」,没有过滤时整个隐藏。
+    /// 用户在左边树里敲了关键词,右边能看见自己在过滤什么,
+    /// 想清空也有一个明确的出口 —— 不必再跑回左边去。
+    /// </summary>
+    private FrameworkElement BuildFilterChip()
+    {
+        var chip = new Border
         {
-            Height = 30,
             CornerRadius = new CornerRadius(6),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(9, 0, 9, 0),
+            Padding = new Thickness(9, 0, 5, 0),
+            Height = 30,
             Margin = new Thickness(0, 0, 2, 0),
             VerticalAlignment = VerticalAlignment.Center,
-            Child = row,
+            Visibility = string.IsNullOrEmpty(_hostFilter) ? Visibility.Collapsed : Visibility.Visible,
         };
-        shell.SetResourceReference(Border.BackgroundProperty, "BgInsetBrush");
-        shell.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+        chip.SetResourceReference(Border.BackgroundProperty, "AccentFillBrush");
+        chip.SetResourceReference(Border.BorderBrushProperty, "AccentLineBrush");
 
-        // 聚焦时描边转强调色:光标进没进来,不用试就知道。
-        box.GotFocus += (_, _) => shell.SetResourceReference(Border.BorderBrushProperty, "AccentLineBrush");
-        box.LostFocus += (_, _) => shell.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
-        return shell;
+        var row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var icon = new Path { Style = GlyphStyle(), Margin = new Thickness(0, 0, 6, 0) };
+        icon.SetResourceReference(Path.DataProperty, "IconSearch");
+        icon.Width = 12;
+        icon.Height = 12;
+        icon.SetResourceReference(Shape.StrokeProperty, "AccentBrush");
+
+        var label = new TextBlock
+        {
+            Text = _hostFilter,
+            FontSize = 12,
+            MaxWidth = 140,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = $"按「{_hostFilter}」过滤(在左边树的搜索框里改)",
+        };
+        label.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+
+        // 清除:点一下把左树里的搜索框也清掉。
+        var clear = new Button
+        {
+            Content = "×",
+            FontSize = 13,
+            Padding = new Thickness(4, 0, 4, 0),
+            Margin = new Thickness(4, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Focusable = false,
+            ToolTip = "清除过滤",
+        };
+        clear.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
+        clear.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
+        clear.Click += (_, _) => FilterCleared?.Invoke();
+
+        // 【给「×」一个稳定的 UIA 标识】
+        //
+        // 界面上到处都有「×」(关标签、关搜索…),
+        // 光按字符找会挑到别的那个去 —— 点错了就是「关掉一个会话」,
+        // 这种误操作很伤。打个 AutomationId,脚本就知道点的是哪一个。
+        System.Windows.Automation.AutomationProperties.SetAutomationId(clear, "FilterChipClear");
+
+        row.Children.Add(icon);
+        row.Children.Add(label);
+        row.Children.Add(clear);
+        chip.Child = row;
+
+        return chip;
+    }
+
+    /// <summary>用户点了工具栏上的「清除过滤」。宿主负责把左树的搜索框也清掉。</summary>
+    public event Action? FilterCleared;
+
+    /// <summary>
+    /// 重建工具栏 —— 过滤条件变了之后,那个回显小条得跟着换。
+    ///
+    /// 只在主机页重建:别的页面没有这个条,重建了也没变化。
+    /// </summary>
+    public void ReloadFilterChip()
+    {
+        if (CurrentSection != VaultSection.Hosts)
+            return;
+
+        BuildToolbar();
     }
 
     private FrameworkElement BuildViewSwitch()

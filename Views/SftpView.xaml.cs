@@ -748,6 +748,27 @@ public partial class SftpView : UserControl
             await UploadFileAsync(client, file, RemoteJoin(remoteDir, System.IO.Path.GetFileName(file)));
     }
 
+    /// <summary>
+    /// 报进度。进度回调是「锦上添花」,它出问题不能把传输本身带崩。
+    ///
+    /// 【★ 为什么这里要兜一层】
+    /// 进度回调是在 <c>client.Download</c> 的后台线程里被调用的,
+    /// 它一抛异常,整个下载就被当成「失败」——
+    /// 用户看到的是「下载失败:某个跟下载毫无关系的异常」。
+    /// 所以这里吞掉异常,只记日志。
+    /// </summary>
+    private static void ReportJournalProgress(TransferRecord journal, long done, long total)
+    {
+        try
+        {
+            TransferJournal.Report(journal, done, total);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"报传输进度失败(忽略): {ex.Message}");
+        }
+    }
+
     private async Task UploadFileAsync(SftpClient client, string localPath, string remotePath)
     {
         var name = System.IO.Path.GetFileName(localPath);
@@ -763,7 +784,7 @@ public partial class SftpView : UserControl
             await Task.Run(() => client.Upload(localPath, remotePath, done =>
             {
                 Report(view, done, size);
-                TransferJournal.Report(journal, done, size);
+                ReportJournalProgress(journal, done, size);
             }, CancellationToken.None));
             FinishTransfer(view, "完成", ok: true);
             TransferJournal.Finish(journal, ok: true);
@@ -849,7 +870,7 @@ public partial class SftpView : UserControl
             await Task.Run(() => client.Download(remotePath, localPath, done =>
             {
                 Report(view, done, size);
-                TransferJournal.Report(journal, done, size);
+                ReportJournalProgress(journal, done, size);
             }, CancellationToken.None));
             FinishTransfer(view, "完成", ok: true);
             TransferJournal.Finish(journal, ok: true);
@@ -912,7 +933,7 @@ public partial class SftpView : UserControl
             await Task.Run(() => client.Download(entry.FullPath, target, done =>
             {
                 Report(view, done, entry.Size);
-                TransferJournal.Report(journal, done, entry.Size);
+                ReportJournalProgress(journal, done, entry.Size);
             }, CancellationToken.None));
             FinishTransfer(view, "完成", ok: true);
             TransferJournal.Finish(journal, ok: true);

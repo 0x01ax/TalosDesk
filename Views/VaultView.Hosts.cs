@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -183,6 +184,15 @@ public partial class VaultView
             MaxWidth = 132,
         };
         name.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+
+        // 【给主机名一个稳定的 UIA 标识】
+        //
+        // 主机的过滤有两条路:左树上的搜索框,和主机页工具栏上的回显条。
+        // 两条路必须指向同一批主机 —— 但「主机页跟着过滤了没有」
+        // 光看界面不好判,尤其在两屏布局下。
+        // 打个 AutomationId,自动化脚本就能数「主机页现在列了几台」,
+        // 跟过滤前比一下就清楚了。
+        AutomationProperties.SetAutomationId(name, "HostName:" + DisplayName(device));
 
         // 非 SSH 的卡片把协议写在分组后面,一眼能区分这台是 telnet 还是 console。
         var groupText = string.IsNullOrWhiteSpace(device.Group) ? "未分组" : device.Group;

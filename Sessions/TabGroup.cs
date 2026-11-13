@@ -68,15 +68,6 @@ public sealed class TabGroup
 
         var stripBorder = new Border
         {
-            // 【用 Application.Current 找资源】
-            //
-            // TabGroup 不是 FrameworkElement,没有自己的 FindResource。
-            // 主题资源是应用级的,Application.Current 拿得到。
-            //
-            // 拿不到时(单元测试里没有 Application)就用透明色兜底 ——
-            // 布局测试只关心树的结构,颜色不重要。
-            Background = ThemeLookup.Brush("BgElevBrush") ?? Brushes.Transparent,
-            BorderBrush = ThemeLookup.Brush("LineBrush") ?? Brushes.Transparent,
             BorderThickness = new Thickness(0, 0, 0, 1),
             Child = new ScrollViewer
             {
@@ -90,6 +81,27 @@ public sealed class TabGroup
                 Content = StripHost,
             },
         };
+
+        // 【★ 标签条的底色和描边必须跟主题走】
+        //
+        // 之前这里用的是 ThemeLookup.Brush("BgElevBrush") —— 那是「一次性取值」:
+        // 调用的那一刻把画刷取出来,之后就再也不跟着主题变。
+        // 所以切到浅色主题之后,这条标签条还是深色的 BgElevBrush(#171A21) ——
+        // 在浅色界面里就是一条突兀的黑杠。
+        //
+        // SetResourceReference 才是 DynamicResource 的语义:
+        // 记住「我要 BgElevBrush 这个键」,主题一换、资源项一换,它自己就跟着变。
+        //
+        // 拿不到资源时(单元测试里没有 Application)就用透明色兜底 ——
+        // 布局测试只关心树的结构,颜色不重要。
+        stripBorder.SetResourceReference(Border.BackgroundProperty, "BgElevBrush");
+        stripBorder.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+
+        // 【为什么要给个 AutomationId】
+        // 这条带的底色是「跟不跟主题走」的唯一证据,而看图靠肉眼。
+        // 有了 AutomationId,自动化脚本能直接定位到它 ——
+        // 深浅主题各采一次颜色,两次不一样才算真的跟着走了。
+        System.Windows.Automation.AutomationProperties.SetAutomationId(stripBorder, "TabStrip");
 
         Grid.SetRow(stripBorder, 0);
         Grid.SetRow(ContentHost, 1);

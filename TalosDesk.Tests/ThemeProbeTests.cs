@@ -29,7 +29,7 @@ public class ThemeProbeTests
     {
         RunSta(() =>
         {
-            var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            var app = TestApp.Ensure();
 
             // ---- 阶段 1:只进资源字典,不进任何控件 ----
             var window = new Window();
@@ -83,7 +83,11 @@ public class ThemeProbeTests
             AppLog.Write($"③ StaticResource 对照:初始 {before},换项后 {after}");
             Assert.Equal(before, after);
 
-            app.Shutdown();
+            // 【为什么不 Shutdown】
+            // Application 是整个测试程序集共用的(见 TestApp)。
+            // 这里一 Shutdown,后面的测试就再也建不出新的 Application 了。
+            // 窗口关掉就够了,Application 让它自己活到进程结束。
+            window.Close();
         });
     }
 
