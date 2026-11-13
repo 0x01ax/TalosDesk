@@ -1,9 +1,10 @@
-using System.IO;
+﻿using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using TalosDesk.Hosts;
 using TalosDesk.Ssh;
 using Path = System.Windows.Shapes.Path;
@@ -18,6 +19,19 @@ namespace TalosDesk.Views;
 /// </summary>
 public partial class SftpView : UserControl
 {
+    /// <summary>
+    /// 远端条目在拖拽时用的自定义格式。
+    ///
+    /// 【为什么不用文件路径】
+    /// 远端的东西在本机并不存在,给不出一个能直接读的本地路径。
+    /// 所以拖的时候把「远端路径 + 名字 + 大小」打包带走,
+    /// 落到本机那一栏时再照着这个信息去远端取。
+    /// </summary>
+    public const string RemoteDragFormat = "TalosDesk.RemoteEntry";
+
+    /// <summary>拖拽里带的那份远端信息。</summary>
+    private sealed record RemoteDragPayload(string FullPath, string Name, bool IsDirectory, long Size);
+
     private DeviceRecord? _device;
     private SshConnectOptions? _manual;
     private string _manualLabel = "";
@@ -259,18 +273,28 @@ public partial class SftpView : UserControl
     {
         var up = name == "..";
         var row = BuildRow(isDirectory ? "IconFolder" : "IconFile", name, detail, up);
-        row.MouseLeftButtonUp += (_, e) =>
-        {
-            if (e.ClickCount >= 2)
+
+        // 【★ 用 Preview(隧道)而不是 MouseLeftButtonUp(冒泡)】
+        //
+        // 冒泡事件在「按下的控件不是行本身」时会断链:
+        // 行里套着 Path/TextBlock,它们不可聚焦,焦点会被挪到别的祖先,
+        // 鼠标捕获随之易主,抬起事件根本不再经过这一行 ——
+        // 表现就是「双击文件夹毫无反应」。
+        // Preview 是从根往下传的,必经这一行,孩子标 Handled 也拦不住。
+        WireRow(row,
+            onClick: () => SelectLocalRow(row, isDirectory ? null : fullPath),
+            onDoubleClick: () =>
             {
                 if (isDirectory)
                     NavigateLocal(fullPath);
-                e.Handled = true;
-                return;
-            }
+            },
+            dragFactory: () =>
+            {
+                if (isDirectory)
+                    return null;
 
-            SelectLocalRow(row, isDirectory ? null : fullPath);
-        };
+                return new DataObject(DataFormats.FileDrop, new[] { fullPath });
+            });
 
         // ".." 是导航项,不是文件,没有可重命名的东西。
         if (!up)
@@ -283,6 +307,72 @@ public partial class SftpView : UserControl
         }
 
         return row;
+    }
+
+    /// <summary>
+    /// 给一行装上「单击选中 / 双击打开 / 按住拖走」。
+    ///
+    /// 【拖拽的启动条件】按下后移动超过系统的最小拖动距离才起拖,
+    /// 否则双击时手抖一下就变成拖拽,双击打开目录就废了。
+    /// </summary>
+    private void WireRow(Border row, Action onClick, Action onDoubleClick, Func<DataObject?>? dragFactory)
+    {
+        Point downPoint = default;
+        var dragging = false;
+
+        row.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            downPoint = e.GetPosition(this);
+            dragging = false;
+
+            if (e.ClickCount >= 2)
+                Dispatcher.BeginInvoke(() => onDoubleClick(), DispatcherPriority.Input);
+            else
+                onClick();
+
+            // 【★ 按下就抓住鼠标】
+            //
+            // 不抓的话,鼠标一旦移出这一行,Move 事件就不再送到这一行,
+            // 拖拽根本起不来 —— 用户必须「按住不动地移出」才行,那不叫拖拽。
+            if (dragFactory is not null && e.ClickCount == 1)
+                row.CaptureMouse();
+        };
+
+        row.PreviewMouseLeftButtonUp += (_, _) =>
+        {
+            if (!dragging && row.IsMouseCaptured)
+                row.ReleaseMouseCapture();
+        };
+
+        row.PreviewMouseMove += (_, e) =>
+        {
+            if (e.LeftButton != MouseButtonState.Pressed || dragging || dragFactory is null)
+                return;
+
+            var moved = e.GetPosition(this) - downPoint;
+            if (Math.Abs(moved.X) < SystemParameters.MinimumHorizontalDragDistance &&
+                Math.Abs(moved.Y) < SystemParameters.MinimumVerticalDragDistance)
+                return;
+
+            var data = dragFactory();
+            if (data is null)
+                return;
+
+            dragging = true;
+
+            // DoDragDrop 要自己管鼠标,先把捕获交出去。
+            if (row.IsMouseCaptured)
+                row.ReleaseMouseCapture();
+
+            try
+            {
+                DragDrop.DoDragDrop(row, data, DragDropEffects.Copy);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write($"拖拽失败: {ex.Message}");
+            }
+        };
     }
 
     private void SelectLocalRow(Border row, string? file)
@@ -405,20 +495,29 @@ public partial class SftpView : UserControl
         bool isParent = false)
     {
         var row = BuildRow(isDirectory ? "IconFolder" : "IconFile", name, detail, isParent);
-        row.MouseLeftButtonUp += (_, e) =>
-        {
-            if (e.ClickCount >= 2)
+
+        // 双击用 Preview(隧道)事件,理由见 BuildLocalRow 的说明。
+        WireRow(row,
+            onClick: () => SelectRemoteRow(row, entry),
+            onDoubleClick: () =>
             {
                 if (isDirectory)
                     _ = NavigateRemoteAsync(fullPath);
                 else if (entry is not null)
                     _ = DownloadEntryAsync(entry);
-                e.Handled = true;
-                return;
-            }
+            },
+            dragFactory: () =>
+            {
+                if (entry is null)
+                    return null;
 
-            SelectRemoteRow(row, entry);
-        };
+                // 远端文件 → 拖到本机那一栏 = 下载。
+                var payload = new RemoteDragPayload(entry.FullPath, entry.Name, entry.IsDirectory, entry.Size);
+                var data = new DataObject();
+                data.SetData(RemoteDragFormat, payload);
+                data.SetData("Text", entry.FullPath);
+                return data;
+            });
 
         if (entry is not null && _client is not null)
         {
@@ -543,6 +642,227 @@ public partial class SftpView : UserControl
     private static string RemoteJoin(string directory, string name) =>
         directory.EndsWith('/') ? directory + name : directory + "/" + name;
 
+    // ---- 拖放 ----
+
+    /// <summary>远端那一栏接收本机文件 → 上传。</summary>
+    private async void OnRemoteDrop(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop))
+            return;
+
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0)
+            return;
+
+        e.Handled = true;
+
+        foreach (var path in paths)
+            await UploadLocalAsync(path);
+    }
+
+    /// <summary>本机那一栏接收远端条目 → 下载。</summary>
+    private async void OnLocalDrop(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(RemoteDragFormat))
+            return;
+
+        if (e.Data.GetData(RemoteDragFormat) is not RemoteDragPayload payload)
+            return;
+
+        e.Handled = true;
+
+        await DownloadRemoteAsync(payload);
+    }
+
+    /// <summary>远端那一栏:本机文件可以放上来 → 上传。</summary>
+    private void OnRemoteDragOver(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop))
+        {
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+        else
+        {
+            e.Effects = DragDropEffects.None;
+        }
+    }
+
+    /// <summary>本机那一栏:远端条目可以放下来 → 下载。</summary>
+    private void OnLocalDragOver(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(RemoteDragFormat))
+        {
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+        else
+        {
+            e.Effects = DragDropEffects.None;
+        }
+    }
+
+    /// <summary>把本机的一个文件(或整棵目录树)传到当前远端目录。</summary>
+    private async Task UploadLocalAsync(string localPath)
+    {
+        var client = _client;
+        if (client is null)
+        {
+            SetStatus("先连一台主机");
+            return;
+        }
+
+        if (Directory.Exists(localPath))
+        {
+            var name = System.IO.Path.GetFileName(localPath.TrimEnd(System.IO.Path.DirectorySeparatorChar));
+            await UploadDirectoryAsync(client, localPath, RemoteJoin(_remotePath, name));
+            await ReloadRemoteAsync();
+            return;
+        }
+
+        if (!File.Exists(localPath))
+            return;
+
+        var fileName = System.IO.Path.GetFileName(localPath);
+        await UploadFileAsync(client, localPath, RemoteJoin(_remotePath, fileName));
+        await ReloadRemoteAsync();
+    }
+
+    private async Task UploadDirectoryAsync(SftpClient client, string localDir, string remoteDir)
+    {
+        SetStatus($"正在上传目录 {System.IO.Path.GetFileName(localDir)}…");
+
+        try
+        {
+            await Task.Run(() => client.CreateDirectory(remoteDir));
+        }
+        catch (Exception ex)
+        {
+            // 目录已存在不算失败 —— 继续往里传。
+            AppLog.Write($"建远端目录失败(忽略): {remoteDir} {ex.Message}");
+        }
+
+        foreach (var dir in Directory.EnumerateDirectories(localDir))
+            await UploadDirectoryAsync(client, dir, RemoteJoin(remoteDir, System.IO.Path.GetFileName(dir)));
+
+        foreach (var file in Directory.EnumerateFiles(localDir))
+            await UploadFileAsync(client, file, RemoteJoin(remoteDir, System.IO.Path.GetFileName(file)));
+    }
+
+    private async Task UploadFileAsync(SftpClient client, string localPath, string remotePath)
+    {
+        var name = System.IO.Path.GetFileName(localPath);
+        var size = new FileInfo(localPath).Length;
+        var view = AddTransfer($"↑ {name}  →  {remotePath}");
+        SetStatus($"正在上传 {name}");
+
+        // 全局流水也记一笔 —— 左栏「传输」那一格读的是它。
+        var journal = TransferJournal.Start($"↑ {name}", "上传", size);
+
+        try
+        {
+            await Task.Run(() => client.Upload(localPath, remotePath, done =>
+            {
+                Report(view, done, size);
+                TransferJournal.Report(journal, done, size);
+            }, CancellationToken.None));
+            FinishTransfer(view, "完成", ok: true);
+            TransferJournal.Finish(journal, ok: true);
+            SetStatus($"已上传 {name}");
+        }
+        catch (Exception ex)
+        {
+            FinishTransfer(view, $"失败: {ex.Message}", ok: false);
+            TransferJournal.Finish(journal, ok: false, ex.Message);
+            SetStatus($"上传失败:{ex.Message}");
+        }
+    }
+
+    /// <summary>把拖过来的远端条目(文件或目录树)拉到本机当前目录。</summary>
+    private async Task DownloadRemoteAsync(RemoteDragPayload payload)
+    {
+        var client = _client;
+        if (client is null)
+        {
+            SetStatus("先连一台主机");
+            return;
+        }
+
+        var target = System.IO.Path.Combine(_localPath, payload.Name);
+
+        if (payload.IsDirectory)
+        {
+            await DownloadDirectoryAsync(client, payload.FullPath, target);
+        }
+        else
+        {
+            await DownloadFileAsync(client, payload.FullPath, target, payload.Size);
+        }
+
+        LoadLocal();
+    }
+
+    private async Task DownloadDirectoryAsync(SftpClient client, string remoteDir, string localDir)
+    {
+        SetStatus($"正在下载目录 {System.IO.Path.GetFileName(remoteDir)}…");
+
+        try
+        {
+            Directory.CreateDirectory(localDir);
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"建本机目录失败:{ex.Message}");
+            return;
+        }
+
+        IReadOnlyList<SftpEntry> entries;
+        try
+        {
+            entries = await Task.Run(() => client.ListDirectory(remoteDir));
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"读远端目录失败:{ex.Message}");
+            return;
+        }
+
+        foreach (var entry in entries)
+        {
+            var local = System.IO.Path.Combine(localDir, entry.Name);
+            if (entry.IsDirectory)
+                await DownloadDirectoryAsync(client, entry.FullPath, local);
+            else
+                await DownloadFileAsync(client, entry.FullPath, local, entry.Size);
+        }
+    }
+
+    private async Task DownloadFileAsync(SftpClient client, string remotePath, string localPath, long size)
+    {
+        var name = System.IO.Path.GetFileName(localPath);
+        var view = AddTransfer($"↓ {remotePath}  →  {localPath}");
+        SetStatus($"正在下载 {name}…");
+
+        var journal = TransferJournal.Start($"↓ {remotePath}", "下载", size);
+
+        try
+        {
+            await Task.Run(() => client.Download(remotePath, localPath, done =>
+            {
+                Report(view, done, size);
+                TransferJournal.Report(journal, done, size);
+            }, CancellationToken.None));
+            FinishTransfer(view, "完成", ok: true);
+            TransferJournal.Finish(journal, ok: true);
+            SetStatus($"已下载 {name}");
+        }
+        catch (Exception ex)
+        {
+            FinishTransfer(view, $"失败: {ex.Message}", ok: false);
+            TransferJournal.Finish(journal, ok: false, ex.Message);
+            SetStatus($"下载失败:{ex.Message}");
+        }
+    }
+
     // ---- 传输 ----
 
     private async void OnUpload(object sender, RoutedEventArgs e)
@@ -561,26 +881,8 @@ public partial class SftpView : UserControl
             return;
         }
 
-        var name = System.IO.Path.GetFileName(path);
-        var target = RemoteJoin(_remotePath, name);
-        var size = new FileInfo(path).Length;
-        var view = AddTransfer($"↑ {name}  →  {target}");
-        SetStatus($"正在上传 {name}");
-
-        try
-        {
-            await Task.Run(() => client.Upload(path, target, done => Report(view, done, size), CancellationToken.None));
-            FinishTransfer(view, "完成", ok: true);
-            SetStatus($"已上传 {name}");
-            await ReloadRemoteAsync();
-        }
-        catch (Exception ex)
-        {
-            FinishTransfer(view, $"失败: {ex.Message}", ok: false);
-            SetStatus($"上传失败: {ex.Message}");
-        }
+        await UploadLocalAsync(path);
     }
-
     private async void OnDownload(object sender, RoutedEventArgs e)
     {
         var entry = _selectedRemoteEntry;
@@ -603,17 +905,24 @@ public partial class SftpView : UserControl
         var view = AddTransfer($"↓ {entry.FullPath}  →  {target}");
         SetStatus($"正在下载 {entry.Name}");
 
+        var journal = TransferJournal.Start($"↓ {entry.FullPath}", "下载", entry.Size);
+
         try
         {
-            await Task.Run(() => client.Download(entry.FullPath, target, done => Report(view, done, entry.Size),
-                CancellationToken.None));
+            await Task.Run(() => client.Download(entry.FullPath, target, done =>
+            {
+                Report(view, done, entry.Size);
+                TransferJournal.Report(journal, done, entry.Size);
+            }, CancellationToken.None));
             FinishTransfer(view, "完成", ok: true);
+            TransferJournal.Finish(journal, ok: true);
             SetStatus($"已下载 {entry.Name}");
             LoadLocal();
         }
         catch (Exception ex)
         {
             FinishTransfer(view, $"失败: {ex.Message}", ok: false);
+            TransferJournal.Finish(journal, ok: false, ex.Message);
             SetStatus($"下载失败: {ex.Message}");
         }
     }

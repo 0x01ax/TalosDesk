@@ -1028,29 +1028,52 @@
         </Setter>
     </Style>
 
-    <!-- 左侧竖条上那一格:图标在上、两个字在下。 -->
+    <!--
+        会话管理器顶上的搜索框。
+
+        比 QuickBarBox 矮一点 —— 它嵌在树里,不是一条独立的一行,
+        视觉上要比快捷条那条更"轻"。
+    -->
+    <Style x:Key="TreeSearchBox" TargetType="TextBox" BasedOn="{StaticResource QuickBarBox}">
+        <Setter Property="Height" Value="26" />
+        <Setter Property="Padding" Value="26,4,8,4" />
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+
+    <!--
+        左侧竖条上那一格。
+
+        窄条只有 32px,放不下「图标 + 两个字」—— 之前那个样式是给宽一点的地方用的。
+        现在改成纯图标,选中态用「左边一道竖条 + 强调色图标」:
+        窄条上整块底色看着像脏点,一道竖条更像"当前位置"。
+    -->
     <Style x:Key="RailButton" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
+        <Setter Property="Width" Value="32" />
+        <Setter Property="Height" Value="32" />
         <Setter Property="FontSize" Value="9.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Cursor" Value="Hand" />
-        <Setter Property="Margin" Value="2,1" />
+        <Setter Property="Margin" Value="0,0,0,4" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6"
-                            Padding="0,6,0,5">
+                    <Grid Background="{TemplateBinding Background}">
+                        <!-- 选中标记:左边一道 2px 的竖条 -->
+                        <Border x:Name="Mark" Width="2" Height="16" HorizontalAlignment="Left"
+                                CornerRadius="1"
+                                Background="{DynamicResource AccentBrush}" Visibility="Collapsed" />
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverFillBrush}" />
                             <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
                         </Trigger>
                         <Trigger Property="Tag" Value="active">
-                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Surface2Brush}" />
-                            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                            <Setter TargetName="Mark" Property="Visibility" Value="Visible" />
+                            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>

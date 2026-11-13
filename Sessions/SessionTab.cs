@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using TalosDesk.Hosts;
 using TalosDesk.Remote;
 
 namespace TalosDesk.Sessions;
@@ -31,6 +32,60 @@ public sealed class SessionTab
 
     /// <summary>文件面板。SSH 连上之后自动出现(见 SessionFilePane)。</summary>
     private UIElement? _filePane;
+
+    /// <summary>
+    /// 文件面板该有多高。
+    ///
+    /// 记一份是因为收起时要把那一行的高度清成 0,
+    /// 展开时得原样还回去 —— 现算的话,用户拖过分隔条之后高度就丢了。
+    /// </summary>
+    private GridLength _filePaneHeight = new GridLength(220);
+
+    /// <summary>
+    /// 这个会话的 SSH 连接参数。
+    ///
+    /// 【为什么存在标签上】
+    /// SFTP 文件面板要自己再开一条连接去拉远端目录,那条连接必须用
+    /// **和终端完全一样的凭据**。参数在连上之前就已经定了(连接的那一刻),
+    /// 所以存在标签上,等「认证通过」的信号到了再用。
+    ///
+    /// 本机 shell、Telnet、串口这些没有 SSH 的会话,这里是 null。
+    /// </summary>
+    public SshOptions? Ssh { get; init; }
+
+    /// <summary>
+    /// SSH 认证通过。
+    ///
+    /// 【它什么时候触发】
+    /// 只有 SSH 会话有 —— 本机 shell 一开始就是「连着的」,没有认证这回事。
+    /// 触发点是认证完成、通道建好之后,不是刚发出连接请求的时候。
+    ///
+    /// 【谁在等它】
+    /// SFTP 文件面板:它要等这个信号才去开第二条连接探 SFTP 子系统。
+    /// 在认证之前就去试,失败的原因会被认证问题盖住,
+    /// 用户会看到一句误导性的「不支持 SFTP」。
+    /// </summary>
+    public event Action<SessionTab>? SshConnected;
+
+    /// <summary>「SSH 连上了」这件事已经报过没有。</summary>
+    private bool _sshConnectedRaised;
+
+    /// <summary>
+    /// 报一次「SSH 连上了」。
+    ///
+    /// 【为什么要有这个护栏】
+    /// 订阅之后还要补查一次状态,而补查和事件本身可能撞上 ——
+    /// 同一件事报两遍,文件面板就会连两次 SFTP。
+    /// 所以用一个标志保证只报一次。
+    /// </summary>
+    private void RaiseSshConnected()
+    {
+        if (_sshConnectedRaised)
+            return;
+
+        _sshConnectedRaised = true;
+        SshConnected?.Invoke(this);
+    }
 
     public string Title { get; set; }
 
@@ -86,6 +141,25 @@ public sealed class SessionTab
         Title = title;
         _terminal = createPane();
         _panes.Add(_terminal);
+
+        // 【把 SSH 的参数和「认证通过」的信号接过来】
+        //
+        // 文件面板要等认证通过才去探 SFTP。信号是从会话对象上来的,
+        // 会话对象在窗格里建好之前就已经存在了 —— 所以在窗格建好之后
+        // 再挂上这个订阅,免得错过早期的一次触发。
+        if (_terminal.SshOptions is { } options)
+        {
+            Ssh = options;
+
+            _terminal.Connected += _ => RaiseSshConnected();
+
+            // 【补查一次】
+            //
+            // 连接是在后台线程上建的,可能比这里订阅还快(比如连的是本机)。
+            // 那时事件已经发出去,订阅再也收不到 —— 所以订阅之后补查一下状态。
+            if (_terminal.IsConnected)
+                RaiseSshConnected();
+        }
 
         InitRoot();
         _paneHost.Children.Add(_terminal);
@@ -162,6 +236,7 @@ public sealed class SessionTab
             return;
 
         _filePane = pane;
+        _filePaneHeight = height;
 
         _root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(5) });
         _root.RowDefinitions.Add(new RowDefinition { Height = height });
@@ -186,8 +261,15 @@ public sealed class SessionTab
             return;
 
         _filePane.Visibility = Visibility.Collapsed;
+
+        // 【两行都要收】
+        // 第 1 行是分隔条,第 2 行是面板本体。只把第 1 行收成 0 的话,
+        // 面板那一行还留着高度 —— 画面虽然看不见,但下面被白白占掉 220px。
         if (_root.RowDefinitions.Count >= 3)
+        {
             _root.RowDefinitions[1].Height = new GridLength(0);
+            _root.RowDefinitions[2].Height = new GridLength(0);
+        }
     }
 
     /// <summary>展开文件面板。</summary>
@@ -197,12 +279,54 @@ public sealed class SessionTab
             return;
 
         _filePane.Visibility = Visibility.Visible;
+
+        // 分隔条 5px,面板本体恢复成挂上去时的高度。
         if (_root.RowDefinitions.Count >= 3)
+        {
             _root.RowDefinitions[1].Height = new GridLength(5);
+            _root.RowDefinitions[2].Height = _filePaneHeight;
+        }
     }
 
     /// <summary>文件面板现在是不是收着的。</summary>
     public bool IsFilePaneCollapsed => _filePane?.Visibility != Visibility.Visible;
+
+    /// <summary>文件面板现在是不是展开着。</summary>
+    public bool IsFilePaneExpanded => _filePane?.Visibility == Visibility.Visible;
+
+    /// <summary>挂着的文件面板。没挂就是 null。</summary>
+    public UIElement? FilePane => _filePane;
+
+    /// <summary>
+    /// 把文件面板撤掉。
+    ///
+    /// 【什么时候用】
+    /// 探到支持,但真去连的时候失败了(比如刚才那台机器把 SFTP 关了)。
+    /// 这时不能留一条空白的窄条在屏幕下面 —— 它既没内容也没用,
+    /// 只是把终端压矮了一截。
+    /// </summary>
+    public void DetachFilePane()
+    {
+        if (_filePane is null)
+            return;
+
+        _root.Children.Remove(_filePane);
+
+        // 撤掉分隔条。
+        for (var i = _root.Children.Count - 1; i >= 0; i--)
+        {
+            if (_root.Children[i] is GridSplitter)
+            {
+                _root.Children.RemoveAt(i);
+                break;
+            }
+        }
+
+        while (_root.RowDefinitions.Count > 1)
+            _root.RowDefinitions.RemoveAt(_root.RowDefinitions.Count - 1);
+
+        _filePane = null;
+    }
 
     /// <summary>
     /// 重新连一次远程会话。断开之后用户常常就是想接着用,不该逼他关标签重开。
@@ -230,6 +354,11 @@ public sealed class SessionTab
 
     public void Close()
     {
+        // 文件面板自己开了一条 SFTP 连接,得把它断掉 ——
+        // 不然会话关了,那条连接还挂着,服务端的会话表里一直留着。
+        if (_filePane is Views.SessionFilePane filePane)
+            filePane.Disconnect();
+
         _remote?.Dispose();
         foreach (var pane in _panes)
             pane.Dispose();

@@ -56,6 +56,35 @@ public sealed class TerminalPane : Grid, IDisposable
     /// <summary>网格尺寸变了,状态栏据此刷新列行数。</summary>
     public event Action<TerminalPane>? GridChanged;
 
+    /// <summary>SSH 认证通过时触发一次。非 SSH 会话永远不触发。</summary>
+    public event Action<TerminalPane>? Connected;
+
+    /// <summary>这个窗格是不是已经连上了(SSH 认证通过)。</summary>
+    public bool IsConnected { get; private set; }
+
+    /// <summary>
+    /// 这个会话的 SSH 连接参数。
+    ///
+    /// 【为什么存在窗格上】
+    /// SFTP 文件面板要自己再开一条连接去拉远端目录,那条连接必须用
+    /// **和终端完全一样的凭据**。参数在连上之前就已经定了(连接的那一刻),
+    /// 所以存在窗格上,等「认证通过」的信号到了再用。
+    ///
+    /// 本机 shell、Telnet、串口这些没有 SSH 的会话,这里是 null。
+    /// </summary>
+    public SshOptions? SshOptions { get; private set; }
+
+    /// <summary>
+    /// 底下的会话对象。
+    ///
+    /// 【为什么暴露出去】
+    /// SFTP 文件面板要等「认证通过」这个信号,才能去试远端的 SFTP 子系统。
+    /// 那个信号只有 <see cref="SshSession"/> 有,所以这里把会话原样交出去。
+    ///
+    /// 非 SSH 的会话(本机 shell、Telnet、串口)这里拿到的是 null。
+    /// </summary>
+    public ITerminalSession? Session => _session;
+
     /// <param name="open">建会话。参数是初始网格尺寸,失败时自己抛,窗格会把错误打到屏幕上。</param>
     public TerminalPane(string title, string subtitle, Func<int, int, ITerminalSession> open)
     {
@@ -90,16 +119,18 @@ public sealed class TerminalPane : Grid, IDisposable
         new(title, "本机", (cols, rows) => CreateLocalSession(kind, cols, rows)) { IsLocal = true };
 
     /// <summary>SSH 设备窗格。分屏时这个工厂会被再调一次,等于重开一条连接。</summary>
-    public static TerminalPane Ssh(DeviceRecord device, string title, string password) =>
-        new(title, $"{device.Target}:{device.Port}",
-            (cols, rows) => OpenSsh(device.Host, device.Port, device.User, password, device.KeyPath,
-                device.VerifyHostKey, cols, rows, ProxyStore.Instance.Find(device.ProxyId)));
+    /// <summary>SSH 窗格:用统一的那份连接参数。</summary>
+    /// <param name="options">连接参数。终端和 SFTP 面板共用它。</param>
+    public static TerminalPane Ssh(SshOptions options, string title) =>
+        new(title, $"{options.User}@{options.Host}:{options.Port}",
+            (cols, rows) => OpenSsh(options, cols, rows))
+        {
+            SshOptions = options,
+        };
 
-    /// <summary>临时会话:不依赖设备清单,参数由「手动连接」对话框给。指纹校验照开。</summary>
-    public static TerminalPane Ssh(string host, int port, string user, string password, string title,
-        string? keyPath = null) =>
-        new(title, $"{user}@{host}:{port}",
-            (cols, rows) => OpenSsh(host, port, user, password, keyPath, true, cols, rows));
+    /// <summary>清单里的主机:参数由清单加口令凑出来。</summary>
+    public static TerminalPane Ssh(DeviceRecord device, string title, string password) =>
+        Ssh(SshOptions.FromDevice(device, password), title);
 
     /// <summary>Telnet 窗格。设备侧的登录提示是它自己弹的,我们只管字节流。</summary>
     /// <param name="proxy">设备挂的代理档,和 SSH 用同一条连路。</param>
@@ -283,6 +314,19 @@ public sealed class TerminalPane : Grid, IDisposable
         });
         _session.Exited += code => Dispatcher.InvokeAsync(() => Exited?.Invoke(this, code));
 
+        // 【把 SSH 的「认证通过」转发出去】
+        //
+        // 文件面板要等认证过了才去探 SFTP。这个信号来自会话对象,
+        // 这里转一层,外面就不必知道 SshSession 的存在了。
+        if (_session is SshSession ssh)
+        {
+            ssh.Connected += () => Dispatcher.InvokeAsync(() =>
+            {
+                IsConnected = true;
+                Connected?.Invoke(this);
+            });
+        }
+
         AppLog.Write($"会话启动 {Title} ({Subtitle}) pid={_session.ProcessId} {cols}x{rows}");
     }
 
@@ -295,27 +339,10 @@ public sealed class TerminalPane : Grid, IDisposable
         return new ConPtySession($"\"{exe}\" {args}".TrimEnd(), HomeDirectory(), cols, rows);
     }
 
-    private static ITerminalSession OpenSsh(string host, int port, string user, string password,
-        string? keyPath, bool verifyHostKey, int cols, int rows, ProxyRecord? proxy = null)
+    private static ITerminalSession OpenSsh(SshOptions options, int cols, int rows)
     {
-        var options = new SshConnectOptions
-        {
-            Host = host,
-            Port = port,
-            User = user,
-            Password = password,
-            // 同一个口令槽:私钥没口令时它是账户口令,有口令时它也是私钥口令。
-            KeyPath = string.IsNullOrWhiteSpace(keyPath) ? null : keyPath,
-            KeyPassphrase = password,
-            VerifyHostKey = verifyHostKey,
-            KnownFingerprint = KnownHosts.Get(host, port),
-            Proxy = proxy,
-            Cols = cols,
-            Rows = rows,
-        };
-
-        var session = new SshSession(options, AppLog.Write);
-        session.HostKeyLearned += fingerprint => KnownHosts.Set(host, port, fingerprint);
+        var session = new SshSession(options.ToConnectOptions(cols, rows), AppLog.Write);
+        session.HostKeyLearned += fingerprint => KnownHosts.Set(options.Host, options.Port, fingerprint);
         return session;
     }
 

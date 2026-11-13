@@ -195,19 +195,36 @@
         -->
         <Grid Grid.Row="4">
             <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="RailColumn" Width="32" />
                 <ColumnDefinition x:Name="TreeColumn" Width="232" MinWidth="46" />
                 <ColumnDefinition Width="1" />
                 <ColumnDefinition Width="*" MinWidth="320" />
                 <ColumnDefinition x:Name="AgentColumn" Width="0" />
             </Grid.ColumnDefinitions>
 
-            <!-- 左侧常驻的树 -->
-            <chrome:SessionTree x:Name="Tree" Grid.Column="0" />
+            <!--
+                左边常驻的竖条。点它换左边那一栏显示什么:
+                会话树 / 工具列表 / 传输记录。
+            -->
+            <chrome:Rail x:Name="RailHost" Grid.Column="0" Background="{DynamicResource RailBrush}" />
 
-            <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
+            <Border Grid.Column="0" Width="1" HorizontalAlignment="Right"
+                    Background="{DynamicResource LineBrush}" />
+
+            <!-- 左侧常驻的树 -->
+            <chrome:SessionTree x:Name="Tree" Grid.Column="1" />
+
+            <!--
+                左栏的三种内容,叠在一起,一次只显示一个。
+                竖条(rail)点哪一格就切哪一个 —— 见 MainWindow.xaml.cs 的 ShowRailPane。
+            -->
+            <views:ToolsPanel x:Name="ToolsPanelHost" Grid.Column="1" Visibility="Collapsed" />
+            <views:TransfersPanel x:Name="TransfersPanelHost" Grid.Column="1" Visibility="Collapsed" />
+
+            <Border Grid.Column="2" Background="{DynamicResource LineBrush}" />
 
             <!-- 中间内容区 -->
-            <Grid Grid.Column="2">
+            <Grid Grid.Column="3">
                 <views:VaultView x:Name="VaultViewHost" />
 
                 <Grid x:Name="TerminalViewHost" Background="{DynamicResource TermBgBrush}"
@@ -241,7 +258,7 @@
                 <views:SftpView x:Name="SftpViewHost" Visibility="Collapsed" />
             </Grid>
 
-            <agent:AgentPanel Grid.Column="3" x:Name="AgentHost" Visibility="Collapsed" />
+            <agent:AgentPanel Grid.Column="4" x:Name="AgentHost" Visibility="Collapsed" />
         </Grid>
 
         <!--
@@ -264,6 +281,9 @@
                              Fill="{DynamicResource TextFaintBrush}" />
                     <TextBlock x:Name="StatusSession" Text="就绪" Margin="7,0,0,0"
                                Foreground="{DynamicResource TextFaintBrush}" FontSize="11" />
+                    <!-- 搜索过滤时冒出来的提示:「匹配到 3 台」。 -->
+                    <TextBlock x:Name="StatusFilter" Margin="10,0,0,0" FontSize="11"
+                               Foreground="{DynamicResource AccentBrush}" Visibility="Collapsed" />
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <TextBlock x:Name="StatusSize" Text="— × —" Style="{StaticResource MonoMeta}" />

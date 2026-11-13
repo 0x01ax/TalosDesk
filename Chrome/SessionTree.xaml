@@ -12,10 +12,17 @@
         工具是横向的,横幅是横向的位置;而且 10 项塞在树底要滚动才看得全。
         树现在只管两件事:开着哪些会话、有哪些主机。
 
+        【★ 加了搜索框】
+        主机一多(几十上百台),光靠分组往下翻找不动了。
+        搜索框按名字/IP/分组名过滤,过滤时分组标题跟着变 ——
+        只剩一个「分组名不含关键词」但里面正好有一台匹配的机器,
+        那一台得露出来,不然用户会以为搜索没生效。
+
         折叠后文字全藏掉,只剩图标,树收窄,内容区变宽。
     -->
     <Grid>
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
@@ -33,7 +40,19 @@
             </Button>
         </Grid>
 
-        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+        <!-- 搜索框:过滤主机名 / IP / 分组名 -->
+        <Grid x:Name="SearchRow" Grid.Row="1" Margin="10,2,10,6">
+            <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconSearch}"
+                  Width="12" Height="12" HorizontalAlignment="Left" Margin="8,0,0,0"
+                  Stroke="{DynamicResource TextFaintBrush}" IsHitTestVisible="False" />
+            <TextBox x:Name="SearchBox" Style="{StaticResource TreeSearchBox}"
+                     KeyDown="OnSearchKeyDown"
+                     TextChanged="OnSearchChanged"
+                     ToolTip="按名字、地址或分组过滤主机"
+                     AutomationProperties.Name="搜索主机" />
+        </Grid>
+
+        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
             <StackPanel Margin="10,2,6,12">
 
                 <!-- 会话 -->

@@ -68,6 +68,12 @@ public partial class MainWindow : Window
     /// <summary>左栏是不是折叠着(折叠后只剩图标)。</summary>
     private bool _treeCollapsed;
 
+    /// <summary>左边竖条现在选的是哪一格。</summary>
+    private Chrome.Rail.Pane _railPane = Chrome.Rail.Pane.Sessions;
+
+    /// <summary>左栏是不是整个收起来了(点 rail 上已经亮着的那一格就会收)。</summary>
+    private bool _railCollapsed;
+
     /// <summary>本机剪贴板 ↔ 远端会话的桥。整个应用一个,挂在主窗口句柄上。</summary>
     private HostClipboard? _clipboard;
 
@@ -149,7 +155,40 @@ public partial class MainWindow : Window
         Tree.CloseRequested += CloseTab;
 
         Tree.ColumnWidthChanged += collapsed =>
-            TreeColumn.Width = new GridLength(collapsed ? 46 : 232);
+        {
+            _treeCollapsed = collapsed;
+            ApplyRailLayout();
+        };
+
+        // 左边竖条:点一下换左栏显示什么(会话树 / 工具清单 / 传输流水)。
+        RailHost.PaneRequested += ShowRailPane;
+
+        // 工具清单:点一项就切到那个页面,跟菜单栏的「工具」菜单是同一批页面。
+        ToolsPanelHost.SetItems(TopTools
+            .Select(t => new Views.ToolsPanel.ToolItem(t.Label, t.IconKey, t.Kind))
+            .ToList());
+        ToolsPanelHost.Selected += item =>
+        {
+            if (item.Tag is SessionTree.ToolKind kind)
+                ShowTool(kind);
+        };
+
+        // 搜索框:过滤主机,状态栏报「匹配到几台」。
+        Tree.FilterChanged += keyword =>
+        {
+            var count = Tree.ApplyFilter(keyword);
+
+            if (keyword.Length == 0)
+            {
+                StatusFilter.Visibility = Visibility.Collapsed;
+                StatusFilter.Text = "";
+            }
+            else
+            {
+                StatusFilter.Text = count == 0 ? "没有匹配的主机" : $"匹配到 {count} 台";
+                StatusFilter.Visibility = Visibility.Visible;
+            }
+        };
 
         ApplyShortcuts();
         BuildMenuBar();
@@ -342,6 +381,10 @@ public partial class MainWindow : Window
     {
         _tool = kind;
 
+        // 左栏是「工具」那一格的话,顺手把选中项点亮 ——
+        // 用户是从左栏点进来的,列表里得看得出自己点的是哪一行。
+        ToolsPanelHost.SetActive(kind);
+
         if (kind == SessionTree.ToolKind.Sftp)
         {
             ShowView(AppViewKind.Sftp);
@@ -371,6 +414,60 @@ public partial class MainWindow : Window
     private void RebuildTree()
     {
         Tree.Rebuild(_tabs, _detached.Keys.ToList(), _active);
+    }
+
+    // ---- 左边竖条 ----
+
+    /// <summary>
+    /// 左边竖条点了某一格:换左栏显示什么。
+    ///
+    /// 【三栏是叠在一起的,不是换列宽】
+    /// 三种内容都放在同一列里,靠 Visibility 切换。
+    /// 换列宽的话,每次切换都要重新量,容易出「上一次的内容还露着一条边」。
+    ///
+    /// 【再点当前格 = 把左栏整个收起来】
+    /// 内容区能越宽越好。点 rail 上已经亮着的那一格,左栏就整个收起来,
+    /// 再点一下才回来。跟 Xshell 的行为一致。
+    /// </summary>
+    private void ShowRailPane(Chrome.Rail.Pane pane)
+    {
+        var alreadyShowing = _railPane == pane && !_railCollapsed;
+
+        if (alreadyShowing)
+        {
+            _railCollapsed = true;
+            ApplyRailLayout();
+            return;
+        }
+
+        _railPane = pane;
+        _railCollapsed = false;
+
+        RailHost.Select(pane);
+        ApplyRailLayout();
+
+        // 换到工具栏:顺手把当前正在看的那一项点亮。
+        if (pane == Chrome.Rail.Pane.Tools)
+            ToolsPanelHost.SetActive(_tool);
+    }
+
+    /// <summary>把左栏的可见性和宽度按当前状态摆好。</summary>
+    private void ApplyRailLayout()
+    {
+        Tree.Visibility = _railPane == Chrome.Rail.Pane.Sessions && !_railCollapsed
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        ToolsPanelHost.Visibility = _railPane == Chrome.Rail.Pane.Tools && !_railCollapsed
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        TransfersPanelHost.Visibility = _railPane == Chrome.Rail.Pane.Transfers && !_railCollapsed
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        // 收起来的时候树也一并折叠 —— 树自己那个折叠按钮管的是树内部,
+        // 这里管的是「整个左栏要不要占地方」,两件事。
+        var treeWidth = _railCollapsed ? 0 : (_treeCollapsed ? 46 : 232);
+        TreeColumn.Width = new GridLength(treeWidth);
     }
 
     // ---- 菜单与工具栏的动作 ----
@@ -479,7 +576,7 @@ public partial class MainWindow : Window
     private void ToggleTreeCollapsed()
     {
         _treeCollapsed = !_treeCollapsed;
-        TreeColumn.Width = new GridLength(_treeCollapsed ? 46 : 232);
+        ApplyRailLayout();
     }
 
     /// <summary>把当前终端里选中的文字复制出去。</summary>
@@ -565,8 +662,8 @@ public partial class MainWindow : Window
             return;
 
         var title = $"{user}@{target.Host}";
-        var tab = new SessionTab(title, () => TerminalPane.Ssh(
-            target.Host, target.EffectivePort, user, password, title));
+        var options = SshOptions.FromQuick(target.Host, target.EffectivePort, user, password);
+        var tab = new SessionTab(title, () => TerminalPane.Ssh(options, title));
         AddTab(tab);
 
         RecordQuickHistory(target);
@@ -771,8 +868,76 @@ public partial class MainWindow : Window
         AddToolSeparator();
 
         AddToolButton("IconSftp", "文件传输", () => ShowTool(SessionTree.ToolKind.Sftp));
+        AddToolButton("IconFolder", "会话文件面板", ToggleActiveFilePane);
         AddToolButton("IconBolt", "大模型助手", ToggleAgent);
         AddToolButton("IconSliders", "设置", () => OnOpenSettings(this, new RoutedEventArgs()));
+    }
+
+    /// <summary>
+    /// 手动开/关当前会话底部的文件面板。
+    ///
+    /// 【为什么自动挂了还要一个手动开关】
+    /// 自动挂载是有前提的:连上了、探测出支持 SFTP。
+    /// 有两种情况自动那条路走不通 ——
+    ///   · 这台设备之前被记成「不支持」(用户后来刷了新固件,现在支持了)
+    ///   · 探测那一下正好赶上网络抖动,被判成了「未成功」
+    /// 这两种都得给用户一个手动重试的口子,不然就是「明明有文件功能却用不上」。
+    ///
+    /// 手动开的时候不做能力缓存检查 —— 用户明确要了,就去试;
+    /// 试出来真的不支持,才记缓存。
+    /// </summary>
+    private void ToggleActiveFilePane()
+    {
+        if (_active is not { } tab)
+        {
+            Notify("当前没有会话", "先开一个会话", ToastKind.Info);
+            return;
+        }
+
+        if (tab.FilePane is Views.SessionFilePane pane)
+        {
+            // 面板已经在:开 = 收起,关 = 断开并撤掉。
+            if (tab.IsFilePaneExpanded)
+            {
+                tab.CollapseFilePane();
+                return;
+            }
+
+            _ = ReopenFilePane(tab, pane);
+            return;
+        }
+
+        if (tab.Ssh is not { } options)
+        {
+            Notify("这个会话没有文件服务", "只有 SSH 会话才有文件面板", ToastKind.Info);
+            return;
+        }
+
+        // 手动试之前,先把「不支持」这条旧结论抹掉 ——
+        // 那条结论可能是过期信息(固件升级了)。
+        AppPreferences.Instance.ClearSftpUnsupported(options.Host, options.Port);
+
+        _ = ReopenFilePane(tab, new Views.SessionFilePane(), options);
+    }
+
+    private async Task ReopenFilePane(SessionTab tab, Views.SessionFilePane pane, SshOptions? options = null)
+    {
+        options ??= tab.Ssh;
+        if (options is null)
+            return;
+
+        if (pane.Parent is null)
+            tab.AttachFilePane(pane, new GridLength(220));
+
+        var ok = await pane.ConnectAsync(options);
+        if (!ok)
+        {
+            tab.DetachFilePane();
+            Notify("这台设备不提供文件服务", $"{options.Host} 没有 SFTP 子系统", ToastKind.Warn);
+            return;
+        }
+
+        tab.ExpandFilePane();
     }
 
     private void AddToolButton(string iconKey, string label, Action action)
@@ -1165,6 +1330,9 @@ public partial class MainWindow : Window
                 UpdateStatus();
         };
 
+        // 【SSH 连上 → 自动展开文件面板】
+        tab.SshConnected += OnSshConnected;
+
         // 放进工作区。
         //
         // 【新标签落在哪】
@@ -1190,6 +1358,91 @@ public partial class MainWindow : Window
         // 先切视图再挂窗格:窗格量到的就是真实尺寸,不然会先按 0 宽算一遍。
         ShowView(AppViewKind.Terminal);
         ActivateTab(tab);
+    }
+
+    // ---- SFTP 自动挂载 ----
+
+    /// <summary>
+    /// SSH 认证通过了:探一下远端有没有 SFTP,有就把文件面板挂到会话下面。
+    ///
+    /// 【为什么是「探一下」而不是直接开】
+    /// 网络交换机、路由器这类设备能开 SSH 终端,但没有 SFTP 子系统 ——
+    /// 服务端对 subsystem 请求回 CHANNEL_FAILURE。
+    /// 不探就硬开的话,用户看到的是一个永远空着的面板,或者一串看不懂的协议报错。
+    ///
+    /// 【不支持的时候怎么办】
+    /// 安静地收起。**不弹窗、不提示条**。
+    /// 理由:对一台交换机来说「没有文件服务」是它的常态,不是错误。
+    /// 弹个窗等于每次连交换机都打扰用户一次。
+    /// 而且这台机器会被记进偏好,下次连它就不再试了。
+    ///
+    /// 【那用户怎么知道有这回事】
+    /// 工具栏上那个「文件传输」按钮点得开 ——
+    /// 用户主动要文件功能时,再告诉他「这台设备不提供」。
+    /// 自动挂载是锦上添花,不该反过来变成噪音。
+    /// </summary>
+    private void OnSshConnected(SessionTab tab)
+    {
+        if (tab.Ssh is not { } options)
+            return;
+
+        // 已知不支持的机器直接跳过,连试都不用试。
+        if (AppPreferences.Instance.IsSftpUnsupported(options.Host, options.Port))
+            return;
+
+        // 探测是网络操作,不能占着 UI 线程。
+        Dispatcher.InvokeAsync(async () =>
+        {
+            var support = await Task.Run(() => SftpCapability.Probe(options, AppLog.Write));
+
+            switch (support)
+            {
+                case SftpSupport.Supported:
+                    await AttachFilePane(tab, options);
+                    break;
+
+                case SftpSupport.Unsupported:
+                    // 记下来,下次不再试。静默 —— 见上面的说明。
+                    AppPreferences.Instance.MarkSftpUnsupported(options.Host, options.Port);
+                    AppPreferences.Instance.Save();
+                    AppLog.Write($"[{options.Host}:{options.Port}] 不支持 SFTP,已记下,以后不再自动探测");
+                    break;
+
+                default:
+                    // 别的错(网络抖动之类):不算「不支持」,下次还得再试。
+                    AppLog.Write($"[{options.Host}:{options.Port}] SFTP 探测未成功,下次仍会重试");
+                    break;
+            }
+        }, DispatcherPriority.ApplicationIdle);
+    }
+
+    /// <summary>把文件面板挂到这个会话的下面。</summary>
+    private async Task AttachFilePane(SessionTab tab, SshOptions options)
+    {
+        // 已经挂过了就复用 —— 同一个会话重连一次,面板应该还在,
+        // 只是重新连一下远端。
+        if (tab.FilePane is Views.SessionFilePane existing)
+        {
+            var reopened = await existing.ConnectAsync(options);
+            if (reopened)
+                tab.ExpandFilePane();
+            else
+                tab.DetachFilePane();
+            return;
+        }
+
+        var pane = new Views.SessionFilePane();
+        tab.AttachFilePane(pane, new GridLength(220));
+
+        var ok = await pane.ConnectAsync(options);
+        if (!ok)
+        {
+            // 连不上就把面板撤掉,不留一条空白的窄条在屏幕下面。
+            tab.DetachFilePane();
+            return;
+        }
+
+        tab.ExpandFilePane();
     }
 
     // ---- 设备 ----
@@ -1279,7 +1532,12 @@ public partial class MainWindow : Window
             HostProtocol.Rdp => new SessionTab(title,
                 MakeRdpPane(title, $"{dialog.Host}:{dialog.Port}", dialog.Host, dialog.Port, dialog.User, dialog.Password)),
             _ => new SessionTab(title,
-                () => TerminalPane.Ssh(dialog.Host, dialog.Port, dialog.User, dialog.Password, title, dialog.KeyPath)),
+                () => TerminalPane.Ssh(
+                    SshOptions.FromQuick(dialog.Host, dialog.Port, dialog.User, dialog.Password) with
+                    {
+                        KeyPath = string.IsNullOrWhiteSpace(dialog.KeyPath) ? null : dialog.KeyPath,
+                    },
+                    title)),
         };
 
         AddTab(tab);
@@ -1809,6 +2067,7 @@ public partial class MainWindow : Window
             Content = new TextBlock { Text = "+", FontSize = 14 },
             Margin = new Thickness(4, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
+            Height = 24,
             ToolTip = "新建会话",
         };
         ((TextBlock)add.Content).SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
@@ -1886,6 +2145,14 @@ public partial class MainWindow : Window
             Margin = new Thickness(0, 0, 3, 0),
             Child = row,
             Cursor = Cursors.Hand,
+
+            // 【固定高度、垂直居中】
+            //
+            // 标签条只有 28px。不写高度的话,Border 会按内容的 DesiredSize 撑,
+            // 加上标签条自身的对齐方式,标签会贴着上沿或者溢出。
+            // 定成 24px 再居中,视觉上就是一条正常的标签带。
+            Height = 24,
+            VerticalAlignment = VerticalAlignment.Center,
         };
         // 选中的标签用淡色块表示,和顶栏的视图按钮同一套语言。
         chip.SetResourceReference(Border.BackgroundProperty, active ? "AccentFillBrush" : "Transparent");

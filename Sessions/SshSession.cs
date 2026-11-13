@@ -29,6 +29,33 @@ public sealed class SshSession : ITerminalSession
     /// <summary>连接建立之后回调,给外面记主机指纹用。</summary>
     public event Action<string>? HostKeyLearned;
 
+    /// <summary>
+    /// 连接**认证通过**之后触发一次。
+    ///
+    /// 【它跟 HostKeyLearned 的区别】
+    /// HostKeyLearned 在拿到主机密钥时就触发 —— 那时用户还没通过认证。
+    /// 这个是在认证完成、通道已经建好之后才触发。
+    ///
+    /// 【谁在等它】
+    /// SFTP 文件面板:它要自己再开一条连接去拉远端目录。
+    /// 只有认证真的过了才值得去试 —— 否则对着一台根本登不上去的机器
+    /// 去试 SFTP,失败的原因会被认证问题盖住,用户会看到一句误导性的报错。
+    /// </summary>
+    public event Action? Connected;
+
+    /// <summary>
+    /// 已经认证通过了吗。
+    ///
+    /// 【为什么还要一个标志】
+    /// 连接是在后台线程上建立的,而订阅方(文件面板)是在**之后**才订阅的。
+    /// 万一连接特别快(比如连的是本机),认证可能在订阅之前就完成了 ——
+    /// 那时事件已经发出去,订阅方再也收不到。
+    ///
+    /// 有这个标志,订阅方订阅之后能补查一次:「已经连上了吗?」
+    /// 连上了就直接干活,不用等一个永远不会来的事件。
+    /// </summary>
+    public bool IsAuthenticated { get; private set; }
+
     public event Action<byte[]>? Output
     {
         add
@@ -126,6 +153,14 @@ public sealed class SshSession : ITerminalSession
             if (pending.Length > 0)
                 connection.Send(pending);
             connection.Resize(cols, rows);
+
+            // 【认证过了】
+            //
+            // 这一下之后远端确实认我们了,通道也建好了。
+            // SFTP 面板在等这个信号 —— 它要自己再开一条连接去探 SFTP 子系统,
+            // 前提是这台机器至少是登得上去的。
+            IsAuthenticated = true;
+            Connected?.Invoke();
         }
         catch (Exception ex)
         {
