@@ -21,12 +21,15 @@
             否则鼠标事件先被当成「拖动窗口」吃掉(见下面各处的标记)。
         最大化时的越界修正由 WindowChrome 自己做,不用手写 WM_GETMINMAXINFO。
 
-        【★ 纵向七行:Xshell 式外壳】
-        参照 Xshell 8:标题栏下面依次是菜单栏、工具栏、快捷连接条,再下面才是干活的地方。
-        这三层壳各有各的用处 ——
+        【★ 纵向五行:Xshell 式外壳】
+        参照 Xshell 8:标题栏下面依次是菜单栏、工具栏,再下面才是干活的地方。
+        这两层壳各有各的用处 ——
           · 菜单栏   放不常用但要能到达的动作(设置、主题、关于)
           · 工具栏   放高频动作(新建、连接、分屏),图标 + ToolTip
-          · 快捷条   放「一伸手就能输地址」这件事
+
+        原来还有第三层「快捷连接条」(输地址 + 历史 + 连接),2026-11 撤掉了 ——
+        主机统一从左树选,顶上再摆一个输地址的框只会让人分不清哪边才是真的入口。
+        要连一台没存过的机器,菜单里还有「手动连接主机…」。
 
         配色不抄 Xshell 的 Windows 浅灰,仍走本项目自己的深/浅/高对比三套主题
         (见 ThemePalette)。结构照搬,颜色不照搬。
@@ -46,7 +49,6 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="44" />
             <RowDefinition Height="27" />
-            <RowDefinition Height="32" />
             <RowDefinition Height="32" />
             <RowDefinition Height="*" />
             <RowDefinition Height="26" />
@@ -178,22 +180,24 @@
             <StackPanel x:Name="ToolBarHost" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0" />
         </Border>
 
-        <!-- 第 3 行:快捷连接条。输地址回车即连。 -->
-        <Border Grid.Row="3" Background="{DynamicResource QuickBarBrush}"
-                BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
-            <chrome:QuickConnect x:Name="QuickBarHost" Margin="14,0,14,0" VerticalAlignment="Center" />
-        </Border>
-
         <!--
-            第 4 行:主区:左栏 + 中间内容 + 右侧助手。
+            第 3 行:主区:左栏 + 中间内容 + 右侧助手。
 
-            【单壳】中间那列是唯一的「内容区」,里面三样东西叠在一起:
-              · TerminalViewHost —— 会话画面(标签条对应的那一格)
-              · VaultViewHost    —— 工作区页面(主机/监控/密钥/…)
-              · SftpViewHost     —— 文件传输
-            树上点哪一项就显示哪个。
+            【★ 快捷连接条撤了】
+            原来第 3 行是一条「输地址 + 历史 + 连接」的快捷条。
+            它跟左树的主机组是同一件事 —— 主机统一从左边选,
+            顶上再摆一个输地址的框,用户会问「这两边哪边才是真的」,
+            而且真要连一台没存的机器,菜单里本来就有「手动连接主机…」。
+            所以整行拿掉,把这一行的高度还给内容区。
         -->
-        <Grid Grid.Row="4">
+        <Grid Grid.Row="3">
+            <!--
+                【单壳】中间那列是唯一的「内容区」,里面三样东西叠在一起:
+                  · TerminalViewHost —— 会话画面(标签条对应的那一格)
+                  · VaultViewHost    —— 工作区页面(监控/密钥/…)
+                  · SftpViewHost     —— 文件传输
+                树上点哪一项就显示哪个。
+            -->
             <Grid.ColumnDefinitions>
                 <ColumnDefinition x:Name="RailColumn" Width="32" />
                 <ColumnDefinition x:Name="TreeColumn" Width="232" MinWidth="46" />
@@ -267,13 +271,13 @@
             用户只看到画面停在断前那一帧,像是卡死了。
             这一层本身不吃鼠标(背景留空),只有真正弹出来的那一条能点。
         -->
-        <Border x:Name="ToastLayer" Grid.Row="4" VerticalAlignment="Top" HorizontalAlignment="Right"
+        <Border x:Name="ToastLayer" Grid.Row="3" VerticalAlignment="Top" HorizontalAlignment="Right"
                 Margin="0,14,18,0" Background="Transparent">
             <StackPanel x:Name="ToastStack" Orientation="Vertical" HorizontalAlignment="Right" />
         </Border>
 
         <!-- 状态栏:左侧一个状态点 + 会话,右侧等宽数字。 -->
-        <Border Grid.Row="5" Background="{DynamicResource BgElevBrush}"
+        <Border Grid.Row="4" Background="{DynamicResource BgElevBrush}"
                 BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
             <Grid Margin="14,0,14,0">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">

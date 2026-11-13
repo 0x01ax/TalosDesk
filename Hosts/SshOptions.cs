@@ -66,7 +66,7 @@ public sealed record SshOptions
     };
 
     /// <summary>
-    /// 临时主机(不在清单里)的连接参数。快捷连接条用这个。
+    /// 临时主机(不在清单里)的连接参数。手动连接对话框用这个。
     /// </summary>
     public static SshOptions FromQuick(string host, int port, string user, string password) => new()
     {

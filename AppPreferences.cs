@@ -39,14 +39,6 @@ public sealed class AppPreferences
     public Dictionary<string, string> Shortcuts { get; set; } = new();
 
     /// <summary>
-    /// 快捷连接条的历史:最近连过的地址,新的在前。
-    ///
-    /// 存的是**用户输入的原样**(比如 "root@1.2.3.4:2222"),不是解析后的结果 ——
-    /// 用户下次看到的就是他自己当初敲的那个样子,不用猜「端口去哪儿了」。
-    /// </summary>
-    public List<string> QuickHistory { get; set; } = new();
-
-    /// <summary>
     /// 已知**不支持 SFTP** 的主机。
     ///
     /// 【为什么要记】
@@ -147,40 +139,12 @@ public sealed class AppPreferences
         if (!ThemePalette.IsKnown(prefs.Theme))
             prefs.Theme = "dark";
         prefs.Shortcuts ??= new Dictionary<string, string>();
-        prefs.QuickHistory ??= new List<string>();
         prefs.SftpUnsupported ??= new List<string>();
-
-        // 历史最多留 10 条,多的从尾巴上砍掉。配置文件是用户能改的,
-        // 这里顺手把空串和超长的也清了 —— 免得下拉里出现一排没用的行。
-        prefs.QuickHistory = prefs.QuickHistory
-            .Where(s => !string.IsNullOrWhiteSpace(s) && s.Length <= 200)
-            .Take(10)
-            .ToList();
 
         return prefs;
     }
 
     internal string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
-
-    /// <summary>
-    /// 记一条快捷连接历史。新的排在最前,重复的只留最新那条。
-    ///
-    /// 历史满了就把尾巴上最老的一条丢掉 —— 它只是「最近的几个」,
-    /// 攒成一份完整的访问记录没意义,还会把配置文件越撑越大。
-    /// </summary>
-    public void RecordQuickHistory(string entry)
-    {
-        if (string.IsNullOrWhiteSpace(entry))
-            return;
-
-        var trimmed = entry.Trim();
-        QuickHistory.RemoveAll(s => string.Equals(s, trimmed, StringComparison.OrdinalIgnoreCase));
-        QuickHistory.Insert(0, trimmed);
-
-        const int max = 10;
-        while (QuickHistory.Count > max)
-            QuickHistory.RemoveAt(QuickHistory.Count - 1);
-    }
 
     /// <summary>取动作当前的键位:用户改过就用用户的,否则用默认。</summary>
     public string GetShortcut(string actionId, string fallback)

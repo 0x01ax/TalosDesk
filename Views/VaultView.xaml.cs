@@ -12,10 +12,13 @@ namespace TalosDesk.Views;
 
 /// <summary>
 /// Vault 的全部可用分区。顺序就是左侧导航里从上到下的顺序。
+///
+/// 【★ 没有「主机」这一项】
+/// 主机页整页拿掉了 —— 主机统一从左边那棵树选。
+/// 剩下的是那些没法靠「左树点一下」拿到的东西(监控、密钥、端口转发…)。
 /// </summary>
 public enum VaultSection
 {
-    Hosts,
     Monitor,
     Keys,
     Proxies,
@@ -38,26 +41,16 @@ public enum VaultSection
 /// </summary>
 public partial class VaultView : UserControl
 {
-    private HostViewMode _hostView = HostViewMode.Grid;
-    private HostSort _hostSort = HostSort.Name;
-    private string _hostFilter = "";
-    private DeviceRecord? _selectedHost;
+    public VaultSection CurrentSection { get; private set; } = VaultSection.Monitor;
 
-    public VaultSection CurrentSection { get; private set; } = VaultSection.Hosts;
-
-    /// <summary>用户要从这里连一台设备。窗口负责建会话、弹口令框。</summary>
-    public event Action<DeviceRecord>? ConnectRequested;
-
-    /// <summary>要新建或编辑设备。窗口负责弹窗与落盘。</summary>
-    public event Action<DeviceRecord?>? EditHostRequested;
-
-    /// <summary>要打开本机 shell。参数是 powershell / cmd。</summary>
-    public event Action<string>? LocalShellRequested;
-
+    /// <summary>
+    /// 设备清单变了。外部据此重建左树的主机组。
+    /// </summary>
+    public event Action? HostsChanged;
     public VaultView()
     {
         InitializeComponent();
-        Select(VaultSection.Hosts);
+        Select(VaultSection.Monitor);
 
         // 转发隧道在后台建连/断开,状态回来说不准用户正停在这一页,统一由它重画。
         ForwardRunner.Instance.Changed += OnForwardStateChanged;
@@ -71,15 +64,11 @@ public partial class VaultView : UserControl
     {
         CurrentSection = section;
 
-        CloseAside();
         BuildToolbar();
 
         PageHost.Children.Clear();
         switch (section)
         {
-            case VaultSection.Hosts:
-                RenderHostsPage();
-                break;
             case VaultSection.KnownHosts:
                 RenderKnownHostsPage();
                 break;
@@ -135,26 +124,7 @@ public partial class VaultView : UserControl
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        if (CurrentSection == VaultSection.Hosts)
-        {
-            // 数量用胶囊挂在标题后面:它是标题的注解,不是正文。
-            var pill = new Border { Style = (Style)FindResource("CountPill") };
-            pill.Child = new TextBlock
-            {
-                Text = DeviceStore.Instance.Devices.Count.ToString(),
-                Style = (Style)FindResource("CountPillText"),
-            };
-            left.Children.Add(pill);
-
-            right.Children.Add(BuildFilterChip());
-            right.Children.Add(new Border { Style = (Style)FindResource("ToolDivider") });
-            right.Children.Add(BuildViewSwitch());
-            right.Children.Add(BuildSortButton());
-            right.Children.Add(new Border { Style = (Style)FindResource("ToolDivider") });
-            right.Children.Add(BuildPrimaryButton("新建主机", "IconPlus", () => EditHostRequested?.Invoke(null)));
-            right.Children.Add(BuildGhostButton("本机终端", () => LocalShellRequested?.Invoke("powershell")));
-        }
-        else if (CurrentSection == VaultSection.Monitor)
+        if (CurrentSection == VaultSection.Monitor)
         {
             right.Children.Add(BuildPrimaryButton("采集全部", "IconBolt", () => _ = CollectAllAsync()));
         }
@@ -197,7 +167,6 @@ public partial class VaultView : UserControl
 
     private static string SectionTitle(VaultSection section) => section switch
     {
-        VaultSection.Hosts => "主机",
         VaultSection.Monitor => "监控",
         VaultSection.Keys => "密钥",
         VaultSection.Proxies => "代理档",
@@ -209,247 +178,54 @@ public partial class VaultView : UserControl
         _ => "",
     };
 
-    /// <summary>
-    /// 主机页的过滤条件。
-    ///
-    /// 【★ 为什么这里没有搜索框】
-    /// 左边那棵树顶上已经有一个「搜索主机」了,过滤的是同一批主机。
-    /// 两个框做同一件事,用户会:
-    ///   · 在左边敲了关键词,右边列表没动 —— 以为左边那个坏了;
-    ///   · 在右边敲了关键词,左树没动 —— 以为搜索没生效。
-    ///
-    /// 所以只留左边那一个。这边的过滤条件由外部灌进来
-    /// (见 <see cref="ApplyHostFilter"/>),两边永远一致。
-    /// </summary>
-    public void ApplyHostFilter(string keyword)
+    /// <summary>设备显示名:没起名字就用地址。</summary>
+    private static string DisplayName(DeviceRecord device) =>
+        string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
+
+    /// <summary>把时间说成人话。</summary>
+    private static string Humanize(DateTime time)
     {
-        var next = keyword?.Trim() ?? string.Empty;
-        if (next == _hostFilter)
-            return;
-
-        _hostFilter = next;
-
-        if (CurrentSection == VaultSection.Hosts)
-            RenderHostsPage();
+        var span = DateTime.Now - time;
+        if (span < TimeSpan.FromMinutes(1))
+            return "刚刚";
+        if (span < TimeSpan.FromHours(1))
+            return $"{(int)span.TotalMinutes} 分钟前";
+        if (span < TimeSpan.FromDays(1))
+            return $"{(int)span.TotalHours} 小时前";
+        if (span < TimeSpan.FromDays(7))
+            return $"{(int)span.TotalDays} 天前";
+        return time.ToString("MM-dd HH:mm");
     }
 
-    /// <summary>当前生效的过滤关键词。给外部读(比如状态栏提示)。</summary>
-    public string HostFilter => _hostFilter;
-
-    /// <summary>
-    /// 工具栏上那个「当前正在按什么过滤」的小条。
-    ///
-    /// 【★ 它替代了原来那个重复的搜索框】
-    /// 左边树顶上已经有一个搜索框了,过滤的是同一批主机。
-    /// 这里再放一个就是同一件事做两遍 —— 用户在一边敲字,
-    /// 另一边不动,只会觉得「搜索坏了」。
-    ///
-    /// 所以这里不再放输入框,只做一个**只读的回显**:
-    /// 有过滤时显示「按 X 过滤 · 清除」,没有过滤时整个隐藏。
-    /// 用户在左边树里敲了关键词,右边能看见自己在过滤什么,
-    /// 想清空也有一个明确的出口 —— 不必再跑回左边去。
-    /// </summary>
-    private FrameworkElement BuildFilterChip()
+    /// <summary>工具栏上的次要操作按钮(描边、空心)。</summary>
+    private Button BuildGhostButton(string text, Action onClick)
     {
-        var chip = new Border
-        {
-            CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(9, 0, 5, 0),
-            Height = 30,
-            Margin = new Thickness(0, 0, 2, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            Visibility = string.IsNullOrEmpty(_hostFilter) ? Visibility.Collapsed : Visibility.Visible,
-        };
-        chip.SetResourceReference(Border.BackgroundProperty, "AccentFillBrush");
-        chip.SetResourceReference(Border.BorderBrushProperty, "AccentLineBrush");
-
-        var row = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-
-        var icon = new Path { Style = GlyphStyle(), Margin = new Thickness(0, 0, 6, 0) };
-        icon.SetResourceReference(Path.DataProperty, "IconSearch");
-        icon.Width = 12;
-        icon.Height = 12;
-        icon.SetResourceReference(Shape.StrokeProperty, "AccentBrush");
-
-        var label = new TextBlock
-        {
-            Text = _hostFilter,
-            FontSize = 12,
-            MaxWidth = 140,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = $"按「{_hostFilter}」过滤(在左边树的搜索框里改)",
-        };
-        label.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-
-        // 清除:点一下把左树里的搜索框也清掉。
-        var clear = new Button
-        {
-            Content = "×",
-            FontSize = 13,
-            Padding = new Thickness(4, 0, 4, 0),
-            Margin = new Thickness(4, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            Focusable = false,
-            ToolTip = "清除过滤",
-        };
-        clear.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
-        clear.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
-        clear.Click += (_, _) => FilterCleared?.Invoke();
-
-        // 【给「×」一个稳定的 UIA 标识】
-        //
-        // 界面上到处都有「×」(关标签、关搜索…),
-        // 光按字符找会挑到别的那个去 —— 点错了就是「关掉一个会话」,
-        // 这种误操作很伤。打个 AutomationId,脚本就知道点的是哪一个。
-        System.Windows.Automation.AutomationProperties.SetAutomationId(clear, "FilterChipClear");
-
-        row.Children.Add(icon);
-        row.Children.Add(label);
-        row.Children.Add(clear);
-        chip.Child = row;
-
-        return chip;
-    }
-
-    /// <summary>用户点了工具栏上的「清除过滤」。宿主负责把左树的搜索框也清掉。</summary>
-    public event Action? FilterCleared;
-
-    /// <summary>
-    /// 重建工具栏 —— 过滤条件变了之后,那个回显小条得跟着换。
-    ///
-    /// 只在主机页重建:别的页面没有这个条,重建了也没变化。
-    /// </summary>
-    public void ReloadFilterChip()
-    {
-        if (CurrentSection != VaultSection.Hosts)
-            return;
-
-        BuildToolbar();
-    }
-
-    private FrameworkElement BuildViewSwitch()
-    {
-        var panel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-
-        panel.Children.Add(BuildSegButton("IconGrid", HostViewMode.Grid, "网格"));
-        panel.Children.Add(BuildSegButton("IconList", HostViewMode.List, "列表"));
-        panel.Children.Add(BuildSegButton("IconTree", HostViewMode.Tree, "树形"));
-
-        // 三个按钮包一层内凹底:一眼能看出它们是一组互斥选项。
-        return new Border
-        {
-            Style = (Style)FindResource("SegGroup"),
-            Margin = new Thickness(0, 0, 2, 0),
-            Child = panel,
-        };
-    }
-
-    private Button BuildSegButton(string iconKey, HostViewMode mode, string tip)
-    {
-        var icon = new Path
-        {
-            Style = GlyphStyle(),
-            Width = 13,
-            Height = 13,
-            Stretch = Stretch.Uniform,
-            Margin = new Thickness(1),
-        };
-        icon.SetResourceReference(Path.DataProperty, iconKey);
-        // 图标颜色跟着按钮的前景色走,选中时不会只有底板亮、图标还是暗的。
-        icon.SetBinding(Shape.StrokeProperty, new Binding(nameof(Control.Foreground))
-        {
-            RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(Button), 1),
-        });
-
-        var button = new Button
-        {
-            Style = (Style)FindResource("SegButton"),
-            Content = icon,
-            Tag = _hostView == mode ? "active" : null,
-            ToolTip = tip,
-        };
-        button.Click += (_, _) =>
-        {
-            _hostView = mode;
-            BuildToolbar();
-            RenderHostsPage();
-        };
-        return button;
-    }
-
-    private FrameworkElement BuildSortButton()
-    {
-        var label = new TextBlock
-        {
-            Text = _hostSort switch
-            {
-                HostSort.Recent => "最近连接",
-                HostSort.Group => "按分组",
-                _ => "按名称",
-            },
-            FontSize = 12,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
+        var label = new TextBlock { Text = text, FontSize = 12 };
         label.SetBinding(TextBlock.ForegroundProperty, new Binding(nameof(Control.Foreground))
         {
             RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(Button), 1),
         });
 
-        var caret = new Path
-        {
-            Style = GlyphStyle(),
-            Width = 10,
-            Height = 10,
-            Stretch = Stretch.Uniform,
-            Margin = new Thickness(6, 1, 0, 0),
-        };
-        caret.SetResourceReference(Path.DataProperty, "IconChevronDown");
-        caret.SetBinding(Shape.StrokeProperty, new Binding(nameof(Control.Foreground))
-        {
-            RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(Button), 1),
-        });
-
-        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        row.Children.Add(label);
-        row.Children.Add(caret);
-
         var button = new Button
         {
             Style = (Style)FindResource("OutlineButton"),
-            Content = row,
-            Margin = new Thickness(0, 0, 2, 0),
+            Content = label,
             VerticalAlignment = VerticalAlignment.Center,
         };
-
-        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark") };
-        menu.Items.Add(BuildMenuItem("按名称", () => ApplySort(HostSort.Name)));
-        menu.Items.Add(BuildMenuItem("按最近连接", () => ApplySort(HostSort.Recent)));
-        menu.Items.Add(BuildMenuItem("按分组", () => ApplySort(HostSort.Group)));
-        button.ContextMenu = menu;
-        button.Click += (_, _) =>
-        {
-            menu.PlacementTarget = button;
-            menu.IsOpen = true;
-        };
+        AutomationProperties.SetName(button, text);
+        button.Click += (_, _) => onClick();
         return button;
     }
 
-    private void ApplySort(HostSort sort)
+    /// <summary>下拉菜单项(深色主题)。</summary>
+    private MenuItem BuildMenuItem(string header, Action action)
     {
-        _hostSort = sort;
-        RenderHostsPage();
+        var item = new MenuItem { Header = header, Style = (Style)FindResource("MenuItemDark") };
+        item.Click += (_, _) => action();
+        return item;
     }
 
+    /// <summary>工具栏上的主操作按钮(实心强调色)。</summary>
     private Button BuildPrimaryButton(string text, string iconKey, Action onClick)
     {
         var icon = new Path
@@ -479,32 +255,6 @@ public partial class VaultView : UserControl
         AutomationProperties.SetName(button, text);
         button.Click += (_, _) => onClick();
         return button;
-    }
-
-    private Button BuildGhostButton(string text, Action onClick)
-    {
-        var label = new TextBlock { Text = text, FontSize = 12 };
-        label.SetBinding(TextBlock.ForegroundProperty, new Binding(nameof(Control.Foreground))
-        {
-            RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(Button), 1),
-        });
-
-        var button = new Button
-        {
-            Style = (Style)FindResource("OutlineButton"),
-            Content = label,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        AutomationProperties.SetName(button, text);
-        button.Click += (_, _) => onClick();
-        return button;
-    }
-
-    private MenuItem BuildMenuItem(string header, Action action)
-    {
-        var item = new MenuItem { Header = header, Style = (Style)FindResource("MenuItemDark") };
-        item.Click += (_, _) => action();
-        return item;
     }
 
     // ---- 通用页面件 ----
@@ -650,20 +400,11 @@ public partial class VaultView : UserControl
     public void ReloadHosts()
     {
         BuildToolbar();
-        if (CurrentSection == VaultSection.Hosts)
-            RenderHostsPage();
-        else if (CurrentSection == VaultSection.KnownHosts)
+        if (CurrentSection == VaultSection.KnownHosts)
             RenderKnownHostsPage();
-
-        // 详情面板是叠在列表旁的独立区,RenderHostsPage 不会碰它。编辑后若不重刷,
-        // 用户眼前的详情还是旧值 —— 从详情面板点「编辑」保存,看着就像「没生效」。
-        RefreshAside();
 
         HostsChanged?.Invoke();
     }
-
-    /// <summary>设备清单变了。外部据此重建左树的主机组。</summary>
-    public event Action? HostsChanged;
 
     public void ShowSection(VaultSection section) => Select(section);
 }

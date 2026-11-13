@@ -112,8 +112,22 @@
                 <StackPanel x:Name="SessionList" />
 
                 <!-- 主机 -->
-                <TextBlock x:Name="HostHeader" Text="主机"
-                           Style="{StaticResource TreeSectionLabel}" />
+                <!--
+                    「+」在这里:主机页整页拿掉之后,新建主机唯一的常驻入口就是它。
+                    跟上面的「会话 +」是同一个套路 —— 组标题右边挂一个按钮,
+                    加东西的时候不用先想「该去哪个页面」。
+                -->
+                <Grid Margin="4,12,2,0">
+                    <TextBlock x:Name="HostHeader" Text="主机"
+                               Style="{StaticResource TreeSectionLabel}" />
+                    <Button x:Name="NewHostButton" Style="{StaticResource ChromeButton}"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Click="OnNewHost" ToolTip="新建主机"
+                            AutomationProperties.Name="新建主机">
+                        <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconPlus}"
+                              Width="12" Height="12" />
+                    </Button>
+                </Grid>
                 <StackPanel x:Name="HostList" />
             </StackPanel>
         </ScrollViewer>

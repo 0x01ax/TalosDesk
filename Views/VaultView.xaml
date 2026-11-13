@@ -26,9 +26,6 @@
                           HorizontalScrollBarVisibility="Disabled">
                 <StackPanel x:Name="PageHost" Margin="18,16,18,24" />
             </ScrollViewer>
-
-            <!-- 详情面板由代码填入,平时 Collapsed -->
-            <Border x:Name="AsideHost" Style="{StaticResource AsidePanel}" Visibility="Collapsed" />
         </Grid>
     </Grid>
 </UserControl>
