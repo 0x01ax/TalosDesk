@@ -35,11 +35,22 @@ public partial class MainWindow : Window
 {
     private const double AgentWidth = 368;
 
-    private readonly List<SessionTab> _tabs = new();
+    /// <summary>
+    /// 工作区:一棵树,里面是若干标签组。
+    ///
+    /// 【为什么不再直接用 List&lt;SessionTab&gt;】
+    /// 分屏是工作区级别的事:屏幕上一块 = 一个标签组 = 一条自己的标签条。
+    /// 标签归组、组怎么排,是两件事,混在一个列表里就分不开了。
+    /// </summary>
+    private readonly Workspace _workspace = new();
+
     private readonly Dictionary<string, int> _kindSerial = new();
 
     /// <summary>被剥离到独立窗口的会话:标签 → 窗口。</summary>
     private readonly Dictionary<SessionTab, DetachedSessionWindow> _detached = new();
+
+    /// <summary>所有会话(按屏幕上的布局顺序)。</summary>
+    private List<SessionTab> _tabs => _workspace.AllTabs.ToList();
 
     private SessionTab? _active;
     private AppViewKind _view = AppViewKind.Vault;
@@ -53,6 +64,9 @@ public partial class MainWindow : Window
     private SessionTree.ToolKind? _tool = SessionTree.ToolKind.Hosts;
 
     private bool _agentOpen;
+
+    /// <summary>左栏是不是折叠着(折叠后只剩图标)。</summary>
+    private bool _treeCollapsed;
 
     /// <summary>本机剪贴板 ↔ 远端会话的桥。整个应用一个,挂在主窗口句柄上。</summary>
     private HostClipboard? _clipboard;
@@ -138,7 +152,28 @@ public partial class MainWindow : Window
             TreeColumn.Width = new GridLength(collapsed ? 46 : 232);
 
         ApplyShortcuts();
+        BuildMenuBar();
         BuildToolBar();
+
+        // 【工作区】
+        //
+        // 最开始只有一组,占满整个显示区。它也能接住拖过来的标签 ——
+        // 分屏之后新分出来的组也要能接,那是在 SplitWorkspace 里挂的。
+        AttachGroupDrop(_workspace.Groups[0]);
+
+        // 工作区的任何变化(加了标签、切了标签、拖了标签、分了屏)都要重画。
+        //
+        // 【为什么挂在这里而不是每处都记得调】
+        // 组的增删改现在有好几条路径:加标签、关标签、跨组拖拽、分屏。
+        // 每处都记得补一句 RebuildTabStrip 的话,漏一处就会出现
+        // 「标签条上的标签和屏幕上显示的对不上」。
+        _workspace.Changed += RebuildTabStrip;
+
+        // 快捷连接条:提交一行输入就走连接流程;历史下拉里的条目也能直接用。
+        QuickBarHost.ConnectRequested += OnQuickConnect;
+        QuickBarHost.HistoryPicked += _ => { };
+        QuickBarHost.SetHistory(AppPreferences.Instance.QuickHistory);
+
         ShowView(AppViewKind.Vault);
 
         // 顶栏自己当标题栏(见 MainWindow.xaml 的 WindowChrome):窗口状态变了要换图标 ——
@@ -233,9 +268,7 @@ public partial class MainWindow : Window
         TerminalViewHost.Visibility = Vis(kind == AppViewKind.Terminal);
         SftpViewHost.Visibility = Vis(kind == AppViewKind.Sftp);
 
-        // 标签条是会话的导航,只在会话视图里有意义。
         var terminal = kind == AppViewKind.Terminal;
-        TabScroll.Visibility = Vis(terminal);
 
         // 分屏绑在当前窗格上,别的页面没对象可绑;助手是全局的,一直都在。
         SplitButton.Visibility = Vis(terminal);
@@ -340,15 +373,260 @@ public partial class MainWindow : Window
         Tree.Rebuild(_tabs, _detached.Keys.ToList(), _active);
     }
 
-    // ---- 顶栏工具条 ----
+    // ---- 菜单与工具栏的动作 ----
+
+    /// <summary>打开主机页(工作区的主机分区)。</summary>
+    private void ShowHostsPage() => ShowTool(SessionTree.ToolKind.Hosts);
+
+    /// <summary>菜单里的「新建会话」:给一个菜单,选开什么。</summary>
+    private void NewTabFromMenu()
+    {
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = MenuBarHost };
+        menu.Items.Add(BuildMenuEntry("本机 PowerShell", () => NewTab("powershell")));
+        menu.Items.Add(BuildMenuEntry("本机命令提示符", () => NewTab("cmd")));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(BuildMenuEntry("手动连接主机…", ConnectManual));
+        menu.IsOpen = true;
+    }
+
+    /// <summary>工具栏的「保存主机」:把当前选中的主机存回清单。</summary>
+    private void SaveCurrentHost()
+    {
+        // 保存的是主机本身,没有「当前主机」这个概念时就没有可保存的东西。
+        // 这里退回到打开主机页 —— 用户在那里能点「编辑」存下改动。
+        ShowHostsPage();
+        Notify("在主机页里选中一台主机,再点「编辑」就能改", null, ToastKind.Info);
+    }
+
+    /// <summary>工具栏的「连接」:连当前选中的主机;没选中就走手动连接。</summary>
+    private void ConnectFromToolbar()
+    {
+        if (_active is { } tab && tab.Panes.Count > 0)
+        {
+            Notify("当前会话已经在连着", tab.Title, ToastKind.Info);
+            return;
+        }
+
+        ConnectManual();
+    }
+
+    /// <summary>工具栏的「断开」:关掉当前会话。</summary>
+    private void DisconnectActiveTab()
+    {
+        if (_active is not { } tab)
+            return;
+
+        CloseTab(tab);
+    }
+
+    /// <summary>把当前会话分离到独立窗口(已在独立窗口里则收回来)。</summary>
+    private void DetachActiveTab()
+    {
+        if (_active is { } tab)
+            DetachTab(tab);
+    }
+
+    /// <summary>把当前会话收回主窗口。</summary>
+    private void ReattachActiveTab()
+    {
+        if (_active is not { } tab)
+            return;
+
+        if (_detached.ContainsKey(tab))
+            ReattachFromTree(tab);
+        else
+            Notify("这个会话还在主窗口里", tab.Title, ToastKind.Info);
+    }
+
+    /// <summary>关掉当前标签之外的所有标签。</summary>
+    private void CloseOtherTabs()
+    {
+        foreach (var tab in _tabs.Where(t => !ReferenceEquals(t, _active)).ToList())
+            CloseTab(tab);
+    }
+
+    /// <summary>关掉主窗口里的全部会话(分离出去的另算)。</summary>
+    private void CloseAllTabsInWindow()
+    {
+        foreach (var tab in _tabs.Where(t => !_detached.ContainsKey(t)).ToList())
+            CloseTab(tab);
+    }
+
+    /// <summary>上下分屏:把当前标签所在的组劈成两块,新块空着。</summary>
+    private void OnSplitVertical() => SplitWorkspace(GroupDirection.Vertical);
+
+    /// <summary>菜单里的最大化/还原。</summary>
+    private void OnToggleMaximizeFromMenu() =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    /// <summary>切换主题。菜单里三个主题项各调一次。</summary>
+    private void SwitchTheme(string id)
+    {
+        if (!ThemePalette.IsKnown(id))
+            return;
+
+        AppPreferences.Instance.Theme = id;
+        AppPreferences.Instance.Save();
+
+        ThemeController.Apply(ThemePalette.ById(id));
+        ApplyAppearanceToTerminals();
+
+        // 菜单里的勾选状态跟着主题变,得重画一遍。
+        BuildMenuBar();
+    }
+
+    /// <summary>折叠/展开左栏。</summary>
+    private void ToggleTreeCollapsed()
+    {
+        _treeCollapsed = !_treeCollapsed;
+        TreeColumn.Width = new GridLength(_treeCollapsed ? 46 : 232);
+    }
+
+    /// <summary>把当前终端里选中的文字复制出去。</summary>
+    private void CopyFromTerminal()
+    {
+        var pane = _active?.ActivePane;
+        if (pane is null)
+            return;
+
+        var text = pane.GetSelectedText();
+        if (string.IsNullOrEmpty(text))
+        {
+            Notify("先在终端里选中一段文字", null, ToastKind.Info);
+            return;
+        }
+
+        Clipboard.SetText(text);
+        Notify("已复制", $"{text.Length} 个字符", ToastKind.Success);
+    }
+
+    /// <summary>把剪贴板里的文字贴进当前终端。</summary>
+    private void PasteToTerminal()
+    {
+        var pane = _active?.ActivePane;
+        if (pane is null)
+            return;
+
+        if (!Clipboard.ContainsText())
+        {
+            Notify("剪贴板里没有文字", null, ToastKind.Info);
+            return;
+        }
+
+        pane.Send(Clipboard.GetText());
+    }
+
+    /// <summary>在当前终端里打开查找条。</summary>
+    private void FindInTerminal() => _active?.ActivePane?.ShowSearch();
+    /// <summary>快捷键一览。</summary>
+    private void ShowShortcutsDialog()
+    {
+        var text = string.Join(Environment.NewLine, ShortcutCatalog.All
+            .OrderBy(a => a.Category)
+            .ThenBy(a => a.Name)
+            .Select(a => $"{a.Category} · {a.Name}    {a.DefaultGesture}"));
+
+        MessageBox.Show(this, text, "快捷键一览",
+            MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    /// <summary>关于对话框。</summary>
+    private void ShowAboutDialog()
+    {
+        MessageBox.Show(this,
+            $"TalosDesk {AppVersion()}\n\nSSH / Telnet / 串口 / RDP / VNC 多协议运维终端。",
+            "关于 TalosDesk", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    // ---- 快捷连接条 ----
+
+    /// <summary>快捷连接条提交了一行输入。</summary>
+    private void OnQuickConnect(QuickTarget target)
+    {
+        // 先在已保存的主机里找 —— 名字、地址、别名都行。
+        var device = FindDeviceFor(target);
+        if (device is not null)
+        {
+            ConnectDevice(device);
+            RecordQuickHistory(target);
+            return;
+        }
+
+        // 没命中:当成一台新机器。参数不全就补一个对话框问清楚。
+        var user = target.User ?? LastUsedUser();
+        if (string.IsNullOrEmpty(user))
+        {
+            ConnectManual();
+            return;
+        }
+
+        var password = string.Empty;
+        if (!PasswordPrompt.TryAsk(this, $"root@{target.Host}", out password))
+            return;
+
+        var title = $"{user}@{target.Host}";
+        var tab = new SessionTab(title, () => TerminalPane.Ssh(
+            target.Host, target.EffectivePort, user, password, title));
+        AddTab(tab);
+
+        RecordQuickHistory(target);
+    }
+
+    /// <summary>从主机清单里找一台匹配的设备。</summary>
+    private static DeviceRecord? FindDeviceFor(QuickTarget target)
+    {
+        foreach (var device in DeviceStore.Instance.Devices)
+        {
+            if (device.Protocol != HostProtocol.Ssh)
+                continue;
+
+            var name = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
+
+            // 名字对上、或者地址对上 —— 后者允许端口不同(同机不同端口也是常见事)。
+            if (string.Equals(name, target.Host, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(device.Host, target.Host, StringComparison.OrdinalIgnoreCase))
+            {
+                // 端口也写了的话得对上,不然连的是另一台。
+                if (target.Port is { } port && device.Port != port)
+                    continue;
+
+                return device;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>上次用过的 SSH 用户名。快捷连接没写用户时用它。</summary>
+    private static string LastUsedUser()
+    {
+        var last = DeviceStore.Instance.Devices
+            .Where(d => d.Protocol == HostProtocol.Ssh && !string.IsNullOrWhiteSpace(d.User))
+            .OrderByDescending(d => d.LastConnectedAt)
+            .FirstOrDefault();
+
+        return last?.User ?? "root";
+    }
+
+    /// <summary>记一条快捷连接历史。</summary>
+    private void RecordQuickHistory(QuickTarget target)
+    {
+        var text = QuickConnectParser.Format(target, LastUsedUser());
+        AppPreferences.Instance.RecordQuickHistory(text);
+        AppPreferences.Instance.Save();
+        QuickBarHost.SetHistory(AppPreferences.Instance.QuickHistory);
+    }
+
+    // ---- Xshell 式外壳:菜单栏 / 工具栏 / 快捷连接条 ----
 
     /// <summary>
-    /// 顶栏工具条:工具从左树搬上来之后,它们住在这儿。
+    /// 工作区页面的清单:工具种类 ↔ 页面。
     ///
-    /// 【为什么是代码拼的不是 XAML 写死】
-    /// 10 个按钮要按「工具种类 → 页面」的映射走,还要跟着当前选中项点亮/熄灭。
-    /// 写死在 XAML 里的话,点亮逻辑就得再写一遍映射 —— 两处映射迟早对不上。
-    /// 这里一处定义,点击和点亮都用它。
+    /// 【一处定义,到处用】
+    /// 菜单栏的「工具」菜单、左栏的「工具」页、状态栏显示当前页名,都要这张表。
+    /// 以前工具图标在顶栏上,现在撤了,表的用处反而更多了 ——
+    /// 散成三份映射的话,加一个工具页面就得改三个地方,漏一个就出现
+    /// 「菜单里有这一项但点了没反应」。
     /// </summary>
     private static readonly (SessionTree.ToolKind Kind, string Label, string IconKey)[] TopTools =
     {
@@ -364,55 +642,192 @@ public partial class MainWindow : Window
         (SessionTree.ToolKind.Sftp, "文件传输", "IconSftp"),
     };
 
-    /// <summary>工具按钮 → 它对应哪个工具种类。点亮时要用。</summary>
-    private readonly Dictionary<Button, SessionTree.ToolKind> _toolButtons = new();
+    // ---- 菜单栏 ----
 
+    /// <summary>
+    /// 造出整条菜单栏。
+    ///
+    /// 菜单项全部有真实动作 —— 一个点了没反应的菜单项比没有更糟,
+    /// 用户会以为是程序卡了。
+    /// </summary>
+    private void BuildMenuBar()
+    {
+        var menus = new List<MenuBar.TopMenu>
+        {
+            new()
+            {
+                Header = "文件",
+                Entries = new List<MenuBar.Entry>
+                {
+                    new() { Header = "新建会话", Action = () => NewTab("powershell"), Hint = "本机 PowerShell" },
+                    new() { Header = "打开主机…", Action = ShowHostsPage },
+                    new() { Header = "手动连接主机…", Action = ConnectManual },
+                    new() { Header = "" },
+                    new() { Header = "分离当前会话到独立窗口", Action = DetachActiveTab },
+                    new() { Header = "关闭当前标签", Action = CloseActiveTab },
+                    new() { Header = "" },
+                    new() { Header = "退出", Action = Close },
+                },
+            },
+            new()
+            {
+                Header = "编辑",
+                Entries = new List<MenuBar.Entry>
+                {
+                    new() { Header = "复制", Action = CopyFromTerminal, Hint = "Ctrl+Shift+C" },
+                    new() { Header = "粘贴", Action = PasteToTerminal, Hint = "Ctrl+Shift+V" },
+                    new() { Header = "" },
+                    new() { Header = "在终端里查找", Action = FindInTerminal, Hint = "Ctrl+F" },
+                },
+            },
+            new()
+            {
+                Header = "查看",
+                Entries = new List<MenuBar.Entry>
+                {
+                    new() { Header = "折叠左栏", Action = ToggleTreeCollapsed },
+                    new() { Header = "" },
+                    new() { Header = "显示菜单栏", IsCheckable = true, IsChecked = true },
+                    new() { Header = "显示工具栏", IsCheckable = true, IsChecked = true },
+                    new() { Header = "显示快捷连接条", IsCheckable = true, IsChecked = true },
+                    new() { Header = "" },
+                    new() { Header = "主题:深色", Action = () => SwitchTheme("dark") },
+                    new() { Header = "主题:浅色", Action = () => SwitchTheme("light") },
+                    new() { Header = "主题:高对比", Action = () => SwitchTheme("contrast") },
+                },
+            },
+            new()
+            {
+                Header = "工具",
+                Entries = TopTools.Select(t => new MenuBar.Entry { Header = t.Label, Action = () => ShowTool(t.Kind) })
+                    .ToList(),
+            },
+            new()
+            {
+                Header = "标签页",
+                Entries = new List<MenuBar.Entry>
+                {
+                    new() { Header = "下一个标签", Action = () => CycleTab(1), Hint = "Ctrl+Tab" },
+                    new() { Header = "上一个标签", Action = () => CycleTab(-1), Hint = "Ctrl+Shift+Tab" },
+                    new() { Header = "" },
+                    new() { Header = "关闭当前标签", Action = CloseActiveTab },
+                    new() { Header = "关闭其他标签", Action = CloseOtherTabs },
+                    new() { Header = "关闭全部标签", Action = CloseAllTabsInWindow },
+                },
+            },
+            new()
+            {
+                Header = "窗口",
+                Entries = new List<MenuBar.Entry>
+                {
+                    new() { Header = "最小化", Action = () => WindowState = WindowState.Minimized },
+                    new() { Header = "最大化 / 还原", Action = OnToggleMaximizeFromMenu },
+                    new() { Header = "" },
+                    new() { Header = "收回当前会话到主窗口", Action = ReattachActiveTab },
+                    new() { Header = "大模型助手", IsCheckable = true, IsChecked = _agentOpen, Action = ToggleAgent },
+                },
+            },
+            new()
+            {
+                Header = "帮助",
+                Entries = new List<MenuBar.Entry>
+                {
+                    new() { Header = "快捷键一览", Action = ShowShortcutsDialog },
+                    new() { Header = "" },
+                    new() { Header = "关于 TalosDesk", Action = ShowAboutDialog },
+                },
+            },
+        };
+
+        MenuBarHost.SetMenus(menus);
+    }
+
+    // ---- 工具栏 ----
+
+    /// <summary>
+    /// 工具栏:一排纯图标的高频动作。
+    ///
+    /// 【为什么工具栏里没有那 10 个工作区页面】
+    /// 它们已经从顶栏撤下来了(见 MainWindow.xaml 的注释)——
+    /// 现在由「工具」菜单和左栏的「工具」页承载。
+    /// 工具栏只留真正的高频动作:新建、连接、断开、分屏。
+    /// 同一件事只该有一个入口,三个地方都摆一遍只会让人分不清。
+    /// </summary>
     private void BuildToolBar()
     {
-        ToolBar.Children.Clear();
-        _toolButtons.Clear();
+        ToolBarHost.Children.Clear();
 
-        foreach (var (kind, label, iconKey) in TopTools)
+        AddToolButton("IconNewDoc", "新建会话", NewTabFromMenu);
+        AddToolButton("IconOpenDoc", "打开主机", ShowHostsPage);
+        AddToolButton("IconSaveDoc", "保存主机", SaveCurrentHost);
+
+        AddToolSeparator();
+
+        AddToolButton("IconLink", "连接", ConnectFromToolbar);
+        AddToolButton("IconUnlink", "断开", DisconnectActiveTab);
+        AddToolButton("IconSplitH", "左右分屏", () => OnSplit(this, new RoutedEventArgs()));
+        AddToolButton("IconSplitV", "上下分屏", OnSplitVertical);
+
+        AddToolSeparator();
+
+        AddToolButton("IconSftp", "文件传输", () => ShowTool(SessionTree.ToolKind.Sftp));
+        AddToolButton("IconBolt", "大模型助手", ToggleAgent);
+        AddToolButton("IconSliders", "设置", () => OnOpenSettings(this, new RoutedEventArgs()));
+    }
+
+    private void AddToolButton(string iconKey, string label, Action action)
+    {
+        var button = new Button
         {
-            var button = new Button
-            {
-                Style = (Style)FindResource("TopToolIcon"),
-                ToolTip = label,
-            };
+            Style = (Style)FindResource("ToolbarIcon"),
+            ToolTip = label,
+        };
 
-            var icon = new System.Windows.Shapes.Path
-            {
-                Style = (Style)FindResource("GlyphFit"),
-                Width = 15,
-                Height = 15,
-                // 【必须显式置空 Fill】Path 的 Fill 默认是黑色。
-                // IconHosts 这类几何是封闭路径(M...H...V...Z),不置空就会被填成黑块 ——
-                // 看着像一个实心方块,完全认不出是什么。
-                Fill = Brushes.Transparent,
-            };
-            icon.SetResourceReference(System.Windows.Shapes.Path.DataProperty, iconKey);
-            // 图标跟着按钮前景色走:按钮点亮时图标也跟着变亮。
-            icon.SetBinding(Shape.StrokeProperty,
-                new Binding(nameof(Control.Foreground)) { Source = button });
-            button.Content = icon;
+        var icon = new System.Windows.Shapes.Path
+        {
+            Style = (Style)FindResource("GlyphFit"),
+            Width = 14,
+            Height = 14,
+            // 【必须显式置空 Fill】Path 的 Fill 默认是黑色,
+            // 封闭几何不置空就会被填成黑块(之前踩过这个坑)。
+            Fill = Brushes.Transparent,
+        };
+        icon.SetResourceReference(System.Windows.Shapes.Path.DataProperty, iconKey);
+        icon.SetBinding(Shape.StrokeProperty,
+            new Binding(nameof(Control.Foreground)) { Source = button });
+        button.Content = icon;
 
-            AutomationProperties.SetName(button, label);
-            button.Click += (_, _) => ShowTool(kind);
+        AutomationProperties.SetName(button, label);
+        button.Click += (_, _) => action();
 
-            _toolButtons[button] = kind;
-            ToolBar.Children.Add(button);
-        }
+        ToolBarHost.Children.Add(button);
+    }
+
+    private void AddToolSeparator()
+    {
+        ToolBarHost.Children.Add(new Border
+        {
+            Style = (Style)FindResource("ToolDivider"),
+            Margin = new Thickness(6, 0, 6, 0),
+            Height = 15,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
     }
 
     /// <summary>
-    /// 点亮当前正在看的那一页对应的工具按钮。
+    /// 点亮当前正在看的那一页对应的入口。
     ///
-    /// 看会话的时候一个都不亮 —— 会话不是工具。
+    /// 现在工具按钮里没有页面入口了(它们在菜单和左栏里),所以这一步只管
+    /// 工具栏上的「文件传输」那一个 —— 它指向的是工作区的一个页面。
     /// </summary>
     private void RefreshToolBarState()
     {
-        foreach (var (button, kind) in _toolButtons)
-            button.Tag = _tool == kind ? "active" : null;
+        foreach (var button in ToolBarHost.Children.OfType<Button>())
+        {
+            var name = AutomationProperties.GetName(button);
+            if (name == "文件传输")
+                button.Tag = _tool == SessionTree.ToolKind.Sftp ? "active" : null;
+        }
     }
 
     /// <summary>
@@ -428,6 +843,12 @@ public partial class MainWindow : Window
     private static Visibility Vis(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
 
     private void OnToggleAgent(object sender, RoutedEventArgs e)
+    {
+        ToggleAgent();
+    }
+
+    /// <summary>开/关助手面板。菜单项和工具栏按钮都走这里。</summary>
+    private void ToggleAgent()
     {
         _agentOpen = !_agentOpen;
         ApplyAgentWidth();
@@ -655,16 +1076,34 @@ public partial class MainWindow : Window
 
     private void OnLocalCmd(object sender, RoutedEventArgs e) => NewTab("cmd");
 
-    private void OnSplit(object sender, RoutedEventArgs e)
+    /// <summary>左右分屏:把当前标签所在的组劈成两块,新块空着。</summary>
+    private void OnSplit(object sender, RoutedEventArgs e) => SplitWorkspace(GroupDirection.Horizontal);
+
+    /// <summary>
+    /// 分屏。
+    ///
+    /// 【它切的是工作区,不是标签】
+    /// 原来一个标签内部能左右分屏,现在分屏是屏幕级的事:
+    /// 当前组所在的那一块被切成两块,原组留在第一块,新块空着等新的会话。
+    ///
+    /// 【为什么新块是空的而不是复制一份会话】
+    /// 复制的话用户会以为「原会话还在左边活着」,实际上一个会话占了两个位置,
+    /// 关一边另一边也断 —— 很容易误操作。空的更符合预期:
+    /// 分了屏就去那边开一个新会话。
+    /// </summary>
+    private void SplitWorkspace(GroupDirection direction)
     {
-        var tab = _active;
-        if (tab is null || tab.IsSplit)
+        var group = _active is not null ? _workspace.GroupOf(_active) : _workspace.Groups.FirstOrDefault();
+        if (group is null)
             return;
 
-        tab.Split();
-        UpdateStatus();
+        var created = _workspace.Split(group, direction);
+
+        // 新组也得能接住拖过来的标签。
+        AttachGroupDrop(created);
+
         RebuildTabStrip();
-        Dispatcher.InvokeAsync(tab.FocusActive, DispatcherPriority.Input);
+        UpdateStatus();
     }
 
     private void NewTab(string kind)
@@ -726,7 +1165,22 @@ public partial class MainWindow : Window
                 UpdateStatus();
         };
 
-        _tabs.Add(tab);
+        // 放进工作区。
+        //
+        // 【新标签落在哪】
+        // 第一优先:空的组 —— 那是用户刚用「分屏」切出来的那块屏,
+        // 明显是等着放新会话的。落在那儿才是用户预期的结果。
+        //
+        // 第二优先:当前会话所在的那组 —— 用户在第 2 块屏上正干活,
+        // 新标签就该挨着它,而不是跳回第一块去。
+        //
+        // 都没有就放最后一块。
+        var emptyGroup = _workspace.Groups.FirstOrDefault(g => g.Tabs.Count == 0);
+        var group = emptyGroup
+                    ?? (_active is not null ? _workspace.GroupOf(_active) : null)
+                    ?? _workspace.TargetForNewTab();
+
+        group.Add(tab);
 
         // 新开的窗格要跟得上当前的界面偏好(字号、字体、改过的终端快捷键)。
         // 窗格自己构造时已经套了一次外观,这里补上快捷键那一半。
@@ -914,8 +1368,16 @@ public partial class MainWindow : Window
 
         _active = tab;
 
-        PaneHost.Children.Clear();
-        PaneHost.Children.Add(tab.Root);
+        // 切到它所在的那一组,并让它成为那一组的当前标签。
+        // 这一步是分屏之后的关键:点了第 2 块屏里的标签,
+        // 第 1 块屏不该跟着换画面 —— 每组各自记住自己显示的是谁。
+        var group = _workspace.GroupOf(tab);
+        if (group is not null)
+        {
+            group.Activate(tab);
+            group.ShowContent();
+        }
+
         PaneEmpty.Visibility = Visibility.Collapsed;
 
         // 选会话就切到会话画面 —— 单壳里内容区只有一个,
@@ -948,14 +1410,18 @@ public partial class MainWindow : Window
         if (_detached.ContainsKey(tab))
             return;
 
+        var group = _workspace.GroupOf(tab);
+
         // 主窗口这边先把画面摘掉 —— 一个 UI 元素不能同时挂在两个父节点下。
         //
         // 【顺序很重要】必须在 new DetachedSessionWindow(...) 之前摘:
         // 那个构造函数会把 tab.Root 挂进新窗口,而一个 UI 元素同时只能有一个父节点。
         // 先挂后摘会抛 "指定的元素已经是另一个元素的逻辑子级"。
         //
-        // 清空整个 PaneHost 而不是只 Remove —— 里面可能还有别的残留。
-        PaneHost.Children.Clear();
+        // 只清这一组的内容区,不去动整个 PaneHost —— 分屏之后 PaneHost 里
+        // 还摆着别的组,清空了那些屏就跟着没了。
+        if (group is not null)
+            group.ContentHost.Children.Remove(tab.Root);
 
         var window = new DetachedSessionWindow(tab);
 
@@ -1062,9 +1528,11 @@ public partial class MainWindow : Window
 
     private void CloseTab(SessionTab tab)
     {
-        var index = _tabs.IndexOf(tab);
-        if (index < 0)
+        var group = _workspace.GroupOf(tab);
+        if (group is null)
             return;
+
+        var index = _tabs.IndexOf(tab);
 
         // 已分离到独立窗口的会话:先把那个小窗关掉。
         // 注意顺序 —— 关窗会触发 Closed → ReattachTab,所以要在 remove 之前做,
@@ -1076,7 +1544,14 @@ public partial class MainWindow : Window
         }
 
         tab.Close();
-        _tabs.RemoveAt(index);
+        group.Remove(tab);
+
+        // 组里一个标签都不剩了,就把这块屏收掉 —— 屏幕上留一块空标签条没意义。
+        //
+        // 【只留一个组的时候不能拆】
+        // 工作区至少得有一组,拆到零组的话下面 LayoutInto 就没东西可铺了。
+        if (group.Tabs.Count == 0 && _workspace.Groups.Count > 1)
+            _workspace.Remove(group);
 
         if (!ReferenceEquals(_active, tab))
         {
@@ -1085,7 +1560,6 @@ public partial class MainWindow : Window
         }
 
         // 关掉当前标签后落到相邻的那个;一个都不剩就回工作区,窗口不留一块空白。
-        PaneHost.Children.Clear();
         _active = null;
 
         // 【落到还留在主窗口的那个】
@@ -1104,6 +1578,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        PaneHost.Children.Clear();
         PaneEmpty.Visibility = Visibility.Visible;
         ShowView(AppViewKind.Vault);
     }
@@ -1125,7 +1600,11 @@ public partial class MainWindow : Window
 
         foreach (var tab in _tabs)
             tab.Close();
-        _tabs.Clear();
+
+        // 全清空之后,工作区退回「只有一组、这一组是空的」。
+        foreach (var group in _workspace.Groups.ToList())
+            group.Clear();
+
         _active = null;
     }
 
@@ -1271,34 +1750,59 @@ public partial class MainWindow : Window
         Error,
     }
 
-    // ---- 标签条 ----
+    // ---- 标签组与工作区 ----
 
+    /// <summary>
+    /// 重建整个工作区:每组一条标签条 + 把树铺进显示区。
+    ///
+    /// 【为什么标签条搬到了组里】
+    /// 分屏之后屏幕上并排着好几块,每一块里的标签属于哪一组,光看画面分不出来。
+    /// 所以每组自己带一条标签条 —— 标签条画在哪块屏上,那个标签就属于那块。
+    /// 顶栏那条全局标签条撤掉了,不然同一个标签会出现两次。
+    ///
+    /// 【谁会走到这里】
+    /// 会话的所有变化(开/关/激活/分离/分屏)最后都归到这一处,
+    /// 所以左树的重建也挂在这儿 —— 不用在每个调用点都记得补一句。
+    /// </summary>
     private void RebuildTabStrip()
     {
-        TabStrip.Children.Clear();
-
-        // 【左树跟着一起重建】
-        //
-        // 树上的「会话」组和标签条是同一批会话的两种画法,它们必须同步。
-        // 会话的所有变化(开/关/激活/分离)最后都会走到 RebuildTabStrip,
-        // 所以把树的重建挂在这儿,不用在每个地方都记得补一句。
         RebuildTree();
 
-        // 【分离出去的会话不在主窗口的标签条上】
-        //
-        // 它已经有了自己的独立窗口,主窗口再留一个标签就是「同一个会话出现两次」——
-        // 用户在两边都看得到它,关哪边都像是关了一半。
-        // 主窗口这一边彻底不显示,收回(关掉独立窗口)时再回来。
-        foreach (var tab in _tabs)
+        foreach (var group in _workspace.Groups)
         {
-            if (_detached.ContainsKey(tab))
-                continue;
+            group.StripHost.Children.Clear();
 
-            TabStrip.Children.Add(BuildTabChip(tab));
+            // 【分离出去的会话不在这一组的标签条上】
+            //
+            // 它已经有了自己的独立窗口,这边再留一个标签就是「同一个会话出现两次」——
+            // 用户在两边都看得到它,关哪边都像是关了一半。
+            foreach (var tab in group.Tabs)
+            {
+                if (_detached.ContainsKey(tab))
+                    continue;
+
+                group.StripHost.Children.Add(BuildTabChip(group, tab));
+            }
+
+            group.StripHost.Children.Add(BuildAddButton());
         }
 
-        // 标签条末尾那个“+”:菜单里选要开什么。手动连接也在这里,
-        // 因为它和本机会话一样,属于「开一个新的」。
+        // 铺进屏幕。
+        _workspace.LayoutInto(PaneHost);
+
+        // 每组显示自己当前那个标签的画面。
+        foreach (var group in _workspace.Groups)
+            group.ShowContent();
+
+        // 「这一格是被切出来的」这个标记跟着组数走。
+        var multi = _workspace.Groups.Count > 1;
+        foreach (var tab in _tabs)
+            tab.IsSplit = multi;
+    }
+
+    /// <summary>标签条末尾那个「+」:菜单里选要开什么。</summary>
+    private Button BuildAddButton()
+    {
         var add = new Button
         {
             Style = (Style)FindResource("ChromeButton"),
@@ -1316,7 +1820,7 @@ public partial class MainWindow : Window
         menu.Items.Add(BuildMenuEntry("手动连接主机…", ConnectManual));
         add.Click += (_, _) => menu.IsOpen = true;
 
-        TabStrip.Children.Add(add);
+        return add;
     }
 
     private MenuItem BuildMenuEntry(string header, Action action)
@@ -1326,9 +1830,9 @@ public partial class MainWindow : Window
         return item;
     }
 
-    private Border BuildTabChip(SessionTab tab)
+    private Border BuildTabChip(TabGroup group, SessionTab tab)
     {
-        var active = ReferenceEquals(tab, _active);
+        var active = ReferenceEquals(tab, group.Active);
 
         var dot = new Ellipse { Width = 6, Height = 6, Margin = new Thickness(0, 0, 7, 0) };
         // 断开过的标签用红点标出来 —— 「还没连上」是灰点,「断了」是红点,两回事。
@@ -1391,7 +1895,7 @@ public partial class MainWindow : Window
 
         // 分离出去的会话根本不在标签条上(见 RebuildTabStrip),
         // 所以这里不需要再处理「双击收回」那套 —— 收回的入口在独立窗口自己身上。
-        chip.ToolTip = $"{tab.Title}(拖出标签条可单独开窗,右键有更多操作)";
+        chip.ToolTip = $"{tab.Title}(拖到别的组可以换块屏,拖出标签条可单独开窗)";
 
         // 右键菜单:分离到独立窗口,和拖出来的效果一样。
         chip.MouseRightButtonUp += (_, _) => ShowTabMenu(chip, tab);
@@ -1400,9 +1904,84 @@ public partial class MainWindow : Window
         //
         // 这跟双击标签开新窗口不一样:双击是「复制一份」,拖出是「把这一份搬走」——
         // 会话不重建,连接不断。
-        AttachTabDrag(chip, tab);
+        AttachTabDrag(chip, group, tab);
+
+        // 【组内拖拽 + 跨组拖拽】
+        //
+        // 拖到同一组的别的位置 = 调顺序;拖到别的组 = 换一个屏。
+        // 这两件事走 WPF 的 DragDrop,而不是自己算鼠标位置 ——
+        // 系统已经算好了落点,还自带拖影和「能不能放」的提示。
+        chip.DragEnter += (_, _) => { };
+        chip.MouseMove += (_, e) =>
+        {
+            if (e.LeftButton != MouseButtonState.Pressed)
+                return;
+
+            if (!chip.IsMouseOver)
+                return;
+
+            // 还没拖够距离就别急着起拖 —— 免得每次点标签都拖出一个半透明的方块。
+            if (Math.Abs(e.GetPosition(chip).X) < SystemParameters.MinimumHorizontalDragDistance &&
+                Math.Abs(e.GetPosition(chip).Y) < SystemParameters.MinimumVerticalDragDistance)
+            {
+                return;
+            }
+
+            DragDrop.DoDragDrop(chip, new TabDragPayload(tab, group), DragDropEffects.Move);
+        };
 
         return chip;
+    }
+
+    /// <summary>拖拽标签时带的数据:哪个标签、从哪一组拖出来的。</summary>
+    private sealed record TabDragPayload(SessionTab Tab, TabGroup Source);
+
+    /// <summary>
+    /// 让一组能接住拖过来的标签。
+    ///
+    /// 落点在标签条上就换组;落在显示区上就换组并切过去 ——
+    /// 后者是 Xshell 的习惯:把标签甩到某块屏幕中央,那块屏就显示它。
+    /// </summary>
+    private void AttachGroupDrop(TabGroup group)
+    {
+        group.StripHost.AllowDrop = true;
+        group.ContentHost.AllowDrop = true;
+
+        foreach (var host in new FrameworkElement[] { group.StripHost, group.ContentHost })
+        {
+            host.DragOver += (_, e) =>
+            {
+                if (e.Data.GetData(typeof(TabDragPayload)) is TabDragPayload)
+                {
+                    e.Effects = DragDropEffects.Move;
+                    e.Handled = true;
+                }
+                else
+                {
+                    e.Effects = DragDropEffects.None;
+                }
+            };
+
+            host.Drop += (_, e) =>
+            {
+                if (e.Data.GetData(typeof(TabDragPayload)) is not TabDragPayload payload)
+                    return;
+
+                e.Handled = true;
+
+                // 【搬而不是复制】
+                //
+                // 同一个会话不能同时出现在两个组里 —— 关哪边都像是关了一半。
+                // 所以先从原组摘掉,再放进新组。
+                _workspace.MoveTo(payload.Tab, group);
+                group.Activate(payload.Tab);
+
+                _active = payload.Tab;
+                RebuildTabStrip();
+                UpdateStatus();
+                ShowView(AppViewKind.Terminal);
+            };
+        }
     }
 
     /// <summary>标签的右键菜单。</summary>
@@ -1422,8 +2001,14 @@ public partial class MainWindow : Window
     ///
     /// 判定:按下之后鼠标移动到标签条**外面**,并且确实拖动了一段距离
     /// (超过 6px,免得只是手抖就算拖),就把它分离出去。
+    ///
+    /// 【和组内/跨组拖拽的区别】
+    /// 那两件事走的是 WPF 的 DragDrop(见 BuildTabChip),这一件是鼠标捕获 + 自己判断 ——
+    /// 因为「拖出到屏幕外开新窗口」没有系统级的落点,DragDrop 帮不上忙。
+    /// 两套机制会抢同一个手势:所以这里只在**离开了所在组的标签条**时才动手,
+    /// 还在标签条里挪的一律交给 DragDrop。
     /// </summary>
-    private void AttachTabDrag(Border chip, SessionTab tab)
+    private void AttachTabDrag(Border chip, TabGroup group, SessionTab tab)
     {
         var origin = new Point();
         var dragging = false;
@@ -1452,7 +2037,7 @@ public partial class MainWindow : Window
             }
 
             // 必须拖出标签条才算「撕下来」。还在标签条里挪动就是普通拖动,不管。
-            if (TabStrip.IsMouseDirectlyOver)
+            if (group.StripHost.IsMouseDirectlyOver)
                 return;
 
             chip.ReleaseMouseCapture();

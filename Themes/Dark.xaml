@@ -10,6 +10,17 @@
     <!-- 再抬升一层面:hover、选中底、悬浮层。层级靠底色差 + 1px 描边,不用阴影。 -->
     <SolidColorBrush x:Key="Surface2Brush" Color="#1D222C" />
 
+    <!--
+        Xshell 式 chrome 的三层底色:菜单栏 / 工具栏 / 快捷连接条,外加左侧竖条。
+        三层依次略微下沉,跟窗口内容区拉开 —— 顶上一眼能看出「这几行是壳,
+        下面那块是干活的地方」。
+        浅色和高对比主题下由 ThemePalette 换成对应的一套值。
+    -->
+    <SolidColorBrush x:Key="MenuBarBrush" Color="#171A21" />
+    <SolidColorBrush x:Key="ToolbarBrush" Color="#14171E" />
+    <SolidColorBrush x:Key="QuickBarBrush" Color="#111318" />
+    <SolidColorBrush x:Key="RailBrush" Color="#0C0E13" />
+
     <SolidColorBrush x:Key="LineBrush" Color="#232833" />
     <SolidColorBrush x:Key="LineStrongBrush" Color="#333B4A" />
 
@@ -276,6 +287,27 @@
     <Geometry x:Key="IconFile">M4,2.6 H9 L12,5.6 V13.4 H4 Z M9,2.6 V5.6 H12</Geometry>
     <Geometry x:Key="IconUp">M8,3.4 L12.2,7.6 H9.6 V12.6 H6.4 V7.6 H3.8 Z</Geometry>
 
+    <!--
+        Xshell 式工具栏的图标。新建/打开/保存用「文件页」这一族,
+        连接/断开用箭头 —— 箭头朝里是连,朝外是断,不用文字解释。
+    -->
+    <Geometry x:Key="IconNewDoc">M3.5,2.5 H9.5 L12.5,5.5 V13.5 H3.5 Z M9.5,2.5 V5.5 H12.5 M6,8.5 H10 M8,6.5 V10.5</Geometry>
+    <Geometry x:Key="IconOpenDoc">M2,4.5 H6.5 L8,6.5 H14 V12.5 H2 Z</Geometry>
+    <Geometry x:Key="IconSaveDoc">M3,2.5 H11 L13,4.5 V13.5 H3 Z M5.5,2.5 V6.5 H10.5 V2.5 M5.5,13.5 V9 H10.5 V13.5</Geometry>
+    <Geometry x:Key="IconLink">M6.5,9.5 L9.5,6.5 M5.5,7.5 L7.5,5.5 A2.1,2.1 0 0 1 10.5,8.5 M10.5,8.5 L8.5,10.5 A2.1,2.1 0 0 1 5.5,7.5</Geometry>
+    <Geometry x:Key="IconUnlink">M6.5,9.5 L8.5,7.5 M5,4.5 L4,3.5 M11,12.5 L12.5,11.5 M5.5,7.5 L7.5,5.5 A2.1,2.1 0 0 1 10.5,8.5</Geometry>
+    <!-- 左右分屏 / 上下分屏:一块矩形中间一条缝。 -->
+    <Geometry x:Key="IconSplitH">M2.5,3 H13.5 V13 H2.5 Z M8,3 V13</Geometry>
+    <Geometry x:Key="IconSplitV">M2.5,3 H13.5 V13 H2.5 Z M2.5,8 H13.5</Geometry>
+    <!-- 传输:上下两个箭头。 -->
+    <Geometry x:Key="IconTransfer">M8,2.5 L11,5.5 H9 V9.5 H7 V5.5 H5 Z M8,13.5 L5,10.5 H7 V6.5 H9 V10.5 H11 Z</Geometry>
+    <!-- 菜单:三横。 -->
+    <Geometry x:Key="IconMenu">M2.5,4 H13.5 M2.5,8 H13.5 M2.5,12 H13.5</Geometry>
+    <!-- 关于/信息。 -->
+    <Geometry x:Key="IconInfo">M8,1.8 A6.2,6.2 0 1 1 8,14.2 A6.2,6.2 0 1 1 8,1.8 M8,7.2 V11 M8,4.8 V5.2</Geometry>
+    <!-- 关闭标签上的小叉。 -->
+    <Geometry x:Key="IconX">M4,4 L12,12 M12,4 L4,12</Geometry>
+
     <!-- 窗口按钮的图标:顶栏自己当标题栏,这三个就靠它们。 -->
     <Geometry x:Key="IconWinMin">M3,8 H13</Geometry>
     <Geometry x:Key="IconWinMax">M3.6,3.6 H12.4 V12.4 H3.6 Z</Geometry>
@@ -510,8 +542,7 @@
         窗口按钮(最小化/最大化/关闭)。
         它们是矩形悬停块而不是圆角按钮 —— 标题栏按钮的样子就应该是整块变色,
         也只有"关闭"会在悬停时变红;别的颜色一多,右上角就像一排普通工具按钮。
-    -->
-    <Style x:Key="CaptionButton" TargetType="Button">
+    -->    <Style x:Key="CaptionButton" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
         <Setter Property="Width" Value="46" />
         <Setter Property="Height" Value="44" />
@@ -889,6 +920,183 @@
         <Setter Property="CornerRadius" Value="2" />
         <Setter Property="Margin" Value="0,1,0,1" />
         <Setter Property="VerticalAlignment" Value="Stretch" />
+    </Style>
+
+    <!-- ================= Xshell 式 chrome ================= -->
+
+    <!--
+        菜单栏的一级项。
+
+        【为什么不用 WPF 原生 Menu】
+        原生 Menu 的下拉是系统绘制的,边框、阴影、选中底色都不受我们控制 ——
+        在深色主题下会冒出一块白色系统控件。ContextMenu 那套自绘样式
+        (MenuDark / MenuItemDark)已经解决过这个问题,菜单栏复用同一套语言。
+    -->
+    <Style x:Key="MenuBarItem" TargetType="Button" BasedOn="{StaticResource FlatButton}">
+        <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
+        <Setter Property="Padding" Value="9,0" />
+        <Setter Property="Height" Value="26" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="5"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter VerticalAlignment="Center" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverFillBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="open">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentFillBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!--
+        工具栏里的图标按钮。
+
+        跟顶栏的 TopToolIcon 是同一套语言,只是尺寸小一号 ——
+        工具栏这一行本来就窄,再 28px 一格就放不下十几个动作了。
+    -->
+    <Style x:Key="ToolbarIcon" TargetType="Button" BasedOn="{StaticResource FlatButton}">
+        <Setter Property="Width" Value="26" />
+        <Setter Property="Height" Value="24" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="5">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverFillBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="active">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentFillBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 快捷连接条里的输入框:白底一行,回车即连。 -->
+    <Style x:Key="QuickBarBox" TargetType="TextBox">
+        <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
+        <Setter Property="FontSize" Value="12.5" />
+        <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+        <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
+        <Setter Property="Background" Value="{DynamicResource BgInsetBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Padding" Value="9,5" />
+        <Setter Property="SelectionBrush" Value="{DynamicResource AccentBrush}" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="TextBox">
+                    <Border Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="6">
+                        <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"
+                                      VerticalAlignment="Center" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 左侧竖条上那一格:图标在上、两个字在下。 -->
+    <Style x:Key="RailButton" TargetType="Button">
+        <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
+        <Setter Property="FontSize" Value="9.5" />
+        <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Margin" Value="2,1" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6"
+                            Padding="0,6,0,5">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverFillBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="active">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Surface2Brush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 标签组里那条标签条:每个组一条。 -->
+    <Style x:Key="GroupTabChip" TargetType="Button" BasedOn="{StaticResource FlatButton}">
+        <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
+        <Setter Property="Padding" Value="10,0" />
+        <Setter Property="Height" Value="26" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="5"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter VerticalAlignment="Center" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverFillBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="active">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Surface2Brush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 标签组之间的分隔条:拖它能改两组的大小。 -->
+    <Style x:Key="GroupSplitter" TargetType="GridSplitter">
+        <Setter Property="Background" Value="{DynamicResource LineBrush}" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="VerticalAlignment" Value="Stretch" />
+        <Setter Property="ResizeBehavior" Value="PreviousAndNext" />
+        <Setter Property="ResizeDirection" Value="Columns" />
+        <Setter Property="MinWidth" Value="3" />
+        <Setter Property="MinHeight" Value="3" />
     </Style>
 
 </ResourceDictionary>

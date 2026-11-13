@@ -21,10 +21,20 @@
             否则鼠标事件先被当成「拖动窗口」吃掉(见下面各处的标记)。
         最大化时的越界修正由 WindowChrome 自己做,不用手写 WM_GETMINMAXINFO。
 
+        【★ 纵向七行:Xshell 式外壳】
+        参照 Xshell 8:标题栏下面依次是菜单栏、工具栏、快捷连接条,再下面才是干活的地方。
+        这三层壳各有各的用处 ——
+          · 菜单栏   放不常用但要能到达的动作(设置、主题、关于)
+          · 工具栏   放高频动作(新建、连接、分屏),图标 + ToolTip
+          · 快捷条   放「一伸手就能输地址」这件事
+
+        配色不抄 Xshell 的 Windows 浅灰,仍走本项目自己的深/浅/高对比三套主题
+        (见 ThemePalette)。结构照搬,颜色不照搬。
+
         【★ 单壳结构】
         参照 MobaXterm:顶栏下面就是「左树 + 右内容」,没有视图切换按钮。
-        左边常驻一棵树(会话/主机/工具),点树上哪项,右边的内容区就换成什么。
-        顶栏那排 [工作区][终端][SFTP] 已经撤掉 —— 同一件事只该有一个入口。
+        左边常驻一棵树(会话/主机),点树上哪项,右边的内容区就换成什么。
+        同一件事只该有一个入口。
     -->
     <WindowChrome.WindowChrome>
         <WindowChrome CaptionHeight="44" ResizeBorderThickness="6"
@@ -35,12 +45,15 @@
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="44" />
+            <RowDefinition Height="27" />
+            <RowDefinition Height="32" />
+            <RowDefinition Height="32" />
             <RowDefinition Height="*" />
             <RowDefinition Height="26" />
         </Grid.RowDefinitions>
 
         <!--
-            顶栏:品牌 + 会话标签条 + 动作 + 窗口按钮。
+            第 0 行:标题栏。品牌 + 会话标签条 + 动作 + 窗口按钮。
             标签条留在顶栏 —— 跟浏览器一个位置,开着的会话一眼能扫到。
         -->
         <Border Grid.Row="0" Background="{DynamicResource BgElevBrush}"
@@ -53,7 +66,6 @@
 
                 <Grid Grid.Column="0" Margin="14,0,10,0">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -80,35 +92,14 @@
                     </StackPanel>
 
                     <!--
-                        工具图标组。
-
-                        【★ 工具从左树搬到了这里】
-                        原来工具排在左树最底下,10 项要滚动才看得全,而且跟会话、主机
-                        混在一棵树里,层级不对。工具是横向的一排东西,横幅就是横向的位置 ——
-                        挪上来之后树只剩「会话」和「主机」两段,清爽多了。
-
-                        纯图标 + ToolTip:10 项带文字的话横幅会占掉一半宽度,
-                        而左边还要留给会话标签条,挤在一起两边都读不下去。
-
-                        位置在品牌右边、标签条左边 —— 工具是「去哪一页」,
-                        标签条是「当前开着哪几个」,前者是导航,后者是状态。
+                        【这里原来有一条全局的会话标签条,现在撤掉了】
+                        分屏之后屏幕上并排着好几块,全局标签条说不清
+                        「哪个标签属于哪块屏」。改成每组自己一条标签条 ——
+                        标签条画在哪块屏上,那个标签就属于那块。
+                        见 Sessions/TabGroup.cs。
                     -->
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
-                                WindowChrome.IsHitTestVisibleInChrome="True">
-                        <StackPanel x:Name="ToolBar" Orientation="Horizontal" VerticalAlignment="Center" />
 
-                        <Border Style="{StaticResource ToolDivider}" />
-                    </StackPanel>
-
-                    <!-- 会话标签条。开着的会话都在这,能拖出去单独开窗。 -->
-                    <ScrollViewer x:Name="TabScroll" Grid.Column="2"
-                                  HorizontalScrollBarVisibility="Hidden"
-                                  VerticalScrollBarVisibility="Disabled" Margin="12,0,8,0"
-                                  WindowChrome.IsHitTestVisibleInChrome="True">
-                        <StackPanel x:Name="TabStrip" Orientation="Horizontal" VerticalAlignment="Center" />
-                    </ScrollViewer>
-
-                    <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center"
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"
                                 WindowChrome.IsHitTestVisibleInChrome="True">
                         <Button x:Name="SplitButton" Style="{StaticResource TopToolButton}" Click="OnSplit"
                                 ToolTip="左右分屏" AutomationProperties.Name="分屏">
@@ -175,8 +166,26 @@
             </Grid>
         </Border>
 
+        <!-- 第 1 行:菜单栏。Xshell 式的一级菜单,内容由代码填。 -->
+        <Border Grid.Row="1" Background="{DynamicResource MenuBarBrush}"
+                BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <chrome:MenuBar x:Name="MenuBarHost" Margin="6,0,0,0" />
+        </Border>
+
+        <!-- 第 2 行:工具栏。高频动作,纯图标 + ToolTip。 -->
+        <Border Grid.Row="2" Background="{DynamicResource ToolbarBrush}"
+                BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <StackPanel x:Name="ToolBarHost" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0" />
+        </Border>
+
+        <!-- 第 3 行:快捷连接条。输地址回车即连。 -->
+        <Border Grid.Row="3" Background="{DynamicResource QuickBarBrush}"
+                BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <chrome:QuickConnect x:Name="QuickBarHost" Margin="14,0,14,0" VerticalAlignment="Center" />
+        </Border>
+
         <!--
-            主区:左树 + 中间内容 + 右侧助手。
+            第 4 行:主区:左栏 + 中间内容 + 右侧助手。
 
             【单壳】中间那列是唯一的「内容区」,里面三样东西叠在一起:
               · TerminalViewHost —— 会话画面(标签条对应的那一格)
@@ -184,7 +193,7 @@
               · SftpViewHost     —— 文件传输
             树上点哪一项就显示哪个。
         -->
-        <Grid Grid.Row="1">
+        <Grid Grid.Row="4">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition x:Name="TreeColumn" Width="232" MinWidth="46" />
                 <ColumnDefinition Width="1" />
@@ -241,13 +250,13 @@
             用户只看到画面停在断前那一帧,像是卡死了。
             这一层本身不吃鼠标(背景留空),只有真正弹出来的那一条能点。
         -->
-        <Border x:Name="ToastLayer" Grid.Row="1" VerticalAlignment="Top" HorizontalAlignment="Right"
+        <Border x:Name="ToastLayer" Grid.Row="4" VerticalAlignment="Top" HorizontalAlignment="Right"
                 Margin="0,14,18,0" Background="Transparent">
             <StackPanel x:Name="ToastStack" Orientation="Vertical" HorizontalAlignment="Right" />
         </Border>
 
         <!-- 状态栏:左侧一个状态点 + 会话,右侧等宽数字。 -->
-        <Border Grid.Row="2" Background="{DynamicResource BgElevBrush}"
+        <Border Grid.Row="5" Background="{DynamicResource BgElevBrush}"
                 BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
             <Grid Margin="14,0,14,0">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
