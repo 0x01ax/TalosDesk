@@ -18,7 +18,6 @@
     -->
     <SolidColorBrush x:Key="MenuBarBrush" Color="#171A21" />
     <SolidColorBrush x:Key="ToolbarBrush" Color="#14171E" />
-    <SolidColorBrush x:Key="QuickBarBrush" Color="#111318" />
     <SolidColorBrush x:Key="RailBrush" Color="#0C0E13" />
 
     <SolidColorBrush x:Key="LineBrush" Color="#232833" />
@@ -996,8 +995,8 @@
         </Setter>
     </Style>
 
-    <!-- 快捷连接条里的输入框:白底一行,回车即连。 -->
-    <Style x:Key="QuickBarBox" TargetType="TextBox">
+    <!-- 搜索输入框的基础样式(树顶上那个搜索框就是基于它的)。 -->
+    <Style x:Key="SearchBoxBase" TargetType="TextBox">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
         <Setter Property="FontSize" Value="12.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
@@ -1031,15 +1030,15 @@
     <!--
         会话管理器顶上的搜索框。
 
-        比 QuickBarBox 矮一点 —— 它嵌在树里,不是一条独立的一行,
-        视觉上要比快捷条那条更"轻"。
+        比 SearchBoxBase 矮一点 —— 它嵌在树里,不是一条独立的一行,
+        视觉上要比内容区那一层更"轻"。
 
         【★ 它自己是透明的】
         外壳(圆角 + 描边 + 聚焦变色)在 SessionTree.xaml 里用 Border 自己画,
         TextBox 只负责输入那部分。所以这里的底色和描边都设为透明,
         让外壳透出来 —— 两层底色叠在一起会显得脏。
     -->
-    <Style x:Key="TreeSearchBox" TargetType="TextBox" BasedOn="{StaticResource QuickBarBox}">
+    <Style x:Key="TreeSearchBox" TargetType="TextBox" BasedOn="{StaticResource SearchBoxBase}">
         <Setter Property="Height" Value="26" />
         <Setter Property="Padding" Value="4,0,4,0" />
         <Setter Property="FontSize" Value="12" />

@@ -58,10 +58,10 @@ public partial class MainWindow : Window
     /// <summary>
     /// 左树里当前选中的工具页面。
     ///
-    /// 初始就是「主机」—— 启动时内容区显示的就是主机页,树上也该把它点亮,
-    /// 状态栏也该写「主机」而不是笼统的「工作区」。
+    /// 初始是「监控」—— 主机页整页拿掉了,启动落点是本地 shell,
+    /// 树上没有哪一项是"天然"被点亮的,先给一个中性的。
     /// </summary>
-    private SessionTree.ToolKind? _tool = SessionTree.ToolKind.Hosts;
+    private SessionTree.ToolKind? _tool = SessionTree.ToolKind.Monitor;
 
     private bool _agentOpen;
 
@@ -135,17 +135,23 @@ public partial class MainWindow : Window
             .ToList();
 
         // 视图自己不建会话:要连接、要新建、要设置,都交回窗口。
-        VaultViewHost.ConnectRequested += ConnectDevice;
-        VaultViewHost.EditHostRequested += EditDevice;
-        VaultViewHost.LocalShellRequested += NewTab;
-
-        // 视图里删了设备(或者改了分组),左树的主机组也得跟着变。
+        //
+        // 【主机页整页拿掉之后】
+        // VaultView 只剩监控/密钥/端口转发这些工具页,不再碰主机的生死。
+        // 主机的连接、新建、编辑、删除全部由左树发起(见下面 Tree.Host* 的接线)。
         VaultViewHost.HostsChanged += RebuildTree;
 
         // 左树:点哪项右边的内容区就换什么;双击主机直接连。
         Tree.SelectionChanged += OnTreeSelectionChanged;
         Tree.HostActivated += ConnectDevice;
         Tree.NewSessionRequested += () => NewTab("powershell");
+
+        // 主机的新增/编辑/删除也归左树管了 ——
+        // 主机页整页拿掉之后,左树是唯一能看到主机的地方,
+        // 这三个动作必须在这儿有出口,不然主机就没法维护了。
+        Tree.HostCreateRequested += () => EditDevice(null);
+        Tree.HostEditRequested += EditDevice;
+        Tree.HostDeleteRequested += DeleteDevice;
 
         // 会话行上的那两个动作:分离到独立窗口 / 收回主窗口。
         // 以前这两个动作只挂在顶栏标签条的右键菜单上,标签条挪位置它们就得跟着搬;
@@ -176,17 +182,12 @@ public partial class MainWindow : Window
         // 搜索框:过滤主机,状态栏报「匹配到几台」。
         //
         // 【★ 只有一个搜索框,在左树顶上】
-        // 之前主机页的工具栏里还有第二个「搜索主机」,两个框过滤同一批主机。
-        // 用户在一边敲字另一边不动,只会觉得「搜索坏了」——
-        // 所以主机页那边那个输入框撤了,改成只读的回显(见 VaultView.BuildFilterChip)。
-        // 这里的关键词同时灌给主机页,两边永远一致。
+        // 主机页整页拿掉之后,这里是全应用唯一的「搜索主机」。
+        // 之前主机页的工具栏里还有第二个,两个框过滤同一批主机 ——
+        // 用户在一边敲字另一边不动,只会觉得「搜索坏了」。
         Tree.FilterChanged += keyword =>
         {
             var count = Tree.ApplyFilter(keyword);
-
-            // 主机页跟着一起过滤。
-            VaultViewHost.ApplyHostFilter(keyword);
-            VaultViewHost.ReloadFilterChip();
 
             if (keyword.Length == 0)
             {
@@ -199,9 +200,6 @@ public partial class MainWindow : Window
                 StatusFilter.Visibility = Visibility.Visible;
             }
         };
-
-        // 主机页上那个「清除过滤」按钮:把左树的搜索框也清掉。
-        VaultViewHost.FilterCleared += () => Tree.ClearFilter();
 
         ApplyShortcuts();
         BuildMenuBar();
@@ -221,12 +219,12 @@ public partial class MainWindow : Window
         // 「标签条上的标签和屏幕上显示的对不上」。
         _workspace.Changed += RebuildTabStrip;
 
-        // 快捷连接条:提交一行输入就走连接流程;历史下拉里的条目也能直接用。
-        QuickBarHost.ConnectRequested += OnQuickConnect;
-        QuickBarHost.HistoryPicked += _ => { };
-        QuickBarHost.SetHistory(AppPreferences.Instance.QuickHistory);
-
-        ShowView(AppViewKind.Vault);
+        // 【★ 启动直接开本机 shell】
+        //
+        // 以前这里停在主机页 —— 打开就面对一屏主机卡片,想干活得先自己开一个会话。
+        // 现在默认开一个本机 PowerShell:打开就能敲命令,
+        // 想连别的机器从左树双击,主机页整页拿掉了。
+        NewTab("powershell");
 
         // 顶栏自己当标题栏(见 MainWindow.xaml 的 WindowChrome):窗口状态变了要换图标 ——
         // 最大化之后那个方块得变成"还原"的样子,否则用户没有任何地方能看出当前是哪种状态。
@@ -350,7 +348,6 @@ public partial class MainWindow : Window
     /// <summary>工作区的分区 ↔ 树上用的工具种类。</summary>
     private static SessionTree.ToolKind ToToolKind(VaultSection section) => section switch
     {
-        VaultSection.Hosts => SessionTree.ToolKind.Hosts,
         VaultSection.Monitor => SessionTree.ToolKind.Monitor,
         VaultSection.Keys => SessionTree.ToolKind.Keys,
         VaultSection.Proxies => SessionTree.ToolKind.Proxies,
@@ -382,8 +379,8 @@ public partial class MainWindow : Window
                 break;
 
             case SessionTree.TreeSelection.Tool t:
-                // 主机行的单击:打开主机页看详情。工具本身在顶栏横幅上,
-                // 但「点一台主机看它的详情」这个动作还是得从树上走。
+                // 工具页面的切换。主机页整页拿掉了,主机行的单击不再走这里 ——
+                // 主机的事(看详情/编辑/删除)都在树上就地解决。
                 ShowTool(t.Kind);
                 break;
         }
@@ -412,7 +409,6 @@ public partial class MainWindow : Window
     /// <summary>树上用的工具种类 ↔ 工作区的分区。</summary>
     private static VaultSection ToVaultSection(SessionTree.ToolKind kind) => kind switch
     {
-        SessionTree.ToolKind.Hosts => VaultSection.Hosts,
         SessionTree.ToolKind.Monitor => VaultSection.Monitor,
         SessionTree.ToolKind.Keys => VaultSection.Keys,
         SessionTree.ToolKind.Proxies => VaultSection.Proxies,
@@ -485,8 +481,13 @@ public partial class MainWindow : Window
 
     // ---- 菜单与工具栏的动作 ----
 
-    /// <summary>打开主机页(工作区的主机分区)。</summary>
-    private void ShowHostsPage() => ShowTool(SessionTree.ToolKind.Hosts);
+    /// <summary>
+    /// 新建一台主机。
+    ///
+    /// 主机页整页拿掉之后,新建主机只有一个入口:左树「主机」组标题旁边的「+」。
+    /// 菜单和工具栏也各留一个,免得用户不知道还能从那儿建。
+    /// </summary>
+    private void NewHost() => EditDevice(null);
 
     /// <summary>菜单里的「新建会话」:给一个菜单,选开什么。</summary>
     private void NewTabFromMenu()
@@ -499,13 +500,17 @@ public partial class MainWindow : Window
         menu.IsOpen = true;
     }
 
-    /// <summary>工具栏的「保存主机」:把当前选中的主机存回清单。</summary>
+    /// <summary>
+    /// 工具栏的「保存主机」:把当前选中的主机存回清单。
+    ///
+    /// 【★ 主机页拿掉之后这里改成一个说明】
+    /// 以前这个按钮是跳到主机页,让人在那里点「编辑」。
+    /// 现在主机页没了,再跳过去只会扑空 —— 所以直接说清楚从哪儿改:
+    /// 左树里右键一台主机就有「编辑」。
+    /// </summary>
     private void SaveCurrentHost()
     {
-        // 保存的是主机本身,没有「当前主机」这个概念时就没有可保存的东西。
-        // 这里退回到打开主机页 —— 用户在那里能点「编辑」存下改动。
-        ShowHostsPage();
-        Notify("在主机页里选中一台主机,再点「编辑」就能改", null, ToastKind.Info);
+        Notify("在左边的树里右键一台主机", "选「编辑」就能改", ToastKind.Info);
     }
 
     /// <summary>工具栏的「连接」:连当前选中的主机;没选中就走手动连接。</summary>
@@ -648,86 +653,7 @@ public partial class MainWindow : Window
             "关于 TalosDesk", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
-    // ---- 快捷连接条 ----
-
-    /// <summary>快捷连接条提交了一行输入。</summary>
-    private void OnQuickConnect(QuickTarget target)
-    {
-        // 先在已保存的主机里找 —— 名字、地址、别名都行。
-        var device = FindDeviceFor(target);
-        if (device is not null)
-        {
-            ConnectDevice(device);
-            RecordQuickHistory(target);
-            return;
-        }
-
-        // 没命中:当成一台新机器。参数不全就补一个对话框问清楚。
-        var user = target.User ?? LastUsedUser();
-        if (string.IsNullOrEmpty(user))
-        {
-            ConnectManual();
-            return;
-        }
-
-        var password = string.Empty;
-        if (!PasswordPrompt.TryAsk(this, $"root@{target.Host}", out password))
-            return;
-
-        var title = $"{user}@{target.Host}";
-        var options = SshOptions.FromQuick(target.Host, target.EffectivePort, user, password);
-        var tab = new SessionTab(title, () => TerminalPane.Ssh(options, title));
-        AddTab(tab);
-
-        RecordQuickHistory(target);
-    }
-
-    /// <summary>从主机清单里找一台匹配的设备。</summary>
-    private static DeviceRecord? FindDeviceFor(QuickTarget target)
-    {
-        foreach (var device in DeviceStore.Instance.Devices)
-        {
-            if (device.Protocol != HostProtocol.Ssh)
-                continue;
-
-            var name = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
-
-            // 名字对上、或者地址对上 —— 后者允许端口不同(同机不同端口也是常见事)。
-            if (string.Equals(name, target.Host, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(device.Host, target.Host, StringComparison.OrdinalIgnoreCase))
-            {
-                // 端口也写了的话得对上,不然连的是另一台。
-                if (target.Port is { } port && device.Port != port)
-                    continue;
-
-                return device;
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>上次用过的 SSH 用户名。快捷连接没写用户时用它。</summary>
-    private static string LastUsedUser()
-    {
-        var last = DeviceStore.Instance.Devices
-            .Where(d => d.Protocol == HostProtocol.Ssh && !string.IsNullOrWhiteSpace(d.User))
-            .OrderByDescending(d => d.LastConnectedAt)
-            .FirstOrDefault();
-
-        return last?.User ?? "root";
-    }
-
-    /// <summary>记一条快捷连接历史。</summary>
-    private void RecordQuickHistory(QuickTarget target)
-    {
-        var text = QuickConnectParser.Format(target, LastUsedUser());
-        AppPreferences.Instance.RecordQuickHistory(text);
-        AppPreferences.Instance.Save();
-        QuickBarHost.SetHistory(AppPreferences.Instance.QuickHistory);
-    }
-
-    // ---- Xshell 式外壳:菜单栏 / 工具栏 / 快捷连接条 ----
+    // ---- Xshell 式外壳:菜单栏 / 工具栏 ----
 
     /// <summary>
     /// 工作区页面的清单:工具种类 ↔ 页面。
@@ -740,7 +666,6 @@ public partial class MainWindow : Window
     /// </summary>
     private static readonly (SessionTree.ToolKind Kind, string Label, string IconKey)[] TopTools =
     {
-        (SessionTree.ToolKind.Hosts, "主机", "IconHosts"),
         (SessionTree.ToolKind.Monitor, "监控", "IconMonitor"),
         (SessionTree.ToolKind.Keys, "密钥", "IconKey"),
         (SessionTree.ToolKind.Proxies, "代理档", "IconProxy"),
@@ -770,7 +695,7 @@ public partial class MainWindow : Window
                 Entries = new List<MenuBar.Entry>
                 {
                     new() { Header = "新建会话", Action = () => NewTab("powershell"), Hint = "本机 PowerShell" },
-                    new() { Header = "打开主机…", Action = ShowHostsPage },
+                    new() { Header = "新建主机…", Action = NewHost },
                     new() { Header = "手动连接主机…", Action = ConnectManual },
                     new() { Header = "" },
                     new() { Header = "分离当前会话到独立窗口", Action = DetachActiveTab },
@@ -799,7 +724,6 @@ public partial class MainWindow : Window
                     new() { Header = "" },
                     new() { Header = "显示菜单栏", IsCheckable = true, IsChecked = true },
                     new() { Header = "显示工具栏", IsCheckable = true, IsChecked = true },
-                    new() { Header = "显示快捷连接条", IsCheckable = true, IsChecked = true },
                     new() { Header = "" },
                     new() { Header = "主题:深色", Action = () => SwitchTheme("dark") },
                     new() { Header = "主题:浅色", Action = () => SwitchTheme("light") },
@@ -868,7 +792,7 @@ public partial class MainWindow : Window
         ToolBarHost.Children.Clear();
 
         AddToolButton("IconNewDoc", "新建会话", NewTabFromMenu);
-        AddToolButton("IconOpenDoc", "打开主机", ShowHostsPage);
+        AddToolButton("IconPlus", "新建主机", NewHost);
         AddToolButton("IconSaveDoc", "保存主机", SaveCurrentHost);
 
         AddToolSeparator();
@@ -1009,12 +933,13 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 设备清单变了:工作区的主机页要重画,左树的主机组也要重画。
-    /// 两边都得跟着变,不然树上还挂着已经删掉的机器。
+    /// 设备清单变了:左树的主机组要重画。
+    ///
+    /// 主机页整页拿掉之后,右边不再有第二份清单,
+    /// 树上这一份就是唯一的 —— 变了就重画,没有别处要同步。
     /// </summary>
     private void RefreshHosts()
     {
-        VaultViewHost.ReloadHosts();
         RebuildTree();
     }
 
@@ -1105,7 +1030,7 @@ public partial class MainWindow : Window
         Bind("tab.prev", () => CycleTab(-1));
         Bind("tab.detach", ToggleDetachActive);
         Bind("pane.split", () => OnSplit(this, new RoutedEventArgs()));
-        Bind("view.vault", () => ShowTool(SessionTree.ToolKind.Hosts));
+        Bind("view.vault", () => ShowTool(SessionTree.ToolKind.Monitor));
         Bind("view.terminal", () => ShowView(AppViewKind.Terminal));
         Bind("view.sftp", () => ShowTool(SessionTree.ToolKind.Sftp));
         Bind("app.agent", () => OnToggleAgent(this, new RoutedEventArgs()));
@@ -1609,6 +1534,27 @@ public partial class MainWindow : Window
             return;
 
         DeviceStore.Instance.Upsert(dialog.Record);
+        RefreshHosts();
+    }
+
+    /// <summary>
+    /// 删掉一台主机。
+    ///
+    /// 主机页拿掉之后,删除的入口只剩左树上的右键菜单。
+    /// 删之前问一句 —— 主机清单是用户攒了半天的家底,
+    /// 手滑点错一次就没了,这种事一次就够记很久。
+    /// </summary>
+    private void DeleteDevice(DeviceRecord device)
+    {
+        var name = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
+
+        var answer = MessageBox.Show(
+            this, $"删除主机「{name}」?", "删除主机",
+            MessageBoxButton.OKCancel, MessageBoxImage.Question);
+        if (answer != MessageBoxResult.OK)
+            return;
+
+        DeviceStore.Instance.Remove(device);
         RefreshHosts();
     }
 
@@ -2337,7 +2283,6 @@ public partial class MainWindow : Window
     /// </summary>
     private string CurrentPageName() => _tool switch
     {
-        SessionTree.ToolKind.Hosts => "主机",
         SessionTree.ToolKind.Monitor => "监控",
         SessionTree.ToolKind.Keys => "密钥",
         SessionTree.ToolKind.Proxies => "代理档",

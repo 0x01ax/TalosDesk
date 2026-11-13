@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -16,7 +17,7 @@ namespace TalosDesk.Chrome;
 /// 【它是什么】
 /// MobaXterm 那种「左边一棵树,右边一片内容」的骨架。树上分两组:
 ///   · 会话 —— 已经开着的会话(悬停出现「分离到独立窗口」按钮)
-///   · 主机 —— 主机树(按分组),单击打开主机页,双击直接连
+///   · 主机 —— 主机树(按分组),单击浮出详情,双击直接连
 /// 选中树上的一项,右边的内容区就跟着换。
 ///
 /// 【★ 工具不再在树里】
@@ -39,6 +40,15 @@ public partial class SessionTree : UserControl
 
     /// <summary>用户双击了一台主机,要求连过去。</summary>
     public event Action<DeviceRecord>? HostActivated;
+
+    /// <summary>用户要求新建一台主机。</summary>
+    public event Action? HostCreateRequested;
+
+    /// <summary>用户要求编辑某台主机。</summary>
+    public event Action<DeviceRecord>? HostEditRequested;
+
+    /// <summary>用户要求删除某台主机。</summary>
+    public event Action<DeviceRecord>? HostDeleteRequested;
 
     /// <summary>用户要求新建一个会话。</summary>
     public event Action? NewSessionRequested;
@@ -72,10 +82,15 @@ public partial class SessionTree : UserControl
         }
     }
 
-    /// <summary>工具页面的种类。</summary>
+    /// <summary>
+    /// 工具页面的种类。
+    ///
+    /// 【★ 没有「主机」这一项】
+    /// 主机页整页拿掉了 —— 主机统一从左边这棵树选。
+    /// 这里只列还留在工作区里的那些页面(监控/密钥/…)。
+    /// </summary>
     public enum ToolKind
     {
-        Hosts,
         Monitor,
         Keys,
         Proxies,
@@ -98,6 +113,9 @@ public partial class SessionTree : UserControl
     private readonly List<UIElement> _collapsible = new();
 
     private bool _collapsed;
+
+    /// <summary>当前浮着的主机详情浮层(没有就 null)。</summary>
+    private Popup? _peek;
 
     public SessionTree()
     {
@@ -469,11 +487,100 @@ public partial class SessionTree : UserControl
         // 这时名字不能留空 —— 自动化脚本(以及屏幕阅读器)得能认出这一行。
         AutomationProperties.SetName(chip, label.Text);
 
-        // 单击 = 打开主机页看详情;双击 = 直接连。
-        chip.Click += (_, _) => SelectionChanged?.Invoke(new TreeSelection.Tool(ToolKind.Hosts));
+        // 单击 = 就地看一眼这台机器的详情;双击 = 直接连。
+        //
+        // 【★ 详情为什么是浮层,不是一页】
+        // 主机页整页拿掉了。以前点主机会跳到主机页看详情,
+        // 现在中间那块默认是本机 shell —— 让用户为了看一个字段
+        // 把正在跑的会话换掉,不值当。所以详情就贴在树这一行旁边浮出来。
+        chip.Click += (_, _) => ShowHostPeek(host, chip);
         chip.MouseDoubleClick += (_, _) => HostActivated?.Invoke(host);
 
+        // 右键:这一台机器的全套动作。
+        chip.MouseRightButtonUp += (_, _) => ShowHostMenu(chip, host);
+
         return chip;
+    }
+
+    /// <summary>
+    /// 主机行的右键菜单:连接 / 编辑 / 删除。
+    ///
+    /// 主机页拿掉之后,这个菜单就是主机在树上的「全部操作」入口 ——
+    /// 以前卡片上的那三颗按钮现在收在这儿了。
+    /// </summary>
+    private void ShowHostMenu(UIElement target, DeviceRecord host)
+    {
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = target };
+
+        menu.Items.Add(BuildMenuEntry("连接", () => HostActivated?.Invoke(host)));
+        menu.Items.Add(BuildMenuEntry("编辑", () => HostEditRequested?.Invoke(host)));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(BuildMenuEntry("删除", () => HostDeleteRequested?.Invoke(host)));
+
+        menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 在某一行主机旁边浮出详情。
+    ///
+    /// 【★ 为什么浮在树上,而不是开一页】
+    /// 中间那块默认是本机 shell。用户为了看一个字段把正在跑的会话换掉,
+    /// 不值当 —— 所以详情就贴在这一行旁边,看完点别处就没了。
+    ///
+    /// 浮层用 <see cref="Popup"/> 而不是直接往树里插一块面板:
+    /// 树是纵向滚动的,插进去的话会把下面的主机顶下去,看着像列表变了。
+    /// </summary>
+    private void ShowHostPeek(DeviceRecord host, FrameworkElement anchor)
+    {
+        ClosePeek();
+
+        var content = HostPeek.Build(
+            host,
+            onConnect: () => { ClosePeek(); HostActivated?.Invoke(host); },
+            onEdit: () => { ClosePeek(); HostEditRequested?.Invoke(host); },
+            onDelete: () => { ClosePeek(); HostDeleteRequested?.Invoke(host); });
+
+        var shell = new Border
+        {
+            Width = 268,
+            Child = content,
+            Effect = new System.Windows.Media.Effects.DropShadowEffect
+            {
+                BlurRadius = 14,
+                ShadowDepth = 3,
+                Opacity = 0.35,
+            },
+        };
+        shell.SetResourceReference(Border.BackgroundProperty, "BgElevBrush");
+        shell.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+        shell.BorderThickness = new Thickness(1);
+        shell.CornerRadius = new CornerRadius(9);
+
+        var popup = new Popup
+        {
+            Child = shell,
+            PlacementTarget = anchor,
+            Placement = PlacementMode.Right,
+            AllowsTransparency = true,
+            StaysOpen = false,
+        };
+        // 点浮层外面就收起来 —— Popup 默认就是 StaysOpen=false,
+        // 但关闭之后要把状态清干净,不然下一次打开会叠一个旧的。
+        popup.Closed += (_, _) => _peek = null;
+
+        _peek = popup;
+        popup.IsOpen = true;
+    }
+
+    /// <summary>收起当前浮着的主机详情。</summary>
+    private void ClosePeek()
+    {
+        if (_peek is null)
+            return;
+
+        var popup = _peek;
+        _peek = null;
+        popup.IsOpen = false;
     }
 
     /// <summary>分组标题行(主机树里的分组名)。</summary>
@@ -541,7 +648,7 @@ public partial class SessionTree : UserControl
         // _filter 原本只在 ApplyFilter 里赋值。而 ApplyFilter 是宿主
         // 收到 FilterChanged 之后才调的 —— 于是事件传出去的是**上一次的**关键词。
         //
-        // 后果:第一次敲字传出去的是空串,树和主机页都不过滤;
+        // 后果:第一次敲字传出去的是空串,谁都没过滤;
         // 第二次敲字传出去的还是上一次的空串……
         // 搜索框看着能打字,实际什么都没过滤掉。
         //
@@ -557,8 +664,8 @@ public partial class SessionTree : UserControl
     /// 清掉搜索框里的关键词。
     ///
     /// 【为什么需要它】
-    /// 主机页工具栏上那个「清除过滤」按钮要能把左树这里的搜索框也清掉 ——
-    /// 否则两边就不一致了:右边显示「没在过滤」,左边还写着旧关键词。
+    /// 主机统一从左树选之后,这个搜索框是全应用唯一的「搜索主机」。
+    /// 清空它只有一个入口 —— 这里。
     /// </summary>
     public void ClearFilter()
     {
@@ -566,7 +673,7 @@ public partial class SessionTree : UserControl
             return;
 
         // 直接改 Text 会触发 TextChanged,那边会把关键词通知出去,
-        // 宿主再灌回主机页 —— 一圈下来两边就同步了。
+        // 宿主据此更新状态栏的「匹配到几台」—— 一圈下来两边就同步了。
         SearchBox.Text = "";
     }
 
@@ -623,6 +730,9 @@ public partial class SessionTree : UserControl
 
     /// <summary>树上「+」:新建一个会话。</summary>
     private void OnNewSession(object sender, RoutedEventArgs e) => NewSessionRequested?.Invoke();
+
+    /// <summary>树上「+」:新建一台主机。</summary>
+    private void OnNewHost(object sender, RoutedEventArgs e) => HostCreateRequested?.Invoke();
 
     private void OnToggleCollapse(object sender, RoutedEventArgs e)
     {

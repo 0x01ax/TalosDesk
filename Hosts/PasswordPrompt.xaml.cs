@@ -22,7 +22,7 @@ public partial class PasswordPrompt : Window
     /// <summary>
     /// 临时主机(不在清单里)的口令框。
     ///
-    /// 快捷连接条输一个没保存过的地址时用得上 —— 那时没有 DeviceRecord,
+    /// 「手动连接主机…」弹窗用得上 —— 那时没有 DeviceRecord,
     /// 但弹窗要照常显示「连的是哪台」,不然用户不知道自己在给谁输口令。
     /// </summary>
     public PasswordPrompt(string target)
