@@ -38,7 +38,12 @@ public sealed class TabGroup
     public GroupDirection Direction { get; internal set; } = GroupDirection.Horizontal;
 
     /// <summary>这一组的标签条。外部往里填按钮。</summary>
-    public StackPanel StripHost { get; } = new();
+    ///
+    /// 【★ 必须是横的】
+    /// StackPanel 默认是竖的 —— 不写这一行,标签就会一个一个往下叠,
+    /// 溢出到 28px 的标签条外面去(看起来像一行行文字压在内容区上)。
+    /// WPF 里这是最容易被忽略的一个默认值。
+    public StackPanel StripHost { get; } = new() { Orientation = Orientation.Horizontal };
 
     /// <summary>这一组的显示区。当前标签的画面挂在这儿。</summary>
     public Grid ContentHost { get; } = new();
@@ -75,7 +80,12 @@ public sealed class TabGroup
             BorderThickness = new Thickness(0, 0, 0, 1),
             Child = new ScrollViewer
             {
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                // 【标签多的时候要能横向滚】
+                //
+                // 标签装不下就得能滚,不然右边那些标签直接被裁掉,
+                // 用户还以为没开那些会话。纵向一定关掉 —— 一条 28px 的
+                // 标签条竖着滚是没法用的。
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 Content = StripHost,
             },

@@ -1,0 +1,41 @@
+<UserControl x:Class="TalosDesk.Views.TransfersPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="{StaticResource UiFont}"
+             Background="Transparent">
+
+    <!--
+        左边竖条「传输」那一格的内容。
+
+        一份全局的传输流水:工作区的「文件传输」页面和会话底部的文件面板
+        往这里都记一笔,用户在一个地方就能看到「刚才都传了什么、成了没」。
+    -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid Grid.Row="0" Margin="14,12,10,4">
+            <TextBlock Text="传输" FontSize="10.5" FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextFaintBrush}"
+                       VerticalAlignment="Center" />
+            <Button x:Name="ClearButton" Style="{StaticResource ChromeButton}"
+                    HorizontalAlignment="Right" VerticalAlignment="Center"
+                    Click="OnClear" ToolTip="清掉已结束的记录"
+                    AutomationProperties.Name="清空传输记录">
+                <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconX}" Width="11" Height="11" />
+            </Button>
+        </Grid>
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel x:Name="List" Margin="10,4,6,8" />
+        </ScrollViewer>
+
+        <TextBlock x:Name="Empty" Grid.Row="1" Margin="22,10,10,10"
+                   Text="还没有传输记录" FontSize="11.5"
+                   Foreground="{DynamicResource TextFaintBrush}"
+                   TextWrapping="Wrap" />
+    </Grid>
+</UserControl>

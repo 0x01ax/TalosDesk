@@ -91,6 +91,9 @@ public partial class SessionTree : UserControl
     private IReadOnlyCollection<SessionTab> _detached = Array.Empty<SessionTab>();
     private SessionTab? _active;
 
+    /// <summary>搜索框里的关键词,空串表示不过滤。</summary>
+    private string _filter = string.Empty;
+
     /// <summary>折叠时要藏起来的文字(折叠后只剩图标)。</summary>
     private readonly List<UIElement> _collapsible = new();
 
@@ -122,6 +125,46 @@ public partial class SessionTree : UserControl
         BuildHostRows();
         ApplyCollapsed();
     }
+
+    /// <summary>
+    /// 设置搜索关键词。
+    ///
+    /// 过滤的是主机组 —— 会话不受影响:用户搜的是「找一台机器」,
+    /// 不是「在会话里找」。搜到的东西直接连,不用先在会话里翻。
+    ///
+    /// 返回值是「过滤后还剩几台主机」,调用方拿它更新状态栏。
+    /// </summary>
+    public int ApplyFilter(string keyword)
+    {
+        _filter = keyword?.Trim() ?? string.Empty;
+
+        // 会话行也要重画 —— _collapsible 是整棵树共用的,
+        // 只重画主机组的话,会话那一段的文字在折叠状态下会漏掉恢复。
+        _collapsible.Clear();
+        BuildSessionRows();
+        BuildHostRows();
+        ApplyCollapsed();
+        return _visibleHostCount;
+    }
+
+    /// <summary>过滤后露出来的主机台数。</summary>
+    private int _visibleHostCount;
+
+    /// <summary>关键词命中一个主机吗?名字、地址、分组名都算。</summary>
+    private bool Matches(DeviceRecord host, string group)
+    {
+        if (_filter.Length == 0)
+            return true;
+
+        return Contains(host.Name, _filter)
+            || Contains(host.Host, _filter)
+            || Contains(group, _filter)
+            || Contains(host.ProtocolName, _filter);
+    }
+
+    private static bool Contains(string? text, string filter) =>
+        !string.IsNullOrEmpty(text) &&
+        text.Contains(filter, StringComparison.CurrentCultureIgnoreCase);
 
     // ---- 会话组 ----
 
@@ -285,6 +328,7 @@ public partial class SessionTree : UserControl
     private void BuildHostRows()
     {
         HostList.Children.Clear();
+        _visibleHostCount = 0;
 
         var hosts = DeviceStore.Instance.Devices;
         if (hosts.Count == 0)
@@ -306,13 +350,36 @@ public partial class SessionTree : UserControl
 
         foreach (var group in grouped)
         {
-            HostList.Children.Add(BuildGroupHeader(group.Key, group.Count()));
+            // 【先过滤,再决定分组要不要露头】
+            //
+            // 分组名本身不匹配关键词、但组里有匹配的主机时,分组还是要显示 ——
+            // 否则用户搜到一台机器却看不到它在哪一组,会以为搜索坏了。
+            var matched = group.Where(h => Matches(h, group.Key)).ToList();
+            if (matched.Count == 0)
+                continue;
 
-            foreach (var host in group.OrderBy(h => string.IsNullOrWhiteSpace(h.Name) ? h.Host : h.Name,
+            HostList.Children.Add(BuildGroupHeader(group.Key, matched.Count));
+
+            foreach (var host in matched.OrderBy(h => string.IsNullOrWhiteSpace(h.Name) ? h.Host : h.Name,
                          StringComparer.CurrentCulture))
             {
                 HostList.Children.Add(BuildHostRow(host));
+                _visibleHostCount++;
             }
+        }
+
+        // 搜了个空:什么都不剩 —— 说清楚是「没匹配上」而不是「树空了」。
+        if (_visibleHostCount == 0 && _filter.Length > 0)
+        {
+            var text = new TextBlock
+            {
+                Text = $"没有匹配「{_filter}」的主机",
+                FontSize = 11.5,
+                Foreground = (Brush)FindResource("TextFaintBrush"),
+                Margin = new Thickness(22, 4, 10, 6),
+                TextWrapping = TextWrapping.Wrap,
+            };
+            HostList.Children.Add(text);
         }
     }
 
@@ -404,11 +471,63 @@ public partial class SessionTree : UserControl
         row.Children.Add(text);
         row.Children.Add(pill);
 
+        // 分组名前面一个文件夹图标 —— 让「这一段是分组」这件事一眼看得出,
+        // 不用只靠那一行小字。
+        var icon = new System.Windows.Shapes.Path
+        {
+            Style = (Style)FindResource("GlyphFit"),
+            Width = 12,
+            Height = 12,
+            Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            // 【必须置空 Fill】Path 的 Fill 默认是黑色,封闭几何不置空会变成黑块。
+            Fill = Brushes.Transparent,
+        };
+        icon.SetResourceReference(System.Windows.Shapes.Path.DataProperty, "IconFolder");
+        icon.SetResourceReference(Shape.StrokeProperty, "TextFaintBrush");
+
+        var head = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        head.Children.Add(icon);
+        head.Children.Add(row);
+
         return new Border
         {
             Margin = new Thickness(8, 8, 8, 2),
-            Child = row,
+            Child = head,
         };
+    }
+
+    // ---- 搜索 ----
+
+    /// <summary>关键词变了:重新过滤主机组。</summary>
+    private void OnSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsLoaded)
+            return;   // InitializeComponent 期间也会触发,那时候还没有设备清单
+
+        FilterChanged?.Invoke(_filter);
+    }
+
+    /// <summary>过滤条件变了,通知宿主(状态栏要显示「匹配到几台」)。</summary>
+    public event Action<string>? FilterChanged;
+
+    /// <summary>
+    /// 搜索框回车:把第一台匹配的主机连上。
+    ///
+    /// 「回车就找」比「回车就跳」更实用 —— 用户搜的往往是「就那台」,
+    /// 找到就直接连,省一次双击。
+    /// </summary>
+    private void OnSearchKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter)
+            return;
+
+        e.Handled = true;
+
+        var hosts = DeviceStore.Instance.Devices;
+        var host = hosts.FirstOrDefault(h => Matches(h, string.IsNullOrWhiteSpace(h.Group) ? "未分组" : h.Group));
+        if (host is not null)
+            HostActivated?.Invoke(host);
     }
 
     // ---- 会话行的右键菜单 ----
@@ -462,6 +581,9 @@ public partial class SessionTree : UserControl
         // 折叠后:两个组标题和分组标题都藏掉,只留图标。
         SessionHeader.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;
         HostHeader.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;
+
+        // 搜索框也藏掉 —— 46px 宽的窄条里放不下一个输入框。
+        SearchRow.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;
     }
 
     /// <summary>折叠状态变了 —— 宿主据此改左列宽度。</summary>

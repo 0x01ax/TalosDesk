@@ -46,6 +46,48 @@ public sealed class AppPreferences
     /// </summary>
     public List<string> QuickHistory { get; set; } = new();
 
+    /// <summary>
+    /// 已知**不支持 SFTP** 的主机。
+    ///
+    /// 【为什么要记】
+    /// 网络交换机这类设备往往能开 SSH 终端,但没有 SFTP 子系统 ——
+    /// 服务端对 subsystem 请求回一个 CHANNEL_FAILURE。
+    /// 如果每次连上都去试一遍,用户每次都会看到「文件面板打不开」这件事被反复重试,
+    /// 还会拖慢连接。记下来之后就只试一次。
+    ///
+    /// 键是 "host:port",因为同一台机器的不同端口可能是不同的服务。
+    /// </summary>
+    public List<string> SftpUnsupported { get; set; } = new();
+
+    /// <summary>这台机器是不是已经确认过不支持 SFTP。</summary>
+    public bool IsSftpUnsupported(string host, int port) =>
+        SftpUnsupported.Contains($"{host}:{port}");
+
+    /// <summary>记下「这台机器不支持 SFTP」。</summary>
+    public void MarkSftpUnsupported(string host, int port)
+    {
+        var key = $"{host}:{port}";
+        if (SftpUnsupported.Contains(key))
+            return;
+
+        SftpUnsupported.Add(key);
+
+        // 清单别无限长 —— 记的是「最近遇到的几台不支持的」,
+        // 攒成一份永久黑名单没意义,还把配置文件越撑越大。
+        const int max = 64;
+        while (SftpUnsupported.Count > max)
+            SftpUnsupported.RemoveAt(0);
+    }
+
+    /// <summary>
+    /// 忘掉「这台机器不支持 SFTP」这条结论。
+    ///
+    /// 有些设备升级固件之后就支持 SFTP 了(交换机刷了新版本就是这种),
+    /// 用户不该被一条永久的黑名单条目困住。
+    /// </summary>
+    public bool ClearSftpUnsupported(string host, int port) =>
+        SftpUnsupported.Remove($"{host}:{port}");
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -106,6 +148,7 @@ public sealed class AppPreferences
             prefs.Theme = "dark";
         prefs.Shortcuts ??= new Dictionary<string, string>();
         prefs.QuickHistory ??= new List<string>();
+        prefs.SftpUnsupported ??= new List<string>();
 
         // 历史最多留 10 条,多的从尾巴上砍掉。配置文件是用户能改的,
         // 这里顺手把空串和超长的也清了 —— 免得下拉里出现一排没用的行。

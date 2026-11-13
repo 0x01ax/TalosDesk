@@ -93,7 +93,13 @@
                     </Grid>
                 </Border>
 
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,4,0,8">
+                <!--
+                    本机这一栏是「下载落点」:远端的文件拖进来就存到当前目录。
+                    AllowDrop 挂在 ScrollViewer 上而不是里面的 StackPanel ——
+                    StackPanel 只跟内容一样高,拖到空白处就落不下了。
+                -->
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,4,0,8"
+                              AllowDrop="True" DragOver="OnLocalDragOver" Drop="OnLocalDrop">
                     <StackPanel x:Name="LocalList" />
                 </ScrollViewer>
             </Grid>
@@ -128,7 +134,11 @@
                     </Grid>
                 </Border>
 
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,4,0,8">
+                <!--
+                    远端这一栏是「上传落点」:本机的文件拖进来就传到当前远端目录。
+                -->
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,4,0,8"
+                              AllowDrop="True" DragOver="OnRemoteDragOver" Drop="OnRemoteDrop">
                     <StackPanel x:Name="RemoteList" />
                 </ScrollViewer>
             </Grid>
