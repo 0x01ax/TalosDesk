@@ -500,19 +500,6 @@ public partial class MainWindow : Window
         menu.IsOpen = true;
     }
 
-    /// <summary>
-    /// 工具栏的「保存主机」:把当前选中的主机存回清单。
-    ///
-    /// 【★ 主机页拿掉之后这里改成一个说明】
-    /// 以前这个按钮是跳到主机页,让人在那里点「编辑」。
-    /// 现在主机页没了,再跳过去只会扑空 —— 所以直接说清楚从哪儿改:
-    /// 左树里右键一台主机就有「编辑」。
-    /// </summary>
-    private void SaveCurrentHost()
-    {
-        Notify("在左边的树里右键一台主机", "选「编辑」就能改", ToastKind.Info);
-    }
-
     /// <summary>工具栏的「连接」:连当前选中的主机;没选中就走手动连接。</summary>
     private void ConnectFromToolbar()
     {
@@ -793,7 +780,6 @@ public partial class MainWindow : Window
 
         AddToolButton("IconNewDoc", "新建会话", NewTabFromMenu);
         AddToolButton("IconPlus", "新建主机", NewHost);
-        AddToolButton("IconSaveDoc", "保存主机", SaveCurrentHost);
 
         AddToolSeparator();
 
