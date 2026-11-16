@@ -52,7 +52,7 @@ public sealed class TabGroup
     public IReadOnlyList<SessionTab> Tabs => _tabs;
 
     /// <summary>当前显示的是哪个标签。</summary>
-    public SessionTab? Active { get; private set; }
+    public SessionTab? Active { get; internal set; }
 
     /// <summary>组的根:上面是标签条,下面是显示区。</summary>
     public Grid Root { get; }
@@ -171,11 +171,16 @@ public sealed class TabGroup
     /// 从一块屏挪到另一块屏时,旧的那处必须先放手,不然会抛
     /// 「指定的元素已经是另一个元素的逻辑子级」。
     /// </summary>
-    public void ShowContent()
+    public void ShowContent(Predicate<SessionTab>? isVisible = null)
     {
         ContentHost.Children.Clear();
 
         if (Active is not { } tab)
+            return;
+
+        // 分离出去的会话画面归独立窗口 —— 主窗口这边哪怕它还是「当前」,
+        // 也不能挂回来:一个元素两个父节点,挂回来等于把独立窗口的画面偷走。
+        if (isVisible is not null && !isVisible(tab))
             return;
 
         // 先从旧父节点摘下来 —— 跨组拖拽标签时,它还挂在原来那组的显示区里。

@@ -143,13 +143,14 @@ public partial class MainWindow : Window
 
         // 左树:点哪项右边的内容区就换什么;双击主机直接连。
         Tree.SelectionChanged += OnTreeSelectionChanged;
-        Tree.HostActivated += ConnectDevice;
+        Tree.HostActivated += device => ConnectDevice(device);
         Tree.NewSessionRequested += () => NewTab("powershell");
 
         // 主机的新增/编辑/删除也归左树管了 ——
         // 主机页整页拿掉之后,左树是唯一能看到主机的地方,
         // 这三个动作必须在这儿有出口,不然主机就没法维护了。
         Tree.HostCreateRequested += () => EditDevice(null);
+        Tree.HostCreateInGroupRequested += group => NewDeviceFrom(new DeviceRecord { Group = group });
         Tree.HostEditRequested += EditDevice;
         Tree.HostDeleteRequested += DeleteDevice;
 
@@ -204,6 +205,7 @@ public partial class MainWindow : Window
         ApplyShortcuts();
         BuildMenuBar();
         BuildToolBar();
+        InitQuickConnect();
 
         // 【工作区】
         //
@@ -796,6 +798,216 @@ public partial class MainWindow : Window
         AddToolButton("IconSliders", "设置", () => OnOpenSettings(this, new RoutedEventArgs()));
     }
 
+    // ---- 快速连接栏 ----
+
+    /// <summary>协议下拉的候选项。显示名与 DeviceRecord.ProtocolName 一致。</summary>
+    private static readonly (string Name, HostProtocol Proto)[] QuickProtocols =
+    {
+        ("SSH", HostProtocol.Ssh),
+        ("Telnet", HostProtocol.Telnet),
+        ("RDP", HostProtocol.Rdp),
+        ("VNC", HostProtocol.Vnc),
+        ("串口", HostProtocol.Serial),
+    };
+
+    private HostProtocol _quickProtocol = HostProtocol.Ssh;
+
+    /// <summary>历史翻到第几条(-1 = 没在翻,框里是用户自己敲的)。</summary>
+    private int _quickHistoryIndex = -1;
+
+    /// <summary>程序在回填历史/预填地址 —— 这时的 TextChanged 不算「用户敲了字」。</summary>
+    private bool _quickFilling;
+
+    private void InitQuickConnect()
+    {
+        var saved = AppPreferences.Instance.QuickConnectProtocol;
+        var match = QuickProtocols.FirstOrDefault(p => p.Name == saved);
+        _quickProtocol = match.Name is null ? HostProtocol.Ssh : match.Proto;
+
+        RefreshQuickProtoButton();
+        UpdateQuickHint();
+    }
+
+    private void RefreshQuickProtoButton()
+    {
+        var name = QuickProtocols.First(p => p.Proto == _quickProtocol).Name;
+        QuickProtoButton.Content = $"{name} ▾";
+    }
+
+    /// <summary>占位文字:有内容或聚焦时让位,免得光标压在字上。</summary>
+    private void UpdateQuickHint() =>
+        QuickHint.Visibility = QuickAddress.Text.Length == 0 && !QuickAddress.IsKeyboardFocusWithin
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+    private void OnQuickProto(object sender, RoutedEventArgs e)
+    {
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = QuickProtoButton };
+        foreach (var (name, proto) in QuickProtocols)
+        {
+            var item = new MenuItem
+            {
+                Header = new TextBlock { Text = name },
+                Style = (Style)FindResource("MenuItemDark"),
+            };
+            var captured = proto;
+            var capturedName = name;
+            item.Click += (_, _) =>
+            {
+                _quickProtocol = captured;
+                RefreshQuickProtoButton();
+                var prefs = AppPreferences.Instance;
+                prefs.QuickConnectProtocol = capturedName;
+                prefs.Save();
+            };
+            menu.Items.Add(item);
+        }
+
+        menu.IsOpen = true;
+    }
+
+    private void OnQuickAddressTextChanged(object sender, TextChangedEventArgs e)
+    {
+        UpdateQuickHint();
+
+        // 用户敲了字:上一次解析失败的红色描边/提示收掉,历史指针归零。
+        QuickAddress.ClearValue(BorderBrushProperty);
+        QuickAddress.ToolTip = null;
+        if (!_quickFilling)
+            _quickHistoryIndex = -1;
+    }
+
+    private void OnQuickAddressFocus(object sender, RoutedEventArgs e) => UpdateQuickHint();
+
+    private void OnQuickAddressKeyDown(object sender, KeyEventArgs e)
+    {
+        switch (e.Key)
+        {
+            case Key.Enter:
+                e.Handled = true;
+                QuickConnect();
+                break;
+            case Key.Up:
+                e.Handled = true;
+                NavigateQuickHistory(1);
+                break;
+            case Key.Down:
+                e.Handled = true;
+                NavigateQuickHistory(-1);
+                break;
+        }
+    }
+
+    /// <summary>↑ 往旧里翻,↓ 往新里退;退到头(-1)清空框。</summary>
+    private void NavigateQuickHistory(int direction)
+    {
+        var history = AppPreferences.Instance.QuickConnectHistory;
+        if (history.Count == 0)
+            return;
+
+        _quickHistoryIndex = Math.Clamp(_quickHistoryIndex + direction, -1, history.Count - 1);
+
+        _quickFilling = true;
+        QuickAddress.Text = _quickHistoryIndex < 0 ? "" : history[_quickHistoryIndex];
+        _quickFilling = false;
+        QuickAddress.CaretIndex = QuickAddress.Text.Length;
+    }
+
+    private void OnQuickHistory(object sender, RoutedEventArgs e)
+    {
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = QuickHistoryButton };
+        var history = AppPreferences.Instance.QuickConnectHistory;
+
+        if (history.Count == 0)
+        {
+            menu.Items.Add(new MenuItem
+            {
+                Header = new TextBlock { Text = "还没有连接历史" },
+                Style = (Style)FindResource("MenuItemDark"),
+                IsEnabled = false,
+            });
+        }
+        else
+        {
+            foreach (var entry in history)
+            {
+                var item = new MenuItem
+                {
+                    Header = new TextBlock { Text = entry },
+                    Style = (Style)FindResource("MenuItemDark"),
+                };
+                var captured = entry;
+                item.Click += (_, _) =>
+                {
+                    _quickFilling = true;
+                    QuickAddress.Text = captured;
+                    _quickFilling = false;
+                    QuickAddress.Focus();
+                    QuickAddress.CaretIndex = QuickAddress.Text.Length;
+                };
+                menu.Items.Add(item);
+            }
+        }
+
+        menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 回车直连:解析成临时设备(不落盘)走 ConnectDevice ——
+    /// 口令提示/记住那套逻辑原样复用。解析失败不弹窗,
+    /// 描边变红 + ToolTip 说原因,敲下一个字就恢复。
+    /// </summary>
+    private void QuickConnect()
+    {
+        var text = QuickAddress.Text.Trim();
+        if (!TryParseQuickAddress(out var record))
+            return;
+
+        ConnectDevice(record);
+
+        var prefs = AppPreferences.Instance;
+        prefs.AddQuickHistory(text);
+        prefs.Save();
+        _quickHistoryIndex = -1;
+        QuickAddress.SelectAll();
+    }
+
+    /// <summary>「存为主机」:当前地址预填进新建设备对话框,接上保存并连接那条路。</summary>
+    private void OnQuickSave(object sender, RoutedEventArgs e)
+    {
+        if (!TryParseQuickAddress(out var record))
+            return;
+
+        NewDeviceFrom(record);
+    }
+
+    /// <summary>
+    /// 解析 + 连接前置校验(RDP 必须带用户名),失败不弹窗 ——
+    /// 描边变红 + ToolTip 说原因,敲下一个字就恢复。回车直连和存为主机共用。
+    /// </summary>
+    private bool TryParseQuickAddress(out DeviceRecord record)
+    {
+        var parsed = QuickConnectParser.Parse(QuickAddress.Text, _quickProtocol, out var error);
+        var problem = parsed is null ? error : QuickConnectParser.ConnectError(parsed);
+        if (parsed is null || problem is not null)
+        {
+            QuickAddress.BorderBrush = (Brush)FindResource("DangerBrush");
+            QuickAddress.ToolTip = problem;
+            record = new DeviceRecord();
+            return false;
+        }
+
+        record = parsed;
+        return true;
+    }
+
+    /// <summary>Ctrl+K 的落点:聚焦地址框并全选,敲新地址直接覆盖。</summary>
+    private void FocusQuickAddress()
+    {
+        QuickAddress.Focus();
+        QuickAddress.SelectAll();
+    }
+
     /// <summary>
     /// 手动开/关当前会话底部的文件面板。
     ///
@@ -1021,6 +1233,7 @@ public partial class MainWindow : Window
         Bind("view.sftp", () => ShowTool(SessionTree.ToolKind.Sftp));
         Bind("app.agent", () => OnToggleAgent(this, new RoutedEventArgs()));
         Bind("app.settings", OpenSettingsDialog);
+        Bind("connect.quick", FocusQuickAddress);
 
         // 终端的几个:把用户改过的键位交给终端自己。
         var terminalShortcuts = BuildTerminalShortcuts(prefs);
@@ -1371,7 +1584,7 @@ public partial class MainWindow : Window
 
     // ---- 设备 ----
 
-    private void ConnectDevice(DeviceRecord device)
+    private void ConnectDevice(DeviceRecord device, string? passwordOverride = null)
     {
         var title = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
 
@@ -1396,8 +1609,8 @@ public partial class MainWindow : Window
         // VNC 只有口令。设备里存过就直接用,没存就当场问一次。
         if (device.Protocol == HostProtocol.Vnc)
         {
-            var vncPassword = DeviceStore.ReadPassword(device);
-            if (string.IsNullOrEmpty(vncPassword) && !PasswordPrompt.TryAsk(this, device, out vncPassword))
+            var vncPassword = FirstNonEmpty(passwordOverride, DeviceStore.ReadPassword(device));
+            if (string.IsNullOrEmpty(vncPassword) && !AskPassword(device, out vncPassword))
                 return;
 
             AddTab(new SessionTab(title, MakeVncPane(title, $"{device.Host}:{device.Port}", device.Host, device.Port, vncPassword,
@@ -1410,8 +1623,8 @@ public partial class MainWindow : Window
         // RDP 要「账号 + 口令」,没有只给口令就能进的情况。
         if (device.Protocol == HostProtocol.Rdp)
         {
-            var rdpPassword = DeviceStore.ReadPassword(device);
-            if (string.IsNullOrEmpty(rdpPassword) && !PasswordPrompt.TryAsk(this, device, out rdpPassword))
+            var rdpPassword = FirstNonEmpty(passwordOverride, DeviceStore.ReadPassword(device));
+            if (string.IsNullOrEmpty(rdpPassword) && !AskPassword(device, out rdpPassword))
                 return;
 
             AddTab(new SessionTab(title, MakeRdpPane(title, $"{device.Host}:{device.Port}",
@@ -1421,8 +1634,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        var password = DeviceStore.ReadPassword(device);
-        if (string.IsNullOrEmpty(password) && !PasswordPrompt.TryAsk(this, device, out password))
+        var password = FirstNonEmpty(passwordOverride, DeviceStore.ReadPassword(device));
+        if (string.IsNullOrEmpty(password) && !AskPassword(device, out password))
             return;
 
         var captured = password;
@@ -1430,6 +1643,35 @@ public partial class MainWindow : Window
 
         DeviceStore.Instance.Touch(device);
         RefreshHosts();
+    }
+
+    private static string? FirstNonEmpty(string? first, string? second) =>
+        !string.IsNullOrEmpty(first) ? first : second;
+
+    /// <summary>
+    /// 当场问口令。勾了「记住」且设备在清单里,就加密落盘 ——
+    /// 下次连接不再问。临时设备(快速连接栏直连、不在清单里)不落盘,
+    /// 不然「临时连一下」会静悄悄变成一台永久主机。
+    /// </summary>
+    private bool AskPassword(DeviceRecord device, out string password)
+    {
+        var prompt = new PasswordPrompt(device) { Owner = this };
+        if (prompt.ShowDialog() != true)
+        {
+            password = string.Empty;
+            return false;
+        }
+
+        password = prompt.Password;
+
+        if (prompt.Remember && DeviceStore.Instance.Devices.Any(d => d.Id == device.Id))
+        {
+            device.RememberPassword = true;
+            DeviceStore.WritePassword(device, password);
+            DeviceStore.Instance.Upsert(device);
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -1516,11 +1758,34 @@ public partial class MainWindow : Window
     private void EditDevice(DeviceRecord? device)
     {
         var dialog = new DeviceDialog(device) { Owner = this };
+        RunDeviceDialog(dialog);
+    }
+
+    /// <summary>
+    /// 预填一台新设备进对话框(快速连接栏「存为主机」/ 按分组新建)。
+    /// asNew 让标题保持「新建设备」—— 预填不是编辑。
+    /// </summary>
+    private void NewDeviceFrom(DeviceRecord prefill)
+    {
+        var dialog = new DeviceDialog(prefill, asNew: true) { Owner = this };
+        RunDeviceDialog(dialog);
+    }
+
+    /// <summary>
+    /// 设备对话框的公共后半段:落盘、刷树。
+    /// 点了「保存并连接」就紧接着连 —— 刚填的口令直接传过去,
+    /// 不再问第二次(Xshell 式一步到位)。
+    /// </summary>
+    private void RunDeviceDialog(DeviceDialog dialog)
+    {
         if (dialog.ShowDialog() != true)
             return;
 
         DeviceStore.Instance.Upsert(dialog.Record);
         RefreshHosts();
+
+        if (dialog.ConnectAfterSave)
+            ConnectDevice(dialog.Record, dialog.EnteredPassword);
     }
 
     /// <summary>
@@ -1578,7 +1843,7 @@ public partial class MainWindow : Window
         if (group is not null)
         {
             group.Activate(tab);
-            group.ShowContent();
+            group.ShowContent(t => !_detached.ContainsKey(t));
         }
 
         PaneEmpty.Visibility = Visibility.Collapsed;
@@ -1633,6 +1898,17 @@ public partial class MainWindow : Window
         window.Closed += (_, _) => ReattachTab(tab);
 
         _detached[tab] = window;
+
+        // 组里的「当前」也得让位:分离走的画面归独立窗口,
+        // 不让位的话下一次 ShowContent 会把它从独立窗口偷回主窗口。
+        if (group is not null && ReferenceEquals(group.Active, tab))
+        {
+            var next = group.Tabs.FirstOrDefault(t => !ReferenceEquals(t, tab) && !_detached.ContainsKey(t));
+            if (next is not null)
+                group.Activate(next);
+            else
+                group.Active = null;
+        }
 
         window.Show();
 
@@ -1868,6 +2144,22 @@ public partial class MainWindow : Window
         if (!IsLoaded)
             return;
 
+        // 同一件事不叠第二条:标题+正文和还在屏上的某条相同就只给它续命。
+        // 分屏两个窗格一起断、重连又失败这类场景,不然一模一样的两条糊在右上角。
+        var key = title + "\n" + body + "\n" + action;
+        foreach (var existing in ToastStack.Children.OfType<Border>())
+        {
+            if ((string?)existing.Tag != key)
+                continue;
+
+            if (_toastTimers.TryGetValue(existing, out var running))
+            {
+                running.Stop();
+                running.Start();
+            }
+            return;
+        }
+
         var bar = new Border { Style = (Style)FindResource("ToastBar") };
         bar.SetResourceReference(Border.BackgroundProperty, kind switch
         {
@@ -1918,12 +2210,13 @@ public partial class MainWindow : Window
         // 点提示条本身也能关掉 —— 用户看到了就够了。
         toast.MouseLeftButtonDown += (_, _) => RemoveToast(toast);
         toast.ToolTip = "点击关闭";
+        toast.Tag = key;
 
         ToastStack.Children.Add(toast);
 
         // 太多条会糊住半屏,留最近 4 条,老的先撤。
         while (ToastStack.Children.Count > 4)
-            ToastStack.Children.RemoveAt(0);
+            RemoveToast((UIElement)ToastStack.Children[0]);
 
         // 自己消失。断开这种要紧的事留久一点,12 秒。
         var lifetime = kind == ToastKind.Error ? TimeSpan.FromSeconds(12) : TimeSpan.FromSeconds(8);
@@ -1933,13 +2226,20 @@ public partial class MainWindow : Window
             timer.Stop();
             RemoveToast(toast);
         };
+        _toastTimers[toast] = timer;
         timer.Start();
     }
+
+    /// <summary>每条提示条的自毁计时器:去重续命和撤条停表都要找它。</summary>
+    private readonly Dictionary<Border, DispatcherTimer> _toastTimers = new();
 
     private void RemoveToast(UIElement toast)
     {
         if (ToastStack is null)
             return;
+
+        if (toast is Border bar && _toastTimers.Remove(bar, out var timer))
+            timer.Stop();
 
         ToastStack.Children.Remove(toast);
     }
@@ -1993,9 +2293,9 @@ public partial class MainWindow : Window
         // 铺进屏幕。
         _workspace.LayoutInto(PaneHost);
 
-        // 每组显示自己当前那个标签的画面。
+        // 每组显示自己当前那个标签的画面。分离出去的不挂 —— 它的画面在独立窗口里。
         foreach (var group in _workspace.Groups)
-            group.ShowContent();
+            group.ShowContent(t => !_detached.ContainsKey(t));
 
         // 「这一格是被切出来的」这个标记跟着组数走。
         var multi = _workspace.Groups.Count > 1;

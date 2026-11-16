@@ -69,7 +69,7 @@ internal static class HostPeek
             ? Field("波特率", device.BaudRate.ToString(), mono: true)
             : Field("端口", device.Port.ToString(), mono: true));
         panel.Children.Add(Field("用户", string.IsNullOrWhiteSpace(device.User) ? "—" : device.User, mono: true));
-        panel.Children.Add(Field("分组", string.IsNullOrWhiteSpace(device.Group) ? "未分组" : device.Group));
+        panel.Children.Add(Field("分组", string.IsNullOrWhiteSpace(device.Group) ? HostGroups.Ungrouped : device.Group));
         panel.Children.Add(Field("口令", device.PasswordCipher is null ? "未保存" : "已保存(DPAPI)"));
         panel.Children.Add(Field("最近连接", device.LastConnectedAt is { } time ? Humanize(time) : "还没连过"));
 

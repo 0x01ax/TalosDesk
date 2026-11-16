@@ -53,7 +53,7 @@ public sealed class DeviceRecord
     /// <summary>关掉之后不跟记住的指纹比对 —— 设备重装系统后不用手动删记录。</summary>
     public bool VerifyHostKey { get; set; } = true;
 
-    /// <summary>分组名。空串就是未分组,树形视图据此建层级。</summary>
+    /// <summary>分组名。空串就归默认分组,树形视图据此建层级。</summary>
     public string Group { get; set; } = "";
 
     /// <summary>连路要经过的代理档 Id。留空就是直连。</summary>

@@ -140,4 +140,64 @@ public class RemoteFitTests
         Assert.Equal(800, x);
         Assert.Equal(600, y);
     }
+
+    // ---- 像素对齐:差一两个像素时不缩放 ----
+
+    [Fact]
+    public void NearExactFitSnapsToOneToOne()
+    {
+        // 实测场景:宿主 1195x763,远端分辨率对齐偶数后是 1194x762。
+        // 不能为这 1px 算出 1.0008 的缩放比 —— GPU 重采样会把整屏文字拉糊。
+        Assert.True(RemoteFit.TryCompute(1195, 763, 1194, 762, out var s, out var ox, out var oy));
+
+        Assert.Equal(1.0, s, 6);
+        // 留白必须是整像素(0.5 这种半像素会让画面落在像素缝上)。
+        Assert.Equal(Math.Round(ox), ox, 6);
+        Assert.Equal(Math.Round(oy), oy, 6);
+    }
+
+    [Fact]
+    public void HostSlightlySmallerAlsoSnaps()
+    {
+        // 宿主比画面小 1~2px 也一样按 1:1 摆 —— 最多裁掉 2px,清晰比完整值钱。
+        Assert.True(RemoteFit.TryCompute(1194, 762, 1196, 764, out var s, out _, out _));
+
+        Assert.Equal(1.0, s, 6);
+    }
+
+    [Fact]
+    public void BigDifferenceStillScales()
+    {
+        // 差得远就不能硬摆 1:1 —— 该缩还是缩。
+        Assert.True(RemoteFit.TryCompute(1195, 763, 1024, 768, out var s, out _, out _));
+
+        Assert.Equal(763.0 / 768, s, 6);
+    }
+
+    [Fact]
+    public void LetterboxSnapsToPhysicalPixelGrid()
+    {
+        // 125% DPI 下留白换算成物理像素必须是整数,
+        // 不然画面整体落在半像素上,合成器重采样又是一层糊。
+        const double dpi = 1.25;
+        Assert.True(RemoteFit.TryCompute(1000.4, 700.4, 800, 600,
+            out _, out var ox, out var oy, dpi));
+
+        Assert.Equal(Math.Round(ox * dpi), ox * dpi, 6);
+        Assert.Equal(Math.Round(oy * dpi), oy * dpi, 6);
+    }
+
+    [Fact]
+    public void SnappedFitKeepsMouseMappingConsistent()
+    {
+        // 1:1 摆上去之后,鼠标换算必须和画面位置同一套口径。
+        const double hostW = 1195, hostH = 763;
+        const int cw = 1194, ch = 762;
+
+        Assert.True(RemoteFit.TryCompute(hostW, hostH, cw, ch, out _, out var ox, out var oy));
+        Assert.True(RemoteFit.TryToRemote(hostW, hostH, cw, ch, ox + 100.5, oy + 200.5, out var x, out var y));
+
+        Assert.Equal(100, x);
+        Assert.Equal(200, y);
+    }
 }

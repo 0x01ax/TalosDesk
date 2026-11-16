@@ -312,7 +312,13 @@ public sealed class TerminalPane : Grid, IDisposable
             LastOutputUtc = DateTime.UtcNow;
             Terminal.Feed(bytes);
         });
-        _session.Exited += code => Dispatcher.InvokeAsync(() => Exited?.Invoke(this, code));
+        _session.Exited += code => Dispatcher.InvokeAsync(() =>
+        {
+            // 自己 Dispose(用户关标签)也会把会话拆掉、触发 Exited ——
+            // 那是正常收工不是断开, disposed 之后不再往外报,免得弹假警报。
+            if (!_disposed)
+                Exited?.Invoke(this, code);
+        });
 
         // 【把 SSH 的「认证通过」转发出去】
         //

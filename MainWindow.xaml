@@ -174,10 +174,54 @@
             <chrome:MenuBar x:Name="MenuBarHost" Margin="6,0,0,0" />
         </Border>
 
-        <!-- 第 2 行:工具栏。高频动作,纯图标 + ToolTip。 -->
+        <!-- 第 2 行:工具栏。左边高频动作(纯图标 + ToolTip),右边快速连接栏。 -->
         <Border Grid.Row="2" Background="{DynamicResource ToolbarBrush}"
                 BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
-            <StackPanel x:Name="ToolBarHost" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0" />
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel x:Name="ToolBarHost" Grid.Column="0" Orientation="Horizontal"
+                            VerticalAlignment="Center" Margin="6,0" />
+
+                <!--
+                    【★ 快速连接栏】Xshell 式:敲 user@host:port 回车即连,不用先建主机。
+                    它和文件菜单里「手动连接主机…」的分工:这里是轻量入口(地址 + 协议),
+                    代理/私钥那些完整参数仍走手动连接对话框。临时连接不落盘,
+                    想存下来点右边的「存为主机」。
+                -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
+                            Margin="0,0,8,0">
+                    <Button x:Name="QuickProtoButton" Style="{StaticResource OutlineButton}"
+                            Height="24" MinWidth="64" Click="OnQuickProto"
+                            ToolTip="快速连接用的协议(地址里写 ssh:// 这类前缀可覆盖)"
+                            AutomationProperties.Name="快速连接协议" />
+
+                    <Grid Width="232" Margin="6,0,0,0">
+                        <TextBox x:Name="QuickAddress" Style="{StaticResource FieldBox}"
+                                 Height="24" Padding="8,2" FontSize="12"
+                                 KeyDown="OnQuickAddressKeyDown"
+                                 TextChanged="OnQuickAddressTextChanged"
+                                 GotFocus="OnQuickAddressFocus" LostFocus="OnQuickAddressFocus"
+                                 AutomationProperties.Name="快速连接地址" />
+                        <!-- 占位文字:聚焦或有内容时让位,免得光标压在字上。 -->
+                        <TextBlock x:Name="QuickHint" Text="user@host:port 或 IP,回车直连"
+                                   FontSize="11.5" Margin="9,0,0,0" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextFaintBrush}" IsHitTestVisible="False" />
+                    </Grid>
+
+                    <Button x:Name="QuickHistoryButton" Style="{StaticResource OutlineButton}"
+                            Height="24" Width="26" Margin="4,0,0,0" Content="▾"
+                            Click="OnQuickHistory" ToolTip="连接历史(输入框里 ↑/↓ 也能翻)"
+                            AutomationProperties.Name="连接历史" />
+                    <Button Style="{StaticResource OutlineButton}" Height="24" Margin="4,0,0,0"
+                            Content="存为主机" Click="OnQuickSave"
+                            ToolTip="把当前地址预填进新建设备对话框"
+                            AutomationProperties.Name="存为主机" />
+                </StackPanel>
+            </Grid>
         </Border>
 
         <!--
