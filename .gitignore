@@ -30,6 +30,7 @@ tools/**/*.log
 # ---- 根目录本机取证产物(截图 / 抓包日志 / 位图转储) ----
 /*.png
 /*.txt
+!/NativeMethods.txt
 /*.log
 /8/
 
