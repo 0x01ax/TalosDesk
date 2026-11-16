@@ -1764,7 +1764,8 @@ public sealed class RemotePane : Grid, IDisposable
         }
 
         return RemoteFit.TryToRemote(_host.ActualWidth, _host.ActualHeight,
-            _width, _height, point.X, point.Y, out x, out y);
+            _width, _height, point.X, point.Y, out x, out y,
+            VisualTreeHelper.GetDpi(this).DpiScaleX);
     }
 
     /// <summary>远端像素坐标 → 宿主画布坐标,和 <see cref="TryMapPoint"/> 互逆。</summary>
@@ -1784,7 +1785,8 @@ public sealed class RemotePane : Grid, IDisposable
         }
 
         if (!RemoteFit.TryToLocal(_host.ActualWidth, _host.ActualHeight,
-                _width, _height, x, y, out var px, out var py))
+                _width, _height, x, y, out var px, out var py,
+                VisualTreeHelper.GetDpi(this).DpiScaleX))
         {
             point = default;
             return false;
@@ -1803,9 +1805,10 @@ public sealed class RemotePane : Grid, IDisposable
     private bool TryGetScale(out double scale, out double offsetX, out double offsetY)
     {
         // 用宿主画布的尺寸,不用 _view 的 —— _view 现在是按原始像素摆的,
-        // 它自己的尺寸不是「窗口有多大」。
+        // 它自己的尺寸不是「窗口有多大」。DPI 传进去是为了留白对齐物理像素格。
         return RemoteFit.TryCompute(_host.ActualWidth, _host.ActualHeight,
-            _width, _height, out scale, out offsetX, out offsetY);
+            _width, _height, out scale, out offsetX, out offsetY,
+            VisualTreeHelper.GetDpi(this).DpiScaleX);
     }
 
     /// <summary>收到远端光标形状/可见性变化(已在 UI 线程)。</summary>

@@ -12,7 +12,15 @@ public partial class DeviceDialog : Window
 
     public DeviceRecord Record { get; }
 
-    public DeviceDialog(DeviceRecord? existing)
+    /// <summary>用户点的是「保存并连接」—— 调用方落盘后应直接发起连接。</summary>
+    public bool ConnectAfterSave { get; private set; }
+
+    /// <summary>对话框里刚填的口令。只用于本次连接,落盘与否仍由 RememberBox 决定。</summary>
+    public string EnteredPassword => PasswordBox.Password;
+
+    /// <param name="existing">要编辑的设备;null 表示全新建。</param>
+    /// <param name="asNew">预填了一台新设备(快速连接栏「存为主机」/ 按分组新建): Record 非空但仍算新建。</param>
+    public DeviceDialog(DeviceRecord? existing, bool asNew = false)
     {
         InitializeComponent();
 
@@ -21,7 +29,7 @@ public partial class DeviceDialog : Window
 
         Record = existing?.Clone() ?? new DeviceRecord();
         _protocol = Record.Protocol;
-        Title = existing is null ? "新建设备" : "编辑设备";
+        Title = existing is null || asNew ? "新建设备" : "编辑设备";
 
         NameBox.Text = Record.Name;
         HostBox.Text = Record.Host;
@@ -29,7 +37,6 @@ public partial class DeviceDialog : Window
         BaudBox.Text = Record.BaudRate.ToString();
         KeyBox.Text = Record.KeyPath;
         UserBox.Text = Record.User;
-        GroupBox.Text = Record.Group;
         NoteBox.Text = Record.Note;
         RememberBox.IsChecked = Record.RememberPassword;
         VerifyBox.IsChecked = Record.VerifyHostKey;
@@ -199,12 +206,29 @@ public partial class DeviceDialog : Window
 
     private void OnSave(object sender, RoutedEventArgs e)
     {
+        if (Commit())
+            DialogResult = true;
+    }
+
+    /// <summary>保存并连接:校验落盘同一套,只是额外告诉调用方「存完就连」。</summary>
+    private void OnSaveAndConnect(object sender, RoutedEventArgs e)
+    {
+        if (!Commit())
+            return;
+
+        ConnectAfterSave = true;
+        DialogResult = true;
+    }
+
+    /// <summary>校验并把表单写进 Record。不通过返回 false,调用方不关窗。</summary>
+    private bool Commit()
+    {
         var host = HostBox.Text.Trim();
         if (host.Length == 0)
         {
             Warn(_protocol == HostProtocol.Serial ? "串口不能为空,比如 COM3" : "主机地址不能为空");
             HostBox.Focus();
-            return;
+            return false;
         }
 
         var port = 0;
@@ -213,7 +237,7 @@ public partial class DeviceDialog : Window
         {
             Warn("端口需要是 1-65535 之间的数字");
             PortBox.Focus();
-            return;
+            return false;
         }
 
         var baud = 9600;
@@ -222,7 +246,16 @@ public partial class DeviceDialog : Window
         {
             Warn("波特率需要是 300-921600 之间的数字");
             BaudBox.Focus();
-            return;
+            return false;
+        }
+
+        // RDP 要「账号 + 口令」,空用户名存下来双击连接必然卡在远端登录 ——
+        // 和快速连接栏/手动连接对话框同一道门槛。
+        if (_protocol == HostProtocol.Rdp && UserBox.Text.Trim().Length == 0)
+        {
+            Warn("RDP 需要用户名,比如 administrator");
+            UserBox.Focus();
+            return false;
         }
 
         Record.Name = NameBox.Text.Trim();
@@ -232,7 +265,8 @@ public partial class DeviceDialog : Window
         Record.BaudRate = baud;
         Record.User = _protocol is HostProtocol.Serial or HostProtocol.Vnc ? "" : UserBox.Text.Trim();
         Record.KeyPath = _protocol == HostProtocol.Ssh ? KeyBox.Text.Trim() : "";
-        Record.Group = GroupBox.Text.Trim();
+        // 分组不在对话框里填 —— 归组靠树上的拖拽。这里不碰 Record.Group:
+        // 新建时它是空(归默认分组),编辑/按组新建时保留预填的那份。
         Record.Note = NoteBox.Text.Trim();
         Record.RememberPassword = _protocol != HostProtocol.Serial && RememberBox.IsChecked == true;
         Record.VerifyHostKey = _protocol == HostProtocol.Ssh && VerifyBox.IsChecked == true;
@@ -248,7 +282,7 @@ public partial class DeviceDialog : Window
         else if (!Record.RememberPassword)
             Record.PasswordCipher = null;
 
-        DialogResult = true;
+        return true;
     }
 
     private void OnCancel(object sender, RoutedEventArgs e) => DialogResult = false;

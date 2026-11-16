@@ -73,24 +73,11 @@
             <TextBox x:Name="UserBox" Style="{StaticResource FieldBox}" />
         </StackPanel>
 
-        <Grid Margin="0,14,0,0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-
-            <StackPanel>
-                <TextBlock Text="分组" Foreground="{DynamicResource TextDimBrush}"
-                           FontSize="11.5" Margin="0,0,0,6" />
-                <TextBox x:Name="GroupBox" Style="{StaticResource FieldBox}" />
-            </StackPanel>
-
-            <StackPanel Grid.Column="1" Margin="10,0,0,0">
-                <TextBlock Text="备注" Foreground="{DynamicResource TextDimBrush}"
-                           FontSize="11.5" Margin="0,0,0,6" />
-                <TextBox x:Name="NoteBox" Style="{StaticResource FieldBox}" />
-            </StackPanel>
-        </Grid>
+        <!-- 分组不在这里填:建组/归组都在左侧树的分组区(建组后拖进去),
+             新设备不指定就归默认分组。编辑时原有分组照旧保留。 -->
+        <TextBlock Text="备注" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="11.5" Margin="0,14,0,6" />
+        <TextBox x:Name="NoteBox" Style="{StaticResource FieldBox}" />
 
         <StackPanel x:Name="SecretPanel">
             <TextBlock x:Name="SecretLabel" Text="口令" Foreground="{DynamicResource TextDimBrush}"
@@ -127,12 +114,17 @@
                     Click="OnPickProxy" Content="直连" />
         </StackPanel>
 
+        <!--
+            【★ 保存并连接】Xshell 的核心体验:建主机的目的就是为了连上去,
+            保存完再回树里找出来双击是两步多余的活。主按钮一步到位,
+            刚填的口令直接用于本次连接;「保存」留给只想先攒清单的人。
+        -->
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
             <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"
                     Foreground="{DynamicResource TextDimBrush}" Margin="0,0,6,0" />
             <Button Style="{StaticResource FlatButton}" Content="保存" Click="OnSave"
-                    Background="{DynamicResource AccentFillBrush}"
-                    Foreground="{DynamicResource TextBrush}" />
+                    Foreground="{DynamicResource TextDimBrush}" Margin="0,0,8,0" />
+            <Button Style="{StaticResource PrimaryButton}" Content="保存并连接" Click="OnSaveAndConnect" />
         </StackPanel>
         </StackPanel>
     </Grid>

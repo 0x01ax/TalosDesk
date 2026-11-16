@@ -21,11 +21,13 @@ internal static class RemoteFit
     /// <param name="scale">缩放比:DIP / 远端像素。</param>
     /// <param name="offsetX">左侧留白(DIP)。</param>
     /// <param name="offsetY">顶部留白(DIP)。</param>
+    /// <param name="dpi">物理像素 / DIP。留白按它对齐到物理像素格,默认 1(96dpi)。</param>
     /// <returns>尺寸不合理(没量到、或画面还没来)时返回 false。</returns>
     internal static bool TryCompute(
         double hostWidth, double hostHeight,
         int contentWidth, int contentHeight,
-        out double scale, out double offsetX, out double offsetY)
+        out double scale, out double offsetX, out double offsetY,
+        double dpi = 1.0)
     {
         scale = 0;
         offsetX = 0;
@@ -36,16 +38,35 @@ internal static class RemoteFit
         if (hostWidth <= 0 || hostHeight <= 0)
             return false;
 
-        // 等比缩放:取宽高两个比例里小的那个,保证整幅画面都放得下。
-        scale = Math.Min(hostWidth / contentWidth, hostHeight / contentHeight);
-        if (scale <= 0)
-            return false;
+        // 【★ 差一两个像素时按 1:1 摆,不缩放】
+        // 远端分辨率要对齐偶数(H.264 的要求),宿主尺寸却常是奇数 ——
+        // 于是满屏时总差着 1~2px。为这一两个像素算出 1.0008 这种缩放比,
+        // GPU 就得把整幅画面双线性重采样一遍,文字从锐利变「略糊」
+        // (实测:宿主 1195x763 / 远端 1194x762,比 mstsc 糊的根因就在这)。
+        // 1:1 摆最多裁掉 2px,肉眼不可见;清晰比完整值钱。
+        if (Math.Abs(hostWidth - contentWidth) <= 2 && Math.Abs(hostHeight - contentHeight) <= 2)
+        {
+            scale = 1;
+        }
+        else
+        {
+            // 等比缩放:取宽高两个比例里小的那个,保证整幅画面都放得下。
+            scale = Math.Min(hostWidth / contentWidth, hostHeight / contentHeight);
+            if (scale <= 0)
+                return false;
+        }
 
         // 留白:多出来的地方平分,画面正好居中。
-        offsetX = (hostWidth - contentWidth * scale) / 2;
-        offsetY = (hostHeight - contentHeight * scale) / 2;
+        // 取整到物理像素格 —— 半像素的留白会让整幅画面落在像素缝上,
+        // 合成器重采样又是一层糊。
+        offsetX = SnapOffset((hostWidth - contentWidth * scale) / 2, dpi);
+        offsetY = SnapOffset((hostHeight - contentHeight * scale) / 2, dpi);
         return true;
     }
+
+    /// <summary>留白对齐到物理像素格:换算成物理像素取整,再换回 DIP。</summary>
+    private static double SnapOffset(double offsetDip, double dpi) =>
+        dpi > 0 ? Math.Round(offsetDip * dpi) / dpi : offsetDip;
 
     /// <summary>
     /// 窗格坐标 → 远端像素坐标。落在画面外返回 false。
@@ -57,13 +78,14 @@ internal static class RemoteFit
         double hostWidth, double hostHeight,
         int contentWidth, int contentHeight,
         double pointX, double pointY,
-        out int remoteX, out int remoteY)
+        out int remoteX, out int remoteY,
+        double dpi = 1.0)
     {
         remoteX = 0;
         remoteY = 0;
 
         if (!TryCompute(hostWidth, hostHeight, contentWidth, contentHeight,
-                out var scale, out var offsetX, out var offsetY))
+                out var scale, out var offsetX, out var offsetY, dpi))
             return false;
 
         var px = (pointX - offsetX) / scale;
@@ -85,13 +107,14 @@ internal static class RemoteFit
         double hostWidth, double hostHeight,
         int contentWidth, int contentHeight,
         int remoteX, int remoteY,
-        out double pointX, out double pointY)
+        out double pointX, out double pointY,
+        double dpi = 1.0)
     {
         pointX = 0;
         pointY = 0;
 
         if (!TryCompute(hostWidth, hostHeight, contentWidth, contentHeight,
-                out var scale, out var offsetX, out var offsetY))
+                out var scale, out var offsetX, out var offsetY, dpi))
             return false;
 
         pointX = offsetX + remoteX * scale;

@@ -51,6 +51,35 @@ public sealed class AppPreferences
     /// </summary>
     public List<string> SftpUnsupported { get; set; } = new();
 
+    /// <summary>
+    /// 用户建过但还没有主机的空分组。
+    ///
+    /// 【为什么不进 devices.json】
+    /// 那个文件是裸的设备数组,加字段要改存储格式还得兼容旧文件;
+    /// 空分组只是界面偏好,放这里最省事。树构建时拿它和设备里的 Group 值取并集。
+    /// </summary>
+    public List<string> HostGroups { get; set; } = new();
+
+    /// <summary>快速连接栏敲过的地址,最近优先、去重、上限 20 条。</summary>
+    public List<string> QuickConnectHistory { get; set; } = new();
+
+    /// <summary>快速连接栏上次选的协议名(SSH/Telnet/RDP/VNC/串口)。</summary>
+    public string QuickConnectProtocol { get; set; } = "SSH";
+
+    /// <summary>记一条快速连接历史:重复的提到最前,满了剔最旧。</summary>
+    public void AddQuickHistory(string entry)
+    {
+        if (string.IsNullOrWhiteSpace(entry))
+            return;
+
+        QuickConnectHistory.RemoveAll(h => string.Equals(h, entry, StringComparison.OrdinalIgnoreCase));
+        QuickConnectHistory.Insert(0, entry);
+
+        const int max = 20;
+        while (QuickConnectHistory.Count > max)
+            QuickConnectHistory.RemoveAt(QuickConnectHistory.Count - 1);
+    }
+
     /// <summary>这台机器是不是已经确认过不支持 SFTP。</summary>
     public bool IsSftpUnsupported(string host, int port) =>
         SftpUnsupported.Contains($"{host}:{port}");
@@ -140,6 +169,10 @@ public sealed class AppPreferences
             prefs.Theme = "dark";
         prefs.Shortcuts ??= new Dictionary<string, string>();
         prefs.SftpUnsupported ??= new List<string>();
+        prefs.HostGroups ??= new List<string>();
+        prefs.QuickConnectHistory ??= new List<string>();
+        if (string.IsNullOrWhiteSpace(prefs.QuickConnectProtocol))
+            prefs.QuickConnectProtocol = "SSH";
 
         return prefs;
     }

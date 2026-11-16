@@ -49,3 +49,9 @@ Windows.Win32.Media.MediaFoundation.IMFCollection
 // ---- 结构 ----
 Windows.Win32.Media.MediaFoundation.MFT_REGISTER_TYPE_INFO
 Windows.Win32.Media.MediaFoundation.MFT_OUTPUT_DATA_BUFFER
+
+// ---- 系统参数 ----
+// 双击间隔(SM_MOUSEDOUBLECLICKTIME):侧栏单击详情要等这个间隔再浮,
+// 免得浮层吞掉双击的第二下。WPF 的 SystemParameters 没暴露它。
+Windows.Win32.UI.WindowsAndMessaging.GetSystemMetrics
+Windows.Win32.UI.WindowsAndMessaging.SYSTEM_METRICS_INDEX

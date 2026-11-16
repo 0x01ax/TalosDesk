@@ -6,8 +6,12 @@ using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using TalosDesk.Hosts;
 using TalosDesk.Sessions;
+using TalosDesk.Views;
+using Windows.Win32;
+using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace TalosDesk.Chrome;
 
@@ -43,6 +47,9 @@ public partial class SessionTree : UserControl
 
     /// <summary>用户要求新建一台主机。</summary>
     public event Action? HostCreateRequested;
+
+    /// <summary>用户要求在某个分组里新建主机(参数是分组名,空串 = 默认分组)。</summary>
+    public event Action<string>? HostCreateInGroupRequested;
 
     /// <summary>用户要求编辑某台主机。</summary>
     public event Action<DeviceRecord>? HostEditRequested;
@@ -117,6 +124,14 @@ public partial class SessionTree : UserControl
     /// <summary>当前浮着的主机详情浮层(没有就 null)。</summary>
     private Popup? _peek;
 
+    /// <summary>
+    /// 单击详情的延迟定时器:等一个双击间隔再浮,
+    /// 双击的第二下落在间隔内就把浮层取消掉 —— 见 <see cref="QueueHostPeek"/>。
+    /// </summary>
+    private DispatcherTimer? _peekTimer;
+    private DeviceRecord? _peekHost;
+    private FrameworkElement? _peekAnchor;
+
     public SessionTree()
     {
         InitializeComponent();
@@ -169,6 +184,8 @@ public partial class SessionTree : UserControl
         _detached = detached;
         _active = active;
 
+        // 树要重画了,排队中的浮层锚点即将失效,取消掉。
+        CancelQueuedPeek();
         _collapsible.Clear();
         BuildSessionRows();
         BuildHostRows();
@@ -187,6 +204,7 @@ public partial class SessionTree : UserControl
     {
         _filter = keyword?.Trim() ?? string.Empty;
 
+        CancelQueuedPeek();
         // 会话行也要重画 —— _collapsible 是整棵树共用的,
         // 只重画主机组的话,会话那一段的文字在折叠状态下会漏掉恢复。
         _collapsible.Clear();
@@ -380,7 +398,8 @@ public partial class SessionTree : UserControl
         _visibleHostCount = 0;
 
         var hosts = DeviceStore.Instance.Devices;
-        if (hosts.Count == 0)
+        var persisted = AppPreferences.Instance.HostGroups;
+        if (hosts.Count == 0 && persisted.Count == 0)
         {
             HostList.Children.Add(new TextBlock
             {
@@ -392,29 +411,36 @@ public partial class SessionTree : UserControl
             return;
         }
 
-        var grouped = hosts
-            .GroupBy(h => string.IsNullOrWhiteSpace(h.Group) ? "未分组" : h.Group)
-            .OrderBy(g => g.Key == "未分组" ? 1 : 0)
-            .ThenBy(g => g.Key, StringComparer.CurrentCulture);
+        // 【★ 分组文件夹化】分组 = 设备里的 Group 值 ∪ 持久化的空分组。
+        // 空分组也要有标题行 —— 不然用户刚建的文件夹看不见,
+        // 也没法往里拖主机。
+        var byGroup = hosts
+            .GroupBy(h => string.IsNullOrWhiteSpace(h.Group) ? HostGroups.Ungrouped : h.Group)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.CurrentCultureIgnoreCase);
 
-        foreach (var group in grouped)
+        foreach (var name in HostGroups.Names(hosts, persisted))
         {
+            var members = byGroup.TryGetValue(name, out var list) ? list : new List<DeviceRecord>();
+
             // 【先过滤,再决定分组要不要露头】
-            //
-            // 分组名本身不匹配关键词、但组里有匹配的主机时,分组还是要显示 ——
+            // 组里有匹配的主机、或分组名本身命中关键词,都要显示 ——
             // 否则用户搜到一台机器却看不到它在哪一组,会以为搜索坏了。
-            var matched = group.Where(h => Matches(h, group.Key)).ToList();
-            if (matched.Count == 0)
+            var matched = members.Where(h => Matches(h, name)).ToList();
+            if (_filter.Length > 0 && matched.Count == 0 && !Contains(name, _filter))
                 continue;
 
-            HostList.Children.Add(BuildGroupHeader(group.Key, matched.Count));
+            HostList.Children.Add(BuildGroupHeader(name, matched.Count));
+            AddHostRows(matched);
+        }
 
-            foreach (var host in matched.OrderBy(h => string.IsNullOrWhiteSpace(h.Name) ? h.Host : h.Name,
-                         StringComparer.CurrentCulture))
-            {
-                HostList.Children.Add(BuildHostRow(host));
-                _visibleHostCount++;
-            }
+        // 默认分组排最后。非过滤状态下就算没有它的主机也留着标题行 ——
+        // 它是「拖出分组」的落点,没了它主机就拖不出来了。
+        var ungrouped = byGroup.TryGetValue(HostGroups.Ungrouped, out var rest) ? rest : new List<DeviceRecord>();
+        var ungroupedMatched = ungrouped.Where(h => Matches(h, HostGroups.Ungrouped)).ToList();
+        if (ungroupedMatched.Count > 0 || (_filter.Length == 0 && hosts.Count > 0))
+        {
+            HostList.Children.Add(BuildGroupHeader(HostGroups.Ungrouped, ungroupedMatched.Count));
+            AddHostRows(ungroupedMatched);
         }
 
         // 搜了个空:什么都不剩 —— 说清楚是「没匹配上」而不是「树空了」。
@@ -429,6 +455,17 @@ public partial class SessionTree : UserControl
                 TextWrapping = TextWrapping.Wrap,
             };
             HostList.Children.Add(text);
+        }
+    }
+
+    /// <summary>把一批主机按名字排序画进树,顺便计数。</summary>
+    private void AddHostRows(List<DeviceRecord> matched)
+    {
+        foreach (var host in matched.OrderBy(h => string.IsNullOrWhiteSpace(h.Name) ? h.Host : h.Name,
+                     StringComparer.CurrentCulture))
+        {
+            HostList.Children.Add(BuildHostRow(host));
+            _visibleHostCount++;
         }
     }
 
@@ -493,11 +530,40 @@ public partial class SessionTree : UserControl
         // 主机页整页拿掉了。以前点主机会跳到主机页看详情,
         // 现在中间那块默认是本机 shell —— 让用户为了看一个字段
         // 把正在跑的会话换掉,不值当。所以详情就贴在树这一行旁边浮出来。
-        chip.Click += (_, _) => ShowHostPeek(host, chip);
-        chip.MouseDoubleClick += (_, _) => HostActivated?.Invoke(host);
+        //
+        // 【★ 单击为什么要延迟一个双击间隔】
+        // 单击立刻开浮层的话,双击的第二下会被浮层吞掉(Popup 的关闭点击
+        // 不会传给底下的控件),MouseDoubleClick 永远不触发 —— 双击直连就废了。
+        // 所以单击先排队,双击在间隔内到达就取消排队直接连。
+        chip.Click += (_, _) => QueueHostPeek(host, chip);
+        chip.MouseDoubleClick += (_, _) =>
+        {
+            CancelQueuedPeek();
+            ClosePeek();
+            HostActivated?.Invoke(host);
+        };
 
         // 右键:这一台机器的全套动作。
         chip.MouseRightButtonUp += (_, _) => ShowHostMenu(chip, host);
+
+        // 【★ 拖拽归组】按住左键拖过阈值就发起拖拽,目标是分组标题行。
+        // 搜索过滤时禁用 —— 过滤态下组不完整,拖进去会落到看不见的地方。
+        Point? dragStart = null;
+        chip.PreviewMouseLeftButtonDown += (_, e) => dragStart = e.GetPosition(chip);
+        chip.PreviewMouseLeftButtonUp += (_, _) => dragStart = null;
+        chip.MouseMove += (_, e) =>
+        {
+            if (dragStart is not { } start || e.LeftButton != MouseButtonState.Pressed || _filter.Length > 0)
+                return;
+
+            var pos = e.GetPosition(chip);
+            if (Math.Abs(pos.X - start.X) < SystemParameters.MinimumHorizontalDragDistance
+                && Math.Abs(pos.Y - start.Y) < SystemParameters.MinimumVerticalDragDistance)
+                return;
+
+            dragStart = null;
+            DragDrop.DoDragDrop(chip, new DataObject("TalosHost", host.Id), DragDropEffects.Move);
+        };
 
         return chip;
     }
@@ -518,6 +584,44 @@ public partial class SessionTree : UserControl
         menu.Items.Add(BuildMenuEntry("删除", () => HostDeleteRequested?.Invoke(host)));
 
         menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 单击后把详情浮层排进队列:等一个双击间隔再开。
+    /// 间隔内来了第二下(双击)就取消 —— 浮层不挡双击直连。
+    /// </summary>
+    private void QueueHostPeek(DeviceRecord host, FrameworkElement anchor)
+    {
+        _peekHost = host;
+        _peekAnchor = anchor;
+
+        if (_peekTimer is null)
+        {
+            _peekTimer = new DispatcherTimer
+            {
+                // 系统的双击间隔(WPF 的 SystemParameters 没暴露它,走 GetSystemMetrics)。
+                // 511 = SM_MOUSEDOUBLECLICKTIME,元数据枚举里没收录这个名字,直接给值。
+                Interval = TimeSpan.FromMilliseconds(
+                    PInvoke.GetSystemMetrics((SYSTEM_METRICS_INDEX)511)),
+            };
+            _peekTimer.Tick += (_, _) =>
+            {
+                _peekTimer.Stop();
+                if (_peekHost is { } h && _peekAnchor is { } a)
+                    ShowHostPeek(h, a);
+            };
+        }
+
+        _peekTimer.Stop();
+        _peekTimer.Start();
+    }
+
+    /// <summary>取消排队中的详情浮层(双击直连 / 树重画时)。</summary>
+    private void CancelQueuedPeek()
+    {
+        _peekTimer?.Stop();
+        _peekHost = null;
+        _peekAnchor = null;
     }
 
     /// <summary>
@@ -562,19 +666,50 @@ public partial class SessionTree : UserControl
             PlacementTarget = anchor,
             Placement = PlacementMode.Right,
             AllowsTransparency = true,
-            StaysOpen = false,
+            // 【★ 不能用 StaysOpen=false】它关闭浮层时会把那次点击吞掉,
+            // 不传给底下的控件 —— 浮层开着时用户双击主机,第一下被吞,
+            // 双击就凑不齐。改成自己开着,在窗口层看「点了外面」再关,
+            // 点击照常往下传。
+            StaysOpen = true,
         };
-        // 点浮层外面就收起来 —— Popup 默认就是 StaysOpen=false,
-        // 但关闭之后要把状态清干净,不然下一次打开会叠一个旧的。
-        popup.Closed += (_, _) => _peek = null;
+
+        // 点浮层外面就收起来;窗口失焦也收 —— 浮层不该跟着用户去别的应用。
+        var owner = Window.GetWindow(this);
+        MouseButtonEventHandler? closer = null;
+        if (owner is not null)
+        {
+            closer = (_, e) =>
+            {
+                var p = e.GetPosition(shell);
+                if (p.X < 0 || p.Y < 0 || p.X >= shell.ActualWidth || p.Y >= shell.ActualHeight)
+                    ClosePeek();
+            };
+            owner.PreviewMouseDown += closer;
+            owner.Deactivated += OnOwnerDeactivated;
+        }
+
+        // 关闭之后把状态和钩子都清干净,不然下一次打开会叠一个旧的。
+        popup.Closed += (_, _) =>
+        {
+            _peek = null;
+            if (owner is not null && closer is not null)
+            {
+                owner.PreviewMouseDown -= closer;
+                owner.Deactivated -= OnOwnerDeactivated;
+            }
+        };
 
         _peek = popup;
         popup.IsOpen = true;
     }
 
-    /// <summary>收起当前浮着的主机详情。</summary>
+    private void OnOwnerDeactivated(object? sender, EventArgs e) => ClosePeek();
+
+    /// <summary>收起当前浮着的主机详情(连排队中还没浮出来的也一并取消)。</summary>
     private void ClosePeek()
     {
+        CancelQueuedPeek();
+
         if (_peek is null)
             return;
 
@@ -583,7 +718,13 @@ public partial class SessionTree : UserControl
         popup.IsOpen = false;
     }
 
-    /// <summary>分组标题行(主机树里的分组名)。</summary>
+    /// <summary>
+    /// 分组标题行:文件夹图标 + 名字 + 计数。
+    ///
+    /// 【★ 它现在是一个「文件夹」】右键出管理菜单(重命名/删除/在此新建),
+    /// 也是主机拖拽的落点 —— 拖过来时描边亮强调色,松手就归组。
+    /// BorderThickness 恒为 1(平时透明)—— 拖拽高亮时才不会把布局顶一下。
+    /// </summary>
     private Border BuildGroupHeader(string name, int count)
     {
         var text = new TextBlock
@@ -628,12 +769,151 @@ public partial class SessionTree : UserControl
         head.Children.Add(icon);
         head.Children.Add(row);
 
-        return new Border
+        var header = new Border
         {
             Margin = new Thickness(8, 8, 8, 2),
+            // 透明底也要设 —— 不设 Background 的 Border 不吃鼠标事件,右键/拖放都落不上。
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(1),
+            BorderBrush = Brushes.Transparent,
+            CornerRadius = new CornerRadius(4),
             Child = head,
+            Tag = name,
+            AllowDrop = true,
         };
+
+        header.MouseRightButtonUp += (_, _) => ShowGroupMenu(header, name);
+        header.DragOver += (_, e) =>
+        {
+            e.Effects = e.Data.GetDataPresent("TalosHost") ? DragDropEffects.Move : DragDropEffects.None;
+            if (e.Effects == DragDropEffects.Move)
+                header.SetResourceReference(Border.BorderBrushProperty, "AccentLineBrush");
+            e.Handled = true;
+        };
+        header.DragLeave += (_, _) => header.BorderBrush = Brushes.Transparent;
+        header.Drop += OnGroupDrop;
+
+        return header;
     }
+
+    /// <summary>分组标题行的右键菜单。「默认分组」是兜底段,不能重命名/删除。</summary>
+    private void ShowGroupMenu(Border header, string name)
+    {
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = header };
+
+        menu.Items.Add(BuildMenuEntry("在此新建主机…",
+            () => HostCreateInGroupRequested?.Invoke(name == HostGroups.Ungrouped ? "" : name)));
+
+        if (name != HostGroups.Ungrouped)
+        {
+            menu.Items.Add(new Separator());
+            menu.Items.Add(BuildMenuEntry("重命名分组", () => RenameGroup(name)));
+            menu.Items.Add(BuildMenuEntry("删除分组", () => DeleteGroup(name)));
+        }
+
+        menu.IsOpen = true;
+    }
+
+    /// <summary>主机拖到分组标题上:改 Group 落盘,重画树。</summary>
+    private void OnGroupDrop(object sender, DragEventArgs e)
+    {
+        var header = (Border)sender;
+        header.BorderBrush = Brushes.Transparent;
+
+        if (e.Data.GetData("TalosHost") is not string id)
+            return;
+
+        var device = DeviceStore.Instance.Devices.FirstOrDefault(d => d.Id == id);
+        if (device is null)
+            return;
+
+        var target = (string)header.Tag == HostGroups.Ungrouped ? "" : (string)header.Tag;
+        if (string.Equals(device.Group, target, StringComparison.CurrentCultureIgnoreCase))
+            return;
+
+        DeviceStore.Instance.MoveToGroup(device, target);
+        Rebuild(_tabs, _detached, _active);
+    }
+
+    // ---- 分组的生与死 ----
+
+    /// <summary>「主机」标题旁的文件夹按钮:先建一个空分组。</summary>
+    private void OnNewGroup(object sender, RoutedEventArgs e)
+    {
+        var name = PromptDialog.Ask(Window.GetWindow(this), "新建分组", "分组名称", hint: "建好后可以把主机拖进去");
+        if (name is null)
+            return;
+
+        if (name == HostGroups.Ungrouped)
+        {
+            MessageBox.Show(Window.GetWindow(this), $"「{HostGroups.Ungrouped}」是保留名,换一个吧。", "新建分组",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var prefs = AppPreferences.Instance;
+        var exists = prefs.HostGroups.Any(g => SameGroup(g, name))
+            || DeviceStore.Instance.Devices.Any(d => SameGroup(d.Group, name));
+        if (!exists)
+        {
+            prefs.HostGroups.Add(name);
+            prefs.Save();
+        }
+
+        Rebuild(_tabs, _detached, _active);
+    }
+
+    private void RenameGroup(string name)
+    {
+        var owner = Window.GetWindow(this);
+        var newName = PromptDialog.Ask(owner, "重命名分组", "新分组名称", name);
+        if (newName is null || SameGroup(newName, name))
+            return;
+
+        if (newName == HostGroups.Ungrouped)
+        {
+            MessageBox.Show(owner, $"「{HostGroups.Ungrouped}」是保留名,换一个吧。", "重命名分组",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var devices = DeviceStore.Instance.Devices;
+        var affected = devices.Where(d => SameGroup(d.Group, name)).ToList();
+        var prefs = AppPreferences.Instance;
+
+        HostGroups.Rename(devices, prefs.HostGroups, name, newName);
+
+        foreach (var device in affected)
+            DeviceStore.Instance.Upsert(device);
+        prefs.Save();
+        Rebuild(_tabs, _detached, _active);
+    }
+
+    private void DeleteGroup(string name)
+    {
+        var owner = Window.GetWindow(this);
+        var devices = DeviceStore.Instance.Devices;
+        var affected = devices.Where(d => SameGroup(d.Group, name)).ToList();
+
+        // 删的是文件夹,不是里面的机器 —— 问清楚它们会去哪。
+        var message = affected.Count > 0
+            ? $"删除分组「{name}」?组内 {affected.Count} 台主机会移到{HostGroups.Ungrouped},不会被删除。"
+            : $"删除空分组「{name}」?";
+        if (MessageBox.Show(owner, message, "删除分组", MessageBoxButton.OKCancel, MessageBoxImage.Question)
+            != MessageBoxResult.OK)
+            return;
+
+        var prefs = AppPreferences.Instance;
+        HostGroups.Delete(devices, prefs.HostGroups, name);
+
+        foreach (var device in affected)
+            DeviceStore.Instance.Upsert(device);
+        prefs.Save();
+        Rebuild(_tabs, _detached, _active);
+    }
+
+    private static bool SameGroup(string a, string b) =>
+        string.Equals(a, b, StringComparison.CurrentCultureIgnoreCase);
 
     // ---- 搜索 ----
 
@@ -691,7 +971,7 @@ public partial class SessionTree : UserControl
         e.Handled = true;
 
         var hosts = DeviceStore.Instance.Devices;
-        var host = hosts.FirstOrDefault(h => Matches(h, string.IsNullOrWhiteSpace(h.Group) ? "未分组" : h.Group));
+        var host = hosts.FirstOrDefault(h => Matches(h, string.IsNullOrWhiteSpace(h.Group) ? HostGroups.Ungrouped : h.Group));
         if (host is not null)
             HostActivated?.Invoke(host);
     }
