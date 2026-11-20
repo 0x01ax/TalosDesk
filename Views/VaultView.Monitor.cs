@@ -113,7 +113,7 @@ public partial class VaultView
         {
             Padding = new Thickness(12, 8, 12, 8),
             Margin = new Thickness(0, 0, 0, 4),
-            CornerRadius = new CornerRadius(7),
+            CornerRadius = new CornerRadius(2),
             Child = grid,
             Cursor = Cursors.Hand,
         };
@@ -161,7 +161,7 @@ public partial class VaultView
         try
         {
             var password = DeviceStore.ReadPassword(device);
-            if (string.IsNullOrEmpty(password) &&
+            if ((string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(device.User)) &&
                 !PasswordPrompt.TryAsk(Window.GetWindow(this)!, device, out password))
             {
                 password = null;
@@ -186,7 +186,7 @@ public partial class VaultView
         _monitorBusy = true;
         try
         {
-            // 串行采:同时连十几台设备对老交换机不友好,而且口令提示也没法并发。
+            // 串行采:同时连十几台设备对老交换机不友好,而且密码提示也没法并发。
             foreach (var device in DeviceStore.Instance.Devices.ToList())
             {
                 var password = DeviceStore.ReadPassword(device);

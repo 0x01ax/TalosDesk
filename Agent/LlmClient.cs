@@ -12,6 +12,15 @@ public sealed class ChatMessage
     public string? Content { get; set; }
     public List<ToolCall>? ToolCalls { get; set; }
     public string? ToolCallId { get; set; }
+
+    /// <summary>思考内容。只用于展示与历史存档,OpenAI 系不回传。</summary>
+    public string? Reasoning { get; set; }
+
+    /// <summary>
+    /// Claude 的 thinking 内容块原文(JSON 数组)。带工具的多轮里必须原样回传
+    /// (含 signature),否则接口拒绝 —— 所以单独存一份,不跟 Reasoning 混。
+    /// </summary>
+    public string? ThinkingRaw { get; set; }
 }
 
 public sealed class ToolCall
@@ -32,28 +41,106 @@ public sealed record ToolSpec(string Name, string Description, string Parameters
 /// <summary>
 /// OpenAI 兼容的 Chat Completions 客户端。
 ///
-/// 只依赖 /chat/completions 这一个接口:国内主流模型(DeepSeek、通义、Kimi 等)与
-/// 各类中转服务都兼容它,不为一两家再写一套适配层。
+/// 只依赖 /chat/completions 这一个接口:国内主流模型(DeepSeek、千问、商汤、Kimi 等)
+/// 与各类中转服务都兼容它。思考参数差异由 ThinkingWire 统一装配。
 /// </summary>
-public sealed class LlmClient
+public sealed class LlmClient : IChatClient
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(120) };
 
-    private readonly Settings _settings;
+    // 流式响应可能持续几分钟(长思考),整体超时交给链接的 CTS,不用 HttpClient 的。
+    private static readonly HttpClient HttpStream = new() { Timeout = Timeout.InfiniteTimeSpan };
 
-    public LlmClient(Settings settings) => _settings = settings;
+    private readonly ModelEndpoint _ep;
+
+    public LlmClient(ModelEndpoint ep) => _ep = ep;
+
+    public ChatUsage? LastUsage { get; private set; }
 
     public async Task<ChatMessage> ChatAsync(
         IReadOnlyList<ChatMessage> messages,
         IReadOnlyList<ToolSpec> tools,
+        Action<ChatDelta>? onDelta,
         CancellationToken ct)
+    {
+        var payload = BuildPayload(messages, tools, stream: onDelta is not null);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint())
+        {
+            Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _ep.ApiKey);
+
+        if (onDelta is null)
+        {
+            var body = await SendWholeAsync(request, ct);
+            return Parse(body);
+        }
+
+        return await SendStreamingAsync(request, onDelta, ct);
+    }
+
+    public async Task<string> VisionAsync(byte[] png, string prompt, CancellationToken ct)
     {
         var payload = new JsonObject
         {
-            ["model"] = _settings.Model,
-            ["messages"] = new JsonArray(messages.Select(m => (JsonNode)Wire(m)).ToArray()),
-            ["temperature"] = 0.2,
+            ["model"] = _ep.Model,
+            ["messages"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = new JsonArray
+                    {
+                        new JsonObject { ["type"] = "text", ["text"] = prompt },
+                        new JsonObject
+                        {
+                            ["type"] = "image_url",
+                            ["image_url"] = new JsonObject
+                            {
+                                ["url"] = "data:image/png;base64," + Convert.ToBase64String(png),
+                            },
+                        },
+                    },
+                },
+            },
         };
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint())
+        {
+            Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _ep.ApiKey);
+
+        var body = await SendWholeAsync(request, ct);
+        var reply = Parse(body);
+        return string.IsNullOrWhiteSpace(reply.Content) ? "(视觉模型没有返回内容)" : reply.Content!;
+    }
+
+    // ---- 请求装配 ----
+
+    private JsonObject BuildPayload(IReadOnlyList<ChatMessage> messages, IReadOnlyList<ToolSpec> tools, bool stream)
+    {
+        var plan = ThinkingWire.Build(_ep);
+
+        var payload = new JsonObject
+        {
+            ["model"] = plan.ModelOverride ?? _ep.Model,
+            ["messages"] = new JsonArray(messages.Select(m => (JsonNode)Wire(m)).ToArray()),
+        };
+
+        if (!plan.DropTemperature)
+            payload["temperature"] = 0.2;
+
+        if (plan.Extra is { } extra)
+        {
+            foreach (var (key, value) in extra)
+                payload[key] = value?.DeepClone();
+        }
+
+        // 用户给这个模型设了最大输出才带 max_tokens,没设就交给接口默认。
+        if (_ep.MaxOutputTokens is > 0)
+            payload["max_tokens"] = _ep.MaxOutputTokens.Value;
 
         if (tools.Count > 0)
         {
@@ -75,10 +162,26 @@ public sealed class LlmClient
             payload["tool_choice"] = "auto";
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint());
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _settings.ApiKey);
-        request.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
+        if (stream)
+        {
+            payload["stream"] = true;
+            // 末尾补一块 usage —— 不开这个,流式拿不到 token 用量。
+            payload["stream_options"] = new JsonObject { ["include_usage"] = true };
+        }
 
+        return payload;
+    }
+
+    private string Endpoint()
+    {
+        var baseUrl = _ep.BaseUrl.Trim().TrimEnd('/');
+        return baseUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
+            ? baseUrl
+            : baseUrl + "/chat/completions";
+    }
+
+    private static async Task<string> SendWholeAsync(HttpRequestMessage request, CancellationToken ct)
+    {
         HttpResponseMessage response;
         try
         {
@@ -89,20 +192,132 @@ public sealed class LlmClient
             throw new InvalidOperationException("请求模型超时");
         }
 
-        var body = await response.Content.ReadAsStringAsync(ct);
-        if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException($"模型返回 {(int)response.StatusCode}: {Shorten(body)}");
-
-        return Parse(body);
+        using (response)
+        {
+            var body = await response.Content.ReadAsStringAsync(ct);
+            if (!response.IsSuccessStatusCode)
+                throw new InvalidOperationException($"模型返回 {(int)response.StatusCode}: {Shorten(body)}");
+            return body;
+        }
     }
 
-    private string Endpoint()
+    // ---- 流式 ----
+
+    private async Task<ChatMessage> SendStreamingAsync(
+        HttpRequestMessage request, Action<ChatDelta> onDelta, CancellationToken ct)
     {
-        var baseUrl = _settings.BaseUrl.Trim().TrimEnd('/');
-        return baseUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
-            ? baseUrl
-            : baseUrl + "/chat/completions";
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromMinutes(5));
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await HttpStream.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        }
+        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new InvalidOperationException("请求模型超时");
+        }
+
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode)
+            {
+                var body = await response.Content.ReadAsStringAsync(deadline.Token);
+                throw new InvalidOperationException($"模型返回 {(int)response.StatusCode}: {Shorten(body)}");
+            }
+
+            var result = new ChatMessage { Role = "assistant" };
+            var content = new StringBuilder();
+            var reasoning = new StringBuilder();
+            var toolCalls = new SortedDictionary<int, ToolCall>();
+
+            await foreach (var data in SseReader.DataAsync(response, deadline.Token))
+            {
+                if (data == "[DONE]")
+                    break;
+
+                using var doc = JsonDocument.Parse(data);
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+                    LastUsage = ReadUsage(usage);
+
+                if (!root.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
+                    continue;
+
+                if (!choices[0].TryGetProperty("delta", out var delta))
+                    continue;
+
+                if (delta.TryGetProperty("content", out var text) && text.ValueKind == JsonValueKind.String)
+                {
+                    var piece = text.GetString();
+                    if (!string.IsNullOrEmpty(piece))
+                    {
+                        content.Append(piece);
+                        onDelta(new ChatDelta(piece, null));
+                    }
+                }
+
+                if (delta.TryGetProperty("reasoning_content", out var think) && think.ValueKind == JsonValueKind.String)
+                {
+                    var piece = think.GetString();
+                    if (!string.IsNullOrEmpty(piece))
+                    {
+                        reasoning.Append(piece);
+                        onDelta(new ChatDelta(null, piece));
+                    }
+                }
+
+                if (delta.TryGetProperty("tool_calls", out var calls) && calls.ValueKind == JsonValueKind.Array)
+                    AccumulateToolDeltas(calls, toolCalls);
+            }
+
+            result.Content = content.Length > 0 ? content.ToString() : null;
+            result.Reasoning = reasoning.Length > 0 ? reasoning.ToString() : null;
+            if (toolCalls.Count > 0)
+                result.ToolCalls = toolCalls.Values.ToList();
+            return result;
+        }
     }
+
+    /// <summary>
+    /// 工具调用的流式增量:按 index 归位,id/name 只在第一块给,
+    /// arguments 是一片片续传的 JSON 文本,拼起来才是完整参数。
+    /// </summary>
+    internal static void AccumulateToolDeltas(JsonElement calls, SortedDictionary<int, ToolCall> into)
+    {
+        foreach (var call in calls.EnumerateArray())
+        {
+            var index = call.TryGetProperty("index", out var i) && i.TryGetInt32(out var n) ? n : 0;
+            if (!into.TryGetValue(index, out var slot))
+            {
+                slot = new ToolCall();
+                into[index] = slot;
+            }
+
+            if (call.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+                slot.Id = id.GetString() ?? "";
+
+            if (!call.TryGetProperty("function", out var fn))
+                continue;
+
+            if (fn.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String)
+                slot.Function.Name += name.GetString();
+
+            if (fn.TryGetProperty("arguments", out var args) && args.ValueKind == JsonValueKind.String)
+                slot.Function.Arguments += args.GetString();
+        }
+    }
+
+    private static ChatUsage? ReadUsage(JsonElement usage)
+    {
+        var prompt = usage.TryGetProperty("prompt_tokens", out var p) && p.TryGetInt32(out var pv) ? pv : 0;
+        var completion = usage.TryGetProperty("completion_tokens", out var c) && c.TryGetInt32(out var cv) ? cv : 0;
+        return prompt == 0 && completion == 0 ? null : new ChatUsage(prompt, completion);
+    }
+
+    // ---- 整包解析 ----
 
     private static ChatMessage Parse(string body)
     {
@@ -118,6 +333,9 @@ public sealed class LlmClient
 
         if (message.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String)
             result.Content = content.GetString();
+
+        if (message.TryGetProperty("reasoning_content", out var reasoning) && reasoning.ValueKind == JsonValueKind.String)
+            result.Reasoning = reasoning.GetString();
 
         if (message.TryGetProperty("tool_calls", out var calls) && calls.ValueKind == JsonValueKind.Array)
         {
@@ -144,7 +362,7 @@ public sealed class LlmClient
 
     /// <summary>
     /// 回给模型的 assistant 消息。有 tool_calls 时 content 必须是 null,
-    /// 塞空字符串会被部分服务判成格式错误。
+    /// 塞空字符串会被部分服务判成格式错误。Reasoning 不回传。
     /// </summary>
     private static JsonObject Wire(ChatMessage message)
     {

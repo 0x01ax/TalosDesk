@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using TalosDesk.Ssh;
@@ -90,6 +91,85 @@ public class StubSshTests
         }
 
         Assert.Equal("talos-forward-echo", Encoding.ASCII.GetString(buffer));
+    }
+
+    /// <summary>
+    /// 老 Comware(H3C S5560 真机踩过):服务端只收密码,先收到 publickey 探测就把
+    /// 认证状态机卡死 —— 之后正确密码也一律拒。客户端必须先 none 拿方式清单,
+    /// 服务端没提供 publickey 就碰都不碰,哪怕设备记录里挂着私钥。
+    /// 旧代码无条件先探公钥,在这个 stub 上必失败;修复后密码首试即过。
+    /// </summary>
+    [Fact]
+    public void PasswordOnlyServerNeverSeesPublicKeyProbe()
+    {
+        using var stub = StubSsh.Start(quirk: true);
+        if (stub is null)
+            return;
+
+        var keyPath = Path.Combine(Path.GetTempPath(), "talos-quirk-" + Guid.NewGuid().ToString("N") + ".pem");
+        using (var rsa = RSA.Create(2048))
+            File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+
+        try
+        {
+            var options = new SshConnectOptions
+            {
+                Host = "127.0.0.1",
+                Port = stub.Port,
+                User = "root",
+                Password = Password,
+                KeyPath = keyPath,
+                VerifyHostKey = false,
+                Timeout = TimeSpan.FromSeconds(15),
+            };
+
+            using var forwarder = SshPortForwarder.Open(options, null, TimeSpan.FromSeconds(5));
+
+            var trace = stub.AuthTrace();
+            Assert.DoesNotContain("publickey", trace);
+            Assert.Contains("password ok", trace);
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
+    }
+
+    /// <summary>对照:服务端真提供 publickey 时,配了私钥就该走公钥,别把修复矫枉过正。</summary>
+    [Fact]
+    public void PublicKeyStillUsedWhenServerOffersIt()
+    {
+        using var stub = StubSsh.Start();
+        if (stub is null)
+            return;
+
+        var keyPath = Path.Combine(Path.GetTempPath(), "talos-pk-" + Guid.NewGuid().ToString("N") + ".pem");
+        using (var rsa = RSA.Create(2048))
+            File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+
+        try
+        {
+            var options = new SshConnectOptions
+            {
+                Host = "127.0.0.1",
+                Port = stub.Port,
+                User = "root",
+                Password = Password,
+                KeyPath = keyPath,
+                VerifyHostKey = false,
+                Timeout = TimeSpan.FromSeconds(15),
+            };
+
+            using var forwarder = SshPortForwarder.Open(options, null, TimeSpan.FromSeconds(5));
+
+            var trace = stub.AuthTrace();
+            Assert.Contains("publickey ok", trace);
+            Assert.DoesNotContain("password", trace);
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
     }
 
     private static SshPortForwarder OpenForwarder(StubSsh stub, TimeSpan heartbeat)
@@ -185,17 +265,23 @@ internal sealed class StubSsh : IDisposable
 {
     private readonly Process _process;
     private readonly string _control;
+    private readonly string? _authLog;
 
-    private StubSsh(Process process, int port, string control)
+    private StubSsh(Process process, int port, string control, string? authLog)
     {
         _process = process;
         Port = port;
         _control = control;
+        _authLog = authLog;
     }
 
     public int Port { get; }
 
-    public static StubSsh? Start([CallerFilePath] string sourceFile = "")
+    /// <summary>服务端记录的认证轨迹(每行"方式 结果")。没开 authlog 时为空。</summary>
+    public string AuthTrace() =>
+        _authLog is not null && File.Exists(_authLog) ? File.ReadAllText(_authLog) : "";
+
+    public static StubSsh? Start(bool quirk = false, [CallerFilePath] string sourceFile = "")
     {
         var script = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(sourceFile)!, "..", "tools", "stub_ssh.py"));
         if (!File.Exists(script))
@@ -206,25 +292,31 @@ internal sealed class StubSsh : IDisposable
         var ready = Path.Combine(folder, "ready.txt");
         var control = Path.Combine(folder, "mode.json");
         File.WriteAllText(control, "{\"mode\":\"ok\"}");
+        var authLog = Path.Combine(folder, "auth.log");
 
         Process process;
         try
         {
-            process = Process.Start(new ProcessStartInfo
+            var start = new ProcessStartInfo
             {
                 FileName = "python",
-                ArgumentList =
-                {
-                    script,
-                    "--password", "talos-stub",
-                    "--control", control,
-                    "--ready", ready,
-                },
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-            })!;
+            };
+            start.ArgumentList.Add(script);
+            start.ArgumentList.Add("--password");
+            start.ArgumentList.Add("talos-stub");
+            start.ArgumentList.Add("--control");
+            start.ArgumentList.Add(control);
+            start.ArgumentList.Add("--ready");
+            start.ArgumentList.Add(ready);
+            start.ArgumentList.Add("--authlog");
+            start.ArgumentList.Add(authLog);
+            if (quirk)
+                start.ArgumentList.Add("--quirk");
+            process = Process.Start(start)!;
         }
         catch (Exception)
         {
@@ -237,7 +329,7 @@ internal sealed class StubSsh : IDisposable
         for (var i = 0; i < 240; i++)
         {
             if (File.Exists(ready) && int.TryParse(File.ReadAllText(ready).Trim(), out var port))
-                return new StubSsh(process, port, control);
+                return new StubSsh(process, port, control, authLog);
 
             Thread.Sleep(100);
         }

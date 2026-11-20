@@ -38,6 +38,11 @@ internal static class AppLog
     private static Thread? _pump;
     private static int _dropped;
 
+    /// <summary>Pump 已取走一批但还没落盘(QueueLock 保护)。
+    /// Flush/Redirect 必须等它写完:不然「Flush 后一定落盘」不成立,
+    /// Redirect 还会把上一批写进新文件 —— 并行测试里真踩过。</summary>
+    private static bool _pumpBusy;
+
     /// <summary>当前实际在写的文件。写不进本地目录时会变成临时目录下的那个。</summary>
     public static string FilePath
     {
@@ -95,6 +100,8 @@ internal static class AppLog
 
         lock (IoLock)
             EmitLocked(text);
+
+        WaitPumpIdle();
     }
 
     /// <summary>退出前收尾:排空队列并关掉句柄。</summary>
@@ -111,11 +118,28 @@ internal static class AppLog
     /// <summary>测试专用:把日志改到指定文件。必须在写之前调用。</summary>
     internal static void Redirect(string path)
     {
+        // 上一批还在 Pump 手里就先等它落进旧文件,再换路径。
+        WaitPumpIdle();
         lock (IoLock)
         {
             try { _writer?.Dispose(); } catch { }
             _writer = null;
             _path = path;
+        }
+    }
+
+    /// <summary>等 Pump 把手里那批写完。有界等待:日志路径绝不能把调用方挂死。</summary>
+    private static void WaitPumpIdle()
+    {
+        for (var i = 0; i < 2000; i++)
+        {
+            lock (QueueLock)
+            {
+                if (!_pumpBusy)
+                    return;
+            }
+
+            Thread.Sleep(1);
         }
     }
 
@@ -138,13 +162,19 @@ internal static class AppLog
 
             string text;
             lock (QueueLock)
+            {
                 text = DrainLocked();
+                _pumpBusy = text.Length > 0;
+            }
 
             if (text.Length == 0)
                 continue;
 
             lock (IoLock)
                 EmitLocked(text);
+
+            lock (QueueLock)
+                _pumpBusy = false;
         }
     }
 

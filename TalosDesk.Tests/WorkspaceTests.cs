@@ -15,6 +15,9 @@ namespace TalosDesk.Tests;
 /// 工作区里要建 Grid / Border 这些 WPF 元素,而它们必须在 STA 线程上创建。
 /// xunit 默认给的是 MTA 线程池线程,所以每段都得自己换一条 STA 线程。
 /// </summary>
+// 【不能和其他 WPF 类并行跑】TabGroup 会从进程级共享 Application 解析主题资源,
+// 别的类并行换主题时这里拿到的颜色/结构状态不可信。同集合串行。
+[Collection("WPF 共享 Application")]
 public class WorkspaceTests
 {
     /// <summary>造一个最小的会话标签 —— 布局测试只关心它是不是同一个对象。</summary>
@@ -217,4 +220,77 @@ public class WorkspaceTests
 
         return result;
     }
+
+    // ---- 关闭分屏 ----
+
+    [Fact]
+    public void CloseGroupMergesTabsIntoNeighborAndKeepsSessions() => Sta.Run(() =>
+    {
+        var ws = new Workspace();
+        var first = ws.Groups[0];
+        var a = NewTab("a");
+        var b = NewTab("b");
+        first.Add(a);
+
+        var second = ws.Split(first, GroupDirection.Horizontal);
+        second.Add(b);
+
+        var receiver = ws.CloseGroup(second);
+
+        Assert.Same(first, receiver);
+        Assert.Single(ws.Groups);
+        // 会话一个不关:两个标签都还在,且都归了邻组。
+        Assert.Equal(2, ws.AllTabs.Count);
+        Assert.Contains(a, first.Tabs);
+        Assert.Contains(b, first.Tabs);
+    });
+
+    [Fact]
+    public void CloseFirstGroupFallsForwardToNextOne() => Sta.Run(() =>
+    {
+        var ws = new Workspace();
+        var first = ws.Groups[0];
+        first.Add(NewTab("a"));
+        var second = ws.Split(first, GroupDirection.Horizontal);
+        second.Add(NewTab("b"));
+
+        var receiver = ws.CloseGroup(first);
+
+        Assert.Same(second, receiver);
+        Assert.Single(ws.Groups);
+        Assert.Equal(2, ws.AllTabs.Count);
+    });
+
+    [Fact]
+    public void CloseGroupOnSingleWorkspaceIsNoop() => Sta.Run(() =>
+    {
+        var ws = new Workspace();
+        ws.Groups[0].Add(NewTab("a"));
+
+        Assert.Null(ws.CloseGroup(ws.Groups[0]));
+        Assert.Single(ws.Groups);
+        Assert.Single(ws.AllTabs);
+    });
+
+    [Fact]
+    public void CloseGroupInsideNestedSplitPromotesSibling() => Sta.Run(() =>
+    {
+        // 左块自己又上下分成两块:关掉其中一块,另一块顶上来,
+        // 右边的组不受影响 —— 树的重建不能把兄弟分支一起拆了。
+        var ws = new Workspace();
+        var left = ws.Groups[0];
+        var right = ws.Split(left, GroupDirection.Horizontal);
+        var leftTop = left;
+        var leftBottom = ws.Split(leftTop, GroupDirection.Vertical);
+        leftTop.Add(NewTab("a"));
+        leftBottom.Add(NewTab("b"));
+        right.Add(NewTab("c"));
+
+        var receiver = ws.CloseGroup(leftBottom);
+
+        Assert.Same(leftTop, receiver);
+        Assert.Equal(2, ws.Groups.Count);
+        Assert.Equal(3, ws.AllTabs.Count);
+        Assert.Contains(right, ws.Groups);
+    });
 }

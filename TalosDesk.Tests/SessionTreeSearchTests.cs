@@ -19,6 +19,9 @@ namespace TalosDesk.Tests;
 ///
 /// 所以这里模拟「敲一个字」,断言事件带出来的是这个字,而不是空串。
 /// </summary>
+// 【不能和其他 WPF 类并行跑】整个程序集共用一个 Application 和它的主题资源字典,
+// 并行时一个类装字典/换主题,另一个类的断言就拿到别人的状态 —— 假失败。同集合串行。
+[Collection("WPF 共享 Application")]
 public class SessionTreeSearchTests
 {
     /// <summary>

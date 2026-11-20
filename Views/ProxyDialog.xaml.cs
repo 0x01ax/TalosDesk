@@ -35,9 +35,9 @@ public partial class ProxyDialog : Window
         PortBox.Text = (_proxy.Port == 0 ? _proxy.DefaultPort : _proxy.Port).ToString();
         UserBox.Text = _proxy.User;
 
-        // 口令不回填到输入框:它不是给人看的。留空表示沿用已存的那份。
+        // 密码不回填到输入框:它不是给人看的。留空表示沿用已存的那份。
         if (!string.IsNullOrEmpty(_proxy.PasswordCipher))
-            PasswordBox.ToolTip = "已存口令,留空表示不改";
+            PasswordBox.ToolTip = "已存密码,留空表示不改";
 
         ApplyKind();
         RefreshDeviceButton();
@@ -88,9 +88,9 @@ public partial class ProxyDialog : Window
             ProxyKind.Jump =>
                 "先登到这台设备,再用它的 SSH 通道往目标拨。跳板设备自己也可以挂代理档,多跳就是这样串起来的。",
             ProxyKind.Socks5 =>
-                "只做 SOCKS5 的 CONNECT,不走 UDP。私有代理要用户名口令的话填在下面两格。",
+                "只做 SOCKS5 的 CONNECT,不走 UDP。私有代理要用户名密码的话填在下面两格。",
             _ =>
-                "只做 HTTP CONNECT 隧道,不转发普通 HTTP 请求。代理要认证时填用户名与口令(Basic)。",
+                "只做 HTTP CONNECT 隧道,不转发普通 HTTP 请求。代理要认证时填用户名与密码(Basic)。",
         };
     }
 
@@ -184,7 +184,7 @@ public partial class ProxyDialog : Window
             : int.Parse(PortBox.Text.Trim());
         _proxy.User = _kind == ProxyKind.Jump ? "" : UserBox.Text.Trim();
 
-        // 留空 = 不改:编辑时不该因为没重新输入就把已存口令抹掉。
+        // 留空 = 不改:编辑时不该因为没重新输入就把已存密码抹掉。
         var typed = PasswordBox.Password;
         if (typed.Length > 0)
             _proxy.WritePassword(typed);

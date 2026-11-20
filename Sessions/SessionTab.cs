@@ -126,6 +126,9 @@ public sealed class SessionTab
     public event Action<SessionTab, TerminalPane, int>? PaneExited;
     public event Action<SessionTab, TerminalPane>? PaneGridChanged;
 
+    /// <summary>终端窗格原地重连成功(历史保留)。上层据此撤「已断开」标记、刷标签条。</summary>
+    public event Action<SessionTab, TerminalPane>? PaneRevived;
+
     /// <summary>远程图形会话断开,参数是退出码。</summary>
     public event Action<SessionTab, int>? RemoteClosed;
 
@@ -164,9 +167,27 @@ public sealed class SessionTab
         InitRoot();
         _paneHost.Children.Add(_terminal);
 
-        _terminal.Exited += (p, code) => PaneExited?.Invoke(this, p, code);
+        _terminal.Exited += (p, code) =>
+        {
+            // 远端断开要标出来(标签条红点、状态栏「已断开」);
+            // 本机 shell 退出是正常收工,不标。重连成功后由 Revived 撤掉。
+            if (!p.IsLocal)
+            {
+                IsDisconnected = true;
+                DisconnectReason = "连接已断开,可回车或 Ctrl+Shift+R 原地重连";
+            }
+
+            PaneExited?.Invoke(this, p, code);
+        };
         _terminal.GridChanged += p => PaneGridChanged?.Invoke(this, p);
         _terminal.Activated += p => PaneActivated?.Invoke(this, p);
+        _terminal.Revived += p =>
+        {
+            // 画面接上了,「已断开」的状态要撤掉 —— 跟远程图形会话 Restored 一个道理。
+            IsDisconnected = false;
+            DisconnectReason = null;
+            PaneRevived?.Invoke(this, p);
+        };
     }
 
     /// <summary>远程图形会话:画面窗格直接挂上去,不参与分屏。</summary>

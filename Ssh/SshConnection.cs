@@ -18,10 +18,10 @@ public sealed class SshConnectOptions
     /// <summary>连路要经过的代理档。空就是直连。</summary>
     public ProxyRecord? Proxy { get; init; }
 
-    /// <summary>私钥文件路径。给了就先试公钥认证,失败再退回口令。</summary>
+    /// <summary>私钥文件路径。给了就先试公钥认证,失败再退回密码。</summary>
     public string? KeyPath { get; init; }
 
-    /// <summary>私钥本身带口令时用(PEM 加密格式)。</summary>
+    /// <summary>私钥本身带密码时用(PEM 加密格式)。</summary>
     public string? KeyPassphrase { get; init; }
 
     /// <summary>为 false 时只记录指纹,不跟上次比对(设备重装后免得连不上)。</summary>
@@ -38,8 +38,8 @@ public sealed class SshConnectOptions
 /// <summary>
 /// 一条已认证的 SSH 连接:一个 session 通道 + 远端 shell。
 ///
-/// 认证只支持口令类 —— 网络设备的 AAA 基本都是口令或 keyboard-interactive,
-/// 后者在华为/Cisco 上很常见(登录时先给个提示再问密码),所以口令被拒时自动降级。
+/// 认证只支持密码类 —— 网络设备的 AAA 基本都是密码或 keyboard-interactive,
+/// 后者在华为/Cisco 上很常见(登录时先给个提示再问密码),所以密码被拒时自动降级。
 /// </summary>
 public sealed class SshConnection : IDisposable
 {
@@ -160,7 +160,7 @@ public sealed class SshConnection : IDisposable
                 previous = ex;
                 log?.Invoke(
                     $"[kex] 第 {attempt} 次握手被链路改写(签名校验失败,主机密钥未变),立即重连 " +
-                    $"({attempt + 1}/{attempts}) —— 与口令无关");
+                    $"({attempt + 1}/{attempts}) —— 与密码无关");
             }
         }
     }
@@ -275,25 +275,57 @@ public sealed class SshConnection : IDisposable
         if (reply.Length == 0 || reply[0] != 6)
             throw new SshException($"服务端拒绝用户认证服务(消息 {reply[0]})");
 
-        // 有私钥就先走公钥:公钥能过就不必把口令发出去。
-        var key = LoadKey(options, log);
-        if (key is not null && TryPublicKey(transport, user, key, output, log))
-            return;
+        // 先用 none 问服务端支持哪些方式(标准客户端的做法)。
+        // 老设备(Comware 等)的认证状态机可以被它不支持的 publickey 探测卡住:
+        // 探测被拒之后,同一连接上再发正确密码也一律拒 —— 真机上踩过。
+        // 只试服务端真正提供的方式,不支持 publickey 就碰都不碰。
+        var methods = AskMethods(transport, user, output);
+        if (methods is null)
+            return; // none 直接过了(免认证设备)
 
-        // 私钥文件没配或没被接受时,看看 ssh-agent 里有没有能用的密钥(需服务端已授权对应公钥)。
-        if (TryAgentKeys(transport, user, output, log))
-            return;
+        // 有私钥就先走公钥:公钥能过就不必把密码发出去。
+        if (Array.IndexOf(methods, "publickey") >= 0)
+        {
+            var key = LoadKey(options, log);
+            if (key is not null && TryPublicKey(transport, user, key, output, log))
+                return;
 
-        transport.WriteMessage(new SshWriter()
-            .Byte(50)
-            .String(user)
-            .String("ssh-connection")
-            .String("password")
-            .Bool(false)
-            .String(password)
-            .ToArray());
+            // 私钥文件没配或没被接受时,看看 ssh-agent 里有没有能用的密钥(需服务端已授权对应公钥)。
+            if (TryAgentKeys(transport, user, output, log))
+                return;
+        }
 
         var triedKeyboard = false;
+        if (Array.IndexOf(methods, "password") >= 0)
+        {
+            transport.WriteMessage(new SshWriter()
+                .Byte(50)
+                .String(user)
+                .String("ssh-connection")
+                .String("password")
+                .Bool(false)
+                .String(password)
+                .ToArray());
+        }
+        else if (Array.IndexOf(methods, "keyboard-interactive") >= 0)
+        {
+            triedKeyboard = true;
+            transport.WriteMessage(new SshWriter()
+                .Byte(50)
+                .String(user)
+                .String("ssh-connection")
+                .String("keyboard-interactive")
+                .String("")
+                .String("")
+                .ToArray());
+        }
+        else
+        {
+            throw new SshException(
+                methods.Length == 0
+                    ? "认证失败,服务端没有给出可用的认证方式"
+                    : $"认证失败,服务端可接受的方式: {string.Join(", ", methods)}");
+        }
 
         while (true)
         {
@@ -321,11 +353,11 @@ public sealed class SshConnection : IDisposable
 
                 case 51: // USERAUTH_FAILURE
                 {
-                    var methods = new SshReader(message, 1).NameList();
-                    if (!triedKeyboard && Array.IndexOf(methods, "keyboard-interactive") >= 0)
+                    var next = new SshReader(message, 1).NameList();
+                    if (!triedKeyboard && Array.IndexOf(next, "keyboard-interactive") >= 0)
                     {
                         triedKeyboard = true;
-                        log?.Invoke("口令认证被拒,改用 keyboard-interactive");
+                        log?.Invoke("密码认证被拒,改用 keyboard-interactive");
                         transport.WriteMessage(new SshWriter()
                             .Byte(50)
                             .String(user)
@@ -338,9 +370,9 @@ public sealed class SshConnection : IDisposable
                     }
 
                     throw new SshException(
-                        methods.Length == 0
+                        next.Length == 0
                             ? "认证失败,服务端没有给出可用的认证方式"
-                            : $"认证失败,服务端可接受的方式: {string.Join(", ", methods)}");
+                            : $"认证失败,服务端可接受的方式: {string.Join(", ", next)}");
                 }
 
                 default:
@@ -351,8 +383,46 @@ public sealed class SshConnection : IDisposable
     }
 
     /// <summary>
-    /// 读私钥。读不出来不算致命错误 —— 只要还有口令可以试;
-    /// 但如果既能用私钥又没口令,那就直接报私钥的真实原因,别让人去猜“认证失败”。
+    /// none 探测:拿服务端可继续的认证方式清单。回 52 表示免认证直接过(返回 null)。
+    /// 路上的横幅先打出来,别吞了设备的登录公告。
+    /// </summary>
+    private static string[]? AskMethods(SshTransport transport, string user, Action<byte[]> output)
+    {
+        transport.WriteMessage(new SshWriter()
+            .Byte(50)
+            .String(user)
+            .String("ssh-connection")
+            .String("none")
+            .ToArray());
+
+        while (true)
+        {
+            var message = transport.ReadMessage();
+            if (message.Length == 0)
+                continue;
+
+            switch (message[0])
+            {
+                case 52:
+                    return null;
+                case 53:
+                {
+                    var banner = new SshReader(message, 1).Text();
+                    if (banner.Length > 0)
+                        output(Encoding.UTF8.GetBytes(banner.Replace("\n", "\r\n") + "\r\n"));
+                    break;
+                }
+                case 51:
+                    return new SshReader(message, 1).NameList();
+                default:
+                    throw new SshException($"认证探测收到意外消息 {message[0]}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// 读私钥。读不出来不算致命错误 —— 只要还有密码可以试;
+    /// 但如果既能用私钥又没密码,那就直接报私钥的真实原因,别让人去猜“认证失败”。
     /// </summary>
     private static ISshSigningKey? LoadKey(SshConnectOptions options, Action<string>? log)
     {
@@ -370,14 +440,14 @@ public sealed class SshConnection : IDisposable
             if (string.IsNullOrEmpty(options.Password))
                 throw new SshException($"私钥没有用上: {ex.Message}", ex);
 
-            log?.Invoke($"私钥没有用上({ex.Message}),改试口令");
+            log?.Invoke($"私钥没有用上({ex.Message}),改试密码");
             return null;
         }
     }
 
     /// <summary>
     /// 公钥认证:先发不带签名的探测包(RFC 4252 允许),服务端回 PK_OK 再补签名。
-    /// 返回 false 表示这种方式走不通,调用方接着试口令。
+    /// 返回 false 表示这种方式走不通,调用方接着试密码。
     /// </summary>
     private static bool TryPublicKey(SshTransport transport, string user, ISshSigningKey key,
         Action<byte[]> output, Action<string>? log)
@@ -398,7 +468,7 @@ public sealed class SshConnection : IDisposable
 
         if (answer[0] != 60)
         {
-            log?.Invoke($"公钥认证没被接受(消息 {answer[0]}),改试口令");
+            log?.Invoke($"公钥认证没被接受(消息 {answer[0]}),改试密码");
             return false;
         }
 
@@ -430,13 +500,13 @@ public sealed class SshConnection : IDisposable
         if (final[0] == 52)
             return true;
 
-        log?.Invoke($"公钥认证被拒(消息 {final[0]}),改试口令");
+        log?.Invoke($"公钥认证被拒(消息 {final[0]}),改试密码");
         return false;
     }
 
     /// <summary>
     /// 遍历 ssh-agent 里已加载的公钥逐个尝试 publickey 认证,命中(服务端已授权该公钥)即返回 true。
-    /// agent 不可用、没有密钥或全部被拒则返回 false,调用方继续走口令(标准客户端行为)。
+    /// agent 不可用、没有密钥或全部被拒则返回 false,调用方继续走密码(标准客户端行为)。
     /// </summary>
     private static bool TryAgentKeys(SshTransport transport, string user, Action<byte[]> output, Action<string>? log)
     {

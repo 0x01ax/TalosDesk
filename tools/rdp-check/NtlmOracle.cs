@@ -8,12 +8,12 @@ namespace RdpCheck;
 /// 本地 NTLM 对照台:用系统 SSPI 起一个真正的 NTLM 服务端(AcceptSecurityContext),
 /// 让它收我们生成的 Type3。
 ///
-/// 用途:把「我们 Type3 构造错了」和「服务端那边口令不对」这两种情况彻底分开 ——
+/// 用途:把「我们 Type3 构造错了」和「服务端那边密码不对」这两种情况彻底分开 ——
 /// 不连任何远程机器,全在本机内存里跑,不会触发账号锁定。
 ///
 /// 判定:
-///   0            → 系统认了我们的 Type3,说明构造正确、口令哈希算对了
-///   0xC000006A   → 系统说「登录失败」,说明我们的 Type3 算出的 NT 响应和口令对不上(构造有偏差)
+///   0            → 系统认了我们的 Type3,说明构造正确、密码哈希算对了
+///   0xC000006A   → 系统说「登录失败」,说明我们的 Type3 算出的 NT 响应和密码对不上(构造有偏差)
 ///   0x80090308   → 系统说「令牌非法」,说明 Type3 的字节结构就不对
 /// </summary>
 internal static class NtlmOracle
@@ -157,7 +157,7 @@ internal static class NtlmOracle
             if (code == 0)
                 Console.WriteLine("★ 我们的 Type3 被系统认了 —— 构造没问题,口径令和服务端不一致");
             else if (code == unchecked((int)0xC000006A))
-                Console.WriteLine("→ 系统说登录失败:我们算出的 NT 响应和给定口令对不上,Type3 构造有偏差");
+                Console.WriteLine("→ 系统说登录失败:我们算出的 NT 响应和给定密码对不上,Type3 构造有偏差");
             else if (code == unchecked((int)0x80090308))
                 Console.WriteLine("→ 系统说令牌非法:Type3 的字节结构就不对");
 
@@ -186,8 +186,8 @@ internal static class NtlmOracle
         unchecked((int)0x8009030C) => "(SEC_E_ILLEGAL_MESSAGE:消息非法)",
         unchecked((int)0x8009030F) => "(SEC_E_MESSAGE_ALTERED:消息被改)",
         unchecked((int)0x80090331) => "(SEC_E_ALGORITHM_MISMATCH:算法不匹配)",
-        unchecked((int)0xC000006A) => "(登录失败:用户名或口令不对)",
-        unchecked((int)0xC000006D) => "(登录失败:用户名或口令不对)",
+        unchecked((int)0xC000006A) => "(登录失败:用户名或密码不对)",
+        unchecked((int)0xC000006D) => "(登录失败:用户名或密码不对)",
         _ => "",
     };
 

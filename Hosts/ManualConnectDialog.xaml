@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:chrome="clr-namespace:TalosDesk.Chrome"
         Title="手动连接" Width="430" SizeToContent="Height"
-        Icon="pack://application:,,,/Assets/TalosDesk.ico"
+        Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         ShowInTaskbar="False"
         Background="{DynamicResource BgBrush}"
@@ -12,7 +12,7 @@
     <!--
         临时连一台没存过的设备:填完就直接用,默认不落盘。
         协议三选一,字段跟着变:串口只要口名和波特率,网络协议要地址端口。
-        这里只做口令认证(和终端那边一致),不假装支持私钥。
+        这里只做密码认证(和终端那边一致),不假装支持私钥。
 
         单层外壳:自绘标题栏 + 内容。
     -->
@@ -80,7 +80,7 @@
             </StackPanel>
 
             <StackPanel x:Name="SecretPanel">
-                <TextBlock x:Name="SecretLabel" Text="口令" FontSize="11" Margin="0,12,0,6"
+                <TextBlock x:Name="SecretLabel" Text="密码" FontSize="11" Margin="0,12,0,6"
                            Foreground="{DynamicResource TextFaintBrush}" />
                 <PasswordBox x:Name="SecretInput" Style="{StaticResource SecretBox}" />
             </StackPanel>
@@ -107,8 +107,8 @@
                        Visibility="Collapsed" />
 
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
-                <Button Style="{StaticResource OutlineButton}" Content="取消"
-                        Click="OnCancel" Margin="0,0,8,0" />
+                <Button Style="{StaticResource DialogButton}" Content="取消"
+                        Click="OnCancel" Margin="0,0,6,0" />
                 <Button Style="{StaticResource PrimaryButton}" Content="连接" Click="OnConfirm" />
             </StackPanel>
         </StackPanel>

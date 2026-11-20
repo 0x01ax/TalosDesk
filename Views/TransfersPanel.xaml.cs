@@ -127,7 +127,7 @@ public partial class TransfersPanel : UserControl
         return new Border
         {
             Padding = new Thickness(3, 3, 3, 3),
-            CornerRadius = new CornerRadius(5),
+            CornerRadius = new CornerRadius(0),
             Child = row,
         };
     }

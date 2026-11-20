@@ -15,7 +15,7 @@ namespace RdpMitm;
 ///
 /// 用法:
 ///   dotnet rdpmitm.dll --listen 127.0.0.1:3390 --target 198.51.100.59:3389 `
-///                      --user 用户名 --pass 口令 [--log mitm.bin]
+///                      --user 用户名 --pass 密码 [--log mitm.bin]
 /// 然后 mstsc 连 127.0.0.1:3390,用同一套凭据。
 ///
 /// 为什么不能直接对 TLS 做中间人:靶机强制 NLA,而 CredSSP 的通道绑定是对服务端
@@ -39,7 +39,7 @@ internal static class Program
         _upSsl = args.Contains("--up-ssl");
 
         // 代理要真的过一遍 NLA,所以必须有靶机凭据。设备清单里已经存了一份
-        // (DPAPI、仅当前用户可解),--vault 直接拿过来用,省得在命令行里漏口令。
+        // (DPAPI、仅当前用户可解),--vault 直接拿过来用,省得在命令行里漏密码。
         var vaultHost = ParseFlag(args, "--vault");
         if (vaultHost is not null && !Vault.TryGet(vaultHost, out user, out pass))
         {
@@ -90,7 +90,7 @@ internal static class Program
 
         var listener = new TcpListener(IPAddress.Parse(lhost), lport);
         listener.Start();
-        Console.WriteLine($"代理已监听 {listen},请在 mstsc 里连 {listen}(用同一套账号口令)。Ctrl+C 结束。");
+        Console.WriteLine($"代理已监听 {listen},请在 mstsc 里连 {listen}(用同一套账号密码)。Ctrl+C 结束。");
 
         while (true)
         {

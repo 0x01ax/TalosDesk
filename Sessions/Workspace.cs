@@ -136,6 +136,31 @@ public sealed class Workspace
         Changed?.Invoke();
     }
 
+    /// <summary>
+    /// 关闭一块分屏:这一组的标签全部并入邻组,然后拆掉这块屏。
+    ///
+    /// 【为什么是并入而不是关掉】
+    /// 分屏里往往还开着活会话,「关闭分屏」该收的是屏幕布局,不是会话 ——
+    /// 直接 Dispose 会把用户正在跑的命令一起杀掉。邻组取布局顺序上的前一个,
+    /// 第一块被关时就落到后一个,保证标签总有去处。
+    ///
+    /// 只剩一组时返回 null:工作区至少留一块屏,没分屏可关。
+    /// </summary>
+    public TabGroup? CloseGroup(TabGroup target)
+    {
+        var groups = Groups;
+        var index = groups.ToList().IndexOf(target);
+        if (index < 0 || groups.Count <= 1)
+            return null;
+
+        var receiver = index > 0 ? groups[index - 1] : groups[1];
+        foreach (var tab in target.Tabs.ToList())
+            MoveTo(tab, receiver);
+
+        Remove(target);
+        return receiver;
+    }
+
     /// <summary>在工作区里找一个空的组,用来放新会话。没有就返回当前唯一那个组。</summary>
     public TabGroup TargetForNewTab()
     {

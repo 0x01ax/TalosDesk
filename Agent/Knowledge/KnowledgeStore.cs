@@ -1,0 +1,281 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace TalosDesk.Agent.Knowledge;
+
+/// <summary>入库的一份资料:原文已分块,块是检索的最小单位。</summary>
+public sealed class KnowledgeDoc
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public DateTime AddedUtc { get; set; }
+    public List<string> Chunks { get; set; } = new();
+}
+
+/// <summary>一条命中:出处 + 块文本 + 分数。</summary>
+public sealed record KnowledgeHit(string DocName, int ChunkIndex, string Text, double Score);
+
+/// <summary>
+/// 知识库:本地 BM25 为主,选配 embedding 后升级为混合检索。
+///
+/// 存储 %APPDATA%\TalosDesk\knowledge\default\:docs.json(分块正文)+
+/// vectors.json(可选向量)。索引在内存里按需重建 —— 运维资料库体量小,
+/// 不值得引一个嵌入式数据库。
+/// </summary>
+public sealed class KnowledgeStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    // internal set:单测直接注入内存数据,不碰用户目录里的那份库。
+    public List<KnowledgeDoc> Docs { get; internal set; } = new();
+
+    /// <summary>块向量。键 = docId:块序号。没配 embedding 时为空。</summary>
+    public Dictionary<string, float[]> Vectors { get; internal set; } = new();
+
+    private Bm25Index? _index;
+
+    public static string Root => Path.Combine(Settings.Directory, "knowledge", "default");
+
+    private static string DocsPath => Path.Combine(Root, "docs.json");
+    private static string VectorsPath => Path.Combine(Root, "vectors.json");
+
+    public static KnowledgeStore Load()
+    {
+        var store = new KnowledgeStore();
+        try
+        {
+            if (File.Exists(DocsPath))
+                store.Docs = JsonSerializer.Deserialize<List<KnowledgeDoc>>(File.ReadAllText(DocsPath), JsonOptions) ?? new();
+            if (File.Exists(VectorsPath))
+                store.Vectors = JsonSerializer.Deserialize<Dictionary<string, float[]>>(File.ReadAllText(VectorsPath), JsonOptions) ?? new();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"读取知识库失败: {ex.Message}");
+        }
+        return store;
+    }
+
+    /// <summary>有没有资料(工具注册用,不加载全文)。</summary>
+    public static bool HasDocuments()
+    {
+        try
+        {
+            return File.Exists(DocsPath) && File.ReadAllText(DocsPath).Contains("\"id\"", StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public void Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(Root);
+            File.WriteAllText(DocsPath, JsonSerializer.Serialize(Docs, JsonOptions));
+            File.WriteAllText(VectorsPath, JsonSerializer.Serialize(Vectors, JsonOptions));
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"保存知识库失败: {ex.Message}");
+        }
+    }
+
+    public KnowledgeDoc AddDocument(string name, string text)
+    {
+        var doc = new KnowledgeDoc
+        {
+            Id = Guid.NewGuid().ToString("N")[..12],
+            Name = name,
+            AddedUtc = DateTime.UtcNow,
+            Chunks = Chunker.Split(text).ToList(),
+        };
+        Docs.Add(doc);
+        _index = null;
+        Save();
+        return doc;
+    }
+
+    public void RemoveDocument(string id)
+    {
+        Docs.RemoveAll(d => d.Id == id);
+        foreach (var key in Vectors.Keys.Where(k => k.StartsWith(id + ":", StringComparison.Ordinal)).ToList())
+            Vectors.Remove(key);
+        _index = null;
+        Save();
+    }
+
+    public void Clear()
+    {
+        Docs.Clear();
+        Vectors.Clear();
+        _index = null;
+        Save();
+    }
+
+    public int ChunkCount => Docs.Sum(d => d.Chunks.Count);
+
+    // ---- 检索 ----
+
+    /// <summary>纯本地 BM25。离线可用,零 API 费用。</summary>
+    public IReadOnlyList<KnowledgeHit> SearchBm25(string query, int topK = 5)
+    {
+        if (Docs.Count == 0)
+            return Array.Empty<KnowledgeHit>();
+
+        _index ??= Bm25Index.Build(Docs);
+        var tokens = Chunker.Tokenize(query);
+        if (tokens.Count == 0)
+            return Array.Empty<KnowledgeHit>();
+
+        return _index.Score(tokens)
+            .Where(h => h.Score > 0)
+            .OrderByDescending(h => h.Score)
+            .Take(topK)
+            .ToList();
+    }
+
+    /// <summary>
+    /// 混合检索:BM25 归一化 + 向量余弦各占一半。
+    /// 没配 embedding 或向量缺失时自动退回纯 BM25 —— 本地永远兜底。
+    /// </summary>
+    public async Task<IReadOnlyList<KnowledgeHit>> SearchAsync(
+        string query, Settings settings, int topK, CancellationToken ct)
+    {
+        var local = SearchBm25(query, Math.Max(topK * 3, 15));
+        if (!settings.IsEmbeddingConfigured || Vectors.Count == 0 || local.Count == 0)
+            return local.Take(topK).ToList();
+
+        float[] queryVector;
+        try
+        {
+            var vectors = await EmbeddingClient.EmbedAsync(settings, new[] { query }, ct);
+            queryVector = vectors[0];
+        }
+        catch (Exception ex)
+        {
+            // 向量接口挂了不该连累本地检索。
+            AppLog.Write($"知识库向量检索失败,退回本地: {ex.Message}");
+            return local.Take(topK).ToList();
+        }
+
+        var maxBm25 = local.Max(h => h.Score);
+        var fused = local.Select(h =>
+        {
+            var key = KeyOf(h);
+            var bm25Norm = maxBm25 > 0 ? h.Score / maxBm25 : 0;
+            if (!Vectors.TryGetValue(key, out var vector))
+                return h with { Score = bm25Norm * 0.5 };
+
+            var cosine = Cosine(queryVector, vector);
+            return h with { Score = (bm25Norm * 0.5) + (Math.Max(0, cosine) * 0.5) };
+        });
+
+        return fused.OrderByDescending(h => h.Score).Take(topK).ToList();
+    }
+
+    /// <summary>给一份资料的块算向量(入库时调,配了 embedding 才有)。</summary>
+    public async Task EmbedDocumentAsync(KnowledgeDoc doc, Settings settings, CancellationToken ct)
+    {
+        if (!settings.IsEmbeddingConfigured || doc.Chunks.Count == 0)
+            return;
+
+        var vectors = await EmbeddingClient.EmbedAsync(settings, doc.Chunks, ct);
+        for (var i = 0; i < vectors.Length && i < doc.Chunks.Count; i++)
+            Vectors[$"{doc.Id}:{i}"] = vectors[i];
+        Save();
+    }
+
+    private string KeyOf(KnowledgeHit hit)
+    {
+        var doc = Docs.FirstOrDefault(d => d.Name == hit.DocName);
+        return $"{doc?.Id}:{hit.ChunkIndex}";
+    }
+
+    internal static double Cosine(float[] a, float[] b)
+    {
+        if (a.Length != b.Length || a.Length == 0)
+            return 0;
+
+        double dot = 0, na = 0, nb = 0;
+        for (var i = 0; i < a.Length; i++)
+        {
+            dot += a[i] * b[i];
+            na += a[i] * a[i];
+            nb += b[i] * b[i];
+        }
+
+        return na == 0 || nb == 0 ? 0 : dot / (Math.Sqrt(na) * Math.Sqrt(nb));
+    }
+}
+
+/// <summary>
+/// BM25 倒排索引。k1=1.5、b=0.75 是教科书默认值,运维文档场景够用。
+/// </summary>
+internal sealed class Bm25Index
+{
+    private sealed record Entry(string DocName, int ChunkIndex, string Text, Dictionary<string, int> Tf, int Length);
+
+    private readonly List<Entry> _entries = new();
+    private readonly Dictionary<string, int> _df = new();
+    private double _avgLength;
+
+    public static Bm25Index Build(IReadOnlyList<KnowledgeDoc> docs)
+    {
+        var index = new Bm25Index();
+        var totalLength = 0;
+
+        foreach (var doc in docs)
+        {
+            for (var i = 0; i < doc.Chunks.Count; i++)
+            {
+                var tokens = Chunker.Tokenize(doc.Chunks[i]);
+                var tf = new Dictionary<string, int>();
+                foreach (var token in tokens)
+                    tf[token] = tf.GetValueOrDefault(token) + 1;
+
+                foreach (var token in tf.Keys)
+                    index._df[token] = index._df.GetValueOrDefault(token) + 1;
+
+                index._entries.Add(new Entry(doc.Name, i, doc.Chunks[i], tf, tokens.Count));
+                totalLength += tokens.Count;
+            }
+        }
+
+        index._avgLength = index._entries.Count > 0 ? (double)totalLength / index._entries.Count : 0;
+        return index;
+    }
+
+    public IEnumerable<KnowledgeHit> Score(IReadOnlyList<string> queryTokens)
+    {
+        const double k1 = 1.5, b = 0.75;
+        var n = _entries.Count;
+
+        foreach (var entry in _entries)
+        {
+            var score = 0.0;
+            foreach (var token in queryTokens.Distinct())
+            {
+                if (!entry.Tf.TryGetValue(token, out var tf))
+                    continue;
+
+                var df = _df.GetValueOrDefault(token);
+                var idf = Math.Log(1 + (n - df + 0.5) / (df + 0.5));
+                var norm = tf * (k1 + 1) / (tf + k1 * (1 - b + b * entry.Length / Math.Max(1, _avgLength)));
+                score += idf * norm;
+            }
+
+            if (score > 0)
+                yield return new KnowledgeHit(entry.DocName, entry.ChunkIndex, entry.Text, score);
+        }
+    }
+}

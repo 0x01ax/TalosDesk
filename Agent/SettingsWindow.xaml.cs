@@ -53,7 +53,12 @@ public partial class SettingsWindow : Window
     {
     }
 
-    public SettingsWindow(Settings settings, AppPreferences prefs)
+    public SettingsWindow(Settings settings, AppPreferences prefs) : this(settings, prefs, 0)
+    {
+    }
+
+    /// <param name="startTab">起始页:0 外观 / 1 快捷键 / 2 模型。助手面板的「模型」入口传 2 直落模型页。</param>
+    public SettingsWindow(Settings settings, AppPreferences prefs, int startTab)
     {
         InitializeComponent();
 
@@ -67,25 +72,420 @@ public partial class SettingsWindow : Window
         // 窗口自己的资源也得挂上主题 —— 它是独立窗口,不在主窗口的资源树里。
         ThemeController.Attach(this);
 
-        BaseUrlBox.Text = settings.BaseUrl;
-        ApiKeyBox.Text = settings.ApiKey;
-        ModelBox.Text = settings.Model;
-        StepsBox.Text = settings.MaxSteps.ToString();
+        LoadModelPage();
 
         BuildThemeList();
         BuildFontList();
         BuildShortcutList();
         BuildTabStrip();
+        ShowTab(startTab);
 
         _loading = false;
         SyncAppearanceControls();
 
         Loaded += (_, _) =>
         {
-            ApiKeyBox.Focus();
-            ApiKeyBox.CaretIndex = ApiKeyBox.Text.Length;
+            // 焦点跟着起始页走:模型页落密钥框(掩码态),别的页别把看不见的控件拽出焦点。
+            if (startTab == 2)
+                ApiKeySecret.Focus();
         };
     }
+    
+    // ---- 密钥掩码输入 ----
+    
+    /// <summary>掩码态与明文态互写时的重入闸:两边事件会互相触发,不闸就是死循环。</summary>
+    private bool _syncingKey;
+    
+    /// <summary>密钥值永远读明文态那份(两个控件双向同步,值一致)。</summary>
+    private string KeyValue(string prefix) => ((TextBox)FindName(prefix + "KeyPlain")).Text;
+    
+    private void SetKeyValue(string prefix, string value)
+    {
+        _syncingKey = true;
+        ((PasswordBox)FindName(prefix + "KeySecret")).Password = value;
+        ((TextBox)FindName(prefix + "KeyPlain")).Text = value;
+        _syncingKey = false;
+    }
+    
+    private void OnKeySecretChanged(object sender, RoutedEventArgs e)
+    {
+        if (_syncingKey)
+            return;
+        var secret = (PasswordBox)sender;
+        _syncingKey = true;
+        ((TextBox)FindName((string)secret.Tag + "KeyPlain")).Text = secret.Password;
+        _syncingKey = false;
+    }
+    
+    private void OnKeyPlainChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncingKey)
+            return;
+        var plain = (TextBox)sender;
+        _syncingKey = true;
+        ((PasswordBox)FindName((string)plain.Tag + "KeySecret")).Password = plain.Text;
+        _syncingKey = false;
+    }
+    
+    /// <summary>「显示/隐藏」切换:明文态只是临时看一眼,切回掩码值不丢。</summary>
+    private void OnToggleKeyReveal(object sender, RoutedEventArgs e)
+    {
+        var reveal = (Button)sender;
+        var prefix = (string)reveal.Tag;
+        var secret = (PasswordBox)FindName(prefix + "KeySecret");
+        var plain = (TextBox)FindName(prefix + "KeyPlain");
+    
+        var show = plain.Visibility != Visibility.Visible;
+        plain.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        secret.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
+        reveal.Content = show ? "隐藏" : "显示";
+        if (show)
+            plain.Focus();
+    }
+
+    // ---- 模型页 ----
+
+    /// <summary>模型页的编辑缓冲:按厂商各一份,切厂商时先把控件写回缓冲再读新厂商,密钥绝不串。</summary>
+    private readonly Dictionary<string, ProviderSettings> _edit = new();
+
+    /// <summary>缓冲里当前正在编辑的厂商 id。</summary>
+    private string _editingProviderId = ProviderCatalog.CustomId;
+
+    /// <summary>把已存配置刷到模型页控件上。只在进窗口时调一次。</summary>
+    private void LoadModelPage()
+    {
+        _edit.Clear();
+        foreach (var kv in _settings.Providers)
+            _edit[kv.Key] = kv.Value.Clone();
+
+        var views = Settings.BuildViews(_edit);
+        ProviderBox.ItemsSource = views;
+        ProviderBox.SelectedItem = views.FirstOrDefault(v => v.Id == _settings.ActiveProviderId)
+            ?? views.FirstOrDefault(v => v.Custom) ?? views[0];
+        _editingProviderId = SelectedView.Id;
+        LoadProviderFields();
+
+        StepsBox.Text = _settings.MaxSteps.ToString();
+
+        SelectByTag(ApprovalBox, ApprovalPolicy.ModeId(ApprovalPolicy.ParseMode(_settings.ApprovalMode)));
+        UpdateApprovalHint();
+
+        VisionBaseUrlBox.Text = _settings.VisionBaseUrl;
+        VisionModelBox.Text = _settings.VisionModel;
+        SelectByTag(VisionFormatBox, ChatFormats.Id(ChatFormats.Parse(_settings.VisionFormat)));
+        SetKeyValue("Vision", _settings.VisionApiKey);
+
+        EmbeddingBaseUrlBox.Text = _settings.EmbeddingBaseUrl;
+        EmbeddingModelBox.Text = _settings.EmbeddingModel;
+        SetKeyValue("Embed", _settings.EmbeddingApiKey);
+    }
+
+    private ProviderView SelectedView =>
+        ProviderBox.SelectedItem as ProviderView ?? Settings.BuildViews(_edit)[0];
+
+    /// <summary>取(必要时按预制项建)缓冲里某厂商的配置。</summary>
+    private ProviderSettings EditEntry(string id)
+    {
+        if (_edit.TryGetValue(id, out var p))
+            return p;
+
+        var preset = ProviderCatalog.ById(id);
+        var fresh = new ProviderSettings
+        {
+            BaseUrl = preset.BaseUrl,
+            Format = ChatFormats.Id(preset.Format),
+            Model = preset.Models.FirstOrDefault() ?? "",
+        };
+        _edit[id] = fresh;
+        return fresh;
+    }
+
+    /// <summary>把缓冲里当前厂商的配置刷到控件上。</summary>
+    private void LoadProviderFields()
+    {
+        var view = SelectedView;
+        var custom = view.Custom;
+        var entry = EditEntry(view.Id);
+
+        ProviderNote.Text = view.Note;
+        EnableCheck.IsChecked = entry.Enabled;
+        RemoveCustomButton.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
+        NamePanel.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
+        NameBox.Text = custom ? entry.Name : "";
+        FormatPanel.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
+        BaseUrlBox.IsReadOnly = !custom;
+        BaseUrlBox.Text = custom ? entry.BaseUrl : view.BaseUrl;
+        SetKeyValue("Api", entry.ApiKey);
+
+        // 模型候选:优先吃接口拉到的清单,没拉过回落预制清单;已存的一定保留在列。
+        var models = ModelOptions(view, entry);
+        ModelCombo.ItemsSource = models;
+        ModelCombo.SelectedItem = models.FirstOrDefault(m => m.Name == entry.Model) ?? models.FirstOrDefault();
+        SelectByTag(FormatBox, custom ? entry.Format : ChatFormats.Id(view.Format));
+
+        ThinkingCheck.IsChecked = entry.ThinkingEnabled;
+        SelectByTag(ThinkingLevelBox, ThinkingWire.NormalizeLevel(entry.ThinkingLevel));
+        UpdateThinkingState();
+
+        UpdateFetchState();
+        if (entry.Enabled && !string.IsNullOrWhiteSpace(entry.ApiKey))
+            BeginFetchModels(force: false);
+    }
+
+    /// <summary>模型候选项:接口拉到的清单优先,预制清单是没网时的回落;已存模型不丢;每项带上真实视觉能力。</summary>
+    private static List<ModelOption> ModelOptions(ProviderView view, ProviderSettings entry)
+    {
+        var names = ModelCatalog.Cached(view.Id)?.ToList() ?? view.Models.ToList();
+        if (!string.IsNullOrEmpty(entry.Model) && !names.Contains(entry.Model))
+            names.Insert(0, entry.Model);
+        return names.Select(name => new ModelOption(name, ModelCapabilities.SupportsVision(view.Id, name))).ToList();
+    }
+
+    /// <summary>把控件上的值写回缓冲里当前厂商那份。</summary>
+    private void FlushProviderFields()
+    {
+        var preset = ProviderCatalog.ById(_editingProviderId);
+        var custom = ProviderCatalog.IsCustomId(_editingProviderId);
+        var entry = EditEntry(_editingProviderId);
+
+        entry.Enabled = EnableCheck.IsChecked == true;
+        entry.ApiKey = KeyValue("Api").Trim();
+        entry.Name = custom ? NameBox.Text.Trim() : "";
+        entry.BaseUrl = custom ? BaseUrlBox.Text.Trim() : preset.BaseUrl;
+        entry.Model = CurrentModel();
+        entry.Format = custom ? CurrentFormat() : ChatFormats.Id(preset.Format);
+        entry.ThinkingEnabled = ThinkingCheck.IsEnabled && ThinkingCheck.IsChecked == true;
+        entry.ThinkingLevel = ThinkingWire.NormalizeLevel(TagOf(ThinkingLevelBox));
+    }
+
+    private void OnProviderChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+            return;
+
+        // 先把上一个厂商的编辑写回它自己的缓冲,再读新厂商 —— 密钥/地址/模型都不跨界。
+        FlushProviderFields();
+        _editingProviderId = SelectedView.Id;
+        LoadProviderFields();
+    }
+
+    /// <summary>
+    /// 加一个自定义厂商:进缓冲、进下拉、当场选中。
+    /// 保存前就反映到下拉 —— 加完立刻能填地址密钥,不用先存一遍。
+    /// </summary>
+    private void OnAddCustom(object sender, RoutedEventArgs e)
+    {
+        FlushProviderFields();
+
+        var id = Settings.NextCustomId(_edit.Keys);
+        _edit[id] = new ProviderSettings { Enabled = true };
+
+        var views = Settings.BuildViews(_edit);
+        ProviderBox.ItemsSource = views;
+        ProviderBox.SelectedItem = views.First(v => v.Id == id);
+        _editingProviderId = id;
+        LoadProviderFields();
+    }
+
+    /// <summary>
+    /// 删除当前自定义厂商:密钥跟着没,删前问一句。
+    /// 活动厂商是它时先落回第一个预制,保存时再按选中的厂商修正。
+    /// </summary>
+    private void OnRemoveCustom(object sender, RoutedEventArgs e)
+    {
+        var view = SelectedView;
+        if (!view.Custom)
+            return;
+
+        if (MessageBox.Show(this, $"删除自定义厂商「{view.Name}」?它的密钥与模型配置会一起移除。",
+                "删除厂商", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
+            return;
+
+        _edit.Remove(view.Id);
+        if (_settings.ActiveProviderId == view.Id)
+            _settings.ActiveProviderId = ProviderCatalog.All[0].Id;
+
+        var views = Settings.BuildViews(_edit);
+        ProviderBox.ItemsSource = views;
+        ProviderBox.SelectedItem = views.FirstOrDefault(v => v.Custom) ?? views[0];
+        _editingProviderId = SelectedView.Id;
+        LoadProviderFields();
+    }
+
+    private void OnEnableToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+            return;
+        EditEntry(_editingProviderId).Enabled = EnableCheck.IsChecked == true;
+
+        // 刚启用就顺手拉一次模型清单:启用就是为了选模型,别让用户再点一次。
+        if (EnableCheck.IsChecked == true)
+            BeginFetchModels(force: false);
+    }
+
+    private void OnFormatChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+            return;
+        UpdateThinkingState();
+    }
+
+    private void OnModelChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+            return;
+        UpdateThinkingState();
+    }
+
+    private void OnModelTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_loading)
+            return;
+        UpdateThinkingState();
+    }
+
+    private void OnThinkingToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+            return;
+        UpdateThinkingState();
+    }
+
+    private string CurrentFormat() => TagOf(FormatBox) is ChatFormats.AnthropicId
+        ? ChatFormats.AnthropicId
+        : ChatFormats.OpenAiId;
+
+    private string CurrentModel() =>
+        ModelCombo.SelectedItem is ModelOption option ? option.Name : ModelCombo.Text.Trim();
+
+    /// <summary>当前 厂商×协议×模型 收不收思考参数。不收的置灰开关并提示。</summary>
+    private bool SupportsThinking() =>
+        ModelCapabilities.SupportsThinking(SelectedView.Id, ChatFormats.Parse(CurrentFormat()), CurrentModel());
+
+    // ---- 模型清单拉取 ----
+
+    /// <summary>
+    /// 后台拉当前厂商的模型清单。成功回填下拉,失败保留旧清单并在状态行说原因。
+    ///
+    /// 【为什么后台】拉取要走网络,堵在 UI 线程上窗口会假死;
+    /// 回来时窗口可能已经切了厂商/关了,所以只认 _editingProviderId 还是目标厂商的那次。
+    /// </summary>
+    private void BeginFetchModels(bool force)
+    {
+        var view = SelectedView;
+        var baseUrl = view.Custom ? BaseUrlBox.Text.Trim() : view.BaseUrl;
+        var apiKey = KeyValue("Api").Trim();
+        var format = ChatFormats.Parse(CurrentFormat());
+        var target = view.Id;
+
+        if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(apiKey))
+        {
+            FetchStateText.Text = "先填接口地址与 API Key,再拉模型清单。";
+            return;
+        }
+
+        FetchModelsButton.IsEnabled = false;
+        FetchStateText.Text = "正在拉模型清单…";
+
+        _ = Task.Run(async () =>
+        {
+            var result = await ModelCatalog.RefreshAsync(target, baseUrl, apiKey, format, force);
+            if (Dispatcher.HasShutdownStarted)
+                return;
+
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                FetchModelsButton.IsEnabled = true;
+                if (_editingProviderId != target)
+                    return;
+
+                FetchStateText.Text = result.Ok
+                    ? $"已从接口拉到 {result.Models.Count} 个模型。"
+                    : result.Error;
+                if (result.Ok)
+                    RepopulateModels();
+            }));
+        });
+    }
+
+    /// <summary>拉成功后回填下拉;当前选中的模型不动(不在新清单里就留在列首)。</summary>
+    private void RepopulateModels()
+    {
+        var view = SelectedView;
+        var entry = EditEntry(view.Id);
+        var current = CurrentModel();
+        var models = ModelOptions(view, entry);
+        if (!string.IsNullOrEmpty(current) && models.All(m => m.Name != current))
+            models.Insert(0, new ModelOption(current, ModelCapabilities.SupportsVision(view.Id, current)));
+
+        ModelCombo.ItemsSource = models;
+        ModelCombo.SelectedItem = models.FirstOrDefault(m => m.Name == current) ?? models.FirstOrDefault();
+        UpdateFetchState();
+    }
+
+    private void OnFetchModels(object sender, RoutedEventArgs e) => BeginFetchModels(force: true);
+
+    /// <summary>状态行:有缓存报数量,没缓存说清单从哪来。</summary>
+    private void UpdateFetchState()
+    {
+        var cached = ModelCatalog.Cached(_editingProviderId);
+        FetchStateText.Text = cached is null
+            ? "模型清单从厂商接口 GET /models 实时拉取;预制清单只是没网时的回落。"
+            : $"接口清单 {cached.Count} 个模型;下拉里也能直接选。";
+    }
+
+    private void UpdateThinkingState()
+    {
+        var supported = SupportsThinking();
+        ThinkingCheck.IsEnabled = supported;
+        ThinkingLevelBox.IsEnabled = supported && ThinkingCheck.IsChecked == true;
+        ThinkingHint.Text = supported
+            ? "开启后模型先思考再回答,思考过程可在对话面板展开查看。"
+            : "当前模型不支持思考参数,开关已置灰。";
+    }
+
+    private void OnApprovalModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+            return;
+        UpdateApprovalHint();
+    }
+
+    private void UpdateApprovalHint() => ApprovalHint.Text = TagOf(ApprovalBox) switch
+    {
+        "smart" => "只读命令自动放行,写操作需确认。",
+        "auto" => "全部放行;危险命令(删除/重启/格式化等)仍强制确认。",
+        _ => "写操作逐条确认,只读工具放行。",
+    };
+
+    private void OnToggleVision(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        var open = VisionPanel.Visibility != Visibility.Visible;
+        VisionPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        VisionHeader.Text = open ? "视觉模型(可选,点击收起)" : "视觉模型(可选,点击展开)";
+    }
+
+    private void OnToggleEmbed(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        var open = EmbedPanel.Visibility != Visibility.Visible;
+        EmbedPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        EmbedHeader.Text = open ? "知识库 Embedding(可选,点击收起)" : "知识库 Embedding(可选,点击展开)";
+    }
+
+    private static void SelectByTag(ComboBox combo, string tag)
+    {
+        foreach (ComboBoxItem item in combo.Items)
+        {
+            if (item.Tag as string == tag)
+            {
+                combo.SelectedItem = item;
+                return;
+            }
+        }
+    }
+
+    private static string TagOf(ComboBox combo) =>
+        (combo.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
 
     // ---- 外观页 ----
 
@@ -376,11 +776,29 @@ public partial class SettingsWindow : Window
 
     private void OnSave(object sender, RoutedEventArgs e)
     {
-        _settings.BaseUrl = BaseUrlBox.Text.Trim();
-        _settings.ApiKey = ApiKeyBox.Text.Trim();
-        _settings.Model = ModelBox.Text.Trim();
+        FlushProviderFields();
+        _settings.Providers = _edit.ToDictionary(kv => kv.Key, kv => kv.Value.Clone());
+
+        // 保存即生效:选中的厂商启用了就把对话切过去(用户在这页选了谁就用谁),
+        // 选中的没启用则不动,免得把正在用的对话切停。
+        var view = SelectedView;
+        if (_settings.ProviderOf(view.Id).Enabled)
+            _settings.ActiveProviderId = view.Id;
+
+        _settings.ApprovalMode = ApprovalPolicy.ModeId(ApprovalPolicy.ParseMode(TagOf(ApprovalBox)));
         if (int.TryParse(StepsBox.Text.Trim(), out var steps))
             _settings.MaxSteps = Math.Clamp(steps, 1, 20);
+
+        _settings.VisionBaseUrl = VisionBaseUrlBox.Text.Trim();
+        _settings.VisionModel = VisionModelBox.Text.Trim();
+        _settings.VisionFormat = TagOf(VisionFormatBox) is ChatFormats.AnthropicId
+            ? ChatFormats.AnthropicId
+            : ChatFormats.OpenAiId;
+        _settings.VisionApiKey = KeyValue("Vision").Trim();
+
+        _settings.EmbeddingBaseUrl = EmbeddingBaseUrlBox.Text.Trim();
+        _settings.EmbeddingModel = EmbeddingModelBox.Text.Trim();
+        _settings.EmbeddingApiKey = KeyValue("Embed").Trim();
 
         _settings.Save();
         _prefs.Save();

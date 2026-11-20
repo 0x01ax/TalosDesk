@@ -14,7 +14,7 @@ namespace RdpProbe;
 /// 说明错的不是钥匙,是摘要的输入内容。手里没有标准答案就永远猜不下去。
 ///
 /// 回环里客户端的角色是纯本地计算(不需要网络):Type2 是我们自己那个服务端给的。
-/// 拿到了 Windows 的 Type1/Type2/Type3 和它封好的字节之后,再用我们知道的口令
+/// 拿到了 Windows 的 Type1/Type2/Type3 和它封好的字节之后,再用我们知道的密码
 /// 反解出客户端那一侧的会话密钥,逐字节看清:
 ///   ① Type3 里那 16 字节 MIC 究竟是用哪把钥匙算的;
 ///   ② 密封签名里那 8 字节摘要,是哪把钥匙、对什么内容、按什么顺序算出来的。
@@ -251,7 +251,7 @@ internal static class SspiLoopback
                 Console.WriteLine("⑥ 跳过服务端自检(本机自环不收 Type3)");
             }
 
-            // ⑦ 用口令反解客户端那一侧的会话密钥,再看 MIC 和摘要到底是怎么算的
+            // ⑦ 用密码反解客户端那一侧的会话密钥,再看 MIC 和摘要到底是怎么算的
             Analyze(user, domain, password, type1, type2, type3, seal, serverSeal, plaintext);
 
             Native.FreeSecurityContext(ref serverCtx);
@@ -290,7 +290,7 @@ internal static class SspiLoopback
         Console.WriteLine();
 
         // Windows 的 UserName 字段长度比实际名字大一大截,得看清它到底填了什么,
-        // 因为响应密钥 NTOWFv2 = HMAC(MD4(口令), UPPER(用户)+域) 差一个字节就全错。
+        // 因为响应密钥 NTOWFv2 = HMAC(MD4(密码), UPPER(用户)+域) 差一个字节就全错。
         DumpRows("Type3", type3);
         Dump("用户字段", ReadField(type3, 36));
 
@@ -521,7 +521,7 @@ internal static class SspiLoopback
         unchecked((int)0x80090300) => "(SEC_E_UNSUPPORTED_FUNCTION)",
         unchecked((int)0x8009030A) => "(SEC_E_UNKNOWN_CREDENTIALS)",
         unchecked((int)0x80090303) => "(SEC_E_BADBINDING)",
-        unchecked((int)0xC000006A) => "(登录失败:用户名或口令不对)",
+        unchecked((int)0xC000006A) => "(登录失败:用户名或密码不对)",
         _ => "",
     };
 

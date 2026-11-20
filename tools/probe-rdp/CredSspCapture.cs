@@ -104,7 +104,7 @@ internal static class CredSspCapture
     /// winnt.h 里 SEC_WINNT_AUTH_IDENTITY_EXW 的字段顺序是
     /// User/UserLength/Domain/DomainLength/Password/PasswordLength/Flags/PackageLists/McListCount/McList
     /// —— 注意 Password/PasswordLength 在 Flags 之前(与 PLAIN W 同,和旧注释相反)。
-    /// 把 Flags 放到 Password 前面会让原生侧把口令指针当 Flags 读,直接 0x8009030D UNKNOWN_CREDENTIALS。
+    /// 把 Flags 放到 Password 前面会让原生侧把密码指针当 Flags 读,直接 0x8009030D UNKNOWN_CREDENTIALS。
     /// </summary>
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct SecWinntAuthIdentityExW
@@ -259,7 +259,7 @@ internal static class CredSspCapture
         // SEC_WINNT_AUTH_IDENTITY_*_W 里 UserLength/DomainLength/PasswordLength
         // 的单位是字符数(WCHAR 个数),不是字节数。
         // 上一版写成 *2 导致长度超过真实字符一倍,原生侧按 WCHAR[] 读到越界垃圾,
-        // 口令自然对不上——AcquireCredentialsHandle 直接回 SEC_E_UNKNOWN_CREDENTIALS (0x8009030D)。
+        // 密码自然对不上——AcquireCredentialsHandle 直接回 SEC_E_UNKNOWN_CREDENTIALS (0x8009030D)。
         var identity = new SecWinntAuthIdentityW
         {
             UserName = Marshal.StringToHGlobalUni(user),

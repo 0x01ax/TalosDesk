@@ -264,7 +264,7 @@ public sealed class ForwardRunner
             Port = device.Port,
             User = device.User,
             Password = password,
-            // 和终端会话同一个口令槽:私钥没口令时它当账户口令,有口令时也是私钥口令。
+            // 和终端会话同一个密码槽:私钥没密码时它当账户密码,有密码时也是私钥密码。
             KeyPath = string.IsNullOrWhiteSpace(device.KeyPath) ? null : device.KeyPath,
             KeyPassphrase = password,
             VerifyHostKey = device.VerifyHostKey,

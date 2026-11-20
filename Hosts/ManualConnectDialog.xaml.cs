@@ -6,7 +6,7 @@ namespace TalosDesk.Hosts;
 
 /// <summary>
 /// 临时连接对话框:给 SFTP 这类「用一次就走」的入口用。
-/// 口令只留在内存里,勾了「保存到主机清单」才由调用方去落盘。
+/// 密码只留在内存里,勾了「保存到主机清单」才由调用方去落盘。
 /// </summary>
 public partial class ManualConnectDialog : Window
 {
@@ -21,13 +21,22 @@ public partial class ManualConnectDialog : Window
     public bool SaveToVault => SaveCheck.IsChecked == true;
     public HostProtocol Protocol => _protocol;
 
-    public ManualConnectDialog()
+    public ManualConnectDialog() : this(HostProtocol.Ssh)
+    {
+    }
+
+    /// <summary>
+    /// 预置协议:shell 裸命令(只敲 ssh / rdp / com 这些)开弹窗时
+    /// 直接落在对应协议页,不用用户再点一次页签。
+    /// </summary>
+    public ManualConnectDialog(HostProtocol preset)
     {
         InitializeComponent();
 
         // 单层外壳:去掉系统标题栏,我们自己画一层。
         ChromeHost.Apply(this);
 
+        _protocol = preset;
         ApplyProtocol();
         Loaded += (_, _) => HostBox.Focus();
     }
@@ -61,7 +70,7 @@ public partial class ManualConnectDialog : Window
         ProtoRdp.Tag = _protocol == HostProtocol.Rdp ? "active" : null;
 
         var serial = _protocol == HostProtocol.Serial;
-        // VNC 只有口令,RDP 要「账号 + 口令」。
+        // VNC 只有密码,RDP 要「账号 + 密码」。
         var vnc = _protocol == HostProtocol.Vnc;
         var rdp = _protocol == HostProtocol.Rdp;
 
@@ -76,9 +85,9 @@ public partial class ManualConnectDialog : Window
         if (serial)
             RefreshSerialPorts();
 
-        SecretLabel.Text = vnc ? "VNC 口令"
-            : rdp ? "口令(RDP 登录)"
-            : _protocol == HostProtocol.Ssh ? "口令" : "口令(设备登录)";
+        SecretLabel.Text = vnc ? "VNC 密码"
+            : rdp ? "密码(RDP 登录)"
+            : _protocol == HostProtocol.Ssh ? "密码" : "密码(设备登录)";
 
         // 只在原来那个值还是旧协议的默认值时换,用户手填过的端口不动。
         var text = PortBox.Text.Trim();
@@ -182,7 +191,7 @@ public partial class ManualConnectDialog : Window
 
         if (_protocol != HostProtocol.Vnc && Password.Length == 0)
         {
-            Fail("先填口令 —— 目前的认证只支持口令,网络设备的 AAA 基本都是这种");
+            Fail("先填密码 —— 目前的认证只支持密码,网络设备的 AAA 基本都是这种");
             return;
         }
 
@@ -221,18 +230,21 @@ public partial class ManualConnectDialog : Window
             VerifyHostKey = _protocol == HostProtocol.Ssh,
         };
 
-        // 口令得在 Upsert 之前写好:Upsert 内部才落盘。原先先 Upsert 后 WritePassword,
-        // 存进去的记录 PasswordCipher 还是空的,重启就丢了这台主机的口令。
-        // 串口没有认证,不必往凭据库里塞一条空口令。
+        // 密码得在 Upsert 之前写好:Upsert 内部才落盘。原先先 Upsert 后 WritePassword,
+        // 存进去的记录 PasswordCipher 还是空的,重启就丢了这台主机的密码。
+        // 串口没有认证,不必往凭据库里塞一条空密码。
         if (_protocol != HostProtocol.Serial)
             DeviceStore.WritePassword(record, Password);
 
         DeviceStore.Instance.Upsert(record);
     }
 
-    public static bool TryAsk(Window owner, out ManualConnectDialog dialog)
+    public static bool TryAsk(Window owner, out ManualConnectDialog dialog) =>
+        TryAsk(owner, HostProtocol.Ssh, out dialog);
+
+    public static bool TryAsk(Window owner, HostProtocol preset, out ManualConnectDialog dialog)
     {
-        dialog = new ManualConnectDialog { Owner = owner };
+        dialog = new ManualConnectDialog(preset) { Owner = owner };
         return dialog.ShowDialog() == true;
     }
 }

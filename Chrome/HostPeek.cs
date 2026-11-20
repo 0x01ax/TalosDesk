@@ -10,7 +10,7 @@ namespace TalosDesk.Chrome;
 ///
 /// 【★ 为什么是浮层,不是一页】
 /// 主机页整页拿掉了 —— 中间那块默认是本机 shell。
-/// 用户为了看一个字段(端口是多少、口令存没存)把正在跑的会话换掉,
+/// 用户为了看一个字段(端口是多少、密码存没存)把正在跑的会话换掉,
 /// 不值当。所以详情就贴在左树那一行旁边浮出来,看完点一下就没。
 ///
 /// 【为什么单独一个文件】
@@ -70,7 +70,7 @@ internal static class HostPeek
             : Field("端口", device.Port.ToString(), mono: true));
         panel.Children.Add(Field("用户", string.IsNullOrWhiteSpace(device.User) ? "—" : device.User, mono: true));
         panel.Children.Add(Field("分组", string.IsNullOrWhiteSpace(device.Group) ? HostGroups.Ungrouped : device.Group));
-        panel.Children.Add(Field("口令", device.PasswordCipher is null ? "未保存" : "已保存(DPAPI)"));
+        panel.Children.Add(Field("密码", device.PasswordCipher is null ? "未保存" : "已保存(DPAPI)"));
         panel.Children.Add(Field("最近连接", device.LastConnectedAt is { } time ? Humanize(time) : "还没连过"));
 
         if (!string.IsNullOrWhiteSpace(device.Note))

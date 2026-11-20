@@ -325,7 +325,7 @@ public sealed class RdpNtlm
         // 88 字节头:签名 8 + 类型 4 + 六个字段描述 48 + 标志 4 + Version 8 + MIC 16。
         // 六个字段描述的顺序是 MS-NLMP 2.2.1.3 写死的:LM 响应、NT 响应、域、用户、
         // 工作站、会话密钥 —— 不是我们手里这六个变量的自然顺序,排错了服务端会在
-        // UserNameFields 里读到 NT 响应的头几个字节,直接报「用户名或口令不对」。
+        // UserNameFields 里读到 NT 响应的头几个字节,直接报「用户名或密码不对」。
         const int header = 88;
         var offset = header;
         var parts = new List<byte[]>(6) { lmResponse, ntResponse, domain, user, workstation, encryptedRandomKey };
@@ -581,7 +581,7 @@ public sealed class RdpNtlm
         return HmacMd5(ntHash, Encoding.Unicode.GetBytes((user ?? string.Empty).ToUpperInvariant() + (domain ?? string.Empty)));
     }
 
-    /// <summary>NT 单向哈希(MD4(UTF-16LE(口令)))。</summary>
+    /// <summary>NT 单向哈希(MD4(UTF-16LE(密码)))。</summary>
     public static byte[] ComputeNtHash(string password) => Md4.Hash(Encoding.Unicode.GetBytes(password ?? string.Empty));
 
     // MS-NLMP 3.1.4.1 的四条固定后缀。结尾的 \0 参与哈希,一个都不能少。

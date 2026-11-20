@@ -159,7 +159,8 @@ public partial class SftpView : UserControl
         {
             var device = _device;
             var password = DeviceStore.ReadPassword(device);
-            if (string.IsNullOrEmpty(password) && !PasswordPrompt.TryAsk(Owner!, device, out password))
+            if ((string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(device.User))
+                && !PasswordPrompt.TryAsk(Owner!, device, out password))
                 return;
 
             options = new SshConnectOptions
@@ -1092,7 +1093,7 @@ public partial class SftpView : UserControl
         {
             Padding = new Thickness(12, 6, 12, 6),
             Margin = new Thickness(6, 0, 6, 1),
-            CornerRadius = new CornerRadius(5),
+            CornerRadius = new CornerRadius(0),
             Child = grid,
             Cursor = Cursors.Hand,
             Background = Brushes.Transparent,

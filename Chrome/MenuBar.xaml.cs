@@ -162,7 +162,7 @@ public partial class MenuBar : UserControl
             {
                 stack.Children.Add(new Separator
                 {
-                    Margin = new Thickness(6, 3, 6, 3),
+                    Margin = new Thickness(6, 2, 6, 2),
                     Background = (Brush)FindResource("LineBrush"),
                 });
                 continue;
@@ -176,8 +176,8 @@ public partial class MenuBar : UserControl
             Background = (Brush)FindResource("BgElevBrush"),
             BorderBrush = (Brush)FindResource("LineStrongBrush"),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(3),
+            CornerRadius = new CornerRadius(0),
+            Padding = new Thickness(2),
             MinWidth = 168,
             MaxHeight = 460,
             Child = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = stack },
@@ -216,7 +216,7 @@ public partial class MenuBar : UserControl
         var text = new TextBlock
         {
             Text = entry.Header,
-            FontSize = 12.5,
+            FontSize = 12,
             VerticalAlignment = VerticalAlignment.Center,
         };
         text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
@@ -240,8 +240,8 @@ public partial class MenuBar : UserControl
         var border = new Border
         {
             Background = Brushes.Transparent,
-            CornerRadius = new CornerRadius(4),
-            Padding = new Thickness(4, 5, 4, 5),
+            CornerRadius = new CornerRadius(0),
+            Padding = new Thickness(4, 3, 4, 3),
             Child = grid,
             Cursor = Cursors.Hand,
         };

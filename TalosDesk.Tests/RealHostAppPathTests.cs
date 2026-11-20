@@ -14,7 +14,7 @@ namespace TalosDesk.Tests;
 /// 前两步会读 known_hosts、代理档这些全局状态,
 /// 单元测试里那条「裸 options」的路径覆盖不到 —— 真机上出问题的正是这一段。
 ///
-/// 口令从环境变量读,没设就整组空转。
+/// 密码从环境变量读,没设就整组空转。
 /// </summary>
 public class RealHostAppPathTests
 {

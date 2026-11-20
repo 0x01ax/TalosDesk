@@ -22,8 +22,13 @@ public static class ShortcutCatalog
         ("tab.next", "下一个标签", "会话", "Ctrl+Tab"),
         ("tab.prev", "上一个标签", "会话", "Ctrl+Shift+Tab"),
         ("tab.detach", "分离到独立窗口", "会话", "Ctrl+Shift+D"),
-        ("pane.split", "左右分屏", "会话", "Ctrl+D"),
+        // 分屏不用 Ctrl+D/Ctrl+V 这类终端控制键:Ctrl+D 在 shell 里是 EOF,
+        // 被窗口抢走的话用户连 exit 都敲不了。Alt+Shift 组合与终端字节流不冲突。
+        ("pane.split", "左右分屏", "会话", "Alt+Shift+D"),
+        ("pane.splitv", "上下分屏", "会话", "Alt+Shift+V"),
+        ("pane.unsplit", "关闭分屏(标签并入邻组)", "会话", "Alt+Shift+W"),
         ("pane.search", "在回滚中查找", "会话", "Ctrl+F"),
+        ("session.reconnect", "重新连接断开的会话", "会话", "Ctrl+Shift+R"),
 
         // ---- 终端 ----
         ("term.copy", "复制选中内容", "终端", "Ctrl+C"),

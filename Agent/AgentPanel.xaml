@@ -5,6 +5,16 @@
              FontFamily="{StaticResource UiFont}">
 
     <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="5" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- 左缘拖拽手柄:拉宽/缩窄助手面板 -->
+        <Border x:Name="ResizeGrip" Grid.Column="0" Background="Transparent"
+                Cursor="SizeWE" MouseLeftButtonDown="OnResizeStart" />
+
+        <Grid Grid.Column="1">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -13,37 +23,160 @@
 
         <Border Grid.Row="0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1"
                 Padding="14,10">
-            <Grid>
-                <TextBlock Text="智能体" Foreground="{DynamicResource TextBrush}"
-                           FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
-                <Button x:Name="ModelButton" Style="{StaticResource FlatButton}" Content="模型"
-                        HorizontalAlignment="Right" Click="OnOpenSettings"
-                        Foreground="{DynamicResource TextDimBrush}" />
-            </Grid>
+            <StackPanel>
+                <Grid>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button x:Name="NewChatButton" Style="{StaticResource FlatButton}" Content="新对话"
+                                FontSize="11.5" Click="OnNewChat"
+                                Foreground="{DynamicResource TextDimBrush}" />
+                        <Button x:Name="HistoryButton" Style="{StaticResource FlatButton}" Content="历史"
+                                FontSize="11.5" Margin="4,0,0,0" Click="OnToggleHistory"
+                                Foreground="{DynamicResource TextDimBrush}" />
+                        <Button x:Name="ModelButton" Style="{StaticResource FlatButton}" Content="模型"
+                                FontSize="11.5" Margin="4,0,0,0" Click="OnOpenSettings"
+                                Foreground="{DynamicResource TextDimBrush}" />
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
         </Border>
 
-        <ScrollViewer x:Name="DialogScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto"
-                      Margin="14,12,14,0">
-            <StackPanel x:Name="Dialog" />
-        </ScrollViewer>
+        <Grid Grid.Row="1">
+            <ScrollViewer x:Name="DialogScroll" VerticalScrollBarVisibility="Auto"
+                          Margin="10,8,10,0">
+                <StackPanel x:Name="Dialog" />
+            </ScrollViewer>
 
-        <Border Grid.Row="2" Margin="12,10,12,12" Background="{DynamicResource BgInsetBrush}"
-                CornerRadius="8" Padding="10,8">
+            <!-- 历史抽屉:盖在对话区上,搜索 + 列表 + 关闭 -->
+            <Border x:Name="HistoryDrawer" Background="{DynamicResource BgElevBrush}"
+                    BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                    Margin="8,8,8,0" Visibility="Collapsed" Panel.ZIndex="5">
+                <Grid Margin="12,10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0">
+                        <TextBlock Text="对话历史" FontSize="12.5" FontWeight="SemiBold"
+                                   VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextBrush}" />
+                        <Button x:Name="CloseHistoryButton" Style="{StaticResource FlatButton}"
+                                Content="关闭" FontSize="11.5" HorizontalAlignment="Right"
+                                Click="OnCloseHistory"
+                                Foreground="{DynamicResource TextDimBrush}" />
+                    </Grid>
+
+                    <Grid Grid.Row="1" Margin="0,8,0,8">
+                        <TextBox x:Name="HistorySearch" Style="{StaticResource FieldBox}"
+                                 FontSize="12" TextChanged="OnHistorySearch" />
+                        <TextBlock x:Name="HistorySearchHint" Text="按标题或内容搜索" FontSize="12"
+                                   Margin="8,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"
+                                   Foreground="{DynamicResource TextFaintBrush}" />
+                    </Grid>
+
+                    <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+                        <StackPanel x:Name="HistoryList" />
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <Border x:Name="InputBox" Grid.Row="2" Margin="10,8,10,10" Background="{DynamicResource BgInsetBrush}"
+                CornerRadius="8" Padding="8,6">
             <Grid>
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <TextBox x:Name="Input" Style="{StaticResource GhostText}" MinHeight="52" MaxHeight="140"
-                         VerticalScrollBarVisibility="Auto" KeyDown="OnInputKeyDown" />
+                <!-- 排队清单:每条可编辑/插队/删除,点条目回填到输入框编辑。 -->
+                <StackPanel x:Name="QueuePanel" Grid.Row="0" Visibility="Collapsed" Margin="0,0,0,6" />
 
-                <Button x:Name="SendButton" Grid.Row="1" Content="发送" HorizontalAlignment="Right"
-                        Margin="0,6,0,0" Click="OnSend"
-                        Style="{StaticResource FlatButton}"
-                        Background="{DynamicResource AccentFillBrush}"
-                        Foreground="{DynamicResource TextBrush}" />
+                <TextBox x:Name="Input" Grid.Row="1" Style="{StaticResource GhostText}" MinHeight="44" MaxHeight="140"
+                         AcceptsReturn="True" VerticalScrollBarVisibility="Auto" PreviewKeyDown="OnInputKeyDown"
+                         TextChanged="OnInputTextChanged" />
+
+                <Grid Grid.Row="2" Margin="0,4,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <!-- 底栏左侧:审批模式 + 模型选择器。列宽 Star,长模型名截断,不再压到右侧按钮。 -->
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Left">
+                        <ComboBox x:Name="ApprovalCombo" Style="{StaticResource FieldCombo}"
+                                  ItemContainerStyle="{StaticResource FieldComboItem}"
+                                  Width="104" FontSize="11.5"
+                                  SelectionChanged="OnApprovalChanged">
+                            <ComboBoxItem Content="人工确认" Tag="manual" />
+                            <ComboBoxItem Content="智能确认" Tag="smart" />
+                            <ComboBoxItem Content="自动执行" Tag="auto" />
+                        </ComboBox>
+                        <Button x:Name="ModelPickButton" Style="{StaticResource FlatButton}"
+                                Margin="8,0,0,0" FontSize="11.5" MaxWidth="180" Click="OnOpenModelPick"
+                                Foreground="{DynamicResource TextDimBrush}">
+                            <TextBlock x:Name="ModelPickLabel" TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                        </Button>
+                    </StackPanel>
+                    <!-- 底栏右侧:用量芯片 + 优化提示词图标 + 纯图标按钮(↑发送 / ■停止),形态随状态变。 -->
+                    <StackPanel x:Name="BarRightHost" Grid.Column="1" Orientation="Horizontal">
+                        <Button x:Name="UsageButton" Style="{StaticResource FlatButton}"
+                                FontSize="11" Padding="4,2" Margin="0,0,6,0"
+                                Click="OnUsageClick"
+                                Foreground="{DynamicResource TextFaintBrush}"
+                                ToolTip="上下文用量:点击看详情与操作">
+                            <TextBlock x:Name="UsageLabel" Text="--" VerticalAlignment="Center" />
+                        </Button>
+                        <Button x:Name="OptimizeButton" Style="{StaticResource FlatButton}"
+                                Content="✦" Width="28" Height="28" FontSize="14" Padding="0"
+                                Margin="0,0,6,0" Click="OnOptimizePrompt"
+                                Foreground="{DynamicResource TextDimBrush}"
+                                ToolTip="优化提示词" />
+                        <Button x:Name="ActionButton" Content="↑" Click="OnAction"
+                                Width="32" Height="32" FontSize="16" Padding="0"
+                                Style="{StaticResource FlatButton}"
+                                Background="{DynamicResource AccentFillBrush}"
+                                Foreground="{DynamicResource TextBrush}"
+                                ToolTip="发送" />
+                    </StackPanel>
+                </Grid>
             </Grid>
         </Border>
+
+        <!-- 用量弹层:锚在用量芯片/发送键这一组上方,右缘对齐,不盖对话区。 -->
+        <Popup x:Name="UsagePopup" Placement="Top" StaysOpen="False"
+               PlacementTarget="{Binding ElementName=BarRightHost}"
+               AllowsTransparency="True" PopupAnimation="Fade">
+            <Border Background="{DynamicResource BgElevBrush}" BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1" MinWidth="220" Padding="10,8">
+                <StackPanel>
+                    <TextBlock x:Name="UsageDetail" FontSize="12" FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextBrush}" />
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <Button x:Name="CompactNowButton" Style="{StaticResource FlatButton}" Content="压缩当前会话"
+                                FontSize="11.5" Click="OnCompactNow"
+                                Foreground="{DynamicResource TextDimBrush}" />
+                        <Button x:Name="NewSessionButton" Style="{StaticResource FlatButton}" Content="新建会话"
+                                FontSize="11.5" Margin="6,0,0,0" Click="OnNewSessionFromPopup"
+                                Foreground="{DynamicResource TextDimBrush}" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 模型选择弹层:贴着输入框上沿向上弹,左缘与输入框对齐(复刻 Qoder 的锚定)。 -->
+        <Popup x:Name="ModelPickPopup" Placement="Top" StaysOpen="False"
+               PlacementTarget="{Binding ElementName=InputBox}"
+               AllowsTransparency="True" PopupAnimation="Fade">
+            <Border Background="{DynamicResource BgElevBrush}" BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1" MinWidth="320" MaxHeight="380">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="ModelPickList" Margin="6,6" />
+                </ScrollViewer>
+            </Border>
+        </Popup>
+        </Grid>
     </Grid>
 </UserControl>

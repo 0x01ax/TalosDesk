@@ -37,7 +37,7 @@ public static class MonitorProbe
         var latencyText = latency is null ? "—" : $"{latency} ms";
 
         if (string.IsNullOrEmpty(password))
-            return Failed(device, latencyText, "未存口令");
+            return Failed(device, latencyText, "未存密码");
 
         var options = new SshConnectOptions
         {

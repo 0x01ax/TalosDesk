@@ -60,11 +60,20 @@ public sealed class AppPreferences
     /// </summary>
     public List<string> HostGroups { get; set; } = new();
 
+    /// <summary>
+    /// 左树里被用户收起的主机组名(点分组标题切换)。
+    /// 纯界面偏好,落盘 —— 重启、树重画都不丢。
+    /// </summary>
+    public List<string> CollapsedHostGroups { get; set; } = new();
+
     /// <summary>快速连接栏敲过的地址,最近优先、去重、上限 20 条。</summary>
     public List<string> QuickConnectHistory { get; set; } = new();
 
     /// <summary>快速连接栏上次选的协议名(SSH/Telnet/RDP/VNC/串口)。</summary>
     public string QuickConnectProtocol { get; set; } = "SSH";
+
+    /// <summary>助手面板宽度(逻辑像素)。拖拽左缘调整后落盘,下次开启用这个宽度。</summary>
+    public double AgentPanelWidth { get; set; } = 368;
 
     /// <summary>记一条快速连接历史:重复的提到最前,满了剔最旧。</summary>
     public void AddQuickHistory(string entry)
@@ -170,9 +179,12 @@ public sealed class AppPreferences
         prefs.Shortcuts ??= new Dictionary<string, string>();
         prefs.SftpUnsupported ??= new List<string>();
         prefs.HostGroups ??= new List<string>();
+        prefs.CollapsedHostGroups ??= new List<string>();
         prefs.QuickConnectHistory ??= new List<string>();
         if (string.IsNullOrWhiteSpace(prefs.QuickConnectProtocol))
             prefs.QuickConnectProtocol = "SSH";
+        if (prefs.AgentPanelWidth < 280 || prefs.AgentPanelWidth > 720)
+            prefs.AgentPanelWidth = 368;
 
         return prefs;
     }

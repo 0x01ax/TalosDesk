@@ -15,7 +15,7 @@ public partial class DeviceDialog : Window
     /// <summary>用户点的是「保存并连接」—— 调用方落盘后应直接发起连接。</summary>
     public bool ConnectAfterSave { get; private set; }
 
-    /// <summary>对话框里刚填的口令。只用于本次连接,落盘与否仍由 RememberBox 决定。</summary>
+    /// <summary>对话框里刚填的密码。只用于本次连接,落盘与否仍由 RememberBox 决定。</summary>
     public string EnteredPassword => PasswordBox.Password;
 
     /// <param name="existing">要编辑的设备;null 表示全新建。</param>
@@ -37,7 +37,6 @@ public partial class DeviceDialog : Window
         BaudBox.Text = Record.BaudRate.ToString();
         KeyBox.Text = Record.KeyPath;
         UserBox.Text = Record.User;
-        NoteBox.Text = Record.Note;
         RememberBox.IsChecked = Record.RememberPassword;
         VerifyBox.IsChecked = Record.VerifyHostKey;
 
@@ -99,7 +98,7 @@ public partial class DeviceDialog : Window
         PortPanel.Visibility = serial ? Visibility.Collapsed : Visibility.Visible;
         BaudPanel.Visibility = serial ? Visibility.Visible : Visibility.Collapsed;
         SerialListPanel.Visibility = serial ? Visibility.Visible : Visibility.Collapsed;
-        // VNC 只有口令,没有用户名与密钥。
+        // VNC 只有密码,没有用户名与密钥。
         UserPanel.Visibility = serial || vnc ? Visibility.Collapsed : Visibility.Visible;
         SecretPanel.Visibility = serial ? Visibility.Collapsed : Visibility.Visible;
         VerifyPanel.Visibility = ssh ? Visibility.Visible : Visibility.Collapsed;
@@ -107,7 +106,7 @@ public partial class DeviceDialog : Window
         if (serial)
             RefreshSerialPorts();
 
-        SecretLabel.Text = vnc ? "VNC 口令" : rdp ? "口令(RDP 登录)" : ssh ? "口令" : "口令(设备登录)";
+        SecretLabel.Text = vnc ? "VNC 密码" : rdp ? "密码(RDP 登录)" : ssh ? "密码" : "密码(设备登录)";
 
         var text = PortBox.Text.Trim();
         if (text.Length == 0 || text is "22" or "23" or "5900" or "3389")
@@ -249,7 +248,7 @@ public partial class DeviceDialog : Window
             return false;
         }
 
-        // RDP 要「账号 + 口令」,空用户名存下来双击连接必然卡在远端登录 ——
+        // RDP 要「账号 + 密码」,空用户名存下来双击连接必然卡在远端登录 ——
         // 和快速连接栏/手动连接对话框同一道门槛。
         if (_protocol == HostProtocol.Rdp && UserBox.Text.Trim().Length == 0)
         {
@@ -265,16 +264,15 @@ public partial class DeviceDialog : Window
         Record.BaudRate = baud;
         Record.User = _protocol is HostProtocol.Serial or HostProtocol.Vnc ? "" : UserBox.Text.Trim();
         Record.KeyPath = _protocol == HostProtocol.Ssh ? KeyBox.Text.Trim() : "";
-        // 分组不在对话框里填 —— 归组靠树上的拖拽。这里不碰 Record.Group:
-        // 新建时它是空(归默认分组),编辑/按组新建时保留预填的那份。
-        Record.Note = NoteBox.Text.Trim();
+        // 分组/备注不在对话框里填 —— 归组靠树上的拖拽。这里不碰 Record.Group/Note:
+        // 新建时它们是空(归默认分组),编辑/按组新建时保留预填的那份。
         Record.RememberPassword = _protocol != HostProtocol.Serial && RememberBox.IsChecked == true;
         Record.VerifyHostKey = _protocol == HostProtocol.Ssh && VerifyBox.IsChecked == true;
         // 代理目前只接在 SSH 的建连路径上;换成别的协议就把这条引用清掉,免得以后接回来时指向一条旧规则。
         Record.ProxyId = _protocol == HostProtocol.Ssh ? _proxy?.Id ?? "" : "";
 
-        // 编辑时口令框永远是空的(不回填明文)。空着保存等于"口令没改",不能把已存的那份抹掉 ——
-        // 否则只改个备注就会把口令弄丢,下次连接还得重输。
+        // 编辑时密码框永远是空的(不回填明文)。空着保存等于"密码没改",不能把已存的那份抹掉 ——
+        // 否则只改个备注就会把密码弄丢,下次连接还得重输。
         if (_protocol == HostProtocol.Serial)
             Record.PasswordCipher = null;
         else if (PasswordBox.Password.Length > 0)
