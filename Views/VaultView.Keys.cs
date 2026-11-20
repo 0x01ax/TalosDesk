@@ -20,7 +20,7 @@ public partial class VaultView
         {
             RenderPlaceholder("还没有登记私钥",
                 "私钥认证不需要在每次连接时重新填路径:在这里登记一次,新增主机时就能直接选。" +
-                "支持 OpenSSH(ed25519 / rsa / ecdsa)与 PEM;带口令的 OpenSSH 新格式需要先转成 PEM。" +
+                "支持 OpenSSH(ed25519 / rsa / ecdsa)与 PEM;带密码的 OpenSSH 新格式需要先转成 PEM。" +
                 "推荐配合 ssh-agent 使用,私钥可以完全不落在这台机器上。");
             return;
         }
@@ -33,7 +33,7 @@ public partial class VaultView
     {
         var card = new Border
         {
-            CornerRadius = new CornerRadius(9),
+            CornerRadius = new CornerRadius(2),
             Padding = new Thickness(16, 13, 14, 12),
             Margin = new Thickness(0, 0, 0, 10),
             BorderThickness = new Thickness(1),
@@ -141,7 +141,7 @@ public partial class VaultView
 
         var text = new TextBlock
         {
-            Text = key.Exists ? "文件在位" : "文件已经不在了 —— 用到它的主机会退回口令认证",
+            Text = key.Exists ? "文件在位" : "文件已经不在了 —— 用到它的主机会退回密码认证",
             FontSize = 11,
             Margin = new Thickness(5, 0, 0, 0),
             TextWrapping = TextWrapping.Wrap,
@@ -174,7 +174,7 @@ public partial class VaultView
         }
         catch (Exception ex)
         {
-            // 解析失败的消息本身就有处置办法(转格式/去口令),原样带给用户比重新造句有用。
+            // 解析失败的消息本身就有处置办法(转格式/去密码),原样带给用户比重新造句有用。
             if (owner is null)
                 MessageBox.Show(ex.Message, "这个私钥用不了", MessageBoxButton.OK, MessageBoxImage.Warning);
             else

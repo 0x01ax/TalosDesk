@@ -1,0 +1,100 @@
+using System.IO;
+using System.IO.Pipes;
+using System.Text;
+using TalosDesk.Net;
+using Xunit;
+
+namespace TalosDesk.Tests;
+
+/// <summary>
+/// shell 命令桥:本机 PowerShell 里装的 telnet 把命令经命名管道送回主窗口。
+/// 解析是纯函数单独钉;管道走真实回环(独立管道名,不跟正在运行的应用抢);
+/// 启动脚本要带 BOM —— Windows PowerShell 5.1 无 BOM 按 ANSI 读,中文会乱码。
+/// </summary>
+public class ShellBridgeTests
+{
+    [Theory]
+    [InlineData("telnet 10.0.0.1", "10.0.0.1", 23)]
+    [InlineData("telnet 10.0.0.1 2323", "10.0.0.1", 2323)]
+    [InlineData("telnet 10.0.0.1:2323", "10.0.0.1", 2323)]
+    [InlineData("  telnet   host   23  ", "host", 23)]
+    public void ParsesTelnetForms(string line, string host, int port)
+    {
+        Assert.True(ShellBridge.TryParseTelnet(line, out var h, out var p));
+        Assert.Equal(host, h);
+        Assert.Equal(port, p);
+    }
+
+    [Theory]
+    [InlineData("telnet")]
+    [InlineData("ssh host")]
+    [InlineData("telnet host 0")]
+    [InlineData("telnet host 70000")]
+    [InlineData("telnet host abc")]
+    [InlineData("telnet :23")]
+    public void RejectsBadCommands(string line) =>
+        Assert.False(ShellBridge.TryParseTelnet(line, out _, out _));
+
+    [Fact]
+    public void PipeRoundTripDeliversCommandAndAck()
+    {
+        var name = "TalosDesk.Tests." + Guid.NewGuid().ToString("N");
+        string? received = null;
+        using var bridge = new ShellBridge(line => { received = line; return "ok"; }, name);
+
+        using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.None,
+            System.Security.Principal.TokenImpersonationLevel.Anonymous, HandleInheritability.None);
+        client.Connect(3000);
+        using var reader = new StreamReader(client, Encoding.UTF8);
+
+        // 整行一次写,跟 shell 启动脚本同一个姿势。
+        var bytes = Encoding.UTF8.GetBytes("telnet 127.0.0.1 2323\n");
+        client.Write(bytes, 0, bytes.Length);
+        client.Flush();
+
+        Assert.Equal("ok", reader.ReadLine());
+        Assert.Equal("telnet 127.0.0.1 2323", received);
+    }
+
+    [Fact]
+    public void HandlerThrowingBecomesErrAck()
+    {
+        var name = "TalosDesk.Tests." + Guid.NewGuid().ToString("N");
+        using var bridge = new ShellBridge(_ => throw new InvalidOperationException("boom"), name);
+
+        using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.None,
+            System.Security.Principal.TokenImpersonationLevel.Anonymous, HandleInheritability.None);
+        client.Connect(3000);
+        using var reader = new StreamReader(client, Encoding.UTF8);
+
+        var bytes = Encoding.UTF8.GetBytes("telnet h\n");
+        client.Write(bytes, 0, bytes.Length);
+        client.Flush();
+
+        Assert.Equal("err boom", reader.ReadLine());
+    }
+
+    [Fact]
+    public void ProfileIsWrittenWithBomAndTelnetFunction()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "talos-shell-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(dir, "shell-profile.ps1");
+        try
+        {
+            ShellBridge.EnsureProfile(path);
+
+            var bytes = File.ReadAllBytes(path);
+            Assert.Equal(0xEF, bytes[0]);
+            Assert.Equal(0xBB, bytes[1]);
+            Assert.Equal(0xBF, bytes[2]);
+
+            var text = File.ReadAllText(path);
+            Assert.Contains("function telnet", text);
+            Assert.Contains(ShellBridge.PipeName, text);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+}

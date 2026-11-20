@@ -216,7 +216,7 @@ internal sealed class StubSftp : IDisposable
 
     public int Port { get; }
 
-    /// <summary>假服务端的口令,两边必须一致。</summary>
+    /// <summary>假服务端的密码,两边必须一致。</summary>
     public const string Password = "talos-stub";
 
     public static StubSftp? Start(bool noSftp = false, [CallerFilePath] string sourceFile = "")

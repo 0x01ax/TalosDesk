@@ -19,7 +19,7 @@ namespace TalosDesk.Chrome;
 internal static class ChromeHost
 {
     /// <summary>标题栏高度。跟 <c>ChromeBar</c> 的 Height 一致,两边必须对上。</summary>
-    public const double CaptionHeight = 40;
+    public const double CaptionHeight = 32;
 
     /// <summary>给窗口装上单层外壳。</summary>
     /// <param name="window">要改的窗口。</param>

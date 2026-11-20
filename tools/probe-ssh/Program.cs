@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -731,7 +732,7 @@ static Socket ListenUnix(string path)
 }
 
 // 后台把 mock agent 挂在 sockpath 上,供 SshAgentClient(SSH_AUTH_SOCK)连接。
-static void PumpAgent(Socket listener, ISshSigningKey key)
+void PumpAgent(Socket listener, ISshSigningKey key)
 {
     while (true)
     {
@@ -744,7 +745,7 @@ static void PumpAgent(Socket listener, ISshSigningKey key)
     }
 }
 
-static int MockAgentMode(string[] a)
+int MockAgentMode(string[] a)
 {
     if (a.Length < 3)
     {
@@ -759,7 +760,7 @@ static int MockAgentMode(string[] a)
     return 0;
 }
 
-static int AgentTestMode(string[] a)
+int AgentTestMode(string[] a)
 {
     if (a.Length < 2)
     {

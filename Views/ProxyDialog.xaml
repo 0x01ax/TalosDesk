@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:chrome="clr-namespace:TalosDesk.Chrome"
         Title="代理" Width="452" SizeToContent="Height"
-        Icon="pack://application:,,,/Assets/TalosDesk.ico"
+        Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         ShowInTaskbar="False"
         Background="{DynamicResource BgBrush}"
@@ -75,7 +75,7 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Margin="10,0,0,0">
-                    <TextBlock Text="口令(可空)" Foreground="{DynamicResource TextDimBrush}"
+                    <TextBlock Text="密码(可空)" Foreground="{DynamicResource TextDimBrush}"
                                FontSize="11.5" Margin="0,0,0,6" />
                     <PasswordBox x:Name="PasswordBox" Style="{StaticResource SecretBox}" />
                 </StackPanel>
@@ -85,13 +85,11 @@
         <TextBlock x:Name="HintText" FontSize="11" Margin="0,12,0,0"
                    TextWrapping="Wrap" Foreground="{DynamicResource TextFaintBrush}" />
 
-        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
-            <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"
-                    Foreground="{DynamicResource TextDimBrush}" Margin="0,0,6,0" />
-            <Button x:Name="SaveButton" Style="{StaticResource FlatButton}" Content="保存"
-                    IsDefault="True" Click="OnSave"
-                    Background="{DynamicResource AccentFillBrush}"
-                    Foreground="{DynamicResource TextBrush}" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button Style="{StaticResource DialogButton}" Content="取消" Click="OnCancel"
+                    Margin="0,0,6,0" />
+            <Button x:Name="SaveButton" Style="{StaticResource PrimaryButton}" Content="保存"
+                    IsDefault="True" Click="OnSave" />
         </StackPanel>
         </StackPanel>
     </Grid>

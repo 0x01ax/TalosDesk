@@ -263,7 +263,7 @@ public partial class VaultView : UserControl
     {
         var card = new Border
         {
-            CornerRadius = new CornerRadius(9),
+            CornerRadius = new CornerRadius(2),
             Padding = new Thickness(18, 16, 18, 16),
             Margin = new Thickness(0, 0, 0, 10),
         };
@@ -380,7 +380,7 @@ public partial class VaultView : UserControl
 
         var row = new Border
         {
-            CornerRadius = new CornerRadius(7),
+            CornerRadius = new CornerRadius(2),
             Padding = new Thickness(12, 9, 10, 9),
             Margin = new Thickness(0, 0, 0, 6),
             Child = grid,

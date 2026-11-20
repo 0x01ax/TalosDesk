@@ -11,7 +11,7 @@ namespace RdpCheck;
 ///   ① RdpProtocol 枚举取值写错 —— CredSsp/Hybrid/HybridEx 的数值对不上规范,
 ///      服务端选 0x08 时 CS_CORE 被写成 0x02,服务端在 MCS 交接处直接断连。
 ///   ② 用户名少一个字符 —— 协议层全对(公钥绑定回显都过了),服务端回
-///      STATUS_LOGON_FAILURE,看起来像口令错,其实是账号名。
+///      STATUS_LOGON_FAILURE,看起来像密码错,其实是账号名。
 ///
 /// 这里全部在内存里跑,不连任何远程机器。
 /// </summary>
@@ -67,7 +67,7 @@ internal static class SelfCheck
 
         // ---- ⑤ 用户名长度必须原样进 Type3,一个字符都不能差 ----
         // 「administrator」(13) 和「administration」(14) 只差一个 i,
-        // 但服务端会回 STATUS_LOGON_FAILURE,看着像口令错。
+        // 但服务端会回 STATUS_LOGON_FAILURE,看着像密码错。
         foreach (var (user, expectedLen) in new (string, int)[]
                  {
                      ("administrator", 26),   // 13 字符 × 2

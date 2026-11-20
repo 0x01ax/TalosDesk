@@ -19,7 +19,7 @@ public sealed class TsRequest
 
     public byte[]? PubKeyAuth { get; init; }
 
-    /// <summary>0 表示这段成功;非 0 是 NTSTATUS(登录失败、口令过期之类)。</summary>
+    /// <summary>0 表示这段成功;非 0 是 NTSTATUS(登录失败、密码过期之类)。</summary>
     public int ErrorCode { get; init; }
 
     public byte[]? ClientNonce { get; init; }
@@ -32,7 +32,7 @@ public sealed class TsRequest
 ///   ① 客户端发 NTLM 协商,服务端回挑战
 ///   ② 客户端发 NTLM 认证
 ///   ③ 客户端发 pubKeyAuth(把 TLS 通道绑定信息用会话密钥封起来)
-///   ④ 客户端发 authInfo(真正的用户名口令,同样用会话密钥封)
+///   ④ 客户端发 authInfo(真正的用户名密码,同样用会话密钥封)
 /// 走到这里链路就干净了,后面的 MCS 直接接着这条 TLS 隧道跑。
 ///
 /// 版本 >= 5 的服务端用的是「绑定哈希」而不是原始公钥 —— 两边算法不一样,
@@ -193,7 +193,7 @@ public static class RdpCredSsp
                 log("CredSSP: 裸 NTLM 这条没收到 pubKeyAuth 回显");
             }
 
-            // ④ 口令 —— 绑定通过后,同一条 TLS 隧道里发 authInfo(用发送密钥流继续 Seal)。
+            // ④ 密码 —— 绑定通过后,同一条 TLS 隧道里发 authInfo(用发送密钥流继续 Seal)。
             // 这是端到端验证的关键一步:服务端回 errorCode=0 才算 NLA 真通过。
             // 120:把 authInfo 回卷到 seq 0(与 pubKeyAuth 同格密钥流)再密封。
             if (probeVariant == 120)
@@ -210,7 +210,7 @@ public static class RdpCredSsp
                 // 产品路径与其余变体:FreeRDP 形状(三字段全在,空串编成 0 长度)。
                 _ => 5,
             };
-            // 163:阴性对照 —— NTLM 照旧(服务端已经验过),只把 authInfo 里的口令换成错的。
+            // 163:阴性对照 —— NTLM 照旧(服务端已经验过),只把 authInfo 里的密码换成错的。
             // 服务端对「错凭据」和「我们的凭据」反应一模一样,就说明卡点还在凭据这步。
             var credPassword = probeVariant == 163 ? "Bad#163#pw" : password;
             var credentialsRaw = BuildTsCredentials(domain, user, credPassword, credsEncoding);
@@ -243,7 +243,7 @@ public static class RdpCredSsp
             }
             log($"CredSSP: 发送凭据 authInfo(编码 {credsEncoding},域 '{domain}',"
                 + $"封后 {credentialsSealed.Length} 字节,明文 {credentialsRaw.Length})");
-            // 结构猜错服务端只会静默断连,所以把 DER 明文摊出来对着规范核 —— 口令段打码。
+            // 结构猜错服务端只会静默断连,所以把 DER 明文摊出来对着规范核 —— 密码段打码。
             // 只摊探针变体:产品路径不重复写一遍日志。
             if (probeVariant != 0)
                 log($"CredSSP: authInfo 明文 {MaskSecret(credentialsRaw, password)}");
@@ -660,7 +660,7 @@ public static class RdpCredSsp
             log("CredSSP: 服务端公钥回显校验通过");
         }
 
-        // ④ 口令
+        // ④ 密码
         var credentials = ntlm.Seal(BuildTsCredentials(domain, user, password));
         log($"CredSSP: 发送凭据({credentials.Length} 字节)");
         Send(stream, ClientVersion, authInfo: credentials, clientNonce: null, wire: log);
@@ -1257,7 +1257,7 @@ public static class RdpCredSsp
     /// <summary>
     /// authInfo 的明文:TSCredentials { credentialsType=1, credentials=DER(TSPasswordCreds) }。
     ///
-    /// MS-CSSP 2.2.1.1.1 只给了 ASN.1 形状(OCTET STRING 装用户名口令),没把
+    /// MS-CSSP 2.2.1.1.1 只给了 ASN.1 形状(OCTET STRING 装用户名密码),没把
     /// “要不要带结尾 \0” 和 “空域要不要省” 写死 —— 而这两点服务端实现不一样,
     /// 猜错了它只会静默关连接(实测如此),所以留 encoding 参数给探针扫。
     ///   0 = 裸 UTF-16LE(无结尾 0),三个字段全发
@@ -1308,8 +1308,8 @@ public static class RdpCredSsp
         text.Length == 0 ? [] : Field(text, terminated: true);
 
     /// <summary>
-    /// 把明文里的口令段换成 ?? 再转十六进制。authInfo 的 DER 结构需要逐字节对着规范核,
-    /// 但不能把口令落进控制台和日志。
+    /// 把明文里的密码段换成 ?? 再转十六进制。authInfo 的 DER 结构需要逐字节对着规范核,
+    /// 但不能把密码落进控制台和日志。
     /// </summary>
     internal static string MaskSecret(byte[] plain, string secret)
     {
@@ -1363,13 +1363,13 @@ public static class RdpCredSsp
         var code = (uint)request.ErrorCode;
         throw new RdpException(code switch
         {
-            0xC000006D => $"CredSSP({stage}):用户名或口令不对",
-            0xC000006A => $"CredSSP({stage}):口令错误",
+            0xC000006D => $"CredSSP({stage}):用户名或密码不对",
+            0xC000006A => $"CredSSP({stage}):密码错误",
             0xC0000064 => $"CredSSP({stage}):账户不存在",
             0xC0000072 => $"CredSSP({stage}):账户被禁用",
-            0xC0000224 => $"CredSSP({stage}):要求先修改口令",
+            0xC0000224 => $"CredSSP({stage}):要求先修改密码",
             0xC0000234 => $"CredSSP({stage}):账户已被锁定",
-            0xC0000071 => $"CredSSP({stage}):口令已过期",
+            0xC0000071 => $"CredSSP({stage}):密码已过期",
             0xC0000133 => $"CredSSP({stage}):客户端与服务端时钟差太多",
             _ => $"CredSSP({stage})失败,NTSTATUS 0x{code:X8}",
         });

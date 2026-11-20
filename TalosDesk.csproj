@@ -38,6 +38,8 @@
     <PackageReference Include="System.IO.Ports" Version="10.0.14" />
     <!-- Ed25519 签名:.NET 10 只给了复合的 MLDsa44WithEd25519,没有独立的 Ed25519 曲线。 -->
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <!-- 知识库 PDF 文本提取(Apache-2.0)。扫描版无文本层时明确提示,不做 OCR。 -->
+    <PackageReference Include="PdfPig" Version="0.1.9" />
   </ItemGroup>
 
   <!--
@@ -68,6 +70,9 @@
          BuildTsCredentials、RdpRleDecoder.LastStop 等都是 internal 的。
          它以前是把产品源码 Link 进来编的,现在改成 ProjectReference,靠这条取得同等可见性。 -->
     <InternalsVisibleTo Include="rdpcheck" />
+        <!-- SSH 探针(tools\probe-ssh)同样从源码链接改成了 ProjectReference,
+             SshAgentClient/SshAgentKey 等 internal 成员靠这条取得同等可见性。 -->
+        <InternalsVisibleTo Include="sshprobe" />
   </ItemGroup>
 
 </Project>

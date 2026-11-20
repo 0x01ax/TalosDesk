@@ -31,12 +31,12 @@ internal static class GfxMotion
 
     public static int Run(string host, int port, string user, string password, int seconds, int width, int height)
     {
-        // 口令传 "-" 时从设备清单取(和主探针同一条路)。
+        // 密码传 "-" 时从设备清单取(和主探针同一条路)。
         if (password == "-")
         {
             if (!StoredCredential.TryGet(host, out var storedUser, out var storedPassword))
             {
-                Console.Error.WriteLine($"设备清单里没有 {host} 的账号口令。");
+                Console.Error.WriteLine($"设备清单里没有 {host} 的账号密码。");
                 return 2;
             }
 

@@ -51,7 +51,7 @@ public partial class VaultView
 
         var card = new Border
         {
-            CornerRadius = new CornerRadius(9),
+            CornerRadius = new CornerRadius(2),
             Padding = new Thickness(16, 13, 14, 12),
             Margin = new Thickness(0, 0, 0, 10),
             BorderThickness = new Thickness(1),
@@ -236,7 +236,7 @@ public partial class VaultView
             return;
 
         var password = DeviceStore.ReadPassword(device);
-        if (string.IsNullOrEmpty(password))
+        if (string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(device.User))
         {
             var owner = Window.GetWindow(this);
             if (owner is null || !PasswordPrompt.TryAsk(owner, device, out password))

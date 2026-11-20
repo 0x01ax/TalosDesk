@@ -698,7 +698,7 @@ public partial class SessionFilePane : UserControl
         var border = new Border
         {
             Padding = new Thickness(3, 2, 3, 2),
-            CornerRadius = new CornerRadius(4),
+            CornerRadius = new CornerRadius(0),
             Background = Brushes.Transparent,
             Child = row,
             Cursor = System.Windows.Input.Cursors.Hand,

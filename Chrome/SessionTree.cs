@@ -121,8 +121,23 @@ public partial class SessionTree : UserControl
 
     private bool _collapsed;
 
+    /// <summary>
+    /// 被用户收起的主机组(点分组标题切换)。从偏好加载,
+    /// 切换时落盘 —— 重启、树重画都不丢。大小写不敏感,跟分组名同一套比较。
+    /// </summary>
+    private readonly HashSet<string> _collapsedGroups =
+        new(AppPreferences.Instance.CollapsedHostGroups, StringComparer.CurrentCultureIgnoreCase);
+
     /// <summary>当前浮着的主机详情浮层(没有就 null)。</summary>
     private Popup? _peek;
+
+    /// <summary>
+    /// 拖拽归组的进行中状态:按在哪台主机上、起点在哪。
+    /// 检测放在树级 PreviewMouseMove —— 见 <see cref="OnTreePreviewMouseMove"/>。
+    /// </summary>
+    private DeviceRecord? _dragHost;
+    private Button? _dragChip;
+    private Point _dragStart;
 
     /// <summary>
     /// 单击详情的延迟定时器:等一个双击间隔再浮,
@@ -143,6 +158,75 @@ public partial class SessionTree : UserControl
         SearchClear.Click += (_, _) => ClearFilter();
 
         UpdateSearchChrome();
+
+        // 拖拽归组的检测挂在树级预览事件上,不挂在主机行自己身上 ——
+        // 主机行是 Button,ButtonBase 按下时把左键事件标成已处理并抓走鼠标捕获,
+        // 冒泡的 MouseMove 到不了行上的处理器,拖拽永远发不起来。
+        // Preview 隧道从树往下走,先于一切控件内部处理,不受影响。
+        PreviewMouseLeftButtonDown += OnTreePreviewMouseLeftButtonDown;
+        PreviewMouseMove += OnTreePreviewMouseMove;
+        PreviewMouseLeftButtonUp += (_, _) => EndHostDrag();
+    }
+
+    /// <summary>按下的是主机行才记拖拽起点;点在别处(搜索框/分组标题)不记。</summary>
+    private void OnTreePreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is not DependencyObject source)
+            return;
+
+        // 从命中的元素往上找主机行(Button)。找不到就是点在别处,不记。
+        DependencyObject? node = source;
+        while (node is not null and not Button)
+            node = VisualTreeHelper.GetParent(node);
+
+        if (node is Button { Tag: DeviceRecord host } chip)
+        {
+            _dragHost = host;
+            _dragChip = chip;
+            _dragStart = e.GetPosition(chip);
+        }
+        else
+        {
+            EndHostDrag();
+        }
+    }
+
+    /// <summary>
+    /// 按住主机行拖过阈值就发起 OLE 拖拽,落点是分组标题行。
+    /// 搜索过滤时禁用 —— 过滤态下组不完整,拖进去会落到看不见的地方。
+    /// </summary>
+    private void OnTreePreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (_dragHost is not { } host || _dragChip is not { } chip)
+            return;
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            EndHostDrag();
+            return;
+        }
+        if (_filter.Length > 0)
+            return;
+
+        var pos = e.GetPosition(chip);
+        if (Math.Abs(pos.X - _dragStart.X) < SystemParameters.MinimumHorizontalDragDistance
+            && Math.Abs(pos.Y - _dragStart.Y) < SystemParameters.MinimumVerticalDragDistance)
+            return;
+
+        EndHostDrag();
+
+        // 发起前放掉鼠标捕获:ButtonBase 按下时抓了捕获,不放 OLE 接管不了鼠标。
+        if (Mouse.Captured is not null)
+            Mouse.Capture(null);
+
+        e.Handled = true;
+        var effect = DragDrop.DoDragDrop(chip, new DataObject("TalosHost", host.Id), DragDropEffects.Move);
+        AppLog.Write($"[拖拽] 主机 {host.Name} 发起,结果={effect}");
+    }
+
+    private void EndHostDrag()
+    {
+        _dragHost = null;
+        _dragChip = null;
     }
 
     /// <summary>
@@ -430,7 +514,7 @@ public partial class SessionTree : UserControl
                 continue;
 
             HostList.Children.Add(BuildGroupHeader(name, matched.Count));
-            AddHostRows(matched);
+            HostList.Children.Add(BuildGroupBody(name, matched));
         }
 
         // 默认分组排最后。非过滤状态下就算没有它的主机也留着标题行 ——
@@ -440,7 +524,7 @@ public partial class SessionTree : UserControl
         if (ungroupedMatched.Count > 0 || (_filter.Length == 0 && hosts.Count > 0))
         {
             HostList.Children.Add(BuildGroupHeader(HostGroups.Ungrouped, ungroupedMatched.Count));
-            AddHostRows(ungroupedMatched);
+            HostList.Children.Add(BuildGroupBody(HostGroups.Ungrouped, ungroupedMatched));
         }
 
         // 搜了个空:什么都不剩 —— 说清楚是「没匹配上」而不是「树空了」。
@@ -458,15 +542,42 @@ public partial class SessionTree : UserControl
         }
     }
 
-    /// <summary>把一批主机按名字排序画进树,顺便计数。</summary>
-    private void AddHostRows(List<DeviceRecord> matched)
+    /// <summary>把一批主机按名字排序画进指定容器,顺便计数。</summary>
+    private void AddHostRows(List<DeviceRecord> matched, Panel target)
     {
         foreach (var host in matched.OrderBy(h => string.IsNullOrWhiteSpace(h.Name) ? h.Host : h.Name,
                      StringComparer.CurrentCulture))
         {
-            HostList.Children.Add(BuildHostRow(host));
+            target.Children.Add(BuildHostRow(host));
             _visibleHostCount++;
         }
+    }
+
+    /// <summary>一组的主机行容器:收起时整段藏掉,只留标题行。</summary>
+    private StackPanel BuildGroupBody(string name, List<DeviceRecord> matched)
+    {
+        var body = new StackPanel();
+        AddHostRows(matched, body);
+        body.Visibility = IsGroupCollapsed(name) ? Visibility.Collapsed : Visibility.Visible;
+        return body;
+    }
+
+    /// <summary>搜索时强制展开 —— 匹配的主机必须看得见,收起状态搜完再恢复。</summary>
+    private bool IsGroupCollapsed(string name) =>
+        _filter.Length == 0 && _collapsedGroups.Contains(name);
+
+    /// <summary>点分组标题:切换收起、落盘、重画。搜索中不响应(匹配必须可见)。</summary>
+    private void ToggleGroupCollapsed(string name)
+    {
+        if (_filter.Length > 0)
+            return;
+
+        if (!_collapsedGroups.Add(name))
+            _collapsedGroups.Remove(name);
+
+        AppPreferences.Instance.CollapsedHostGroups = _collapsedGroups.ToList();
+        AppPreferences.Instance.Save();
+        Rebuild(_tabs, _detached, _active);
     }
 
     /// <summary>一个主机行:首字母方块 + 名字 + 协议。</summary>
@@ -518,6 +629,8 @@ public partial class SessionTree : UserControl
             Content = row,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             ToolTip = $"{host.Target} · {host.ProtocolName}(双击连接)",
+            // 拖拽检测在树级预览事件里靠 Tag 认出主机行 —— 见 OnTreePreviewMouseLeftButtonDown。
+            Tag = host,
         };
 
         // UIA 名字取**显示出来的那个**。有的设备没起名字,界面上显示的是地址,
@@ -546,25 +659,6 @@ public partial class SessionTree : UserControl
         // 右键:这一台机器的全套动作。
         chip.MouseRightButtonUp += (_, _) => ShowHostMenu(chip, host);
 
-        // 【★ 拖拽归组】按住左键拖过阈值就发起拖拽,目标是分组标题行。
-        // 搜索过滤时禁用 —— 过滤态下组不完整,拖进去会落到看不见的地方。
-        Point? dragStart = null;
-        chip.PreviewMouseLeftButtonDown += (_, e) => dragStart = e.GetPosition(chip);
-        chip.PreviewMouseLeftButtonUp += (_, _) => dragStart = null;
-        chip.MouseMove += (_, e) =>
-        {
-            if (dragStart is not { } start || e.LeftButton != MouseButtonState.Pressed || _filter.Length > 0)
-                return;
-
-            var pos = e.GetPosition(chip);
-            if (Math.Abs(pos.X - start.X) < SystemParameters.MinimumHorizontalDragDistance
-                && Math.Abs(pos.Y - start.Y) < SystemParameters.MinimumVerticalDragDistance)
-                return;
-
-            dragStart = null;
-            DragDrop.DoDragDrop(chip, new DataObject("TalosHost", host.Id), DragDropEffects.Move);
-        };
-
         return chip;
     }
 
@@ -580,10 +674,45 @@ public partial class SessionTree : UserControl
 
         menu.Items.Add(BuildMenuEntry("连接", () => HostActivated?.Invoke(host)));
         menu.Items.Add(BuildMenuEntry("编辑", () => HostEditRequested?.Invoke(host)));
+
+        // 移动到分组:拖拽归组的保底路 —— 拖不动/够不着时右键也能归组。
+        var move = new MenuItem { Header = "移动到分组", Style = (Style)FindResource("MenuItemDark") };
+        var current = string.IsNullOrWhiteSpace(host.Group) ? HostGroups.Ungrouped : host.Group;
+        foreach (var name in HostGroups.Names(DeviceStore.Instance.Devices, AppPreferences.Instance.HostGroups)
+                     .Append(HostGroups.Ungrouped))
+        {
+            var item = new MenuItem
+            {
+                Header = new TextBlock { Text = name },
+                Style = (Style)FindResource("MenuItemDark"),
+                IsChecked = SameGroup(name, current),
+            };
+            var captured = name;
+            item.Click += (_, _) => MoveHostToGroup(host, captured);
+            move.Items.Add(item);
+        }
+        menu.Items.Add(move);
+
         menu.Items.Add(new Separator());
         menu.Items.Add(BuildMenuEntry("删除", () => HostDeleteRequested?.Invoke(host)));
 
         menu.IsOpen = true;
+    }
+
+    /// <summary>归组落盘并重画树。拖拽落下与右键菜单共用这一条路。</summary>
+    private void MoveHostToGroup(DeviceRecord host, string groupName)
+    {
+        var target = groupName == HostGroups.Ungrouped ? "" : groupName;
+        if (SameGroup(host.Group, target))
+            return;
+
+        AppLog.Write($"[拖拽] {host.Name} 归组:「{host.Group}」→「{target}」");
+        DeviceStore.Instance.MoveToGroup(host, target);
+
+        // 落进收起的组就自动展开 —— 用户得看见主机落去了哪。
+        _collapsedGroups.Remove(groupName);
+        AppPreferences.Instance.CollapsedHostGroups = _collapsedGroups.ToList();
+        Rebuild(_tabs, _detached, _active);
     }
 
     /// <summary>
@@ -658,7 +787,7 @@ public partial class SessionTree : UserControl
         shell.SetResourceReference(Border.BackgroundProperty, "BgElevBrush");
         shell.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
         shell.BorderThickness = new Thickness(1);
-        shell.CornerRadius = new CornerRadius(9);
+        shell.CornerRadius = new CornerRadius(2);
 
         var popup = new Popup
         {
@@ -719,14 +848,32 @@ public partial class SessionTree : UserControl
     }
 
     /// <summary>
-    /// 分组标题行:文件夹图标 + 名字 + 计数。
+    /// 分组标题行:小箭头 + 文件夹图标 + 名字 + 计数。
     ///
-    /// 【★ 它现在是一个「文件夹」】右键出管理菜单(重命名/删除/在此新建),
+    /// 【★ 它现在是一个「文件夹」】单击展开/收起组内主机(箭头右=收、下=开),
+    /// 右键出管理菜单(重命名/删除/在此新建),
     /// 也是主机拖拽的落点 —— 拖过来时描边亮强调色,松手就归组。
     /// BorderThickness 恒为 1(平时透明)—— 拖拽高亮时才不会把布局顶一下。
     /// </summary>
     private Border BuildGroupHeader(string name, int count)
     {
+        var collapsed = IsGroupCollapsed(name);
+
+        // 小箭头:朝右=收起,转 90° 朝下=展开 —— 状态一眼可见,
+        // 也是「这一行点得动」的暗示。
+        var chevron = new System.Windows.Shapes.Path
+        {
+            Style = (Style)FindResource("GlyphFit"),
+            Width = 8,
+            Height = 8,
+            Margin = new Thickness(0, 0, 4, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Fill = Brushes.Transparent,
+            Data = Geometry.Parse("M5,3 L11,8 L5,13"),
+            LayoutTransform = collapsed ? null : new RotateTransform(90),
+        };
+        chevron.SetResourceReference(Shape.StrokeProperty, "TextFaintBrush");
+
         var text = new TextBlock
         {
             Text = name,
@@ -766,6 +913,7 @@ public partial class SessionTree : UserControl
         icon.SetResourceReference(Shape.StrokeProperty, "TextFaintBrush");
 
         var head = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        head.Children.Add(chevron);
         head.Children.Add(icon);
         head.Children.Add(row);
 
@@ -776,10 +924,26 @@ public partial class SessionTree : UserControl
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(1),
             BorderBrush = Brushes.Transparent,
-            CornerRadius = new CornerRadius(4),
+            CornerRadius = new CornerRadius(0),
             Child = head,
             Tag = name,
             AllowDrop = true,
+            Cursor = Cursors.Hand,
+        };
+
+        // 悬停给一层浅底 —— 「点得动」的反馈;离开还原透明底(透明底也要在,不然不吃鼠标)。
+        header.MouseEnter += (_, _) => header.SetResourceReference(Border.BackgroundProperty, "HoverFillBrush");
+        header.MouseLeave += (_, _) => header.Background = Brushes.Transparent;
+
+        // 单击切换展开/收起。按下/抬起配对才认 ——
+        // 主机拖拽落在这行时抬起不算点击,不会把刚自动展开的组又收回去。
+        var pressed = false;
+        header.MouseLeftButtonDown += (_, _) => pressed = true;
+        header.MouseLeftButtonUp += (_, _) =>
+        {
+            if (pressed)
+                ToggleGroupCollapsed(name);
+            pressed = false;
         };
 
         header.MouseRightButtonUp += (_, _) => ShowGroupMenu(header, name);
@@ -821,18 +985,23 @@ public partial class SessionTree : UserControl
         header.BorderBrush = Brushes.Transparent;
 
         if (e.Data.GetData("TalosHost") is not string id)
+        {
+            AppLog.Write("[拖拽] 落下了,但数据里没有主机 Id");
             return;
+        }
 
         var device = DeviceStore.Instance.Devices.FirstOrDefault(d => d.Id == id);
         if (device is null)
+        {
+            AppLog.Write($"[拖拽] 落下了,但清单里找不到 Id={id[..6]}");
             return;
+        }
 
         var target = (string)header.Tag == HostGroups.Ungrouped ? "" : (string)header.Tag;
         if (string.Equals(device.Group, target, StringComparison.CurrentCultureIgnoreCase))
             return;
 
-        DeviceStore.Instance.MoveToGroup(device, target);
-        Rebuild(_tabs, _detached, _active);
+        MoveHostToGroup(device, (string)header.Tag);
     }
 
     // ---- 分组的生与死 ----
@@ -883,6 +1052,11 @@ public partial class SessionTree : UserControl
 
         HostGroups.Rename(devices, prefs.HostGroups, name, newName);
 
+        // 收起状态跟着名字走,别重命名后「折叠」丢了。
+        if (_collapsedGroups.Remove(name))
+            _collapsedGroups.Add(newName);
+        prefs.CollapsedHostGroups = _collapsedGroups.ToList();
+
         foreach (var device in affected)
             DeviceStore.Instance.Upsert(device);
         prefs.Save();
@@ -905,6 +1079,9 @@ public partial class SessionTree : UserControl
 
         var prefs = AppPreferences.Instance;
         HostGroups.Delete(devices, prefs.HostGroups, name);
+
+        _collapsedGroups.Remove(name);
+        prefs.CollapsedHostGroups = _collapsedGroups.ToList();
 
         foreach (var device in affected)
             DeviceStore.Instance.Upsert(device);

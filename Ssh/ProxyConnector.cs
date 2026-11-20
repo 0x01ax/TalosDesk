@@ -106,7 +106,7 @@ public static class ProxyConnector
             var hasUser = !string.IsNullOrEmpty(user);
             var password = hasUser ? proxy.ReadPassword() ?? "" : "";
 
-            // 方法协商:只提供「无认证」和「用户名口令」两种,其它方法(SOCKS4/GSSAPI)不支持。
+            // 方法协商:只提供「无认证」和「用户名密码」两种,其它方法(SOCKS4/GSSAPI)不支持。
             stream.Write(hasUser ? new byte[] { 5, 2, 0, 2 } : new byte[] { 5, 1, 0 });
             var greeting = ReadExactly(stream, 2);
             if (greeting[0] != 5)
@@ -123,8 +123,8 @@ public static class ProxyConnector
 
                 case 0xFF:
                     throw new SshException(hasUser
-                        ? $"SOCKS5 代理 {where} 不接受无认证,也不接受用户名口令"
-                        : $"SOCKS5 代理 {where} 要求认证,请在这条代理档里填用户名和口令");
+                        ? $"SOCKS5 代理 {where} 不接受无认证,也不接受用户名密码"
+                        : $"SOCKS5 代理 {where} 要求认证,请在这条代理档里填用户名和密码");
 
                 default:
                     throw new SshException($"SOCKS5 代理 {where} 选了不支持的认证方法 0x{greeting[1]:X2}");
@@ -175,7 +175,7 @@ public static class ProxyConnector
         var userBytes = Encoding.UTF8.GetBytes(user);
         var passBytes = Encoding.UTF8.GetBytes(password);
         if (userBytes.Length > 255 || passBytes.Length > 255)
-            throw new SshException("SOCKS5 的用户名或口令超过 255 字节,代理装不下");
+            throw new SshException("SOCKS5 的用户名或密码超过 255 字节,代理装不下");
 
         var auth = new byte[3 + userBytes.Length + passBytes.Length];
         auth[0] = 1;
@@ -187,7 +187,7 @@ public static class ProxyConnector
 
         var reply = ReadExactly(stream, 2);
         if (reply[1] != 0)
-            throw new SshException($"SOCKS5 代理 {where} 不接受这组用户名口令");
+            throw new SshException($"SOCKS5 代理 {where} 不接受这组用户名密码");
     }
 
     private static byte[] SocksAddress(string host)
@@ -269,7 +269,7 @@ public static class ProxyConnector
             if (!IsHttpSuccess(firstLine))
             {
                 var hint = firstLine.Contains(" 407", StringComparison.Ordinal)
-                    ? "(代理要求认证,填上用户名与口令)"
+                    ? "(代理要求认证,填上用户名与密码)"
                     : "";
                 throw new SshException($"HTTP 代理 {where} 拒绝连接到 {host}:{port}:{firstLine}{hint}");
             }

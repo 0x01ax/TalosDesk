@@ -737,7 +737,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(args[1], out var storedTileUser, out var storedTilePassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号密码。");
                     return 2;
                 }
 
@@ -773,7 +773,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(args[1], out var twUser, out var twPass))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号密码。");
                     return 2;
                 }
 
@@ -804,7 +804,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(args[1], out var puUser, out var puPass))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号密码。");
                     return 2;
                 }
 
@@ -848,14 +848,14 @@ internal static class Program
             var dir = args.Length > 9 ? args[9] : "artifacts/resize";
             Directory.CreateDirectory(dir);
 
-            // 口令给 - 时从设备清单取已存的那份,不让它出现在命令行里。
+            // 密码给 - 时从设备清单取已存的那份,不让它出现在命令行里。
             var resizeUser = args[3];
             var resizePassword = args[4];
             if (resizeUser == "-" || resizePassword == "-")
             {
                 if (!StoredCredential.TryGet(args[1], out var storedUser, out var storedPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号密码。");
                     return 2;
                 }
 
@@ -898,7 +898,7 @@ internal static class Program
         {
             // 用法: rdpcheck --clip <host> <port> <user> <password> [每步等待秒] [截图前缀]
             //   —— 剪贴板通道实机探针,两边各走一遍,结论只看通道日志。
-            //   口令给 - 时从设备清单取已存的那份,不让它出现在命令行里。
+            //   密码给 - 时从设备清单取已存的那份,不让它出现在命令行里。
             if (args.Length < 5)
             {
                 Console.Error.WriteLine("用法: rdpcheck --clip <host> <port> <user> <password> [等待秒] [截图前缀]");
@@ -912,7 +912,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(clipHost, out var clipStoredUser, out var clipStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {clipHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {clipHost} 的账号密码。");
                     return 2;
                 }
 
@@ -947,7 +947,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(fileHost, out var fileStoredUser, out var fileStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {fileHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {fileHost} 的账号密码。");
                     return 2;
                 }
 
@@ -979,7 +979,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(presentHost, out var presentStoredUser, out var presentStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {presentHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {presentHost} 的账号密码。");
                     return 2;
                 }
                 if (string.IsNullOrEmpty(presentUser) || presentUser == "-")
@@ -1015,7 +1015,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(p2Host, out var p2StoredUser, out var p2StoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {p2Host} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {p2Host} 的账号密码。");
                     return 2;
                 }
                 if (string.IsNullOrEmpty(p2User) || p2User == "-")
@@ -1050,7 +1050,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(tileHost, out var tileStoredUser, out var tileStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {tileHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {tileHost} 的账号密码。");
                     return 2;
                 }
                 if (string.IsNullOrEmpty(tileUser) || tileUser == "-")
@@ -1081,7 +1081,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(utHost, out var utStoredUser, out var utStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {utHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {utHost} 的账号密码。");
                     return 2;
                 }
                 if (string.IsNullOrEmpty(utUser) || utUser == "-")
@@ -1112,7 +1112,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(atHost, out var atStoredUser, out var atStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {atHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {atHost} 的账号密码。");
                     return 2;
                 }
                 if (string.IsNullOrEmpty(atUser) || atUser == "-")
@@ -1143,7 +1143,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(tlHost, out var tlStoredUser, out var tlStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {tlHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {tlHost} 的账号密码。");
                     return 2;
                 }
                 if (string.IsNullOrEmpty(tlUser) || tlUser == "-")
@@ -1175,7 +1175,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(ppHost, out var ppStoredUser, out var ppStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {ppHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {ppHost} 的账号密码。");
                     return 2;
                 }
                 if (string.IsNullOrEmpty(ppUser) || ppUser == "-")
@@ -1205,7 +1205,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(auditHost, out var auditStoredUser, out var auditStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {auditHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {auditHost} 的账号密码。");
                     return 2;
                 }
                 if (string.IsNullOrEmpty(auditUser) || auditUser == "-")
@@ -1237,7 +1237,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(snapHost, out var snapStoredUser, out var snapStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {snapHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {snapHost} 的账号密码。");
                     return 2;
                 }
                 if (string.IsNullOrEmpty(snapUser) || snapUser == "-")
@@ -1277,7 +1277,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(burstHost, out var burstStoredUser, out var burstStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {burstHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {burstHost} 的账号密码。");
                     return 2;
                 }
                 if (string.IsNullOrEmpty(burstUser) || burstUser == "-")
@@ -1308,7 +1308,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(deskHost, out var deskStoredUser, out var deskStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {deskHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {deskHost} 的账号密码。");
                     return 2;
                 }
 
@@ -1325,7 +1325,7 @@ internal static class Program
         {
             // 用法: rdpcheck --clipidle <host> <port> <user> <password> <静置秒> [本机标记] [ping]
             //   —— A/B 对照用的静置监听:连上后不碰界面,只把通道报文连时间戳记下来。
-            //   口令给 - 时从设备清单取,标记给了就先报本机格式表;
+            //   密码给 - 时从设备清单取,标记给了就先报本机格式表;
             //   末位给 ping 就在最后发一条 FORMAT_DATA_REQUEST 当主动探针(对端必有回应)。
             if (args.Length < 6)
             {
@@ -1340,7 +1340,7 @@ internal static class Program
             {
                 if (!StoredCredential.TryGet(idleHost, out var idleStoredUser, out var idleStoredPassword))
                 {
-                    Console.Error.WriteLine($"设备清单里没有 {idleHost} 的账号口令。");
+                    Console.Error.WriteLine($"设备清单里没有 {idleHost} 的账号密码。");
                     return 2;
                 }
 
@@ -1454,7 +1454,7 @@ internal static class Program
 
             if (!StoredCredential.TryGet(args[1], out var u, out var p))
             {
-                Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号口令。");
+                Console.Error.WriteLine($"设备清单里没有 {args[1]} 的账号密码。");
                 return 1;
             }
 
@@ -1469,7 +1469,7 @@ internal static class Program
         {
             Console.Error.WriteLine("用法: rdpcheck <host> <port> <user> <password> [宽] [高] [输出PNG] [等待秒]");
             Console.Error.WriteLine("例:   rdpcheck 198.51.100.59 3389 administrator 密码 1024 768 out.png 20");
-            Console.Error.WriteLine("口令填 - 则从设备清单取本机已存的那份。");
+            Console.Error.WriteLine("密码填 - 则从设备清单取本机已存的那份。");
             return 2;
         }
 
@@ -1478,12 +1478,12 @@ internal static class Program
         var user = args[2];
         var password = args[3];
 
-        // 口令传 "-" 时,去设备清单里取本机已存的那份(DPAPI 解密,仅当前用户可用)。
+        // 密码传 "-" 时,去设备清单里取本机已存的那份(DPAPI 解密,仅当前用户可用)。
         if (password == "-")
         {
             if (!StoredCredential.TryGet(host, out var storedUser, out var storedPassword))
             {
-                Console.Error.WriteLine($"设备清单里没有 {host} 的账号口令,请直接给出口令。");
+                Console.Error.WriteLine($"设备清单里没有 {host} 的账号密码,请直接给出密码。");
                 return 2;
             }
 

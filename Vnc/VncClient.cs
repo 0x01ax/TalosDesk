@@ -29,7 +29,7 @@ public sealed class VncClient : IRemoteSession
     private const byte HextileAnySubrects = 8;
     private const byte HextileSubrectsColoured = 16;
 
-    private readonly HostLink _link;
+    private readonly HostLink? _link;
     private readonly Stream _stream;
     private readonly VncReader _reader;
     private readonly VncWriter _writer;
@@ -59,6 +59,15 @@ public sealed class VncClient : IRemoteSession
         _stream = link.Stream;
         _reader = new VncReader(_stream);
         _writer = new VncWriter(_stream);
+        _log = log;
+    }
+
+    /// <summary>测试用:拿任意流走完握手,不碰真实网络。</summary>
+    internal VncClient(Stream stream, Action<string> log)
+    {
+        _stream = stream;
+        _reader = new VncReader(stream);
+        _writer = new VncWriter(stream);
         _log = log;
     }
 
@@ -97,7 +106,7 @@ public sealed class VncClient : IRemoteSession
 
     // ---- 握手 ----
 
-    private void Handshake(string password)
+    internal void Handshake(string password)
     {
         var banner = new byte[12];
         _reader.ReadExactly(banner);
@@ -117,15 +126,15 @@ public sealed class VncClient : IRemoteSession
 
         var security = NegotiateSecurity(useMajor, useMinor, password);
 
-        // SecurityResult:3.8 里 None 也有;3.3/3.7 只有 VNC 认证才有。
-        var hasResult = security == 2 || (useMajor == 3 && useMinor >= 8);
+        // SecurityResult:3.8 里 None 也有;3.3/3.7 只有 VNC 认证才有;Tight 一律有。
+        var hasResult = security == 2 || security == 16 || (useMajor == 3 && useMinor >= 8);
         if (hasResult)
         {
             var result = _reader.S32();
             if (result != 0)
             {
                 var reason = useMinor >= 8 ? _reader.Reason() : string.Empty;
-                throw new VncException(string.IsNullOrEmpty(reason) ? "VNC 认证失败(口令不对)" : $"VNC 认证失败: {reason}");
+                throw new VncException(string.IsNullOrEmpty(reason) ? "VNC 认证失败(密码不对)" : $"VNC 认证失败: {reason}");
             }
         }
 
@@ -154,7 +163,7 @@ public sealed class VncClient : IRemoteSession
         Status?.Invoke($"已连上 {(_width > 0 ? $"{_width}x{_height}" : string.Empty)}");
     }
 
-    /// <summary>返回选中的安全类型:1 = 无认证,2 = VNC 认证。</summary>
+    /// <summary>返回选中的安全类型:1 = 无认证,2 = VNC 认证,16 = Tight(内层再谈子认证)。</summary>
     private int NegotiateSecurity(int major, int minor, string password)
     {
         int security;
@@ -171,11 +180,19 @@ public sealed class VncClient : IRemoteSession
                 security = 2;
             else if (Array.IndexOf(types, (byte)1) >= 0)
                 security = 1;
+            else if (Array.IndexOf(types, (byte)16) >= 0)
+                security = 16;
             else
                 throw new VncException($"服务端只提供不支持的认证方式: {string.Join(",", types)}");
 
             _writer.U8((byte)security);
             _writer.Flush();
+
+            if (security == 16)
+            {
+                NegotiateTight(password);
+                return security;
+            }
         }
         else
         {
@@ -189,7 +206,7 @@ public sealed class VncClient : IRemoteSession
         if (security == 2)
         {
             if (string.IsNullOrEmpty(password))
-                throw new VncException("服务端要求 VNC 口令,但当前没有提供");
+                throw new VncException("服务端要求 VNC 密码,但当前没有提供");
 
             var challenge = new byte[16];
             _reader.ReadExactly(challenge);
@@ -199,6 +216,87 @@ public sealed class VncClient : IRemoteSession
 
         return security;
     }
+
+    /// <summary>
+    /// Tight(16) 的内层协商:先隧道能力表,再子认证能力表,两段都是
+    /// U32 计数 + 每行 16 字节的能力描述(code U32 + vendor 4 + name 8)。
+    /// 计数为 0 表示空表 —— 此时协议规定客户端不发选择,直接进下一段。
+    /// 隧道一律选「无隧道」(code 0);子认证优先 VNC 密码(2),其次无认证(1)。
+    /// </summary>
+    private void NegotiateTight(string password)
+    {
+        var tunnelCount = _reader.U32();
+        if (tunnelCount is < 0 or > 64)
+            throw new VncException($"Tight 隧道能力数量不合理: {tunnelCount}");
+
+        var tunnels = new List<(int Code, string Vendor, string Name)>(tunnelCount);
+        for (var i = 0; i < tunnelCount; i++)
+            tunnels.Add(ReadCapability());
+
+        if (tunnels.Count > 0)
+        {
+            if (tunnels.All(t => t.Code != 0))
+                throw new VncException("Tight 服务端不提供「无隧道」选项,只支持: " +
+                    string.Join(",", tunnels.Select(t => $"{t.Vendor}/{t.Name}")));
+            _writer.S32(0); // 选无隧道:我们不做任何隧道封装
+            _writer.Flush();
+        }
+
+        var authCount = _reader.U32();
+        if (authCount is < 0 or > 64)
+            throw new VncException($"Tight 认证能力数量不合理: {authCount}");
+
+        var auths = new List<(int Code, string Vendor, string Name)>(authCount);
+        for (var i = 0; i < authCount; i++)
+            auths.Add(ReadCapability());
+
+        int chosen;
+        if (auths.Any(a => a.Code == 2))
+            chosen = 2; // VNC 密码,和裸 VncAuth 同一套 challenge/DES
+        else if (auths.Any(a => a.Code == 1))
+            chosen = 1; // 无认证
+        else
+            throw new VncException("Tight 认证只提供了不支持的: " +
+                string.Join(",", auths.Select(a => DescribeTightAuth(a.Code, a.Name))) +
+                "。若是 RealVNC 系服务端,请在服务端把认证改为 VNC 密码后重试。");
+
+        _writer.S32(chosen);
+        _writer.Flush();
+        _log($"VNC Tight 协商: 子认证选 {DescribeTightAuth(chosen, string.Empty)}");
+
+        if (chosen == 2)
+        {
+            if (string.IsNullOrEmpty(password))
+                throw new VncException("服务端要求 VNC 密码,但当前没有提供");
+
+            var challenge = new byte[16];
+            _reader.ReadExactly(challenge);
+            _writer.Raw(VncAuth.Respond(password, challenge));
+            _writer.Flush();
+        }
+    }
+
+    /// <summary>Tight 能力行:code U32 大端 + vendor 4 字节 ASCII + name 8 字节 ASCII。</summary>
+    private (int Code, string Vendor, string Name) ReadCapability()
+    {
+        var code = _reader.U32();
+        var raw = new byte[12];
+        _reader.ReadExactly(raw);
+        var vendor = Encoding.ASCII.GetString(raw, 0, 4).TrimEnd('\0');
+        var name = Encoding.ASCII.GetString(raw, 4, 8).TrimEnd('\0');
+        return (code, vendor, name);
+    }
+
+    /// <summary>把 Tight 子认证能力翻译成人话,报错和日志都用。</summary>
+    private static string DescribeTightAuth(int code, string name) => code switch
+    {
+        1 => "无认证",
+        2 => "VNC 密码",
+        129 => "Unix 用户名密码",
+        _ when name.Contains("SRP", StringComparison.OrdinalIgnoreCase) =>
+            $"RealVNC SRP 用户名密码认证({name})",
+        _ => string.IsNullOrEmpty(name) ? $"代码 {code}" : $"{name}(代码 {code})",
+    };
 
     private void SendPixelFormat()
     {
@@ -623,6 +721,6 @@ public sealed class VncClient : IRemoteSession
             _loop.Join(500);
 
         // 关流就够:HostLink 会按反序把底下的 socket / 跳板隧道一起拆掉。
-        _link.Dispose();
+        _link?.Dispose();
     }
 }

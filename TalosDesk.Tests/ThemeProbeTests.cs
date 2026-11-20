@@ -22,6 +22,8 @@ namespace TalosDesk.Tests;
 /// 【这一轮要验的】② 的准确触发条件 —— 是「赋给控件属性」还是「进资源字典」。
 /// 这决定了主题字典该放在哪、什么时候就不能再改色了。
 /// </summary>
+// 【不能和其他 WPF 类并行跑】共用进程级 Application 与资源字典,并行会互相覆写主题状态。同集合串行。
+[Collection("WPF 共享 Application")]
 public class ThemeProbeTests
 {
     [Fact]

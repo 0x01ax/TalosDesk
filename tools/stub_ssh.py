@@ -102,23 +102,45 @@ def pump(src, dst, gate):
 
 
 class StubServer(paramiko.ServerInterface):
-    def __init__(self, password):
+    def __init__(self, password, quirk=False, authlog=None):
         self._password = password
         # direct-tcpip 的目标要从这里带出去:paramiko 只负责把请求交给我们裁决,
         # 真正"连到目标再搬字节"是服务端自己的事。按通道号存,免得两条通道串味。
         self.destinations = {}
+        # quirk = 老 Comware 的认证状态机:只收密码,先收到 publickey 探测就把
+        # 这条连接毒化 —— 之后连正确密码也一律拒。真机(H3C S5560)上踩过。
+        self._quirk = quirk
+        self._poisoned = False
+        self._authlog = authlog
+
+    def _note(self, method, ok):
+        if self._authlog:
+            try:
+                with open(self._authlog, "a", encoding="utf-8") as handle:
+                    handle.write(f"{method} {'ok' if ok else 'fail'}\n")
+            except OSError:
+                pass
 
     def check_auth_password(self, username, password):
-        if password == self._password:
-            return paramiko.AUTH_SUCCESSFUL
-        return paramiko.AUTH_FAILED
+        ok = not self._poisoned and password == self._password
+        self._note("password", ok)
+        return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
 
     def check_auth_publickey(self, username, key):
         # 任何公钥都收:UI 演练时设备记录里只挂一个私钥文件,免掉口令弹窗这一步。
-        return paramiko.AUTH_SUCCESSFUL
+        # quirk 的毒化不在这里:paramiko 对不带签名的探测根本不调这个方法,
+        # 而真机是任何 publickey 请求都卡状态机 —— 所以在报文层拦(见 handle)。
+        ok = not self._poisoned
+        self._note("publickey", ok)
+        return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
+
+    def check_auth_none(self, username):
+        # paramiko 默认 none 直接失败,这里显式写出来:客户端靠它拿方式清单。
+        self._note("none", False)
+        return paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
-        return "password,publickey"
+        return "password" if self._quirk else "password,publickey"
 
     def check_channel_request(self, kind, chanid):
         if kind in ("session", "direct-tcpip"):
@@ -130,7 +152,7 @@ class StubServer(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
 
-def serve(sshd_port, password, host_key, stop):
+def serve(sshd_port, password, host_key, stop, quirk, authlog):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", sshd_port))
@@ -144,16 +166,42 @@ def serve(sshd_port, password, host_key, stop):
             continue
         except OSError:
             return
-        threading.Thread(target=handle, args=(client, password, host_key), daemon=True).start()
+        threading.Thread(target=handle, args=(client, password, host_key, quirk, authlog), daemon=True).start()
 
     listener.close()
 
 
-def handle(client, password, host_key):
+def install_quirk_hook():
+    """在报文层拦 publickey:不带签名的探测也要毒化,这才是真机的样子。
+
+    paramiko 对不带签名的探测只调 check_auth_publickey 问"这把钥匙行不行",
+    而老 Comware 是任何 publickey 请求都卡状态机 —— 所以得在解析入口拦。
+    auth_handler 是懒创建的,连接前拿不到实例,只能在类上打补丁;
+    非 quirk 的 StubServer 没有 _quirk 标记,直接走原路径。
+    """
+    original = paramiko.AuthHandler._parse_userauth_request
+
+    def poisoned_parse(self, m):
+        server = self.transport.server_object
+        if getattr(server, "_quirk", False):
+            # 报文开头是 username/service/method 三段,读完倒回去再交给原解析。
+            m.get_text()
+            m.get_text()
+            method = m.get_text()
+            m.rewind()
+            if method == "publickey":
+                server._poisoned = True
+                server._note("publickey", False)
+        return original(self, m)
+
+    paramiko.AuthHandler._parse_userauth_request = poisoned_parse
+
+
+def handle(client, password, host_key, quirk, authlog):
     try:
         transport = paramiko.Transport(client)
         transport.add_server_key(host_key)
-        server = StubServer(password)
+        server = StubServer(password, quirk, authlog)
         transport.start_server(server=server)
 
         while transport.is_active():
@@ -240,7 +288,13 @@ def main():
     parser.add_argument("--password", default="talos-stub")
     parser.add_argument("--control", help="模式控制文件")
     parser.add_argument("--ready", help="启动完成后把网关端口写进这个文件")
+    parser.add_argument("--quirk", action="store_true",
+                        help="模拟老 Comware:只收密码,publickey 先到则毒化连接")
+    parser.add_argument("--authlog", help="把每次认证尝试(方式+结果)追加到这个文件")
     args = parser.parse_args()
+
+    if args.quirk:
+        install_quirk_hook()
 
     sshd = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sshd.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -251,7 +305,9 @@ def main():
     # 2048 位 RSA 生成要几秒,但只在启动时一次。
     host_key = paramiko.RSAKey.generate(2048)
     stop = threading.Event()
-    threading.Thread(target=serve, args=(sshd_port, args.password, host_key, stop), daemon=True).start()
+    threading.Thread(target=serve,
+                     args=(sshd_port, args.password, host_key, stop, args.quirk, args.authlog),
+                     daemon=True).start()
 
     # 等 sshd 真的开始监听再对外开网关,否则第一个连接会撞空。
     for _ in range(100):

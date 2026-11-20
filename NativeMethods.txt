@@ -55,3 +55,13 @@ Windows.Win32.Media.MediaFoundation.MFT_OUTPUT_DATA_BUFFER
 // 免得浮层吞掉双击的第二下。WPF 的 SystemParameters 没暴露它。
 Windows.Win32.UI.WindowsAndMessaging.GetSystemMetrics
 Windows.Win32.UI.WindowsAndMessaging.SYSTEM_METRICS_INDEX
+
+// ---- 低层键盘钩子(远程窗格的键盘托管) ----
+// Win+R / Alt+Tab 这类系统组合键在 WPF 层面拦不住(壳先处理),
+// 只能上 WH_KEYBOARD_LL:聚焦远程窗格时吞掉击键只发远端。
+Windows.Win32.UI.WindowsAndMessaging.SetWindowsHookEx
+Windows.Win32.UI.WindowsAndMessaging.UnhookWindowsHookEx
+Windows.Win32.UI.WindowsAndMessaging.CallNextHookEx
+Windows.Win32.UI.WindowsAndMessaging.KBDLLHOOKSTRUCT
+// 接管焦点时同步「已经按着的修饰键」,免得半路接管的 Ctrl 变成幽灵键。
+Windows.Win32.UI.Input.KeyboardAndMouse.GetAsyncKeyState

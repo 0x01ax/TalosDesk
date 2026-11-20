@@ -4,9 +4,9 @@ using System.Text;
 namespace RdpCheck;
 
 /// <summary>
-/// 从 TalosDesk 设备清单里读出某台设备的账号口令(DPAPI 解密,仅当前用户可用)。
+/// 从 TalosDesk 设备清单里读出某台设备的账号密码(DPAPI 解密,仅当前用户可用)。
 ///
-/// 存在的意义:探针连真机需要口令,而设备清单里已经存了一份加密的。
+/// 存在的意义:探针连真机需要密码,而设备清单里已经存了一份加密的。
 /// 用法: rdpcheck --showpass &lt;host&gt;
 /// </summary>
 internal static class StoredCredential

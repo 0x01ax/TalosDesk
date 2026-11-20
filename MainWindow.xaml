@@ -5,7 +5,7 @@
         xmlns:chrome="clr-namespace:TalosDesk.Chrome"
         xmlns:views="clr-namespace:TalosDesk.Views"
         Title="Talos Desk" Height="920" Width="1460"
-        Icon="pack://application:,,,/Assets/TalosDesk.ico"
+        Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
         MinHeight="640" MinWidth="1120"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource BgBrush}"
@@ -40,18 +40,18 @@
         同一件事只该有一个入口。
     -->
     <WindowChrome.WindowChrome>
-        <WindowChrome CaptionHeight="44" ResizeBorderThickness="6"
+        <WindowChrome CaptionHeight="36" ResizeBorderThickness="6"
                       GlassFrameThickness="-1" CornerRadius="0"
                       UseAeroCaptionButtons="False" />
     </WindowChrome.WindowChrome>
 
     <Grid>
         <Grid.RowDefinitions>
-            <RowDefinition Height="44" />
-            <RowDefinition Height="27" />
-            <RowDefinition Height="32" />
+            <RowDefinition Height="36" />
+            <RowDefinition Height="24" />
+            <RowDefinition Height="30" />
             <RowDefinition Height="*" />
-            <RowDefinition Height="26" />
+            <RowDefinition Height="24" />
         </Grid.RowDefinitions>
 
         <!--
@@ -243,7 +243,6 @@
                 树上点哪一项就显示哪个。
             -->
             <Grid.ColumnDefinitions>
-                <ColumnDefinition x:Name="RailColumn" Width="32" />
                 <ColumnDefinition x:Name="TreeColumn" Width="232" MinWidth="46" />
                 <ColumnDefinition Width="1" />
                 <ColumnDefinition Width="*" MinWidth="320" />
@@ -251,28 +250,75 @@
             </Grid.ColumnDefinitions>
 
             <!--
-                左边常驻的竖条。点它换左边那一栏显示什么:
-                会话树 / 工具列表 / 传输记录。
+                【★ 旧 32px 竖条整列撤了】
+                纯图标格认不出、还白占一列。切换器升级成左栏头顶的
+                横向分段标签(会话/工具/传输,图标+文字),放在它所控制的栏的上方;
+                整栏收起后由工具栏常驻的「左栏」按钮再展开(见 BuildToolBar)。
             -->
-            <chrome:Rail x:Name="RailHost" Grid.Column="0" Background="{DynamicResource RailBrush}" />
+            <Grid Grid.Column="0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="30" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
 
-            <Border Grid.Column="0" Width="1" HorizontalAlignment="Right"
-                    Background="{DynamicResource LineBrush}" />
+                <!-- 分段标签行:换左栏内容;右端「«」把整栏收起来。 -->
+                <Border Grid.Row="0" Background="{DynamicResource BgElevBrush}"
+                        BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+                    <Grid Margin="4,0,4,0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="PaneSessionsButton" Style="{StaticResource PaneTabButton}"
+                                    Tag="active" Click="OnPaneSessions"
+                                    ToolTip="会话与主机树" AutomationProperties.Name="会话与主机">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconTree}"
+                                          Width="13" Height="13" Margin="0,0,5,0"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                                    <TextBlock x:Name="PaneSessionsLabel" Text="会话" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="PaneToolsButton" Style="{StaticResource PaneTabButton}"
+                                    Click="OnPaneTools"
+                                    ToolTip="工具页面清单" AutomationProperties.Name="工具页面">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconGrid}"
+                                          Width="12" Height="12" Margin="0,0,5,0"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                                    <TextBlock x:Name="PaneToolsLabel" Text="工具" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="PaneTransfersButton" Style="{StaticResource PaneTabButton}"
+                                    Click="OnPaneTransfers"
+                                    ToolTip="文件传输记录" AutomationProperties.Name="传输记录">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconTransfer}"
+                                          Width="12" Height="12" Margin="0,0,5,0"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                                    <TextBlock x:Name="PaneTransfersLabel" Text="传输" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                        <Button x:Name="PaneCollapseButton" Style="{StaticResource PaneTabButton}"
+                                HorizontalAlignment="Right" Padding="6,0" Click="OnCollapseLeftColumn"
+                                ToolTip="收起左栏(工具栏「左栏」按钮可再展开)" AutomationProperties.Name="收起左栏">
+                            <Path Style="{StaticResource GlyphFit}" Width="12" Height="12"
+                                  Data="M8.5,3.5 L4.5,8 L8.5,12.5 M12.5,3.5 L8.5,8 L12.5,12.5"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                        </Button>
+                    </Grid>
+                </Border>
 
-            <!-- 左侧常驻的树 -->
-            <chrome:SessionTree x:Name="Tree" Grid.Column="1" />
+                <!-- 左栏的三种内容,叠在一起,一次只显示一个 —— 见 ApplyLeftLayout。 -->
+                <Grid Grid.Row="1">
+                    <chrome:SessionTree x:Name="Tree" />
+                    <views:ToolsPanel x:Name="ToolsPanelHost" Visibility="Collapsed" />
+                    <views:TransfersPanel x:Name="TransfersPanelHost" Visibility="Collapsed" />
+                </Grid>
+            </Grid>
 
-            <!--
-                左栏的三种内容,叠在一起,一次只显示一个。
-                竖条(rail)点哪一格就切哪一个 —— 见 MainWindow.xaml.cs 的 ShowRailPane。
-            -->
-            <views:ToolsPanel x:Name="ToolsPanelHost" Grid.Column="1" Visibility="Collapsed" />
-            <views:TransfersPanel x:Name="TransfersPanelHost" Grid.Column="1" Visibility="Collapsed" />
-
-            <Border Grid.Column="2" Background="{DynamicResource LineBrush}" />
+            <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
 
             <!-- 中间内容区 -->
-            <Grid Grid.Column="3">
+            <Grid Grid.Column="2">
                 <views:VaultView x:Name="VaultViewHost" />
 
                 <Grid x:Name="TerminalViewHost" Background="{DynamicResource TermBgBrush}"
@@ -306,7 +352,7 @@
                 <views:SftpView x:Name="SftpViewHost" Visibility="Collapsed" />
             </Grid>
 
-            <agent:AgentPanel Grid.Column="4" x:Name="AgentHost" Visibility="Collapsed" />
+            <agent:AgentPanel Grid.Column="3" x:Name="AgentHost" Visibility="Collapsed" />
         </Grid>
 
         <!--

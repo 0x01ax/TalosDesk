@@ -26,6 +26,9 @@ public sealed class TelnetSession : ITerminalSession
     private const byte Will = 251;
     private const byte Sb = 250;
     private const byte Se = 240;
+    private const byte Brk = 243;
+    private const byte Ip = 244;
+    private const byte Susp = 237;
 
     // 选项码
     private const byte OptBinary = 0;
@@ -53,6 +56,10 @@ public sealed class TelnetSession : ITerminalSession
     private int _rows;
     private bool _nawsAgreed;
     private Action<byte[]>? _output;
+
+    /// <summary>Ctrl+] 进的本地逃逸模式(telnet> 提示符),跟真 telnet 客户端一个手感。</summary>
+    private bool _escape;
+    private readonly StringBuilder _escapeLine = new();
 
     public event Action<byte[]>? Output
     {
@@ -371,8 +378,143 @@ public sealed class TelnetSession : ITerminalSession
 
     public void Write(string text) => Write(Encoding.UTF8.GetBytes(text));
 
+    /// <summary>
+    /// 键盘字节上线前的翻译层。
+    ///
+    /// 【★ 为什么不能原样发】
+    /// 终端把 Ctrl+C 翻成 0x03、Ctrl+Z 翻成 0x1A —— 那是 shell 串口的习惯;
+    /// telnet 协议里中断/挂起是 IAC IP / IAC SUSP 命令帧,裸 0x03 发到设备上
+    /// 只是一个普通字符,用户的「中断」永远没效果。
+    /// Ctrl+](0x1D)进本地逃逸模式:端口探测连上去之后想退出,
+    /// 敲 quit 就断 —— 不用关标签,也不用对着不回话的端口发呆。
+    /// </summary>
     public void Write(byte[] data)
     {
+        var plain = new List<byte>(data.Length);
+        foreach (var b in data)
+        {
+            if (_escape)
+            {
+                EscapeByte(b);
+                continue;
+            }
+
+            switch (b)
+            {
+                case 0x1D:
+                    FlushPlain(plain);
+                    _escape = true;
+                    _escapeLine.Clear();
+                    Emit(Encoding.UTF8.GetBytes("\r\ntelnet> "));
+                    break;
+                case 0x03:
+                    FlushPlain(plain);
+                    WriteWire([Iac, Ip]);
+                    break;
+                case 0x1A:
+                    FlushPlain(plain);
+                    WriteWire([Iac, Susp]);
+                    break;
+                default:
+                    plain.Add(b);
+                    break;
+            }
+        }
+
+        FlushPlain(plain);
+    }
+
+    /// <summary>逃逸模式下的键:本地回显 + 攒行,回车执行。不上线。</summary>
+    private void EscapeByte(byte b)
+    {
+        switch (b)
+        {
+            case (byte)'\r':
+            case (byte)'\n':
+                var line = _escapeLine.ToString().Trim();
+                _escapeLine.Clear();
+                Emit(Encoding.UTF8.GetBytes("\r\n"));
+                RunEscapeCommand(line);
+                break;
+            case 0x7f:
+                if (_escapeLine.Length > 0)
+                {
+                    _escapeLine.Length--;
+                    Emit(Encoding.UTF8.GetBytes("\b \b"));
+                }
+                break;
+            default:
+                if (b >= 32)
+                {
+                    _escapeLine.Append((char)b);
+                    Emit([b]);
+                }
+                break;
+        }
+    }
+
+    private void RunEscapeCommand(string line)
+    {
+        switch (line.ToLowerInvariant())
+        {
+            case "quit":
+            case "q":
+            case "exit":
+            case "close":
+                _escape = false;
+                bool dialing;
+                lock (_sync)
+                {
+                    dialing = _stream is null && !_disposed;
+                }
+
+                CloseLink();
+                // 还没连上(正在拨号)就取消:不然拨号成功后读循环又活过来,
+                // 用户敲了 quit 却看着会话自己连上了。
+                if (dialing)
+                    Dispose();
+                break;
+            case "brk":
+            case "break":
+                WriteWire([Iac, Brk]);
+                _escape = false;
+                break;
+            case "":
+                _escape = false;
+                break;
+            case "?":
+            case "help":
+                Emit(Encoding.UTF8.GetBytes("quit 退出会话 / brk 发送中断 / 空回车返回会话\r\ntelnet> "));
+                break;
+            default:
+                Emit(Encoding.UTF8.GetBytes($"不认识的命令: {line}(quit 退出 / brk 中断 / 空回车返回)\r\ntelnet> "));
+                break;
+        }
+    }
+
+    /// <summary>拆连接:读循环随之收尾,发「连接已断开」+ Exited,窗格进可重连态。</summary>
+    private void CloseLink()
+    {
+        HostLink? link;
+        lock (_sync)
+        {
+            link = _link;
+            _link = null;
+            _stream = null;
+        }
+
+        link?.Dispose();
+    }
+
+    /// <summary>普通数据:没连上先攒着,连上了补发(设备横幅那套 backlog 逻辑不变)。</summary>
+    private void FlushPlain(List<byte> plain)
+    {
+        if (plain.Count == 0)
+            return;
+
+        var data = plain.ToArray();
+        plain.Clear();
+
         Stream? stream;
         lock (_sync)
         {

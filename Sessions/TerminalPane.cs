@@ -25,6 +25,15 @@ public sealed class TerminalPane : Grid, IDisposable
     private ITerminalSession? _session;
     private bool _disposed;
 
+    /// <summary>建会话的工厂,存下来 —— 断开后原地重连要用同一份参数再建一次。</summary>
+    private readonly Func<int, int, ITerminalSession> _open;
+
+    /// <summary>远端会话断了、等着重连。本机 shell 退出是正常收工,不进这个状态。</summary>
+    private bool _dead;
+
+    /// <summary>断开后补在屏幕上的操作提示:回车/快捷键原地重连,历史不丢。</summary>
+    private const string ReconnectHint = "\x1b[90m[回车 / Ctrl+Shift+R 原地重连 · 历史保留]\x1b[0m\r\n";
+
     private readonly Border _searchBar;
     private readonly TextBox _searchBox;
     private readonly TextBlock _searchCount;
@@ -41,6 +50,9 @@ public sealed class TerminalPane : Grid, IDisposable
     /// </summary>
     public bool IsLocal { get; init; }
 
+    /// <summary>协议种类:local / ssh / telnet / serial。智能体的会话清单靠它区分。</summary>
+    public string Kind { get; init; } = "local";
+
     public int ProcessId => _session?.ProcessId ?? 0;
     public bool IsAlive => !_disposed && _session is { IsAlive: true };
 
@@ -49,6 +61,9 @@ public sealed class TerminalPane : Grid, IDisposable
 
     /// <summary>会话结束,参数为退出码。</summary>
     public event Action<TerminalPane, int>? Exited;
+
+    /// <summary>断开的会话在原地重连成功了(屏幕历史保留,新输出接在后面)。</summary>
+    public event Action<TerminalPane>? Revived;
 
     /// <summary>用户点进了这个窗格(分屏时要据此决定键盘往哪走)。</summary>
     public event Action<TerminalPane>? Activated;
@@ -90,6 +105,7 @@ public sealed class TerminalPane : Grid, IDisposable
     {
         Title = title;
         Subtitle = subtitle;
+        _open = open;
 
         Terminal = new TerminalControl { Margin = new Thickness(8, 6, 8, 4) };
         Terminal.SetResourceReference(TerminalControl.BackgroundProperty, "TermBgBrush");
@@ -101,7 +117,7 @@ public sealed class TerminalPane : Grid, IDisposable
         // 字体/字号来自界面偏好,应用一次就够 —— 之后改了走 ApplyAppearance 热更新。
         TerminalAppearance.Apply(Terminal);
 
-        Terminal.Input += seq => _session?.Write(seq);
+        Terminal.Input += OnTerminalInput;
         Terminal.GridResized += OnGridResized;
         Terminal.GotKeyboardFocus += (_, _) => Activated?.Invoke(this);
         Terminal.SearchRequested += ShowSearch;
@@ -111,7 +127,12 @@ public sealed class TerminalPane : Grid, IDisposable
         (_searchBar, _searchBox, _searchCount) = BuildSearchBar();
         Children.Add(_searchBar);
 
-        Start(open);
+        // 建失败也进断开态(远端的话)—— 回车能重试,不用关标签重开。
+        if (!Start(open) && !IsLocal)
+        {
+            _dead = true;
+            Terminal.Feed(Encoding.UTF8.GetBytes(ReconnectHint));
+        }
     }
 
     /// <summary>本机 shell 窗格。</summary>
@@ -125,10 +146,11 @@ public sealed class TerminalPane : Grid, IDisposable
         new(title, $"{options.User}@{options.Host}:{options.Port}",
             (cols, rows) => OpenSsh(options, cols, rows))
         {
+            Kind = "ssh",
             SshOptions = options,
         };
 
-    /// <summary>清单里的主机:参数由清单加口令凑出来。</summary>
+    /// <summary>清单里的主机:参数由清单加密码凑出来。</summary>
     public static TerminalPane Ssh(DeviceRecord device, string title, string password) =>
         Ssh(SshOptions.FromDevice(device, password), title);
 
@@ -136,12 +158,14 @@ public sealed class TerminalPane : Grid, IDisposable
     /// <param name="proxy">设备挂的代理档,和 SSH 用同一条连路。</param>
     public static TerminalPane Telnet(string host, int port, string title, ProxyRecord? proxy = null) =>
         new(title, $"{host}:{port}",
-            (cols, rows) => new TelnetSession(host, port, cols, rows, AppLog.Write, proxy));
+            (cols, rows) => new TelnetSession(host, port, cols, rows, AppLog.Write, proxy))
+        { Kind = "telnet" };
 
     /// <summary>串口窗格。一根 Console 线,设备那头是哑终端。</summary>
     public static TerminalPane Serial(string portName, int baudRate, string title) =>
         new(title, $"{portName} · {baudRate}",
-            (cols, rows) => new SerialSession(portName, baudRate, cols, rows, AppLog.Write));
+            (cols, rows) => new SerialSession(portName, baudRate, cols, rows, AppLog.Write))
+        { Kind = "serial" };
 
     /// <summary>键盘焦点交给本窗格。切换标签/分屏后都走这里。</summary>
     public void FocusTerminal() => Terminal.Focus();
@@ -159,6 +183,55 @@ public sealed class TerminalPane : Grid, IDisposable
 
     /// <summary>把文本写进会话(命令回显、粘贴都以这个入口)。</summary>
     public void Send(string text) => _session?.Write(text);
+
+    /// <summary>是不是「远端断了、可以原地重连」的状态。</summary>
+    public bool CanReconnect => !_disposed && !IsLocal && _dead;
+
+    /// <summary>
+    /// 键盘入口。断开状态下键盘不再喂给死会话:
+    /// 回车 = 原地重连(历史保留,新输出接在旧记录下面),其余键忽略。
+    /// </summary>
+    internal void OnTerminalInput(string seq)
+    {
+        if (_dead && !IsLocal)
+        {
+            if (seq is "\r" or "\n")
+                Reconnect();
+            return;
+        }
+
+        _session?.Write(seq);
+    }
+
+    /// <summary>
+    /// 原地重连:同一块屏幕、同一份连接参数再建一次会话。
+    /// 屏幕不清 —— 断开前的输出、操作记录都留在回滚里,新会话的输出接在后面。
+    /// 失败就回到断开态,回车可以再试。
+    /// </summary>
+    public bool Reconnect()
+    {
+        if (!CanReconnect)
+            return false;
+
+        _dead = false;
+        IsConnected = false;
+        Terminal.Feed(Encoding.UTF8.GetBytes("\x1b[90m[正在重新连接…]\x1b[0m\r\n"));
+
+        // 旧会话先拆干净:串口还占着口、SSH 还有读线程,不拆新的建不起来。
+        var old = _session;
+        _session = null;
+        old?.Dispose();
+
+        if (Start(_open))
+        {
+            Revived?.Invoke(this);
+            return true;
+        }
+
+        _dead = true;
+        Terminal.Feed(Encoding.UTF8.GetBytes(ReconnectHint));
+        return false;
+    }
 
     /// <summary>屏幕最后几行的文本。</summary>
     public string ScreenText(int lines) => Terminal.GetText(lines);
@@ -238,7 +311,7 @@ public sealed class TerminalPane : Grid, IDisposable
             Background = (Brush)FindResource("BgElevBrush"),
             BorderBrush = (Brush)FindResource("LineStrongBrush"),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8),
+            CornerRadius = new CornerRadius(2),
             Padding = new Thickness(9, 5, 4, 5),
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
@@ -293,56 +366,88 @@ public sealed class TerminalPane : Grid, IDisposable
         }
     }
 
-    private void Start(Func<int, int, ITerminalSession> open)
+    private bool Start(Func<int, int, ITerminalSession> open)
     {
         var (cols, rows) = Terminal.GridSize;
+        ITerminalSession sess;
         try
         {
-            _session = open(cols, rows);
+            sess = open(cols, rows);
         }
         catch (Exception ex)
         {
             AppLog.Write($"打开会话 {Title} 失败: {ex}");
             Terminal.Feed(Encoding.UTF8.GetBytes($"打开会话失败: {ex.Message}\r\n"));
-            return;
+            return false;
         }
 
-        _session.Output += bytes => Dispatcher.InvokeAsync(() =>
+        _session = sess;
+
+        sess.Output += bytes => Dispatcher.InvokeAsync(() =>
         {
+            // 重连后旧会话的余字节不再上屏,免得污染新画面。
+            if (!ReferenceEquals(_session, sess))
+                return;
             LastOutputUtc = DateTime.UtcNow;
             Terminal.Feed(bytes);
         });
-        _session.Exited += code => Dispatcher.InvokeAsync(() =>
+        sess.Exited += code => Dispatcher.InvokeAsync(() =>
         {
             // 自己 Dispose(用户关标签)也会把会话拆掉、触发 Exited ——
             // 那是正常收工不是断开, disposed 之后不再往外报,免得弹假警报。
-            if (!_disposed)
-                Exited?.Invoke(this, code);
+            // 重连时主动拆旧会话也会触发 Exited:不是当前会话的退出一律不认。
+            if (_disposed || !ReferenceEquals(_session, sess))
+                return;
+
+            if (!IsLocal)
+            {
+                _dead = true;
+                IsConnected = false;
+                Terminal.Feed(Encoding.UTF8.GetBytes(ReconnectHint));
+            }
+
+            Exited?.Invoke(this, code);
         });
 
         // 【把 SSH 的「认证通过」转发出去】
         //
         // 文件面板要等认证过了才去探 SFTP。这个信号来自会话对象,
         // 这里转一层,外面就不必知道 SshSession 的存在了。
-        if (_session is SshSession ssh)
+        if (sess is SshSession ssh)
         {
             ssh.Connected += () => Dispatcher.InvokeAsync(() =>
             {
+                if (!ReferenceEquals(_session, sess))
+                    return;
                 IsConnected = true;
                 Connected?.Invoke(this);
             });
         }
 
-        AppLog.Write($"会话启动 {Title} ({Subtitle}) pid={_session.ProcessId} {cols}x{rows}");
+        AppLog.Write($"会话启动 {Title} ({Subtitle}) pid={sess.ProcessId} {cols}x{rows}");
+        return true;
     }
 
     private static ITerminalSession CreateLocalSession(string kind, int cols, int rows)
     {
         var (exe, args) = kind == "cmd"
             ? (Path.Combine(Environment.SystemDirectory, "cmd.exe"), "")
-            : (ResolvePowerShell(), "-NoLogo -NoProfile");
+            : (ResolvePowerShell(), LocalShellArgs());
 
         return new ConPtySession($"\"{exe}\" {args}".TrimEnd(), HomeDirectory(), cols, rows);
+    }
+
+    /// <summary>
+    /// PowerShell 启动参数:注入启动脚本,装上 telnet 这类系统默认没有的命令
+    /// (Windows 的 telnet.exe 要管理员开可选功能,用户机器上多半没有)。
+    /// -NoExit 让脚本跑完留在交互 shell;脚本写不进时退回裸启动,核心体验不受影响。
+    /// </summary>
+    private static string LocalShellArgs()
+    {
+        var profile = Net.ShellBridge.ProfilePath;
+        return File.Exists(profile)
+            ? $"-NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -File \"{profile}\""
+            : "-NoLogo -NoProfile";
     }
 
     private static ITerminalSession OpenSsh(SshOptions options, int cols, int rows)

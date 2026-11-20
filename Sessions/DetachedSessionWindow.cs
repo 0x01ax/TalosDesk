@@ -17,11 +17,15 @@ namespace TalosDesk.Sessions;
 /// 底层连接、终端缓冲区、远端会话全都还是原来那一份 —— 所以会话不会断,
 /// 屏幕上的内容也不会闪一下重来。
 ///
-/// 收回主窗口是同一件事的反向操作,同样不会重建会话。
+/// 收回主窗口是另一件事:标题栏「收回主窗口」按钮、左树会话行、菜单栏都能收 ——
+/// 关这个窗口(×)不等于收回,而是连会话一起结束(见 MainWindow.DetachTab 的 Closed 回调)。
 /// </summary>
 public sealed class DetachedSessionWindow : Window
 {
     private readonly Grid _host = new();
+
+    /// <summary>用户点了标题栏的「收回主窗口」:不关会话,把画面搬回主窗口。</summary>
+    public event Action? ReattachRequested;
 
     public DetachedSessionWindow(SessionTab tab)
     {
@@ -55,21 +59,21 @@ public sealed class DetachedSessionWindow : Window
         root.Children.Add(bar);
         root.Children.Add(_host);
 
-        // 【★ 收回主窗口的入口在独立窗口自己身上】
+        // 【收回主窗口:标题栏上的明确入口】
         //
-        // 会话一旦分离,主窗口的标签条里就没有它了 —— 同一个会话不该在两个地方都出现。
-        // 那用户怎么收回?只能从这个窗口里收:标题栏上给一个「收回主窗口」按钮。
-        // （关掉这个窗口也是收回 —— 那条路一直都在。）
+        // 关窗口(×)= 连会话一起关;想不关会话、把画面搬回主窗口,点这个按钮。
+        // 旧版它点不动是因为 Extra 落在 WindowChrome 拖动区里(没标命中豁免),
+        // 现在 ExtraHost 标了 IsHitTestVisibleInChrome,按钮真正可点。
         var back = new Button
         {
             Style = (Style)FindResource("ChromeButton"),
             Content = new TextBlock { Text = "收回主窗口" },
             Margin = new Thickness(0, 0, 12, 0),
             VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = "把这个会话收回主窗口的标签栏",
+            ToolTip = "不关闭会话,把画面搬回主窗口标签栏",
         };
         ((TextBlock)back.Content).SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
-        back.Click += (_, _) => Close();
+        back.Click += (_, _) => ReattachRequested?.Invoke();
         bar.Extra = back;
 
         Content = root;

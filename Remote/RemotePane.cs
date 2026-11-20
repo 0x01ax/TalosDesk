@@ -398,6 +398,9 @@ public sealed class RemotePane : Grid, IDisposable
     /// <summary>标签与状态栏上的标题。</summary>
     public string Title { get; }
 
+    /// <summary>协议种类:rdp / vnc。智能体的会话清单靠它区分。</summary>
+    public string Protocol { get; init; } = "remote";
+
     /// <summary>状态栏里跟在标题后面那一小段,形如 host:port。</summary>
     public string Subtitle { get; }
 
@@ -471,7 +474,7 @@ public sealed class RemotePane : Grid, IDisposable
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             Padding = new Thickness(18, 12, 18, 12),
-            CornerRadius = new CornerRadius(6),
+            CornerRadius = new CornerRadius(2),
             Child = _overlayContent,
         };
         _overlay.SetResourceReference(Border.BackgroundProperty, "BgElevBrush");
@@ -632,11 +635,19 @@ public sealed class RemotePane : Grid, IDisposable
         // 兜底:窗格没进可视树(刚建好就被切走)时 Loaded 不会来,到空闲期再连。
         Dispatcher.InvokeAsync(EnsureStarted, DispatcherPriority.ApplicationIdle);
 
-        GotKeyboardFocus += (_, _) => Activated?.Invoke(this);
+        GotKeyboardFocus += (_, _) =>
+        {
+            Activated?.Invoke(this);
+            KeyboardGrab.Attach(this);
+        };
         MouseDown += (_, _) => Keyboard.Focus(this);
 
         // 焦点一离开就把按住的键/钮全放开,不然远端会一直以为 Alt 还按着。
-        LostKeyboardFocus += (_, _) => ReleaseAllInput();
+        LostKeyboardFocus += (_, _) =>
+        {
+            KeyboardGrab.Detach(this);
+            ReleaseAllInput();
+        };
 
         // 焦点在本窗格时关掉本机输入法(②):不然中文输入法会把击键吞进
         // 本地候选条,远端一个字符都收不到。远端有自己的输入法,让它去处理。
@@ -663,7 +674,9 @@ public sealed class RemotePane : Grid, IDisposable
         // 所以只拦 Shift 组合,Preview 阶段吃掉事件不让它转成远端点击。
         PreviewMouseRightButtonDown += (_, e) =>
         {
-            if ((Keyboard.Modifiers & ModifierKeys.Shift) == 0)
+            // 托管时物理 Shift 按下被钩子吞了,Keyboard.Modifiers 看不到,拿钩子的补。
+            var shift = Keyboard.Modifiers | KeyboardGrab.HeldModifiers;
+            if ((shift & ModifierKeys.Shift) == 0)
                 return;
 
             ShowRemoteMenu();
@@ -709,6 +722,50 @@ public sealed class RemotePane : Grid, IDisposable
         session.SendKey(false, 0xFF9F);
         session.SendKey(false, 0xFFE9);
         session.SendKey(false, 0xFFE3);
+    }
+
+    // ---- 智能体操作入口 ----
+    // 模型拿到的坐标是远端原始像素(截屏就是原始尺寸),不走窗格缩放换算,
+    // 直接交给会话。三个方法都必须在 UI 线程调(位图与会话状态都在这一侧)。
+
+    /// <summary>把当前画面编成 PNG。没连上或还没收到画面时返回 null。</summary>
+    public byte[]? CapturePng()
+    {
+        var bitmap = _bitmap;
+        if (bitmap is null || !IsAlive)
+            return null;
+
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var stream = new System.IO.MemoryStream();
+        encoder.Save(stream);
+        return stream.ToArray();
+    }
+
+    /// <summary>按远端像素坐标发鼠标。buttons 是 X11 掩码:1 左、2 中、4 右。越界拒绝。</summary>
+    public bool AgentPointer(int x, int y, int buttons)
+    {
+        var session = _session;
+        if (session is null || !IsAlive)
+            return false;
+
+        var (width, height) = ScreenSize;
+        if (x < 0 || y < 0 || x >= width || y >= height)
+            return false;
+
+        session.SendPointer(x, y, buttons);
+        return true;
+    }
+
+    /// <summary>发一个 X11 keysym,按下与抬起都要调。</summary>
+    public bool AgentKey(bool down, int keysym)
+    {
+        var session = _session;
+        if (session is null || !IsAlive)
+            return false;
+
+        session.SendKey(down, keysym);
+        return true;
     }
 
     private void EnsureStarted()
@@ -930,7 +987,7 @@ public sealed class RemotePane : Grid, IDisposable
     /// 密钥流对不上的记录,SslStream 报 "The decryption operation failed"
     /// (内部 0x80090304 SEC_E_INTERNAL_ERROR / 0x80090328 SEC_E_ILLEGAL_MESSAGE),
     /// 或握手途中被提前掐断 —— 多是服务端 TermService 忙、上一个会话还没拆干净,
-    /// 重连一次就好。口令错不算(NLA 会走协议层正常拒绝),不白重试。
+    /// 重连一次就好。密码错不算(NLA 会走协议层正常拒绝),不白重试。
     /// </summary>
     private static bool IsTransient(Exception ex)
     {
@@ -1581,9 +1638,36 @@ public sealed class RemotePane : Grid, IDisposable
         if (keysym == 0)
             return;
 
+        // 钩子接管时击键只走钩子一条路:这里再转发一遍会给远端发双份,
+        // 直通的本地快捷键还会把幽灵修饰键漏给远端。只标 Handled 挡 WPF 默认行为。
+        if (KeyboardGrab.IsAttached(this))
+        {
+            e.Handled = true;
+            return;
+        }
+
         _session?.SendKey(true, keysym);
         _downKeys.Add(keysym);
         e.Handled = true;
+    }
+
+    /// <summary>这个键当前在远端是按下状态吗(键盘托管的状态机查它决定要不要补发抬起)。</summary>
+    internal bool IsKeyForwarded(int keysym) => _downKeys.Contains(keysym);
+
+    /// <summary>
+    /// 键盘托管的转发出口:低层钩子吞掉的击键从这里发给远端。
+    /// 钩子回调装在 UI 线程的消息循环上,和 _downKeys 的其它访问同线程,不用加锁。
+    /// </summary>
+    internal void ForwardKey(bool down, int keysym)
+    {
+        if (_session is null || !IsAlive)
+            return;
+
+        _session.SendKey(down, keysym);
+        if (down)
+            _downKeys.Add(keysym);
+        else
+            _downKeys.Remove(keysym);
     }
 
     private void OnKeyUp(object sender, KeyEventArgs e)
@@ -1591,6 +1675,13 @@ public sealed class RemotePane : Grid, IDisposable
         var keysym = KeyMap.ToKeysym(Normalize(e));
         if (keysym == 0)
             return;
+
+        // 同 OnKeyDown:接管时抬起也归钩子管(含它补的平衡抬起),这里不重复发。
+        if (KeyboardGrab.IsAttached(this))
+        {
+            e.Handled = true;
+            return;
+        }
 
         _session?.SendKey(false, keysym);
         _downKeys.Remove(keysym);
@@ -1880,6 +1971,7 @@ public sealed class RemotePane : Grid, IDisposable
             return;
 
         _disposed = true;
+        KeyboardGrab.Detach(this);
         _resizeTimer.Stop();
         _sizeLockTimer.Stop();
         _presentTimer.Stop();

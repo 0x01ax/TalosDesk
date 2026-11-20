@@ -31,7 +31,7 @@ public sealed class DeviceRecord
     /// <summary>串口波特率,只有 Protocol=Serial 时用。设备 Host 字段存的是 COM3 这种口名。</summary>
     public int BaudRate { get; set; } = 9600;
 
-    /// <summary>SSH 私钥文件路径。留空就是纯口令认证;填了就先试公钥,过不去再退回口令。</summary>
+    /// <summary>SSH 私钥文件路径。留空就是纯密码认证;填了就先试公钥,过不去再退回密码。</summary>
     public string KeyPath { get; set; } = "";
 
     /// <summary>界面上用于说明这台设备怎么认证。</summary>
@@ -39,13 +39,13 @@ public sealed class DeviceRecord
     public string AuthLabel => Protocol switch
     {
         HostProtocol.Serial => "无",
-        HostProtocol.Telnet => "口令",
-        HostProtocol.Vnc => "口令",
-        HostProtocol.Rdp => "账号 + 口令",
-        _ => string.IsNullOrWhiteSpace(KeyPath) ? "口令" : "公钥 + 口令",
+        HostProtocol.Telnet => "密码",
+        HostProtocol.Vnc => "密码",
+        HostProtocol.Rdp => "账号 + 密码",
+        _ => string.IsNullOrWhiteSpace(KeyPath) ? "密码" : "公钥 + 密码",
     };
 
-    /// <summary>DPAPI 加密后的口令,只有当前用户能解开。</summary>
+    /// <summary>DPAPI 加密后的密码,只有当前用户能解开。</summary>
     public string? PasswordCipher { get; set; }
 
     public bool RememberPassword { get; set; } = true;
@@ -90,7 +90,7 @@ public sealed class DeviceRecord
         _ => 22,
     };
 
-    /// <summary>口令与指纹校验只对网络协议有意义;串口就是一根线。</summary>
+    /// <summary>密码与指纹校验只对网络协议有意义;串口就是一根线。</summary>
     [JsonIgnore]
     public bool UsesPassword => Protocol != HostProtocol.Serial;
 
@@ -109,7 +109,7 @@ public sealed class DeviceRecord
 }
 
 /// <summary>
-/// 设备清单,落在 %APPDATA%\TalosDesk\devices.json。口令用 DPAPI 存,换机器或换用户
+/// 设备清单,落在 %APPDATA%\TalosDesk\devices.json。密码用 DPAPI 存,换机器或换用户
 /// 都解不开,也不会跟着文件一起被拷走。
 /// </summary>
 public sealed class DeviceStore
@@ -213,7 +213,7 @@ public sealed class DeviceStore
         }
         catch (Exception ex)
         {
-            AppLog.Write($"解密口令失败({record.Name}): {ex.Message}");
+            AppLog.Write($"解密密码失败({record.Name}): {ex.Message}");
             return null;
         }
     }
@@ -233,7 +233,7 @@ public sealed class DeviceStore
         catch (Exception ex)
         {
             record.PasswordCipher = null;
-            AppLog.Write($"加密口令失败({record.Name}): {ex.Message}");
+            AppLog.Write($"加密密码失败({record.Name}): {ex.Message}");
         }
     }
 }

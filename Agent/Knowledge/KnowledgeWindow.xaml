@@ -1,0 +1,45 @@
+<Window x:Class="TalosDesk.Agent.Knowledge.KnowledgeWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:chrome="clr-namespace:TalosDesk.Chrome"
+        Title="知识库" Width="640" Height="520"
+        Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource BgBrush}"
+        FontFamily="{StaticResource UiFont}">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <chrome:ChromeBar x:Name="Chrome" Grid.Row="0" ShowMaximize="False" />
+
+        <!-- 工具行:上传 + 清空 + 状态 -->
+        <Grid Grid.Row="1" Margin="16,12,16,8">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                <Button x:Name="UploadButton" Style="{StaticResource PrimaryButton}" Content="上传资料…"
+                        Click="OnUpload" />
+                <Button x:Name="ClearButton" Style="{StaticResource DialogButton}" Content="清空知识库"
+                        Margin="6,0,0,0" Click="OnClear" />
+            </StackPanel>
+            <TextBlock x:Name="StatusText" HorizontalAlignment="Right" VerticalAlignment="Center"
+                       FontSize="11.5" Foreground="{DynamicResource TextDimBrush}" />
+        </Grid>
+
+        <!-- 文档清单 -->
+        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="16,0,16,8">
+            <StackPanel x:Name="DocList" />
+        </ScrollViewer>
+
+        <!-- 底部说明 -->
+        <Border Grid.Row="3" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0"
+                Padding="16,10">
+            <TextBlock x:Name="HintText" FontSize="11.5" TextWrapping="Wrap"
+                       Foreground="{DynamicResource TextFaintBrush}" />
+        </Border>
+    </Grid>
+</Window>

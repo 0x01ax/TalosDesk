@@ -6,8 +6,8 @@ namespace TalosDesk.Agent;
 /// <summary>
 /// 交给模型的终端操作能力。
 ///
-/// 刻意只开三个:读屏幕、跑一条命令、看有哪些会话。
-/// 每多一个工具就多一处要审的地方,文件读写、改配置这些以后按需再加。
+/// 多会话:run_command / read_terminal 带 session 参数可指定任意已连接会话,
+/// 不带就落在当前活动窗格。每多一个工具就多一处要审的地方,按需再加。
 /// </summary>
 public static class TerminalTools
 {
@@ -17,7 +17,11 @@ public static class TerminalTools
           "properties": {
             "command": {
               "type": "string",
-              "description": "要在当前终端里执行的完整命令,单行"
+              "description": "要在终端里执行的完整命令,单行"
+            },
+            "session": {
+              "type": "string",
+              "description": "目标会话的 id 或标题(见 list_sessions);省略则在当前活动会话执行"
             },
             "timeout_seconds": {
               "type": "integer",
@@ -35,6 +39,10 @@ public static class TerminalTools
             "lines": {
               "type": "integer",
               "description": "读取最后多少行,默认 40"
+            },
+            "session": {
+              "type": "string",
+              "description": "目标会话的 id 或标题;省略则读当前活动会话"
             }
           }
         }
@@ -51,23 +59,19 @@ public static class TerminalTools
     {
         new ToolSpec(
             "run_command",
-            "在当前活动的终端会话里执行一条命令,等输出稳定后返回屏幕末尾内容。",
+            "在指定终端会话(SSH/Telnet/串口/本机)里执行一条命令,等输出稳定后返回屏幕末尾内容。",
             RunCommandSchema),
         new ToolSpec(
             "read_terminal",
-            "读取当前活动终端屏幕的最后若干行,不执行任何命令。",
+            "读取指定终端屏幕的最后若干行,不执行任何命令。",
             ReadTerminalSchema),
         new ToolSpec(
             "list_sessions",
-            "列出当前打开的所有终端会话的标题。",
+            "列出当前打开的所有会话:id、协议、标题、连接状态。RDP/VNC 会话标注是否可视觉操作。",
             ListSessionsSchema),
     };
 
-    public static async Task<string> ExecuteAsync(
-        ToolCall call,
-        Func<TerminalPane?> activePane,
-        Func<IReadOnlyList<string>> sessionNames,
-        CancellationToken ct)
+    public static async Task<string> ExecuteAsync(ToolCall call, ToolContext context, CancellationToken ct)
     {
         try
         {
@@ -76,9 +80,9 @@ public static class TerminalTools
 
             return call.Function.Name switch
             {
-                "run_command" => await RunCommandAsync(args, activePane(), ct),
-                "read_terminal" => ReadTerminal(args, activePane()),
-                "list_sessions" => string.Join("\r\n", sessionNames()),
+                "run_command" => await RunCommandAsync(args, ResolvePane(args, context), ct),
+                "read_terminal" => ReadTerminal(args, ResolvePane(args, context)),
+                "list_sessions" => ListSessions(context),
                 _ => $"没有这个工具: {call.Function.Name}",
             };
         }
@@ -91,6 +95,30 @@ public static class TerminalTools
             // 工具出错也要回给模型,让它自己决定换条路还是收手。
             return $"工具执行失败: {ex.Message}";
         }
+    }
+
+    /// <summary>带 session 参数就按它找;没带或找不到时退回活动窗格。</summary>
+    private static TerminalPane? ResolvePane(JsonElement args, ToolContext context)
+    {
+        var selector = args.TryGetProperty("session", out var s) ? s.GetString() : null;
+        var session = HostSessions.Resolve(context.Sessions(), selector);
+        return session?.Terminal ?? context.ActivePane();
+    }
+
+    private static string ListSessions(ToolContext context)
+    {
+        var sessions = context.Sessions();
+        if (sessions.Count == 0)
+            return "(当前没有打开的会话)";
+
+        var visionReady = context.Settings.IsVisionAvailable;
+        var lines = sessions.Select(s =>
+        {
+            var state = s.Alive ? "已连接" : "已断开";
+            var note = s.Remote is not null && !visionReady ? " [需配置视觉模型才能操作]" : "";
+            return $"{s.Id} | {s.Protocol} | {s.Title} | {state}{note}";
+        });
+        return string.Join("\r\n", lines);
     }
 
     private static async Task<string> RunCommandAsync(JsonElement args, TerminalPane? pane, CancellationToken ct)

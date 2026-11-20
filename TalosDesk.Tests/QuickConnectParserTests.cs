@@ -166,7 +166,7 @@ public class QuickConnectParserTests
     [Fact]
     public void RdpWithoutUserIsBlockedBeforeConnecting()
     {
-        // RDP 没有只给口令就能进的情况 —— 裸 IP 不带用户名,
+        // RDP 没有只给密码就能进的情况 —— 裸 IP 不带用户名,
         // 该在输入框阶段拦下,而不是连过去卡在远端登录界面。
         var record = QuickConnectParser.Parse("192.168.1.10", HostProtocol.Rdp);
 
@@ -189,7 +189,7 @@ public class QuickConnectParserTests
     [InlineData(HostProtocol.Vnc)]
     public void OtherProtocolsDoNotRequireUser(HostProtocol protocol)
     {
-        // SSH 可以连接时再问用户名,Telnet 在终端里交互登录,VNC 只有口令 ——
+        // SSH 可以连接时再问用户名,Telnet 在终端里交互登录,VNC 只有密码 ——
         // 这条校验只针对 RDP,不能误伤别的协议。
         var record = QuickConnectParser.Parse("192.168.1.10", protocol);
 

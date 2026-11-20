@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:chrome="clr-namespace:TalosDesk.Chrome"
         Title="设置" Width="620" Height="560"
-        Icon="pack://application:,,,/Assets/TalosDesk.ico"
+        Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource BgBrush}"
         FontFamily="{StaticResource UiFont}">
@@ -138,35 +138,212 @@
         <ScrollViewer x:Name="ModelScroll" Grid.Row="1" Visibility="Collapsed"
                       VerticalScrollBarVisibility="Auto" Padding="20,18,20,12">
             <StackPanel>
-                <TextBlock Text="接口地址" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+                <TextBlock Text="厂商" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ComboBox x:Name="ProviderBox" Grid.Column="0" Style="{StaticResource FieldCombo}"
+                              ItemContainerStyle="{StaticResource FieldComboItem}"
+                              SelectionChanged="OnProviderChanged">
+                        <!-- 对象绑定必须显式 ItemTemplate:自定义模板下 DisplayMemberPath 不生效,选中框会露出 ToString。 -->
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Name}" />
+                            </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                    </ComboBox>
+                    <Button x:Name="AddCustomButton" Grid.Column="1" Style="{StaticResource FlatButton}"
+                            Content="＋" Width="32" Margin="6,0,0,0" Padding="0"
+                            Click="OnAddCustom" Foreground="{DynamicResource TextDimBrush}"
+                            ToolTip="添加自定义厂商(可加多个)" />
+                    <Button x:Name="RemoveCustomButton" Grid.Column="2" Style="{StaticResource FlatButton}"
+                            Content="删除" Margin="6,0,0,0" Padding="8,0"
+                            Click="OnRemoveCustom" Foreground="{DynamicResource TextDimBrush}"
+                            ToolTip="删除当前自定义厂商" />
+                </Grid>
+                <TextBlock x:Name="ProviderNote" FontSize="11" TextWrapping="Wrap" Margin="0,5,0,0"
+                           Foreground="{DynamicResource TextFaintBrush}" />
+                <StackPanel x:Name="NamePanel" Visibility="Collapsed">
+                    <TextBlock Text="厂商名字" Style="{StaticResource SectionLabel}" Margin="0,10,0,6" />
+                    <TextBox x:Name="NameBox" Style="{StaticResource FieldBox}" />
+                </StackPanel>
+                <CheckBox x:Name="EnableCheck" Style="{StaticResource CheckBoxItem}" Margin="0,8,0,0"
+                          Content="启用此厂商" VerticalAlignment="Center"
+                          Checked="OnEnableToggled" Unchecked="OnEnableToggled" />
+                <TextBlock Text="启用后才会出现在对话框左下的模型选择器里;每个厂商的密钥、地址、模型各自独立保存。"
+                           FontSize="11" TextWrapping="Wrap" Margin="0,4,0,0"
+                           Foreground="{DynamicResource TextFaintBrush}" />
+
+                <TextBlock Text="接口地址" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
                 <TextBox x:Name="BaseUrlBox" Style="{StaticResource FieldBox}" />
 
-                <TextBlock Text="密钥" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
-                <TextBox x:Name="ApiKeyBox" Style="{StaticResource FieldBox}" />
+                <StackPanel x:Name="FormatPanel" Visibility="Collapsed">
+                    <TextBlock Text="协议格式" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
+                    <ComboBox x:Name="FormatBox" Style="{StaticResource FieldCombo}"
+                              ItemContainerStyle="{StaticResource FieldComboItem}"
+                              Width="220" HorizontalAlignment="Left"
+                              SelectionChanged="OnFormatChanged">
+                        <ComboBoxItem Content="OpenAI 兼容" Tag="openai" />
+                        <ComboBoxItem Content="Anthropic 协议" Tag="anthropic" />
+                    </ComboBox>
+                </StackPanel>
+
+                <TextBlock Text="API Key" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
+                <!-- 密钥默认掩码,点「显示」才临时看明文;掩码态与明文态双向同步。 -->
+                <Grid>
+                    <PasswordBox x:Name="ApiKeySecret" Style="{StaticResource FieldPassword}" Tag="Api"
+                                 PasswordChanged="OnKeySecretChanged" />
+                    <TextBox x:Name="ApiKeyPlain" Style="{StaticResource FieldBox}" Tag="Api"
+                             Visibility="Collapsed" TextChanged="OnKeyPlainChanged" />
+                    <Button x:Name="ApiKeyReveal" Style="{StaticResource FlatButton}" Tag="Api"
+                            Content="显示" FontSize="11" HorizontalAlignment="Right"
+                            Margin="0,0,6,0" VerticalAlignment="Center" Click="OnToggleKeyReveal"
+                            Foreground="{DynamicResource TextDimBrush}" />
+                </Grid>
+                <TextBlock Text="密钥只属于当前厂商,切换厂商不会带出其他厂商的密钥。"
+                           FontSize="11" TextWrapping="Wrap" Margin="0,4,0,0"
+                           Foreground="{DynamicResource TextFaintBrush}" />
 
                 <TextBlock Text="模型" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
-                <TextBox x:Name="ModelBox" Style="{StaticResource FieldBox}" />
+                <!-- 可编辑下拉:候选从厂商接口 /models 拉;拉不到时允许手填一个兜底。
+                     候选行带视觉提示:真支持图片输入的模型名字后面跟小眼睛。 -->
+                <ComboBox x:Name="ModelCombo" Style="{StaticResource FieldCombo}"
+                          ItemContainerStyle="{StaticResource FieldComboItem}"
+                          IsEditable="True" SelectionChanged="OnModelChanged"
+                          TextBoxBase.TextChanged="OnModelTextChanged">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="{Binding Name}" FontSize="12" />
+                                <TextBlock Text="&#xE7B3;" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                                           Margin="8,0,0,0" Foreground="{DynamicResource TextDimBrush}"
+                                           ToolTip="视觉:能读图片输入"
+                                           Visibility="{Binding Vision, Converter={StaticResource BoolToVis}}" />
+                                <TextBlock Text="文本" FontSize="10.5" Margin="8,0,0,0"
+                                           Foreground="{DynamicResource TextFaintBrush}"
+                                           ToolTip="纯文本模型"
+                                           Visibility="{Binding Vision, Converter={StaticResource BoolToVis}, ConverterParameter=true}" />
+                            </StackPanel>
+                        </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                </ComboBox>
+                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                    <Button x:Name="FetchModelsButton" Style="{StaticResource DialogButton}"
+                            Content="从接口获取" Click="OnFetchModels" />
+                    <TextBlock x:Name="FetchStateText" FontSize="11" TextWrapping="Wrap"
+                               VerticalAlignment="Center" Margin="10,0,0,0"
+                               Foreground="{DynamicResource TextFaintBrush}" />
+                </StackPanel>
+
+                <TextBlock Text="对话思考" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
+                <StackPanel Orientation="Horizontal">
+                    <CheckBox x:Name="ThinkingCheck" Style="{StaticResource CheckBoxItem}"
+                              Content="启用思考" VerticalAlignment="Center"
+                              Checked="OnThinkingToggled" Unchecked="OnThinkingToggled" />
+                    <ComboBox x:Name="ThinkingLevelBox" Style="{StaticResource FieldCombo}"
+                              ItemContainerStyle="{StaticResource FieldComboItem}"
+                              Width="90" Margin="16,0,0,0">
+                        <ComboBoxItem Content="低" Tag="low" />
+                        <ComboBoxItem Content="中" Tag="medium" />
+                        <ComboBoxItem Content="高" Tag="high" />
+                    </ComboBox>
+                </StackPanel>
+                <TextBlock x:Name="ThinkingHint" FontSize="11" TextWrapping="Wrap" Margin="0,5,0,0"
+                           Foreground="{DynamicResource TextFaintBrush}" />
+
+                <TextBlock Text="审批模式" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
+                <ComboBox x:Name="ApprovalBox" Style="{StaticResource FieldCombo}"
+                          ItemContainerStyle="{StaticResource FieldComboItem}"
+                          Width="220" HorizontalAlignment="Left"
+                          SelectionChanged="OnApprovalModeChanged">
+                    <ComboBoxItem Content="人工确认" Tag="manual" />
+                    <ComboBoxItem Content="智能确认" Tag="smart" />
+                    <ComboBoxItem Content="自动执行" Tag="auto" />
+                </ComboBox>
+                <TextBlock x:Name="ApprovalHint" FontSize="11" TextWrapping="Wrap" Margin="0,5,0,0"
+                           Foreground="{DynamicResource TextFaintBrush}" />
 
                 <TextBlock Text="单轮最多工具往返次数" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
                 <TextBox x:Name="StepsBox" Style="{StaticResource FieldBox}" Width="90"
                          HorizontalAlignment="Left" />
+
+                <!-- 视觉模型:可折叠,不配则 RDP/VNC 操作工具禁用 -->
+                <TextBlock x:Name="VisionHeader" Text="视觉模型(可选,点击展开)"
+                           Style="{StaticResource SectionLabel}" Margin="0,18,0,6" Cursor="Hand"
+                           MouseLeftButtonUp="OnToggleVision" />
+                <TextBlock Text="RDP/VNC 画面操作需在这里配置视觉模型;未配置时相关工具禁用。"
+                           FontSize="11" TextWrapping="Wrap" Margin="0,0,0,8"
+                           Foreground="{DynamicResource TextFaintBrush}" />
+                <StackPanel x:Name="VisionPanel" Visibility="Collapsed">
+                    <TextBlock Text="可填与主模型相同的厂商与 Key,但模型需支持图片输入(模型清单里带小眼睛的)。"
+                               FontSize="11" TextWrapping="Wrap" Margin="0,0,0,8"
+                               Foreground="{DynamicResource TextFaintBrush}" />
+                    <TextBlock Text="接口地址" Style="{StaticResource SectionLabel}" Margin="0,4,0,6" />
+                    <TextBox x:Name="VisionBaseUrlBox" Style="{StaticResource FieldBox}" />
+                    <TextBlock Text="模型名" Style="{StaticResource SectionLabel}" Margin="0,10,0,6" />
+                    <TextBox x:Name="VisionModelBox" Style="{StaticResource FieldBox}" />
+                    <TextBlock Text="协议格式" Style="{StaticResource SectionLabel}" Margin="0,10,0,6" />
+                    <ComboBox x:Name="VisionFormatBox" Style="{StaticResource FieldCombo}"
+                              ItemContainerStyle="{StaticResource FieldComboItem}"
+                              Width="220" HorizontalAlignment="Left">
+                        <ComboBoxItem Content="OpenAI 兼容" Tag="openai" />
+                        <ComboBoxItem Content="Anthropic 协议" Tag="anthropic" />
+                    </ComboBox>
+                    <TextBlock Text="API Key" Style="{StaticResource SectionLabel}" Margin="0,10,0,6" />
+                    <Grid>
+                        <PasswordBox x:Name="VisionKeySecret" Style="{StaticResource FieldPassword}" Tag="Vision"
+                                     PasswordChanged="OnKeySecretChanged" />
+                        <TextBox x:Name="VisionKeyPlain" Style="{StaticResource FieldBox}" Tag="Vision"
+                                 Visibility="Collapsed" TextChanged="OnKeyPlainChanged" />
+                        <Button x:Name="VisionKeyReveal" Style="{StaticResource FlatButton}" Tag="Vision"
+                                Content="显示" FontSize="11" HorizontalAlignment="Right"
+                                Margin="0,0,6,0" VerticalAlignment="Center" Click="OnToggleKeyReveal"
+                                Foreground="{DynamicResource TextDimBrush}" />
+                    </Grid>
+                </StackPanel>
+
+                <!-- Embedding:可折叠,不配则知识库走本地检索 -->
+                <TextBlock x:Name="EmbedHeader" Text="知识库 Embedding(可选,点击展开)"
+                           Style="{StaticResource SectionLabel}" Margin="0,18,0,6" Cursor="Hand"
+                           MouseLeftButtonUp="OnToggleEmbed" />
+                <StackPanel x:Name="EmbedPanel" Visibility="Collapsed">
+                    <TextBlock Text="配置后知识库检索升级为语义 + 关键词混合;不配置则走本地关键词检索。接口为 OpenAI 兼容 /embeddings。"
+                               FontSize="11" TextWrapping="Wrap" Margin="0,0,0,8"
+                               Foreground="{DynamicResource TextFaintBrush}" />
+                    <TextBlock Text="接口地址" Style="{StaticResource SectionLabel}" Margin="0,4,0,6" />
+                    <TextBox x:Name="EmbeddingBaseUrlBox" Style="{StaticResource FieldBox}" />
+                    <TextBlock Text="模型名" Style="{StaticResource SectionLabel}" Margin="0,10,0,6" />
+                    <TextBox x:Name="EmbeddingModelBox" Style="{StaticResource FieldBox}" />
+                    <TextBlock Text="API Key" Style="{StaticResource SectionLabel}" Margin="0,10,0,6" />
+                    <Grid>
+                        <PasswordBox x:Name="EmbedKeySecret" Style="{StaticResource FieldPassword}" Tag="Embed"
+                                     PasswordChanged="OnKeySecretChanged" />
+                        <TextBox x:Name="EmbedKeyPlain" Style="{StaticResource FieldBox}" Tag="Embed"
+                                 Visibility="Collapsed" TextChanged="OnKeyPlainChanged" />
+                        <Button x:Name="EmbedKeyReveal" Style="{StaticResource FlatButton}" Tag="Embed"
+                                Content="显示" FontSize="11" HorizontalAlignment="Right"
+                                Margin="0,0,6,0" VerticalAlignment="Center" Click="OnToggleKeyReveal"
+                                Foreground="{DynamicResource TextDimBrush}" />
+                    </Grid>
+                </StackPanel>
             </StackPanel>
         </ScrollViewer>
 
         <!-- 底部按钮 -->
         <Border Grid.Row="2" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0"
-                Padding="20,12,20,14">
+                Padding="14,10,14,10">
             <Grid>
                 <TextBlock x:Name="HintText" VerticalAlignment="Center" FontSize="11.5"
                            Foreground="{DynamicResource TextFaintBrush}" HorizontalAlignment="Left" />
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                    <Button Style="{StaticResource FlatButton}" Content="恢复默认" Click="OnResetDefaults"
-                            Foreground="{DynamicResource TextDimBrush}" Margin="0,0,8,0" />
-                    <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"
-                            Foreground="{DynamicResource TextDimBrush}" Margin="0,0,6,0" />
-                    <Button Style="{StaticResource FlatButton}" Content="保存" Click="OnSave"
-                            Background="{DynamicResource AccentFillBrush}"
-                            Foreground="{DynamicResource TextBrush}" />
+                    <Button Style="{StaticResource DialogButton}" Content="恢复默认" Click="OnResetDefaults"
+                            Margin="0,0,6,0" />
+                    <Button Style="{StaticResource DialogButton}" Content="取消" Click="OnCancel"
+                            Margin="0,0,6,0" />
+                    <Button Style="{StaticResource PrimaryButton}" Content="保存" Click="OnSave" />
                 </StackPanel>
             </Grid>
         </Border>

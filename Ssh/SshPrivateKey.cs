@@ -12,11 +12,11 @@ namespace TalosDesk.Ssh;
 /// 用户私钥。支持两种文件形态:
 ///
 /// 1. OpenSSH 新格式(ssh-keygen 默认的 -----BEGIN OPENSSH PRIVATE KEY-----),
-///    内嵌公钥,所以不用从私钥反推;目前只认无口令的。
-/// 2. PEM:PKCS#1 RSA、SEC1 EC、PKCS#8(含带口令的 ENCRYPTED PRIVATE KEY,
+///    内嵌公钥,所以不用从私钥反推;目前只认无密码的。
+/// 2. PEM:PKCS#1 RSA、SEC1 EC、PKCS#8(含带密码的 ENCRYPTED PRIVATE KEY,
 ///    这两种 .NET 自己就能解)。
 ///
-/// 带口令的 OpenSSH 新格式要用 bcrypt_pbkdf(OpenBSD 的 Blowfish 变体)解,
+/// 带密码的 OpenSSH 新格式要用 bcrypt_pbkdf(OpenBSD 的 Blowfish 变体)解,
 /// .NET 和 BouncyCastle 都没有现成的这个函数,所以这里如实报错并给出导出命令,
 /// 而不是假装支持然后在连接时报「认证失败」。
 /// </summary>
@@ -80,8 +80,8 @@ public sealed class SshPrivateKey : ISshSigningKey
         {
             _ = kdf;
             throw new SshException(string.IsNullOrEmpty(passphrase)
-                ? "这个私钥带口令保护。目前只能读无口令的 OpenSSH 私钥:请先运行 ssh-keygen -p -N \"\" -f 你的私钥 导出一份无口令副本。"
-                : "带口令的 OpenSSH 新格式私钥需要 bcrypt_pbkdf,当前没有实现。请先运行 ssh-keygen -p -m PEM 转成 PEM 格式再选它(或 -N \"\" 去掉口令)。");
+                ? "这个私钥带密码保护。目前只能读无密码的 OpenSSH 私钥:请先运行 ssh-keygen -p -N \"\" -f 你的私钥 导出一份无密码副本。"
+                : "带密码的 OpenSSH 新格式私钥需要 bcrypt_pbkdf,当前没有实现。请先运行 ssh-keygen -p -m PEM 转成 PEM 格式再选它(或 -N \"\" 去掉密码)。");
         }
 
         var priv = new SshReader(privatePart);
@@ -174,7 +174,7 @@ public sealed class SshPrivateKey : ISshSigningKey
         if (text.Contains("BEGIN ENCRYPTED PRIVATE KEY", StringComparison.Ordinal))
         {
             if (secret is null)
-                throw new SshException("这个私钥带口令,请填私钥口令");
+                throw new SshException("这个私钥带密码,请填私钥密码");
 
             key._rsa = TryImport(() => { var rsa = RSA.Create(); rsa.ImportFromEncryptedPem(text, secret); return rsa; });
             if (key._rsa is not null)
@@ -244,7 +244,7 @@ public sealed class SshPrivateKey : ISshSigningKey
             return null;
 
         if (string.IsNullOrEmpty(passphrase))
-            throw new SshException("这个私钥带口令,请填私钥口令");
+            throw new SshException("这个私钥带密码,请填私钥密码");
 
         AsymmetricKeyParameter? parameters;
         try
@@ -259,7 +259,7 @@ public sealed class SshPrivateKey : ISshSigningKey
         }
         catch (Exception ex)
         {
-            throw new SshException($"这个私钥解不开(口令不对?): {ex.Message}", ex);
+            throw new SshException($"这个私钥解不开(密码不对?): {ex.Message}", ex);
         }
 
         var key = new SshPrivateKey();

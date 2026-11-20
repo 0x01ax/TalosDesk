@@ -9,7 +9,7 @@ using TalosDesk.Ssh;
 var dir = Path.Combine(Path.GetTempPath(), "talos-keyprobe-" + Guid.NewGuid().ToString("N")[..6]);
 Directory.CreateDirectory(dir);
 
-// name / ssh-keygen 参数 / 可选口令
+// name / ssh-keygen 参数 / 可选密码
 var cases = new[]
 {
     ("rsa2048", "-t rsa -b 2048", ""),
@@ -73,7 +73,7 @@ foreach (var (name, keygenArgs, pass) in cases)
     }
 }
 
-// 带口令的 OpenSSH 新格式目前明确不支持,确认报的是人话而不是让人误以为认证失败。
+// 带密码的 OpenSSH 新格式目前明确不支持,确认报的是人话而不是让人误以为认证失败。
 var encKey = Path.Combine(dir, "openssh-enc");
 var encStart = Process.Start(new ProcessStartInfo("ssh-keygen", $"-t ed25519 -f \"{encKey}\" -N secret -C probe -q")
 {
@@ -83,7 +83,7 @@ var encStart = Process.Start(new ProcessStartInfo("ssh-keygen", $"-t ed25519 -f 
 encStart!.WaitForExit();
 
 failures += ExpectFailure("openssh-enc+pass", () => SshPrivateKey.Load(encKey, "secret"), "bcrypt_pbkdf");
-failures += ExpectFailure("openssh-enc+nopass", () => SshPrivateKey.Load(encKey, ""), "带口令");
+failures += ExpectFailure("openssh-enc+nopass", () => SshPrivateKey.Load(encKey, ""), "带密码");
 
 Directory.Delete(dir, recursive: true);
 Console.WriteLine(failures == 0 ? "全部通过" : $"失败 {failures} 项");

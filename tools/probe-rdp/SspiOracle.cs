@@ -251,7 +251,7 @@ internal static class SspiOracle
         unchecked((int)0x8009030C) => "(SEC_E_ILLEGAL_MESSAGE)",
         unchecked((int)0x8009030F) => "(SEC_E_MESSAGE_ALTERED)",
         unchecked((int)0x80090331) => "(SEC_E_ALGORITHM_MISMATCH)",
-        unchecked((int)0xC000006A) => "(登录失败:用户名或口令不对)",
+        unchecked((int)0xC000006A) => "(登录失败:用户名或密码不对)",
         _ => "",
     };
 

@@ -7,8 +7,10 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 using TalosDesk.Chrome;
+using TalosDesk.Net;
 using TalosDesk.Rdp;
 using TalosDesk.Remote;
 using TalosDesk.Sessions;
@@ -33,7 +35,6 @@ public enum AppViewKind
 /// </summary>
 public partial class MainWindow : Window
 {
-    private const double AgentWidth = 368;
 
     /// <summary>
     /// 工作区:一棵树,里面是若干标签组。
@@ -68,14 +69,23 @@ public partial class MainWindow : Window
     /// <summary>左栏是不是折叠着(折叠后只剩图标)。</summary>
     private bool _treeCollapsed;
 
-    /// <summary>左边竖条现在选的是哪一格。</summary>
-    private Chrome.Rail.Pane _railPane = Chrome.Rail.Pane.Sessions;
+    /// <summary>左栏顶部分段标签现在选的是哪一格。</summary>
+    private LeftPane _leftPane = LeftPane.Sessions;
 
-    /// <summary>左栏是不是整个收起来了(点 rail 上已经亮着的那一格就会收)。</summary>
-    private bool _railCollapsed;
+    /// <summary>左栏是不是整个收起来了(点亮着的标签或 « 收起,工具栏「左栏」按钮再展开)。</summary>
+    private bool _leftCollapsed;
+
+    /// <summary>工具栏常驻的「左栏」开关:整栏收起后唯一的展开入口。</summary>
+    private Button? _leftPaneToggle;
+
+    /// <summary>远程桌面专用:发送 Ctrl+Alt+Del。只在当前标签有活远程会话时露出来。</summary>
+    private Button? _cadButton;
 
     /// <summary>本机剪贴板 ↔ 远端会话的桥。整个应用一个,挂在主窗口句柄上。</summary>
     private HostClipboard? _clipboard;
+
+    /// <summary>本机 shell 的命令桥:shell 里装的 telnet 把命令送回这里开标签。</summary>
+    private ShellBridge? _shellBridge;
 
     /// <summary>
     /// 版本号取 exe 的 ProductVersion(打包脚本用 -p:Version 注入)。
@@ -116,6 +126,9 @@ public partial class MainWindow : Window
 
         InitializeComponent();
 
+        // 远程窗格的键盘托管:低层钩子装在当前 UI 线程的消息循环上。
+        KeyboardGrab.Install();
+
         // 主题字典挂在**窗口级**,不是应用级 —— 实测挂应用级时换主题不会生效
         // (见 ThemeProbeTests)。每个独立窗口都要各自挂一份。
         ThemeController.Attach(this);
@@ -127,12 +140,37 @@ public partial class MainWindow : Window
         // 智能体只认当前活动的窗格:切标签、分屏之后不用再通知它。
         AgentHost.PaneProvider = () => _active?.ActivePane;
 
+        // 助手发起新连接(connect_session 工具)也走这条管线:
+        // 存过的密码/私钥/代理原样复用,没存的弹应用自己的密码框。
+        AgentHost.ConnectProvider = record => ConnectDevice(record);
+
+        // 助手断开会话(disconnect_session 工具)也交回窗口关标签:
+        // 一个标签一格画面,关标签就是断会话。
+        AgentHost.DisconnectProvider = session => CloseAgentSession(session);
+
         // 会话清单也只列还在主窗口里的:分离出去的会话在独立窗口上,
         // 主窗口这边碰不到它,列出来只会让用户以为助手能管它。
-        AgentHost.SessionProvider = () => _tabs
-            .Where(t => !_detached.ContainsKey(t))
-            .Select(t => t.IsSplit ? $"{t.Title} (分屏)" : t.Title)
-            .ToList();
+        // 每个窗格一个 id(s1/s2…),模型按 id 或标题指定目标主机。
+        AgentHost.HostSessionProvider = () =>
+        {
+            var list = new List<HostSession>();
+            var n = 0;
+            foreach (var tab in _tabs.Where(t => !_detached.ContainsKey(t)))
+            {
+                foreach (var pane in tab.Panes)
+                {
+                    n++;
+                    list.Add(new HostSession($"s{n}", pane.Title, pane.Kind, pane.IsAlive, pane, null, pane.SshOptions));
+                }
+
+                if (tab.Remote is { } remote)
+                {
+                    n++;
+                    list.Add(new HostSession($"s{n}", remote.Title, remote.Protocol, remote.IsAlive, null, remote, null));
+                }
+            }
+            return list;
+        };
 
         // 视图自己不建会话:要连接、要新建、要设置,都交回窗口。
         //
@@ -164,11 +202,11 @@ public partial class MainWindow : Window
         Tree.ColumnWidthChanged += collapsed =>
         {
             _treeCollapsed = collapsed;
-            ApplyRailLayout();
+            ApplyLeftLayout();
         };
 
-        // 左边竖条:点一下换左栏显示什么(会话树 / 工具清单 / 传输流水)。
-        RailHost.PaneRequested += ShowRailPane;
+        // 左栏顶部分段标签在 XAML 里直接接线(OnPaneSessions/Tools/Transfers)——
+        // 旧的 32px 竖条整列撤了,切换器升级成栏头顶的横向标签。
 
         // 工具清单:点一项就切到那个页面,跟菜单栏的「工具」菜单是同一批页面。
         ToolsPanelHost.SetItems(TopTools
@@ -226,12 +264,17 @@ public partial class MainWindow : Window
         // 以前这里停在主机页 —— 打开就面对一屏主机卡片,想干活得先自己开一个会话。
         // 现在默认开一个本机 PowerShell:打开就能敲命令,
         // 想连别的机器从左树双击,主机页整页拿掉了。
+        // 启动脚本先落盘 —— 给 shell 装上 telnet 这类系统没有的命令。
+        ShellBridge.EnsureProfile();
         NewTab("powershell");
 
         // 顶栏自己当标题栏(见 MainWindow.xaml 的 WindowChrome):窗口状态变了要换图标 ——
         // 最大化之后那个方块得变成"还原"的样子,否则用户没有任何地方能看出当前是哪种状态。
         StateChanged += (_, _) => UpdateWindowStateVisual();
         UpdateWindowStateVisual();
+
+        // 左栏分段标签/工具栏开关的初始选中态同步一遍。
+        ApplyLeftLayout();
 
         Closed += (_, _) =>
         {
@@ -278,6 +321,11 @@ public partial class MainWindow : Window
         _clipboard = new HostClipboard(this);
         _clipboard.LocalChanged += snap => _active?.Remote?.SendLocalClipboard(snap);
         Closed += (_, _) => _clipboard?.Dispose();
+
+        // shell 命令桥。handler 在管道线程上被调,marshal 回 UI 线程再碰标签。
+        _shellBridge = new ShellBridge(line => (string)Dispatcher.Invoke(() => OnShellCommand(line)));
+        Closed += (_, _) => _shellBridge?.Dispose();
+        Closed += (_, _) => KeyboardGrab.Uninstall();
     }
 
     // ---- 窗口按钮 ----
@@ -393,8 +441,12 @@ public partial class MainWindow : Window
     {
         _tool = kind;
 
-        // 左栏是「工具」那一格的话,顺手把选中项点亮 ——
-        // 用户是从左栏点进来的,列表里得看得出自己点的是哪一行。
+        // 左栏跟着内容走:看工具页 → 工具清单,看传输 → 传输清单。
+        // 竖条撤了之后「命令」和「位置」统一:菜单/工具栏点工具,
+        // 左栏也摆到对应清单,选中项看得见。
+        _leftPane = kind == SessionTree.ToolKind.Sftp ? LeftPane.Transfers : LeftPane.Tools;
+        _leftCollapsed = false;
+        ApplyLeftLayout();
         ToolsPanelHost.SetActive(kind);
 
         if (kind == SessionTree.ToolKind.Sftp)
@@ -427,58 +479,88 @@ public partial class MainWindow : Window
         Tree.Rebuild(_tabs, _detached.Keys.ToList(), _active);
     }
 
-    // ---- 左边竖条 ----
+    // ---- 左栏分段标签 ----
+
+    private void OnPaneSessions(object sender, RoutedEventArgs e) => ShowLeftPane(LeftPane.Sessions);
+
+    private void OnPaneTools(object sender, RoutedEventArgs e) => ShowLeftPane(LeftPane.Tools);
+
+    private void OnPaneTransfers(object sender, RoutedEventArgs e) => ShowLeftPane(LeftPane.Transfers);
+
+    /// <summary>标签行右端的 «:把左栏整个收起来,给内容区腾地方。</summary>
+    private void OnCollapseLeftColumn(object sender, RoutedEventArgs e)
+    {
+        _leftCollapsed = true;
+        ApplyLeftLayout();
+    }
+
+    /// <summary>工具栏「左栏」按钮:收起后再展开的唯一入口;没收起时点它则收起。</summary>
+    private void ToggleLeftColumn()
+    {
+        _leftCollapsed = !_leftCollapsed;
+        ApplyLeftLayout();
+    }
 
     /// <summary>
-    /// 左边竖条点了某一格:换左栏显示什么。
+    /// 分段标签点了某一格:换左栏显示什么。
     ///
     /// 【三栏是叠在一起的,不是换列宽】
     /// 三种内容都放在同一列里,靠 Visibility 切换。
     /// 换列宽的话,每次切换都要重新量,容易出「上一次的内容还露着一条边」。
     ///
     /// 【再点当前格 = 把左栏整个收起来】
-    /// 内容区能越宽越好。点 rail 上已经亮着的那一格,左栏就整个收起来,
-    /// 再点一下才回来。跟 Xshell 的行为一致。
+    /// 内容区能越宽越好。点已经亮着的那一格,左栏就整个收起来,
+    /// 工具栏「左栏」按钮再展开。跟 Xshell 的行为一致。
     /// </summary>
-    private void ShowRailPane(Chrome.Rail.Pane pane)
+    private void ShowLeftPane(LeftPane pane)
     {
-        var alreadyShowing = _railPane == pane && !_railCollapsed;
-
-        if (alreadyShowing)
+        if (_leftPane == pane && !_leftCollapsed)
         {
-            _railCollapsed = true;
-            ApplyRailLayout();
+            _leftCollapsed = true;
+            ApplyLeftLayout();
             return;
         }
 
-        _railPane = pane;
-        _railCollapsed = false;
-
-        RailHost.Select(pane);
-        ApplyRailLayout();
+        _leftPane = pane;
+        _leftCollapsed = false;
+        ApplyLeftLayout();
 
         // 换到工具栏:顺手把当前正在看的那一项点亮。
-        if (pane == Chrome.Rail.Pane.Tools)
+        if (pane == LeftPane.Tools)
             ToolsPanelHost.SetActive(_tool);
     }
 
-    /// <summary>把左栏的可见性和宽度按当前状态摆好。</summary>
-    private void ApplyRailLayout()
+    /// <summary>把左栏的可见性、宽度、各开关的选中态按当前状态摆好。</summary>
+    private void ApplyLeftLayout()
     {
-        Tree.Visibility = _railPane == Chrome.Rail.Pane.Sessions && !_railCollapsed
+        Tree.Visibility = _leftPane == LeftPane.Sessions && !_leftCollapsed
             ? Visibility.Visible
             : Visibility.Collapsed;
-        ToolsPanelHost.Visibility = _railPane == Chrome.Rail.Pane.Tools && !_railCollapsed
+        ToolsPanelHost.Visibility = _leftPane == LeftPane.Tools && !_leftCollapsed
             ? Visibility.Visible
             : Visibility.Collapsed;
-        TransfersPanelHost.Visibility = _railPane == Chrome.Rail.Pane.Transfers && !_railCollapsed
+        TransfersPanelHost.Visibility = _leftPane == LeftPane.Transfers && !_leftCollapsed
             ? Visibility.Visible
             : Visibility.Collapsed;
 
         // 收起来的时候树也一并折叠 —— 树自己那个折叠按钮管的是树内部,
         // 这里管的是「整个左栏要不要占地方」,两件事。
-        var treeWidth = _railCollapsed ? 0 : (_treeCollapsed ? 46 : 232);
-        TreeColumn.Width = new GridLength(treeWidth);
+        // 收起时 MinWidth 也得放开,不然 0 会被 MinWidth 撑回 46。
+        TreeColumn.MinWidth = _leftCollapsed ? 0 : 46;
+        TreeColumn.Width = new GridLength(_leftCollapsed ? 0 : (_treeCollapsed ? 46 : 232));
+
+        // 分段标签选中态;树折到 46px 时标签只留图标(文字摆不下)。
+        PaneSessionsButton.Tag = _leftPane == LeftPane.Sessions && !_leftCollapsed ? "active" : null;
+        PaneToolsButton.Tag = _leftPane == LeftPane.Tools && !_leftCollapsed ? "active" : null;
+        PaneTransfersButton.Tag = _leftPane == LeftPane.Transfers && !_leftCollapsed ? "active" : null;
+        var narrow = _treeCollapsed && !_leftCollapsed;
+        PaneSessionsLabel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+        PaneToolsLabel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+        PaneTransfersLabel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+
+        // 工具栏开关在左栏开着时点亮:一眼能看出是不是收起了。
+        if (_leftPaneToggle is not null)
+            _leftPaneToggle.Tag = _leftCollapsed ? null : "active";
     }
 
     // ---- 菜单与工具栏的动作 ----
@@ -523,6 +605,22 @@ public partial class MainWindow : Window
         CloseTab(tab);
     }
 
+    /// <summary>
+    /// 助手 disconnect_session 的出口:按会话的窗格找到所属标签关掉。
+    /// 分离到独立窗口的会话不在清单里,找不到就回 false 让工具转告模型。
+    /// </summary>
+    private bool CloseAgentSession(HostSession session)
+    {
+        var tab = _tabs.FirstOrDefault(t => !_detached.ContainsKey(t)
+            && (session.Terminal is not null && t.Panes.Contains(session.Terminal)
+                || session.Remote is not null && ReferenceEquals(t.Remote, session.Remote)));
+        if (tab is null)
+            return false;
+
+        CloseTab(tab);
+        return true;
+    }
+
     /// <summary>把当前会话分离到独立窗口(已在独立窗口里则收回来)。</summary>
     private void DetachActiveTab()
     {
@@ -530,16 +628,27 @@ public partial class MainWindow : Window
             DetachTab(tab);
     }
 
-    /// <summary>把当前会话收回主窗口。</summary>
+    /// <summary>把会话收回主窗口(菜单入口)。</summary>
     private void ReattachActiveTab()
     {
-        if (_active is not { } tab)
-            return;
-
-        if (_detached.ContainsKey(tab))
+        // 当前会话就在独立窗口里 → 收它。
+        if (_active is { } tab && _detached.ContainsKey(tab))
+        {
             ReattachFromTree(tab);
-        else
-            Notify("这个会话还在主窗口里", tab.Title, ToastKind.Info);
+            return;
+        }
+
+        // 主窗口的「当前」永远不会是已分离的会话(分离时让位了),
+        // 所以这句菜单实际收的是独立窗口里的会话 ——
+        // 只有一台在外头时毫无歧义,直接收;多台时不猜,入口在树上/小窗标题栏。
+        if (_detached.Count == 1)
+        {
+            ReattachFromTree(_detached.Keys.First());
+            return;
+        }
+
+        if (_detached.Count == 0 && _active is { } current)
+            Notify("这个会话还在主窗口里", current.Title, ToastKind.Info);
     }
 
     /// <summary>关掉当前标签之外的所有标签。</summary>
@@ -558,6 +667,31 @@ public partial class MainWindow : Window
 
     /// <summary>上下分屏:把当前标签所在的组劈成两块,新块空着。</summary>
     private void OnSplitVertical() => SplitWorkspace(GroupDirection.Vertical);
+
+    /// <summary>快捷键/菜单:关掉当前标签所在的那块分屏。</summary>
+    private void CloseActiveGroup()
+    {
+        var group = _active is not null ? _workspace.GroupOf(_active) : _workspace.Groups.LastOrDefault();
+        if (group is not null)
+            CloseGroup(group);
+    }
+
+    /// <summary>
+    /// 关闭一块分屏:标签并入邻组、屏幕收掉,会话一个不关。
+    /// 标签条上的 × 按钮和 Alt+Shift+W 都走这里。
+    /// </summary>
+    private void CloseGroup(TabGroup group)
+    {
+        var receiver = _workspace.CloseGroup(group);
+        if (receiver is null)
+            return;
+
+        if (receiver.Active is { } tab)
+            ActivateTab(tab);
+
+        RebuildTabStrip();
+        UpdateStatus();
+    }
 
     /// <summary>菜单里的最大化/还原。</summary>
     private void OnToggleMaximizeFromMenu() =>
@@ -583,7 +717,7 @@ public partial class MainWindow : Window
     private void ToggleTreeCollapsed()
     {
         _treeCollapsed = !_treeCollapsed;
-        ApplyRailLayout();
+        ApplyLeftLayout();
     }
 
     /// <summary>把当前终端里选中的文字复制出去。</summary>
@@ -723,6 +857,7 @@ public partial class MainWindow : Window
             {
                 Header = "工具",
                 Entries = TopTools.Select(t => new MenuBar.Entry { Header = t.Label, Action = () => ShowTool(t.Kind) })
+                    .Append(new MenuBar.Entry { Header = "知识库…", Action = OpenKnowledgeWindow })
                     .ToList(),
             },
             new()
@@ -732,6 +867,11 @@ public partial class MainWindow : Window
                 {
                     new() { Header = "下一个标签", Action = () => CycleTab(1), Hint = "Ctrl+Tab" },
                     new() { Header = "上一个标签", Action = () => CycleTab(-1), Hint = "Ctrl+Shift+Tab" },
+                    new() { Header = "重新连接断开的会话", Action = ReconnectActivePane, Hint = "Ctrl+Shift+R" },
+                    new() { Header = "" },
+                    new() { Header = "左右分屏", Action = () => OnSplit(this, new RoutedEventArgs()), Hint = "Alt+Shift+D" },
+                    new() { Header = "上下分屏", Action = OnSplitVertical, Hint = "Alt+Shift+V" },
+                    new() { Header = "关闭分屏(标签并入邻组)", Action = CloseActiveGroup, Hint = "Alt+Shift+W" },
                     new() { Header = "" },
                     new() { Header = "关闭当前标签", Action = CloseActiveTab },
                     new() { Header = "关闭其他标签", Action = CloseOtherTabs },
@@ -780,6 +920,10 @@ public partial class MainWindow : Window
     {
         ToolBarHost.Children.Clear();
 
+        // 左栏开关常驻工具栏:整栏收起后,这是唯一的展开入口。
+        _leftPaneToggle = AddToolButton("IconSidebar", "左栏(会话/工具/传输)", ToggleLeftColumn);
+        AddToolSeparator();
+
         AddToolButton("IconNewDoc", "新建会话", NewTabFromMenu);
         AddToolButton("IconPlus", "新建主机", NewHost);
 
@@ -789,6 +933,11 @@ public partial class MainWindow : Window
         AddToolButton("IconUnlink", "断开", DisconnectActiveTab);
         AddToolButton("IconSplitH", "左右分屏", () => OnSplit(this, new RoutedEventArgs()));
         AddToolButton("IconSplitV", "上下分屏", OnSplitVertical);
+
+        // CAD 是安全序列,本机拦不到也发不出,只能走协议按钮 ——
+        // 原来藏在 Shift+右键菜单里找不到,提上工具栏(有活远程会话才显示)。
+        _cadButton = AddToolButton("IconCad", "发送 Ctrl+Alt+Del(远程桌面)", () => _active?.Remote?.SendCtrlAltDel());
+        RefreshCadButton();
 
         AddToolSeparator();
 
@@ -954,7 +1103,7 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// 回车直连:解析成临时设备(不落盘)走 ConnectDevice ——
-    /// 口令提示/记住那套逻辑原样复用。解析失败不弹窗,
+    /// 密码提示/记住那套逻辑原样复用。解析失败不弹窗,
     /// 描边变红 + ToolTip 说原因,敲下一个字就恢复。
     /// </summary>
     private void QuickConnect()
@@ -1075,7 +1224,7 @@ public partial class MainWindow : Window
         tab.ExpandFilePane();
     }
 
-    private void AddToolButton(string iconKey, string label, Action action)
+    private Button AddToolButton(string iconKey, string label, Action action)
     {
         var button = new Button
         {
@@ -1101,6 +1250,7 @@ public partial class MainWindow : Window
         button.Click += (_, _) => action();
 
         ToolBarHost.Children.Add(button);
+        return button;
     }
 
     private void AddToolSeparator()
@@ -1155,15 +1305,24 @@ public partial class MainWindow : Window
         ApplyAgentWidth();
     }
 
-    /// <summary>助手面板在所有视图里都能开:开着就占右列 368,不跟着视图切换收起来。</summary>
+    /// <summary>助手面板在所有视图里都能开:开着就占右列(宽度由用户拖拽决定),不跟着视图切换收起来。</summary>
     private void ApplyAgentWidth()
     {
-        AgentColumn.Width = _agentOpen ? new GridLength(AgentWidth) : new GridLength(0);
+        AgentColumn.Width = _agentOpen
+            ? new GridLength(AppPreferences.Instance.AgentPanelWidth)
+            : new GridLength(0);
         AgentHost.Visibility = Vis(_agentOpen);
         AgentToggleButton.Tag = _agentOpen ? "active" : null;
     }
 
     private void OnOpenSettings(object sender, RoutedEventArgs e) => OpenSettingsDialog();
+
+    /// <summary>知识库管理窗口。模型配置拿助手面板那一份,别处再 Load 就成了两份。</summary>
+    private void OpenKnowledgeWindow()
+    {
+        var window = new Agent.Knowledge.KnowledgeWindow(AgentHost.ModelSettings) { Owner = this };
+        window.ShowDialog();
+    }
 
     // ---- 设置 ----
 
@@ -1208,17 +1367,23 @@ public partial class MainWindow : Window
     /// 终端一旦把按键标成 Handled,窗口级的绑定就永远收不到。
     ///
     /// 实测踩到的坑:
-    ///   · 终端把 Ctrl+D 吃成 \x04(EOF),于是「左右分屏」在终端里按不动;
-    ///   · 焦点在终端里时,Ctrl+1/2/3 切视图也完全没反应。
+    ///   · 焦点在终端里时,Ctrl+1/2/3 切视图完全没反应。
     ///
     /// <c>PreviewKeyDown</c> 是**隧道**事件,从窗口往焦点元素走,
     /// 比终端的 OnKeyDown 先到 —— 窗口级快捷键总能抢在终端前面。
+    ///
+    /// 【★ 也正因为抢在前面,窗口级键位不能占终端控制键】
+    /// Ctrl+D 曾经是分屏,结果 shell 里敲不出 EOF;现在分屏走 Alt+Shift+D,
+    /// Ctrl+C/Z/D 这些留给终端自己翻译成控制字节。
     ///
     /// 终端自己的那几个(复制/粘贴/查找/清屏)不走这里,它们由 TerminalControl 处理。
     /// </summary>
     private void ApplyShortcuts()
     {
         var prefs = AppPreferences.Instance;
+
+        // 键盘托管的直通集合吃同一份键位:用户改键之后钩子那边也要认新键。
+        KeyboardGrab.RefreshPassthrough();
 
         _shortcutMap = new Dictionary<Key, List<(ModifierKeys Mods, Action Action)>>();
 
@@ -1228,6 +1393,9 @@ public partial class MainWindow : Window
         Bind("tab.prev", () => CycleTab(-1));
         Bind("tab.detach", ToggleDetachActive);
         Bind("pane.split", () => OnSplit(this, new RoutedEventArgs()));
+        Bind("pane.splitv", OnSplitVertical);
+        Bind("pane.unsplit", CloseActiveGroup);
+        Bind("session.reconnect", ReconnectActivePane);
         Bind("view.vault", () => ShowTool(SessionTree.ToolKind.Monitor));
         Bind("view.terminal", () => ShowView(AppViewKind.Terminal));
         Bind("view.sftp", () => ShowTool(SessionTree.ToolKind.Sftp));
@@ -1270,8 +1438,8 @@ public partial class MainWindow : Window
     /// <summary>
     /// 窗口级快捷键的入口。
     ///
-    /// 隧道事件,比终端的 OnKeyDown 先到 —— 所以终端把 Ctrl+D 吃成 EOF 之前,
-    /// 窗口就已经把「左右分屏」执行掉了。
+    /// 隧道事件,比终端的 OnKeyDown 先到 —— 所以窗口级键位避开终端控制键
+    /// (Ctrl+C/Z/D 等),否则 shell 里就敲不出中断/挂起/EOF。
     /// </summary>
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
@@ -1289,9 +1457,12 @@ public partial class MainWindow : Window
             return;
 
         // 修饰键要**完全一致**:Ctrl+1 在 Shift 也按着的时候不该触发。
+        // 远程窗格被键盘托管时物理修饰键按下被钩子吞了,Keyboard.Modifiers 看不到,
+        // 拿钩子记的 HeldModifiers 补(未接管时它返回 None,不影响原逻辑)。
+        var held = Keyboard.Modifiers | KeyboardGrab.HeldModifiers;
         foreach (var (mods, action) in list)
         {
-            if (mods != Keyboard.Modifiers)
+            if (mods != held)
                 continue;
 
             action();
@@ -1419,9 +1590,45 @@ public partial class MainWindow : Window
         AddTab(tab);
     }
 
+    /// <summary>
+    /// 本机 shell 送回来的命令:ssh / telnet / rdp / vnc / com 各开一种会话标签,
+    /// 全部复用应用自己的协议栈 —— 一个 CLI 操作所有协议,不依赖系统有没有装客户端。
+    /// 密码弹窗/记住那套跟快速连接栏同一条路(ConnectDevice)。
+    /// </summary>
+    private string OnShellCommand(string line)
+    {
+        var device = ShellBridge.ParseCommand(line, out var error);
+        if (device is null)
+        {
+            // 裸命令(只敲 ssh/telnet/rdp/vnc/com):空 error 是弹窗暗号 ——
+            // 开手动连接对话框并预置协议,地址/账号/密码在弹窗里填。
+            if (error.Length == 0 && ShellBridge.BareProtocol(line) is { } preset)
+            {
+                var opened = _tabs.Count;
+                ConnectManual(preset);
+                return _tabs.Count > opened ? "ok" : "err 连接未建立(已取消或参数不足)";
+            }
+
+            return "err " + error;
+        }
+
+        var before = _tabs.Count;
+        ConnectDevice(device);
+
+        // 取消密码弹窗/认证前置校验不过时不会开标签:给 shell 一句回执,
+        // 不然用户敲完命令看着没反应,以为命令丢了。
+        return _tabs.Count > before ? "ok" : "err 连接未建立(已取消或参数不足)";
+    }
+
     private void AddTab(SessionTab tab)
     {
         tab.PaneExited += OnPaneExited;
+        tab.PaneRevived += (t, _) =>
+        {
+            // 原地重连成功:状态栏的「已断开」撤掉,标签条红点恢复。
+            UpdateStatus();
+            RebuildTabStrip();
+        };
 
         // 远端复制的文本/文件落到本机剪贴板。回环由 HostClipboard 挡(它认得刚写进去的那一份)。
         if (tab.Remote is { } remote)
@@ -1584,17 +1791,21 @@ public partial class MainWindow : Window
 
     // ---- 设备 ----
 
-    private void ConnectDevice(DeviceRecord device, string? passwordOverride = null)
+    /// <summary>
+    /// 连接中枢。返回 true = 标签已开(连接在窗格里异步进行);
+    /// false = 没发起(密码框被取消),助手那边好知道该收手。
+    /// </summary>
+    private bool ConnectDevice(DeviceRecord device, string? passwordOverride = null)
     {
         var title = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
 
-        // 串口和 Telnet 没有认证环节,也不碰口令存储,拿参数直接开。
+        // 串口和 Telnet 没有认证环节,也不碰密码存储,拿参数直接开。
         if (device.Protocol == HostProtocol.Serial)
         {
             AddTab(new SessionTab(title, () => TerminalPane.Serial(device.Host, device.BaudRate, title)));
             DeviceStore.Instance.Touch(device);
             RefreshHosts();
-            return;
+            return true;
         }
 
         if (device.Protocol == HostProtocol.Telnet)
@@ -1603,53 +1814,57 @@ public partial class MainWindow : Window
                 () => TerminalPane.Telnet(device.Host, device.Port, title, ProxyStore.Instance.Find(device.ProxyId))));
             DeviceStore.Instance.Touch(device);
             RefreshHosts();
-            return;
+            return true;
         }
 
-        // VNC 只有口令。设备里存过就直接用,没存就当场问一次。
+        // VNC 只有密码。设备里存过就直接用,没存就当场问一次。
         if (device.Protocol == HostProtocol.Vnc)
         {
             var vncPassword = FirstNonEmpty(passwordOverride, DeviceStore.ReadPassword(device));
             if (string.IsNullOrEmpty(vncPassword) && !AskPassword(device, out vncPassword))
-                return;
+                return false;
 
             AddTab(new SessionTab(title, MakeVncPane(title, $"{device.Host}:{device.Port}", device.Host, device.Port, vncPassword,
                 ProxyStore.Instance.Find(device.ProxyId))));
             DeviceStore.Instance.Touch(device);
             RefreshHosts();
-            return;
+            return true;
         }
 
-        // RDP 要「账号 + 口令」,没有只给口令就能进的情况。
+        // RDP 要「账号 + 密码」,没有只给密码就能进的情况。
         if (device.Protocol == HostProtocol.Rdp)
         {
             var rdpPassword = FirstNonEmpty(passwordOverride, DeviceStore.ReadPassword(device));
-            if (string.IsNullOrEmpty(rdpPassword) && !AskPassword(device, out rdpPassword))
-                return;
+            if ((string.IsNullOrEmpty(rdpPassword) || string.IsNullOrWhiteSpace(device.User))
+                && !AskPassword(device, out rdpPassword))
+                return false;
 
             AddTab(new SessionTab(title, MakeRdpPane(title, $"{device.Host}:{device.Port}",
                 device.Host, device.Port, device.User, rdpPassword, ProxyStore.Instance.Find(device.ProxyId))));
             DeviceStore.Instance.Touch(device);
             RefreshHosts();
-            return;
+            return true;
         }
 
         var password = FirstNonEmpty(passwordOverride, DeviceStore.ReadPassword(device));
-        if (string.IsNullOrEmpty(password) && !AskPassword(device, out password))
-            return;
+        // 存过密码但没写用户名(ssh 裸主机)也得问一次:空用户名上线只会被拒。
+        if ((string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(device.User))
+            && !AskPassword(device, out password))
+            return false;
 
         var captured = password;
         AddTab(new SessionTab(title, () => TerminalPane.Ssh(device, title, captured)));
 
         DeviceStore.Instance.Touch(device);
         RefreshHosts();
+        return true;
     }
 
     private static string? FirstNonEmpty(string? first, string? second) =>
         !string.IsNullOrEmpty(first) ? first : second;
 
     /// <summary>
-    /// 当场问口令。勾了「记住」且设备在清单里,就加密落盘 ——
+    /// 当场问密码。勾了「记住」且设备在清单里,就加密落盘 ——
     /// 下次连接不再问。临时设备(快速连接栏直连、不在清单里)不落盘,
     /// 不然「临时连一下」会静悄悄变成一台永久主机。
     /// </summary>
@@ -1663,6 +1878,8 @@ public partial class MainWindow : Window
         }
 
         password = prompt.Password;
+        if (prompt.NeedsUser)
+            device.User = prompt.User;
 
         if (prompt.Remember && DeviceStore.Instance.Devices.Any(d => d.Id == device.Id))
         {
@@ -1678,9 +1895,11 @@ public partial class MainWindow : Window
     /// 连一台没存过的设备:参数只用于当前会话。勾了「保存到主机清单」才落盘,
     /// 落盘之后工作区那边也能看到。
     /// </summary>
-    private void ConnectManual()
+    private void ConnectManual() => ConnectManual(HostProtocol.Ssh);
+
+    private void ConnectManual(HostProtocol preset)
     {
-        if (!ManualConnectDialog.TryAsk(this, out var dialog))
+        if (!ManualConnectDialog.TryAsk(this, preset, out var dialog))
             return;
 
         var title = dialog.Protocol is HostProtocol.Serial or HostProtocol.Vnc
@@ -1718,7 +1937,8 @@ public partial class MainWindow : Window
     /// </summary>
     private static RemotePane MakeVncPane(string title, string subtitle, string host, int port, string password,
         ProxyRecord? proxy = null) =>
-        new(title, subtitle, (_, _) => VncClient.Connect(host, port, password, AppLog.Write, proxy));
+        new(title, subtitle, (_, _) => VncClient.Connect(host, port, password, AppLog.Write, proxy))
+        { Protocol = "vnc" };
 
     /// <summary>
     /// RDP 画面窗格。桌面尺寸跟着窗格走:连接时就按它当前大小要一块桌面,
@@ -1751,7 +1971,8 @@ public partial class MainWindow : Window
             }
 
             return client;
-        });
+        })
+        { Protocol = "rdp" };
 
     private void OnManualConnect(object sender, RoutedEventArgs e) => ConnectManual();
 
@@ -1773,7 +1994,7 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// 设备对话框的公共后半段:落盘、刷树。
-    /// 点了「保存并连接」就紧接着连 —— 刚填的口令直接传过去,
+    /// 点了「保存并连接」就紧接着连 —— 刚填的密码直接传过去,
     /// 不再问第二次(Xshell 式一步到位)。
     /// </summary>
     private void RunDeviceDialog(DeviceDialog dialog)
@@ -1893,9 +2114,23 @@ public partial class MainWindow : Window
 
         var window = new DetachedSessionWindow(tab);
 
-        // 关掉独立窗口 = 把会话收回主窗口,而不是断开它。
-        // 用户关窗口的直觉是「这块我先收起来」,不是「把连接杀了」。
-        window.Closed += (_, _) => ReattachTab(tab);
+        // 标题栏「收回主窗口」按钮:不关会话,搬回主窗口(和树上收回同一条路)。
+        window.ReattachRequested += () => ReattachFromTree(tab);
+
+        // 【关独立窗口 = 连会话一起关】
+        //
+        // 独立窗口就是一个正常的会话窗口:点 × 就是结束这个会话,
+        // 不再自动收回主窗口(用户明确要的语义)。
+        // 登记还在 = 用户自己关的窗;收回/关会话/退出这些主动路径
+        // 都是先摘登记再关窗,回调里看到没登记就什么也不做,不会重复关。
+        window.Closed += (_, _) =>
+        {
+            if (_detached.Remove(tab, out var closed))
+            {
+                closed.DetachContent();
+                CloseSession(tab);
+            }
+        };
 
         _detached[tab] = window;
 
@@ -1953,10 +2188,9 @@ public partial class MainWindow : Window
             DetachTab(tab);
     }
 
-    /// <summary>把独立窗口里的会话收回主窗口的标签栏。</summary>
+    /// <summary>把独立窗口里的会话收回主窗口的标签栏(主动收回:快捷键/树上入口)。</summary>
     private void ReattachTab(SessionTab tab)    {
-        // 找不到登记 = 这个会话已经被彻底关掉了(不是「关小窗」而是「关会话」)。
-        // 这时不能再把画面塞回主窗口 —— 会话已经 Close 了。
+        // 找不到登记 = 这个会话已经被彻底关掉了,不能再把画面塞回主窗口。
         if (!_detached.Remove(tab, out var window))
             return;
 
@@ -1966,11 +2200,8 @@ public partial class MainWindow : Window
         if (!_tabs.Contains(tab))
             return;
 
-        // 【收回来的会话直接显示出来】
-        //
-        // 用户刚点的「关掉那个小窗」,就是想让它回到眼前。
-        // 分离期间它不在主窗口的标签条上、不在画面区里,收回时它就是新出现的一个标签 ——
-        // 自然要切过去,不然用户看到的是「标签多了一个但画面没变」。
+        // 收回来的会话直接切过去 —— 分离期间它不在标签条上,
+        // 收回时是新出现的标签,不切过去就是「标签多了一个但画面没变」。
         ActivateTab(tab);
     }
 
@@ -1984,8 +2215,7 @@ public partial class MainWindow : Window
     /// 这里反过来了:窗口还开着,是用户主动点了树上的「收回」,
     /// 所以**必须把那个窗口也关掉**,否则同一块画面会同时挂在两个窗口里。
     ///
-    /// 关窗会触发 Closed → ReattachTab,所以要先摘登记 ——
-    /// 不然 ReattachTab 里的 Remove 找不到条目,会走错分支。
+    /// 先摘登记再关窗 —— 关窗回调看到没登记,就不会走「关窗=关会话」那条路。
     /// </summary>
     private void ReattachFromTree(SessionTab tab)
     {
@@ -2003,24 +2233,33 @@ public partial class MainWindow : Window
             return;
 
         ActivateTab(tab);
+
+        // 用户往往是从独立窗口点的收回:小窗没了,主窗口可能还压在别的窗口后面 ——
+        // 带到前面,让收回来的会话直接落在眼前(不弹提示,窗口本身就是反馈)。
+        Activate();
     }
 
     private void CloseTab(SessionTab tab)
+    {
+        // 已分离到独立窗口的会话:先把那个小窗关掉。
+        // 先摘登记再关窗 —— 关窗回调看到没登记,就不会再关一遍会话。
+        if (_detached.Remove(tab, out var window))
+        {
+            window.DetachContent();
+            window.Close();
+        }
+
+        CloseSession(tab);
+    }
+
+    /// <summary>关会话本身:断开、摘组、落到相邻标签。不碰独立窗口(调用方负责)。</summary>
+    private void CloseSession(SessionTab tab)
     {
         var group = _workspace.GroupOf(tab);
         if (group is null)
             return;
 
         var index = _tabs.IndexOf(tab);
-
-        // 已分离到独立窗口的会话:先把那个小窗关掉。
-        // 注意顺序 —— 关窗会触发 Closed → ReattachTab,所以要在 remove 之前做,
-        // 不然 ReattachTab 里的 Remove 会找不到它。
-        if (_detached.Remove(tab, out var window))
-        {
-            window.DetachContent();
-            window.Close();
-        }
 
         tab.Close();
         group.Remove(tab);
@@ -2066,8 +2305,8 @@ public partial class MainWindow : Window
     {
         // 独立窗口也得关 —— 它们属于这个会话,主窗口退出时不能留在后台。
         //
-        // 先把登记清掉再关窗:关窗会触发 Closed → ReattachTab,
-        // 那边的 Remove 就找不到条目了,自然什么也不做(不会把会话又塞回主窗口)。
+        // 先把登记清掉再关窗:关窗回调看到没登记,就不会走「关窗=关会话」,
+        // 下面统一 Close 才是唯一的关会话路径。
         var windows = _detached.Values.ToList();
         _detached.Clear();
 
@@ -2098,7 +2337,15 @@ public partial class MainWindow : Window
         if (pane.IsLocal)
             return;
 
-        Notify($"「{pane.Title}」连接已断开", DescribeSessionExit(code), ToastKind.Error);
+        Notify($"「{pane.Title}」连接已断开", DescribeSessionExit(code), ToastKind.Error,
+            "重新连接", () => pane.Reconnect());
+    }
+
+    /// <summary>快捷键/菜单:当前标签的终端断开了就原地重连(历史保留);还连着就什么都不做。</summary>
+    private void ReconnectActivePane()
+    {
+        if (_active?.ActivePane is { CanReconnect: true } pane)
+            pane.Reconnect();
     }
 
     /// <summary>把终端会话的退出码翻译成一句人话。</summary>
@@ -2245,6 +2492,14 @@ public partial class MainWindow : Window
     }
 
     /// <summary>提示条的性质,决定竖条颜色。</summary>
+    /// <summary>左栏的三种内容(旧 Rail.Pane,竖条撤掉后枚举搬进主窗口)。</summary>
+    private enum LeftPane
+    {
+        Sessions,
+        Tools,
+        Transfers,
+    }
+
     private enum ToastKind
     {
         Info,
@@ -2288,6 +2543,11 @@ public partial class MainWindow : Window
             }
 
             group.StripHost.Children.Add(BuildAddButton());
+
+            // 分了屏才给关闭入口:每块屏的标签条右端一个 ×,
+            // 点了这块屏收掉、标签并入邻组 —— 不用先把标签一个个关完。
+            if (_workspace.Groups.Count > 1)
+                group.StripHost.Children.Add(BuildCloseGroupButton(group));
         }
 
         // 铺进屏幕。
@@ -2332,6 +2592,36 @@ public partial class MainWindow : Window
         var item = new MenuItem { Header = header, Style = (Style)FindResource("MenuItemDark") };
         item.Click += (_, _) => action();
         return item;
+    }
+
+    /// <summary>
+    /// 标签条右端的「关闭分屏」:收掉这块屏,标签并入邻组,会话不关。
+    /// 只在多于一组时出现(见 RebuildTabStrip)。
+    /// </summary>
+    private Button BuildCloseGroupButton(TabGroup group)
+    {
+        var glyph = new System.Windows.Shapes.Path
+        {
+            Data = Geometry.Parse("M4.5,4.5 L11.5,11.5 M11.5,4.5 L4.5,11.5"),
+            StrokeThickness = 1.3,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            Width = 12,
+            Height = 12,
+        };
+        glyph.SetResourceReference(System.Windows.Shapes.Path.StrokeProperty, "TextDimBrush");
+
+        var button = new Button
+        {
+            Style = (Style)FindResource("ChromeButton"),
+            Content = glyph,
+            Margin = new Thickness(2, 0, 4, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Height = 24,
+            ToolTip = "关闭分屏:标签并入邻组,会话不关 (Alt+Shift+W)",
+        };
+        button.Click += (_, _) => CloseGroup(group);
+        return button;
     }
 
     private Border BuildTabChip(TabGroup group, SessionTab tab)
@@ -2385,9 +2675,12 @@ public partial class MainWindow : Window
 
         var chip = new Border
         {
-            CornerRadius = new CornerRadius(5, 5, 5, 5),
-            Padding = new Thickness(12, 0, 8, 0),
-            Margin = new Thickness(0, 0, 3, 0),
+            // Xshell 式直角标签:选中的那个用内容区底色 + 三边描边,
+            // 像从标签条里「凸」出来接住下面的画面;没选中的平躺透明。
+            CornerRadius = new CornerRadius(0),
+            Padding = new Thickness(10, 0, 6, 0),
+            Margin = new Thickness(0, 0, 2, 0),
+            BorderThickness = new Thickness(1, 1, 1, 0),
             Child = row,
             Cursor = Cursors.Hand,
 
@@ -2395,52 +2688,22 @@ public partial class MainWindow : Window
             //
             // 标签条只有 28px。不写高度的话,Border 会按内容的 DesiredSize 撑,
             // 加上标签条自身的对齐方式,标签会贴着上沿或者溢出。
-            // 定成 24px 再居中,视觉上就是一条正常的标签带。
-            Height = 24,
+            // 定成 26px 再居中,视觉上就是一条正常的标签带。
+            Height = 26,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        // 选中的标签用淡色块表示,和顶栏的视图按钮同一套语言。
-        chip.SetResourceReference(Border.BackgroundProperty, active ? "AccentFillBrush" : "Transparent");
+        chip.SetResourceReference(Border.BorderBrushProperty, active ? "LineStrongBrush" : "Transparent");
+        chip.SetResourceReference(Border.BackgroundProperty, active ? "BgBrush" : "Transparent");
 
-        // Border 不是 Control,没有 MouseDoubleClick 事件 —— 自己数点击次数。
-        chip.MouseLeftButtonDown += (_, e) => ActivateTab(tab);
+        // 单击切换在 StripHost 的 MouseLeftButtonUp 里做(见 AttachTabGesture):
+        // Preview 按下时抓了鼠标捕获,同一次按下的冒泡半程会被重定向到捕获元素,
+        // chip 自己的 MouseLeftButtonDown 根本收不到 —— 挂在这里是死代码。
+        chip.Tag = tab;
 
-        // 分离出去的会话根本不在标签条上(见 RebuildTabStrip),
-        // 所以这里不需要再处理「双击收回」那套 —— 收回的入口在独立窗口自己身上。
-        chip.ToolTip = $"{tab.Title}(拖到别的组可以换块屏,拖出标签条可单独开窗)";
+        chip.ToolTip = $"{tab.Title}(单击切换;条内拖动换序/换屏,拖出标签条单独开窗)";
 
         // 右键菜单:分离到独立窗口,和拖出来的效果一样。
         chip.MouseRightButtonUp += (_, _) => ShowTabMenu(chip, tab);
-
-        // 【浏览器式拖出】按住标签往外拖,拖出标签条就单独开一个窗口。
-        //
-        // 这跟双击标签开新窗口不一样:双击是「复制一份」,拖出是「把这一份搬走」——
-        // 会话不重建,连接不断。
-        AttachTabDrag(chip, group, tab);
-
-        // 【组内拖拽 + 跨组拖拽】
-        //
-        // 拖到同一组的别的位置 = 调顺序;拖到别的组 = 换一个屏。
-        // 这两件事走 WPF 的 DragDrop,而不是自己算鼠标位置 ——
-        // 系统已经算好了落点,还自带拖影和「能不能放」的提示。
-        chip.DragEnter += (_, _) => { };
-        chip.MouseMove += (_, e) =>
-        {
-            if (e.LeftButton != MouseButtonState.Pressed)
-                return;
-
-            if (!chip.IsMouseOver)
-                return;
-
-            // 还没拖够距离就别急着起拖 —— 免得每次点标签都拖出一个半透明的方块。
-            if (Math.Abs(e.GetPosition(chip).X) < SystemParameters.MinimumHorizontalDragDistance &&
-                Math.Abs(e.GetPosition(chip).Y) < SystemParameters.MinimumVerticalDragDistance)
-            {
-                return;
-            }
-
-            DragDrop.DoDragDrop(chip, new TabDragPayload(tab, group), DragDropEffects.Move);
-        };
 
         return chip;
     }
@@ -2458,6 +2721,9 @@ public partial class MainWindow : Window
     {
         group.StripHost.AllowDrop = true;
         group.ContentHost.AllowDrop = true;
+
+        // 拖拽手势也按组装一次(StripHost 是稳定元素,重建标签条不换它)。
+        AttachTabGesture(group);
 
         foreach (var host in new FrameworkElement[] { group.StripHost, group.ContentHost })
         {
@@ -2509,56 +2775,95 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 给标签装上「拖出即分离」的交互。
+    /// 标签的拖拽手势,挂在组的 StripHost 上一套逻辑判到底:
+    /// 单击 = 切换;按住拖过阈值后,还在本组标签条内 = 换序/跨组(WPF DragDrop),
+    /// 拖出了标签条 = 撕下来单独开窗(会话不重建,连接不断)。
     ///
-    /// 判定:按下之后鼠标移动到标签条**外面**,并且确实拖动了一段距离
-    /// (超过 6px,免得只是手抖就算拖),就把它分离出去。
+    /// 【★ 为什么挂在 StripHost 而不是 chip 上】
+    /// 单击会触发 ActivateTab → RebuildTabStrip,标签条的子 chip 全部换新 ——
+    /// 按下的那个 chip 当场变成孤儿,手势状态(按下原点/捕获)记在它上面就全丢了:
+    /// 旧实现里新 chip 没收到过按下却收到 MouseMove,原点还是默认 (0,0),
+    /// 位移随便就超阈值,一点标签就飞出一个独立窗口。
+    /// StripHost 本身不被重建(只清 Children),Preview 隧道又先于 chip 的激活处理,
+    /// 所以在它上面记原点/抓捕获,整个手势期间都稳。
     ///
-    /// 【和组内/跨组拖拽的区别】
-    /// 那两件事走的是 WPF 的 DragDrop(见 BuildTabChip),这一件是鼠标捕获 + 自己判断 ——
-    /// 因为「拖出到屏幕外开新窗口」没有系统级的落点,DragDrop 帮不上忙。
-    /// 两套机制会抢同一个手势:所以这里只在**离开了所在组的标签条**时才动手,
-    /// 还在标签条里挪的一律交给 DragDrop。
+    /// 【★ 为什么不能用 IsMouseDirectlyOver / IsMouseOver 判「在不在条里」】
+    /// 前者只看元素自己不含子元素,鼠标停在 chip 上时永远是 false;
+    /// 后者跟着鼠标捕获走不跟真实位置走。直接拿鼠标坐标和标签条矩形比。
+    ///
+    /// 【★ 阈值必须量「位移」不是「坐标」】
+    /// 旧实现拿 e.GetPosition(chip) 的绝对坐标当阈值,按在标签中间时
+    /// 坐标本来就大于 4px,第一下 MouseMove 就起拖 —— 点一下也闪拖影。
     /// </summary>
-    private void AttachTabDrag(Border chip, TabGroup group, SessionTab tab)
+    private void AttachTabGesture(TabGroup group)
     {
-        var origin = new Point();
-        var dragging = false;
+        Point? origin = null;
+        SessionTab? pressed = null;
 
-        chip.MouseLeftButtonDown += (_, e) =>
+        // Preview 隧道:先于 chip 的 ActivateTab(它会重建标签条)执行,
+        // 这时视觉树还是完整的,能从事件源上溯找到按的是哪个 chip。
+        group.StripHost.PreviewMouseLeftButtonDown += (_, e) =>
         {
-            origin = e.GetPosition(null);
-            dragging = false;
-            chip.CaptureMouse();
+            origin = null;
+            pressed = null;
+
+            var node = e.OriginalSource as DependencyObject;
+            while (node is not null and not Border)
+            {
+                // 先碰到按钮(标签上的×)就不是拖标签,别把关闭点击当成手势。
+                if (node is System.Windows.Controls.Primitives.ButtonBase)
+                    return;
+                node = VisualTreeHelper.GetParent(node);
+            }
+
+            if (node is Border { Tag: SessionTab tab })
+            {
+                pressed = tab;
+                origin = e.GetPosition(null);
+                group.StripHost.CaptureMouse();
+            }
         };
 
-        chip.MouseMove += (_, e) =>
+        group.StripHost.MouseMove += (_, e) =>
         {
-            if (e.LeftButton != MouseButtonState.Pressed)
+            if (origin is not { } start || pressed is not { } tab || e.LeftButton != MouseButtonState.Pressed)
                 return;
 
             var now = e.GetPosition(null);
-
-            // 还没超过阈值:可能只是点一下,别急着拖。
-            if (!dragging)
-            {
-                if (Math.Abs(now.X - origin.X) < 6 && Math.Abs(now.Y - origin.Y) < 6)
-                    return;
-
-                dragging = true;
-            }
-
-            // 必须拖出标签条才算「撕下来」。还在标签条里挪动就是普通拖动,不管。
-            if (group.StripHost.IsMouseDirectlyOver)
+            if (Math.Abs(now.X - start.X) < SystemParameters.MinimumHorizontalDragDistance
+                && Math.Abs(now.Y - start.Y) < SystemParameters.MinimumVerticalDragDistance)
                 return;
 
-            chip.ReleaseMouseCapture();
-            dragging = false;
+            origin = null;
+            pressed = null;
+            group.StripHost.ReleaseMouseCapture();
 
+            // 还在本组标签条的矩形里 → 换序/跨组,交给 WPF DragDrop(自带拖影和落点提示)。
+            var p = e.GetPosition(group.StripHost);
+            if (p.X >= 0 && p.Y >= 0 && p.X <= group.StripHost.ActualWidth && p.Y <= group.StripHost.ActualHeight)
+            {
+                DragDrop.DoDragDrop(group.StripHost, new TabDragPayload(tab, group), DragDropEffects.Move);
+                return;
+            }
+
+            // 拖出了标签条 → 撕下来单独开窗。
             DetachTab(tab);
         };
 
-        chip.MouseLeftButtonUp += (_, _) => chip.ReleaseMouseCapture();
+        group.StripHost.MouseLeftButtonUp += (_, _) =>
+        {
+            var clicked = pressed;
+            origin = null;
+            pressed = null;
+            if (group.StripHost.IsMouseCaptureWithin)
+                group.StripHost.ReleaseMouseCapture();
+
+            // 按下到抬起之间没起拖 = 单击:切换会话。
+            // 切换必须落在这里而不是 chip 的 MouseLeftButtonDown:Preview 里抓了捕获后,
+            // 同一次按下的冒泡事件被重定向到 StripHost,chip 收不到。
+            if (clicked is not null)
+                ActivateTab(clicked);
+        };
     }
 
     /// <summary>
@@ -2583,6 +2888,7 @@ public partial class MainWindow : Window
 
     private void UpdateStatus()
     {
+        RefreshCadButton();
         SplitButton.IsEnabled = false;
 
         // 状态点默认是灰的(就绪)。有会话断了就转红 —— 颜色是这条提示的一部分。
@@ -2639,5 +2945,15 @@ public partial class MainWindow : Window
 
         // 远程图形会话不分屏。
         SplitButton.IsEnabled = !_active.IsSplit && _active.Remote is null;
+    }
+
+    /// <summary>CAD 按钮只服务于远程桌面:没有活远程会话时藏起来,免得工具栏摆个死键。</summary>
+    private void RefreshCadButton()
+    {
+        if (_cadButton is null)
+            return;
+        _cadButton.Visibility = _active?.Remote is { IsAlive: true }
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 }

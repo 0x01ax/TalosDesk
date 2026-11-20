@@ -7,7 +7,7 @@ namespace TalosDesk;
 public partial class App : Application
 {
     /// <summary>
-    /// 验收用的命令行开关:<c>--rdp-verify 主机 端口 账号 口令</c> 启动就直接拉一块 RDP 画面。
+    /// 验收用的命令行开关:<c>--rdp-verify 主机 端口 账号 密码</c> 启动就直接拉一块 RDP 画面。
     /// 只在开发期手工敲,正常启动不带这个参数,窗口行为一点不受影响。
     /// </summary>
     public static (string Host, int Port, string User, string Password)? RdpVerify { get; private set; }

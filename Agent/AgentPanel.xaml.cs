@@ -1,68 +1,125 @@
+using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using TalosDesk.Agent.Knowledge;
 using TalosDesk.Sessions;
 
 namespace TalosDesk.Agent;
 
 /// <summary>
-/// 右栏对话面板:模型直连,工具只会碰到终端。
+/// 右栏对话面板:双协议流式对话 + 主机操作工具。
 ///
-/// 审批是硬约束:run_command 每次都要人点一下,只读工具才放行。
-/// 模型再怎么想「顺手把配置改了」,也过不了这一关。
+/// 审批是硬约束,三档(人工确认/智能确认/自动执行)由 ApprovalPolicy 统一判定;
+/// 危险命令在任何档位下都要人点「允许」。模型再怎么想「顺手把配置改了」,也过不了这一关。
 /// </summary>
 public partial class AgentPanel : UserControl
 {
     private const string SystemPrompt = """
         你是 Talos Desk 的运维助手,运行在用户的 Windows 桌面上。
 
-        你可以通过工具访问用户面前正在使用的终端会话:
-        - list_sessions:看当前开着哪些会话
-        - read_terminal:读当前屏幕的最后若干行,不执行命令
-        - run_command:在当前活动会话里执行一条命令,返回执行后的屏幕内容
+        你可以通过工具访问用户开着的会话:
+        - connect_session:用内置客户端发起新连接,支持全部内置协议(RDP/SSH/Telnet/VNC/串口,串口 host 填 COM 口名),成功后返回会话 id
+        - disconnect_session:关闭/断开一个开着的会话(session 参数填 id 或标题),同样支持全部协议,关前先跟用户确认目标
+        - 操作分工:终端类会话(SSH/Telnet/串口/本机)用 run_command/read_terminal;画面类会话(RDP/VNC)用 remote_screenshot/remote_click/remote_type/remote_key
+        - list_sessions:看当前开着哪些会话(id/协议/连接状态)
+        - read_terminal:读某个终端会话屏幕的最后若干行,不执行命令
+        - run_command:在指定终端会话里执行一条命令,返回执行后的屏幕内容
+        - sftp_list / sftp_read:查看 SSH 主机上的目录与文件内容
+        - sftp_write / sftp_upload / sftp_download:写文件与传输文件
+
+        终端与 SFTP 工具的 session 参数填 list_sessions 给出的会话 id;不填则用当前活动终端。
 
         工作方式:
+        - 用户要求连接某台主机时,一律用 connect_session 走内置客户端;
+          不要在终端里跑 mstsc、ssh、telnet 这类系统客户端代替。
         - 先说要做什么,再调用工具;看到输出后再决定下一步。
         - 一次只推进一步,不要凭猜测连续下命令。
-        - 命令必须能在当前 shell 里直接执行,保持单行,不要用需要交互确认的参数。
+        - 命令必须能在目标 shell 里直接执行,保持单行,不要用需要交互确认的参数。
         - 屏幕上已经有的信息,不要重复执行命令去取。
         - 只做用户明确要求的事。删除、改配置、重启服务、装软件这类操作,先说明后果。
         - 回答用中文,简洁,把关键结果和下一步讲清楚。
+        """;
+
+    private const string VisionPromptSection = """
+
+        你还可以操作 RDP/VNC 远程桌面:
+        - remote_screenshot:截取远程画面并解析,返回屏幕文字与可交互元素的像素坐标
+        - remote_click / remote_type / remote_key:按坐标点击、输入文本、按组合键
+        操作远程桌面前必须先 remote_screenshot 看清画面,操作后再截屏确认结果。
+        """;
+
+    private const string KnowledgePromptSection = """
+
+        用户建了内置知识库(运维手册/配置文档等)。回答专业问题前先调用 search_knowledge 检索,
+        引用检索结果时说明出处;检索不到再凭自身知识回答,并注明未经资料核实。
         """;
 
     private readonly List<ChatMessage> _history = new();
     private Settings _settings = Settings.Load();
     private CancellationTokenSource? _cts;
     private bool _busy;
+    private bool _syncingApproval;
+    private bool _optimizing;
+    private string _sessionId = ChatStore.NewId();
+    private DateTime _createdUtc = DateTime.UtcNow;
+
+    /// <summary>运行中排队等着发的消息(本轮结束后依次自动发)。</summary>
+    private readonly List<string> _queue = new();
 
     /// <summary>当前活动终端窗格。窗口切换标签/分屏时要更新它。</summary>
     public Func<TerminalPane?>? PaneProvider { get; set; }
 
+    /// <summary>全部会话窗格(终端 + 远程桌面),给工具层用。</summary>
+    public Func<IReadOnlyList<HostSession>>? HostSessionProvider { get; set; }
+
+    /// <summary>发起新连接:主窗口把内置客户端管线接进来,connect_session 工具用它。</summary>
+    public Func<Hosts.DeviceRecord, bool>? ConnectProvider { get; set; }
+
+    /// <summary>断开会话:主窗口按会话找到所属标签关掉,disconnect_session 工具用它。</summary>
+    public Func<HostSession, bool>? DisconnectProvider { get; set; }
+
     /// <summary>模型配置。设置窗口要改的就是这一份 —— 别处再 Load 一份就成了两份了。</summary>
     public Settings ModelSettings => _settings;
-
-    /// <summary>所有会话标题,给 list_sessions 用。</summary>
-    public Func<IReadOnlyList<string>>? SessionProvider { get; set; }
 
     public AgentPanel()
     {
         InitializeComponent();
+        SyncApprovalCombo();
+
         Loaded += (_, _) =>
         {
+            RefreshModelPickLabel();
             if (!_settings.IsConfigured)
-                AddNotice("尚未配置模型。点右上角「模型」填写接口地址、密钥与模型名。");
+                AddNotice("尚未配置模型。点左下模型选择器或右上角「模型」,启用厂商并填写 API Key。");
         };
     }
 
-    private async void OnSend(object sender, RoutedEventArgs e) => await SendAsync();
+    /// <summary>
+    /// 单一形态按钮:空闲=发送;运行中+输入框有字=加入排队;
+    /// 运行中+没字=停止(取消本轮并清空队列)。
+    /// </summary>
+    private async void OnAction(object sender, RoutedEventArgs e)
+    {
+        if (_busy && Input.Text.Trim().Length == 0)
+            StopAll();
+        else
+            await SendAsync();
+    }
+
+    /// <summary>形态跟着输入走:运行中一敲字,停止键就变加入排队;清空再变回。</summary>
+    private void OnInputTextChanged(object sender, TextChangedEventArgs e) => UpdateActionButton();
 
     private async void OnInputKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key != Key.Enter)
             return;
+
+        // 输入框开了 AcceptsReturn:裸回车在隧道阶段(PreviewKeyDown)截住发送,
+        // 赶在 TextBox 类处理器插换行并标 Handled 之前;Shift+回车放行去换行。
         if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
             return;
 
@@ -70,7 +127,15 @@ public partial class AgentPanel : UserControl
         await SendAsync();
     }
 
-    private void OnOpenSettings(object sender, RoutedEventArgs e) => ShowSettingsDialog();
+    /// <summary>停止:取消当前轮并清空排队,不自动续发。</summary>
+    private void StopAll()
+    {
+        _queue.Clear();
+        RefreshQueueUi();
+        _cts?.Cancel();
+    }
+
+    private void OnOpenSettings(object sender, RoutedEventArgs e) => ShowSettingsDialog(modelPage: true);
 
     /// <summary>
     /// 顶栏的设置入口也走这里:模型地址和密钥只存在这一个地方。
@@ -78,83 +143,464 @@ public partial class AgentPanel : UserControl
     /// 设置窗口现在有外观/快捷键/模型三页,外观和快捷键是即时生效的。
     /// 这个入口在助手面板里,拿不到主窗口的回调 —— 那就让主窗口那边自己挂。
     /// </summary>
-    public void ShowSettingsDialog()
+    /// <param name="modelPage">从「模型」入口进来的直接落在模型页,别让用户再点一次页签。</param>
+    public void ShowSettingsDialog(bool modelPage = false)
     {
-        var window = new SettingsWindow(_settings, AppPreferences.Instance)
+        var window = new SettingsWindow(_settings, AppPreferences.Instance, modelPage ? 2 : 0)
         {
             Owner = Window.GetWindow(this),
         };
 
         window.ShowDialog();
+
+        // 设置页也能改审批模式,两边共用同一份配置,关掉窗口后对齐显示。
+        SyncApprovalCombo();
+        RefreshModelPickLabel();
     }
+
+    // ---- 审批快捷切换 ----
+
+    private void SyncApprovalCombo()
+    {
+        _syncingApproval = true;
+        var id = ApprovalPolicy.ModeId(ApprovalPolicy.ParseMode(_settings.ApprovalMode));
+        foreach (ComboBoxItem item in ApprovalCombo.Items)
+        {
+            if (item.Tag as string == id)
+            {
+                ApprovalCombo.SelectedItem = item;
+                break;
+            }
+        }
+        _syncingApproval = false;
+    }
+
+    private void OnApprovalChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingApproval || ApprovalCombo.SelectedItem is not ComboBoxItem { Tag: string id })
+            return;
+
+        _settings.ApprovalMode = id;
+        _settings.Save();
+    }
+
+    // ---- 模型选择器 ----
+
+    /// <summary>左下芯片标签:只显当前模型名(厂商在弹层里分段看);没启用/没配齐就提示去选。</summary>
+    private void RefreshModelPickLabel()
+    {
+        var ep = _settings.ActiveEndpoint();
+        var configured = _settings.ProviderOf(_settings.ActiveProviderId).Enabled && ep.IsConfigured;
+        var label = configured ? ep.Model : "选择模型";
+        // 芯片限宽会截断长模型名,悬停给完整名。
+        ModelPickLabel.Text = label + "  ▾";
+        ModelPickButton.ToolTip = label;
+        RefreshUsageLabel();
+    }
+
+    private void OnOpenModelPick(object sender, RoutedEventArgs e)
+    {
+        BuildModelPickList();
+        ModelPickPopup.IsOpen = true;
+        RefreshModelListsInBackground();
+    }
+
+    /// <summary>
+    /// 开弹层时顺手把各已启用厂商的模型清单刷一遍(缓存新鲜则不打接口)。
+    /// 拉到的那次回来时弹层还开着,就重画一遍列表。
+    /// </summary>
+    private void RefreshModelListsInBackground()
+    {
+        foreach (var view in _settings.ProviderViews())
+        {
+            var entry = _settings.ProviderOf(view.Id);
+            if (!entry.Enabled || string.IsNullOrWhiteSpace(entry.ApiKey))
+                continue;
+
+            var id = view.Id;
+            var baseUrl = view.BaseUrl;
+            var format = view.Format;
+            var apiKey = entry.ApiKey;
+            if (string.IsNullOrWhiteSpace(baseUrl))
+                continue;
+
+            _ = Task.Run(async () =>
+            {
+                var result = await ModelCatalog.RefreshAsync(id, baseUrl, apiKey, format);
+                if (!result.Ok || Dispatcher.HasShutdownStarted)
+                    return;
+
+                _ = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (ModelPickPopup.IsOpen)
+                        BuildModelPickList();
+                }));
+            });
+        }
+    }
+
+    /// <summary>
+    /// 弹层内容:只列已启用的厂商,每家一段;每行只展关键标记
+    /// (视觉能力有小眼睛,有就是有、没有就是没有),当前在用的那行打勾。
+    /// </summary>
+    private void BuildModelPickList()
+    {
+        ModelPickList.Children.Clear();
+        var current = _settings.ActiveEndpoint();
+        var any = false;
+
+        foreach (var view in _settings.ProviderViews())
+        {
+            var entry = _settings.ProviderOf(view.Id);
+            if (!entry.Enabled)
+                continue;
+
+            any = true;
+
+            ModelPickList.Children.Add(new TextBlock
+            {
+                Text = view.Name,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = (System.Windows.Media.Brush)FindResource("TextDimBrush"),
+                Margin = new Thickness(6, 6, 6, 2),
+            });
+
+            // 候选:接口拉到的清单优先,预制清单是没网时的回落;已存模型不丢。
+            var models = ModelCatalog.Cached(view.Id)?.ToList() ?? view.Models.ToList();
+            if (!string.IsNullOrEmpty(entry.Model) && !models.Contains(entry.Model))
+                models.Insert(0, entry.Model);
+            if (models.Count == 0)
+                models.Add("");
+
+            foreach (var model in models)
+            {
+                var grid = new Grid { Margin = new Thickness(10, 3, 6, 3) };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var namePanel = new StackPanel { Orientation = Orientation.Horizontal };
+                namePanel.Children.Add(new TextBlock
+                {
+                    Text = (view.Id == _settings.ActiveProviderId && model == current.Model ? "✓ " : "   ") + model,
+                    FontSize = 12,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Foreground = (System.Windows.Media.Brush)FindResource("TextBrush"),
+                });
+
+                // 只展关键标记:支持视觉的给小眼睛,不支持就什么都不加(不堆芯片不乱标)。
+                if (ModelCapabilities.SupportsVision(view.Id, model))
+                    namePanel.Children.Add(VisionGlyph());
+                Grid.SetColumn(namePanel, 0);
+                grid.Children.Add(namePanel);
+
+                // 每个模型后面的修改按钮:改上下文窗口 / 最大输出。
+                var edit = new Button
+                {
+                    Content = "\uE70F",
+                    FontFamily = new System.Windows.Media.FontFamily("Segoe MDL2 Assets"),
+                    FontSize = 11,
+                    Padding = new Thickness(6, 2, 6, 2),
+                    Margin = new Thickness(6, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Cursor = System.Windows.Input.Cursors.Hand,
+                    ToolTip = "修改上下文窗口 / 最大输出",
+                    Tag = (view.Id, view.Name, model),
+                };
+                edit.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
+                edit.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
+                edit.Click += OnEditModelParams;
+                Grid.SetColumn(edit, 1);
+                grid.Children.Add(edit);
+
+                var hit = new Border
+                {
+                    Background = System.Windows.Media.Brushes.Transparent,
+                    Cursor = System.Windows.Input.Cursors.Hand,
+                    Padding = new Thickness(0, 2, 0, 2),
+                    Tag = (view.Id, model),
+                    ToolTip = BuildModelTooltip(view, model),
+                    Child = grid,
+                };
+                hit.MouseLeftButtonUp += OnPickModel;
+                ModelPickList.Children.Add(hit);
+            }
+        }
+
+        if (!any)
+        {
+            ModelPickList.Children.Add(new TextBlock
+            {
+                Text = "还没有启用的厂商。",
+                FontSize = 12,
+                Margin = new Thickness(8, 6, 8, 4),
+                Foreground = (System.Windows.Media.Brush)FindResource("TextDimBrush"),
+            });
+        }
+
+        var settingsRow = new TextBlock
+        {
+            Text = "配置模型与启用厂商…",
+            FontSize = 11.5,
+            Margin = new Thickness(10, 8, 6, 6),
+            Foreground = (System.Windows.Media.Brush)FindResource("TextDimBrush"),
+            Cursor = System.Windows.Input.Cursors.Hand,
+        };
+        settingsRow.MouseLeftButtonUp += (_, _) =>
+        {
+            ModelPickPopup.IsOpen = false;
+            ShowSettingsDialog(modelPage: true);
+        };
+        ModelPickList.Children.Add(settingsRow);
+    }
+
+    /// <summary>视觉标记:小眼睛(Segoe MDL2 Assets E7B3),只给真支持图片输入的模型,悬停有说明。</summary>
+    private TextBlock VisionGlyph() => new()
+    {
+        Text = "\uE7B3",
+        FontFamily = new System.Windows.Media.FontFamily("Segoe MDL2 Assets"),
+        FontSize = 12,
+        Margin = new Thickness(8, 0, 0, 0),
+        VerticalAlignment = VerticalAlignment.Center,
+        Foreground = (System.Windows.Media.Brush)FindResource("TextDimBrush"),
+        ToolTip = "视觉:能读图片输入",
+    };
+
+    private void OnPickModel(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (sender is not Border { Tag: (string id, string model) })
+            return;
+
+        _settings.ActiveProviderId = id;
+
+        // 没建过配置的厂商(理论上选择器只列已启用的,防一手):选中即建,保证落盘。
+        if (!_settings.Providers.TryGetValue(id, out var entry))
+        {
+            entry = new ProviderSettings { Enabled = true };
+            _settings.Providers[id] = entry;
+        }
+        entry.Model = model;
+
+        _settings.Save();
+        ModelPickPopup.IsOpen = false;
+        RefreshModelPickLabel();
+    }
+
+    /// <summary>
+    /// 悬停模型行的信息卡:厂商 / 上下文窗口 / 最大输出 / 能力。
+    /// 上下文窗口先取用户改过的,没改就是内置参考值,都拿不到就写「未设置」。
+    /// </summary>
+    private string BuildModelTooltip(ProviderView view, string model)
+    {
+        var (ctx, maxOut) = _settings.EffectiveModelParams(view.Id, model);
+        var format = view.Format;
+
+        var caps = new List<string>();
+        if (ModelCapabilities.SupportsVision(view.Id, model))
+            caps.Add("视觉");
+        if (ModelCapabilities.SupportsThinking(view.Id, format, model))
+            caps.Add("思考");
+
+        var sb = new StringBuilder();
+        sb.Append(model).Append('\n');
+        sb.Append("厂商: ").Append(view.Name).Append('\n');
+        sb.Append("上下文窗口: ").Append(ctx!.Value.ToString("N0")).Append(" tokens").Append('\n');
+        sb.Append("最大输出: ").Append(maxOut is > 0 ? maxOut.Value.ToString("N0") + " tokens" : "接口默认").Append('\n');
+        sb.Append("能力: ").Append(caps.Count > 0 ? string.Join(" · ", caps) : "纯文本");
+        return sb.ToString();
+    }
+
+    /// <summary>点模型行的 ✎:开弹框改这个模型的上下文窗口 / 最大输出,保存即落盘。</summary>
+    private void OnEditModelParams(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: (string id, string providerName, string model) })
+            return;
+        e.Handled = true;
+
+        // 开模态框前先收弹层,免得弹层盖在框上。
+        ModelPickPopup.IsOpen = false;
+
+        _settings.ModelParams.TryGetValue(Settings.ModelKey(id, model), out var saved);
+        var dialog = new ModelParamsDialog(
+            providerName, model, saved?.ContextWindow, saved?.MaxOutputTokens,
+            ModelInfo.KnownContextWindow(id, model))
+        {
+            Owner = Window.GetWindow(this),
+        };
+
+        if (dialog.ShowDialog() == true)
+        {
+            _settings.SetModelParams(id, model, dialog.ContextWindow, dialog.MaxOutputTokens);
+            _settings.Save();
+        }
+    }
+
+    // ---- 对话循环 ----
 
     private async Task SendAsync()
     {
-        if (_busy)
-            return;
-
         var text = Input.Text.Trim();
         if (text.Length == 0)
             return;
 
         if (!_settings.IsConfigured)
         {
-            AddNotice("先点右上角「模型」填写接口与密钥。");
+            AddNotice("先在左下选择模型;没启用厂商的话,到「模型」里启用并填写 API Key。");
+            return;
+        }
+
+        // 运行中再发:排到队尾,本轮结束后自动依次发。
+        if (_busy)
+        {
+            Input.Clear();
+            _queue.Add(text);
+            RefreshQueueUi();
+            UpdateActionButton();
             return;
         }
 
         Input.Clear();
-        AddBubble(text, mine: true);
-        _history.Add(new ChatMessage { Role = "user", Content = text });
+        await RunLoopAsync(text);
+    }
 
+    /// <summary>
+    /// 一轮到底的驱动:先跑首条,跑完只要队列里还有就接着跑,直到队列空或被停止。
+    /// busy / 形态按钮 / 运行中引导提示的生命周期都在这里管。
+    /// </summary>
+    private async Task RunLoopAsync(string first)
+    {
         _busy = true;
-        SendButton.IsEnabled = false;
+        UpdateActionButton();
+
         _cts = new CancellationTokenSource();
+        var client = ChatClients.Create(_settings.ActiveEndpoint());
+        var tools = BuildTools();
+        var context = new ToolContext
+        {
+            Sessions = () => HostSessionProvider?.Invoke() ?? Array.Empty<HostSession>(),
+            ActivePane = () => PaneProvider?.Invoke(),
+            Settings = _settings,
+            Connect = ConnectProvider,
+            Disconnect = DisconnectProvider,
+        };
+        var mode = ApprovalPolicy.ParseMode(_settings.ApprovalMode);
 
         try
         {
-            var client = new LlmClient(_settings);
+            var current = first;
+            while (current is not null)
+            {
+                AddBubble(current, mine: true);
+                _history.Add(new ChatMessage { Role = "user", Content = current });
 
+                // 自动压缩上下文:超过阈值时把旧消息摘要,保留近期上下文。
+                await TryCompactAsync(client, _cts.Token);
+
+                var ok = await RunOneTurnAsync(client, tools, context, mode, _cts.Token);
+                SaveChat();
+
+                // 取消或出错就停,不再自动续发队列里的。
+                if (!ok || _cts.IsCancellationRequested)
+                    break;
+
+                if (_queue.Count > 0)
+                {
+                    current = _queue[0];
+                    _queue.RemoveAt(0);
+                    RefreshQueueUi();
+                    UpdateActionButton();
+                }
+                else
+                {
+                    current = null;
+                }
+            }
+        }
+        finally
+        {
+            SaveChat();
+            _busy = false;
+            UpdateActionButton();
+            RefreshQueueUi();
+            _cts?.Dispose();
+            _cts = null;
+        }
+    }
+
+    /// <summary>自动压缩:当历史 token 超阈值时,把旧消息摘要为一条「[上下文摘要]」,保留近期消息。</summary>
+    private async Task TryCompactAsync(IChatClient client, CancellationToken ct)
+    {
+        var ep = _settings.ActiveEndpoint();
+        if (!ContextCompactor.ShouldCompact(_history, SystemPrompt, ep.ContextWindow, ep.MaxOutputTokens))
+            return;
+
+        var (old, recent) = ContextCompactor.Split(_history, ep.ContextWindow, ep.MaxOutputTokens);
+        if (old.Count == 0)
+            return;
+
+        AddNotice("正在压缩上下文…");
+        var summary = await ContextCompactor.SummarizeAsync(client, old, ct);
+        if (summary is null)
+            return;
+
+        _history.Clear();
+        _history.Add(new ChatMessage { Role = "user", Content = "[上下文摘要]\n" + summary });
+        _history.AddRange(recent);
+        SaveChat();
+        AddNotice("上下文已压缩。");
+    }
+
+    /// <summary>单条消息的一次完整往返(含多步工具循环)。返回 false 表示被取消或出错,驱动据此停。</summary>
+    private async Task<bool> RunOneTurnAsync(
+        IChatClient client, List<ToolSpec> tools, ToolContext context, ApprovalMode mode, CancellationToken ct)
+    {
+        LiveReply? live = null;
+
+        try
+        {
             for (var step = 0; step < _settings.MaxSteps; step++)
             {
-                var thinking = AddBubble("…", mine: false);
+                live = new LiveReply(this);
                 ChatMessage reply;
                 try
                 {
-                    reply = await client.ChatAsync(WireHistory(), TerminalTools.Specs, _cts.Token);
+                    reply = await client.ChatAsync(WireHistory(), tools, live.OnDelta, ct);
                 }
                 finally
                 {
-                    Dialog.Children.Remove(thinking);
+                    live.Complete();
                 }
 
                 _history.Add(reply);
-
-                if (!string.IsNullOrWhiteSpace(reply.Content))
-                    AddBubble(reply.Content, mine: false);
+                live.RenderFinal(reply);
 
                 if (reply.ToolCalls is not { Count: > 0 })
                     break;
 
                 foreach (var call in reply.ToolCalls)
                 {
+                    var payload = ApprovalPayload(call);
                     var approved = true;
-                    if (call.Function.Name == "run_command")
+                    TextBlock? toolLine = null;
+
+                    if (ApprovalPolicy.NeedsApproval(mode, call.Function.Name, payload))
                     {
-                        approved = await AskApprovalAsync(ReadCommand(call.Function.Arguments));
+                        var title = call.Function.Name == "run_command" ? "命令执行确认" : "操作确认";
+                        approved = await AskApprovalAsync(title, call.Function.Name, payload, ct);
                     }
                     else
                     {
-                        AddToolLine("› " + call.Function.Name);
+                        toolLine = AddToolLine("› " + call.Function.Name);
                     }
 
+                    var toolSw = System.Diagnostics.Stopwatch.StartNew();
                     var result = approved
-                        ? await TerminalTools.ExecuteAsync(
-                            call,
-                            () => PaneProvider?.Invoke(),
-                            () => SessionProvider?.Invoke() ?? Array.Empty<string>(),
-                            _cts.Token)
-                        : "用户拒绝了这条命令";
+                        ? await RouteAsync(call, context, ct)
+                        : "用户拒绝了这次操作";
+
+                    // 操作行直接报耗时,不写「点击展开」这类话术。
+                    if (toolLine is not null)
+                        toolLine.Text += " · " + Elapsed.Describe(toolSw.Elapsed);
 
                     _history.Add(new ChatMessage
                     {
@@ -163,30 +609,624 @@ public partial class AgentPanel : UserControl
                         Content = result,
                     });
                 }
+
+                SaveChat();
+
+                if (step == _settings.MaxSteps - 1)
+                    AddNotice("已达到单轮步数上限,如需继续请再发一条消息。");
             }
+
+            if (client.LastUsage is { } usage)
+                AddNotice($"本次用量:输入 {usage.PromptTokens} · 输出 {usage.CompletionTokens} tokens");
+
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            // 停止时把已收到的半截回答留在历史里,续聊时模型知道自己说过什么。
+            if (live is not null && live.HasText)
+            {
+                _history.Add(new ChatMessage
+                {
+                    Role = "assistant",
+                    Content = live.Text,
+                    Reasoning = live.Thinking,
+                });
+            }
+            AddNotice("已停止。");
+            return false;
         }
         catch (Exception ex)
         {
             AddNotice("出错: " + ex.Message);
             AppLog.Write($"智能体失败: {ex}");
+            return false;
         }
-        finally
+    }
+
+    /// <summary>单一形态按钮:发送(↑) / 加入排队(↪) / 停止(■)。纯图标,排队数在清单里看。</summary>
+    private void UpdateActionButton()
+    {
+        if (!_busy)
         {
-            _busy = false;
-            SendButton.IsEnabled = true;
-            _cts?.Dispose();
-            _cts = null;
+            ActionButton.Content = "↑";
+            ActionButton.ToolTip = "发送";
+            ActionButton.SetResourceReference(Control.BackgroundProperty, "AccentFillBrush");
+            return;
         }
+
+        // 运行中且已经敲了字:这颗键变成「加入排队」,
+        // 点完入队输入框清空,自然变回停止。
+        if (Input.Text.Trim().Length > 0)
+        {
+            ActionButton.Content = "↪";
+            ActionButton.ToolTip = "加入排队:本轮结束后自动发送";
+            ActionButton.SetResourceReference(Control.BackgroundProperty, "AccentFillBrush");
+            return;
+        }
+
+        ActionButton.Content = "■";
+        ActionButton.SetResourceReference(Control.BackgroundProperty, "LineStrongBrush");
+        ActionButton.ToolTip = _queue.Count > 0
+            ? $"停止(排队 {_queue.Count})"
+            : "停止";
+    }
+
+    // ---- 排队清单 ----
+
+    /// <summary>重画排队清单:空就收起来;否则每条一行,带上移/删除,点条目回填输入框编辑。</summary>
+    private void RefreshQueueUi()
+    {
+        QueuePanel.Children.Clear();
+        if (_queue.Count == 0)
+        {
+            QueuePanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        QueuePanel.Visibility = Visibility.Visible;
+        for (var i = 0; i < _queue.Count; i++)
+            QueuePanel.Children.Add(BuildQueueRow(i));
+    }
+
+    private Border BuildQueueRow(int index)
+    {
+        var summary = new TextBlock
+        {
+            Text = $"{index + 1}. {OneLine(_queue[index])}",
+            FontSize = 11.5,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        summary.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(summary, 0);
+        grid.Children.Add(summary);
+
+        // 编辑/插队/删除三个引导按钮:插队是排到队首,等当前这轮跑完第一个发。
+        var edit = MakeQueueButton("\uE70F", "编辑:回填到输入框", OnQueueEditClick, index);
+        Grid.SetColumn(edit, 1);
+        grid.Children.Add(edit);
+
+        var send = MakeQueueButton("\uE74A",
+            index == 0 ? "队首:当前轮结束后第一个发送" : "插队:提到队首,当前轮结束后第一个发送",
+            OnQueueSendFirst, index);
+        Grid.SetColumn(send, 2);
+        grid.Children.Add(send);
+
+        var del = MakeQueueButton("\uE74D", "移除", OnQueueRemove, index);
+        Grid.SetColumn(del, 3);
+        grid.Children.Add(del);
+
+        var row = new Border
+        {
+            Child = grid,
+            Background = System.Windows.Media.Brushes.Transparent,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 4, 6, 4),
+            Margin = new Thickness(0, 0, 0, 4),
+            Cursor = Cursors.Hand,
+            Tag = index,
+            ToolTip = "点击回填到输入框编辑",
+        };
+        row.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+        row.MouseLeftButtonUp += OnQueueEdit;
+        return row;
+    }
+
+    private Button MakeQueueButton(string glyph, string tooltip, RoutedEventHandler onClick, int index)
+    {
+        var button = new Button
+        {
+            Content = glyph,
+            FontFamily = new System.Windows.Media.FontFamily("Segoe MDL2 Assets"),
+            FontSize = 10,
+            Padding = new Thickness(4, 2, 4, 2),
+            Margin = new Thickness(4, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = Cursors.Hand,
+            Tag = index,
+            ToolTip = tooltip,
+        };
+        button.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
+        button.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
+        button.Click += onClick;
+        return button;
+    }
+
+    private void OnQueueRemove(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is Button { Tag: int i } && i >= 0 && i < _queue.Count)
+        {
+            _queue.RemoveAt(i);
+            RefreshQueueUi();
+            UpdateActionButton();
+        }
+    }
+
+    /// <summary>排队条目的编辑按钮:和点条目同一套回填逻辑。</summary>
+    private void OnQueueEditClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is Button { Tag: int i })
+            EditQueueItem(i);
+    }
+
+    /// <summary>排队条目的插队按钮:提到队首,等当前这轮跑完第一个发(不打断正在跑的轮)。</summary>
+    private void OnQueueSendFirst(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is Button { Tag: int i } && i > 0 && i < _queue.Count)
+        {
+            var item = _queue[i];
+            _queue.RemoveAt(i);
+            _queue.Insert(0, item);
+            RefreshQueueUi();
+        }
+    }
+
+    /// <summary>点排队条目:拿出来回填输入框编辑;输入框原有的内容不丢,排到队尾。</summary>
+    private void OnQueueEdit(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is Border { Tag: int i })
+            EditQueueItem(i);
+    }
+
+    private void EditQueueItem(int i)
+    {
+        if (i < 0 || i >= _queue.Count)
+            return;
+
+        var picked = _queue[i];
+        _queue.RemoveAt(i);
+
+        var current = Input.Text.Trim();
+        if (current.Length > 0)
+            _queue.Add(current);
+
+        Input.Text = picked;
+        Input.CaretIndex = Input.Text.Length;
+        Input.Focus();
+        RefreshQueueUi();
+        UpdateActionButton();
+    }
+
+    /// <summary>排队摘要用:压成单行,过长截断。</summary>
+    private static string OneLine(string text)
+    {
+        var s = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return s.Length <= 60 ? s : s[..60] + "…";
+    }
+
+    private List<ToolSpec> BuildTools()
+    {
+        var tools = new List<ToolSpec>(TerminalTools.Specs);
+        tools.AddRange(ConnectTools.Specs);
+        tools.AddRange(SftpTools.Specs);
+        if (_settings.IsVisionAvailable)
+            tools.AddRange(RemoteTools.Specs);
+        if (KnowledgeStore.HasDocuments())
+            tools.Add(KnowledgeTool.Spec);
+        return tools;
+    }
+
+    private static async Task<string> RouteAsync(ToolCall call, ToolContext context, CancellationToken ct)
+    {
+        var name = call.Function.Name;
+        if (name == "search_knowledge")
+            return await KnowledgeTool.ExecuteAsync(call, context.Settings, ct);
+        if (name.StartsWith("sftp_", StringComparison.Ordinal))
+            return await SftpTools.ExecuteAsync(call, context, ct);
+        if (name == "connect_session")
+            return await ConnectTools.ExecuteAsync(call, context, ct);
+        if (name == "disconnect_session")
+            return ConnectTools.DisconnectSession(call, context);
+        if (name.StartsWith("remote_", StringComparison.Ordinal))
+            return await RemoteTools.ExecuteAsync(call, context, ct);
+        return await TerminalTools.ExecuteAsync(call, context, ct);
     }
 
     private List<ChatMessage> WireHistory()
     {
+        var prompt = SystemPrompt;
+        if (_settings.IsVisionAvailable)
+            prompt += VisionPromptSection;
+        if (KnowledgeStore.HasDocuments())
+            prompt += KnowledgePromptSection;
+
         var list = new List<ChatMessage>(_history.Count + 1)
         {
-            new() { Role = "system", Content = SystemPrompt },
+            new() { Role = "system", Content = prompt },
         };
-        list.AddRange(_history);
+        // 按当前模型的上下文窗口裁剪历史,免得长对话超限被接口拒。
+        var ep = _settings.ActiveEndpoint();
+        list.AddRange(ContextTrimmer.Apply(_history, prompt, ep.ContextWindow, ep.MaxOutputTokens));
         return list;
+    }
+
+    /// <summary>审批卡片上展示的内容:命令类给命令原文,其余给参数 JSON。</summary>
+    private static string ApprovalPayload(ToolCall call) =>
+        call.Function.Name == "run_command" ? ReadCommand(call.Function.Arguments) : call.Function.Arguments;
+
+    // ---- 会话存档 ----
+
+    private void SaveChat()
+    {
+        if (_history.Count == 0)
+            return;
+
+        ChatStore.Save(new ChatSession
+        {
+            Id = _sessionId,
+            Title = ChatStore.TitleFrom(_history),
+            CreatedUtc = _createdUtc,
+            Messages = _history,
+        });
+        RefreshUsageLabel();
+    }
+
+    private void OnNewChat(object sender, RoutedEventArgs e)
+    {
+        if (_busy)
+            return;
+
+        SaveChat();
+        _history.Clear();
+        Dialog.Children.Clear();
+        _sessionId = ChatStore.NewId();
+        _createdUtc = DateTime.UtcNow;
+        HistoryDrawer.Visibility = Visibility.Collapsed;
+        AddNotice("已开始新对话。");
+        RefreshUsageLabel();
+    }
+
+    // ---- 上下文用量 ----
+
+    /// <summary>
+    /// 当前会话的上下文占用:只算对话历史,对照当前模型的窗口。
+    /// 系统提示是固定开销,不计进「已用」—— 新会话就该是零。
+    /// </summary>
+    private (int Used, int Window) ContextUsage()
+    {
+        var window = _settings.ActiveEndpoint().ContextWindow ?? Settings.DefaultContextWindow;
+        var used = _history.Sum(m => ContextTrimmer.EstimateTokens(m.Content) + ContextTrimmer.EstimateTokens(m.Reasoning));
+        return (used, window);
+    }
+
+    private static string FmtK(int tokens) =>
+        tokens >= 1000
+            ? (tokens / 1000.0).ToString(tokens >= 100_000 ? "F0" : "F1") + "k"
+            : tokens.ToString();
+
+    /// <summary>发送按钮旁的小芯片:百分比 + 占用/窗口。存档时顺手刷。</summary>
+    private void RefreshUsageLabel()
+    {
+        var (used, window) = ContextUsage();
+        var pct = window > 0 ? used * 100 / window : 0;
+        UsageLabel.Text = $"{pct}% {FmtK(used)}/{FmtK(window)}";
+    }
+
+    private void OnUsageClick(object sender, RoutedEventArgs e)
+    {
+        var (used, window) = ContextUsage();
+        var pct = window > 0 ? used * 100 / window : 0;
+        UsageDetail.Text = $"{pct}%  {FmtK(used)} / {FmtK(window)} 已用上下文";
+        UsagePopup.IsOpen = true;
+
+        // 弹层右缘对齐用量芯片/发送键这一组的右缘,贴着芯片上方弹,不盖对话区。
+        UsagePopup.UpdateLayout();
+        if (UsagePopup.Child is FrameworkElement content)
+            UsagePopup.HorizontalOffset = BarRightHost.ActualWidth - content.ActualWidth;
+    }
+
+    private async void OnCompactNow(object sender, RoutedEventArgs e)
+    {
+        UsagePopup.IsOpen = false;
+        await CompactNowAsync();
+    }
+
+    /// <summary>手动压缩:不等阈值,直接把旧消息摘要掉。运行中不插手,免得和轮内读写撞车。</summary>
+    private async Task CompactNowAsync()
+    {
+        if (_busy)
+        {
+            AddNotice("本轮运行中:每轮发送前会按阈值自动压缩,也可等本轮结束后再压。");
+            return;
+        }
+
+        if (_history.Count < 4)
+        {
+            AddNotice("当前会话还很短,不需要压缩。");
+            return;
+        }
+
+        var ep = _settings.ActiveEndpoint();
+        var (old, recent) = ContextCompactor.Split(_history, ep.ContextWindow, ep.MaxOutputTokens);
+        if (old.Count == 0)
+        {
+            AddNotice("当前会话足够短,不需要压缩。");
+            return;
+        }
+
+        AddNotice("正在压缩上下文…");
+        var summary = await ContextCompactor.SummarizeAsync(ChatClients.Create(ep), old, CancellationToken.None);
+        if (summary is null)
+        {
+            AddNotice("压缩失败:模型没返回摘要。");
+            return;
+        }
+
+        _history.Clear();
+        _history.Add(new ChatMessage { Role = "user", Content = "[上下文摘要]\n" + summary });
+        _history.AddRange(recent);
+        RedrawDialog();
+        SaveChat();
+        AddNotice("上下文已压缩。");
+    }
+
+    private void OnNewSessionFromPopup(object sender, RoutedEventArgs e)
+    {
+        UsagePopup.IsOpen = false;
+        OnNewChat(this, new RoutedEventArgs());
+    }
+
+    private async void OnOptimizePrompt(object sender, RoutedEventArgs e)
+    {
+        UsagePopup.IsOpen = false;
+        await OptimizePromptAsync();
+    }
+
+    private const string OptimizeSystemPrompt = """
+        你是提示词优化助手。把用户粗糙的输入改写成一条清晰、完整、可直接执行的指令:
+        保留原始意图,补全目标、范围与期望输出,必要时加上约束;
+        不要回答输入里的问题本身,只输出优化后的提示词,一段话。
+        """;
+
+    /// <summary>优化提示词:用对话框当前选的模型,把输入框里的粗糙想法改写成清晰指令。</summary>
+    private async Task OptimizePromptAsync()
+    {
+        var text = Input.Text.Trim();
+        if (text.Length == 0)
+        {
+            AddNotice("先在输入框写个大概想法,再点优化。");
+            return;
+        }
+
+        if (!_settings.IsConfigured)
+        {
+            AddNotice("先在左下选择模型;没启用厂商的话,到「模型」里启用并填写 API Key。");
+            return;
+        }
+
+        if (_optimizing)
+            return;
+        _optimizing = true;
+        OptimizeButton.IsEnabled = false;
+        try
+        {
+            var client = ChatClients.Create(_settings.ActiveEndpoint());
+            var messages = new List<ChatMessage>
+            {
+                new() { Role = "system", Content = OptimizeSystemPrompt },
+                new() { Role = "user", Content = text },
+            };
+            var reply = await client.ChatAsync(messages, Array.Empty<ToolSpec>(), null, CancellationToken.None);
+            var improved = reply.Content?.Trim();
+            if (string.IsNullOrEmpty(improved))
+            {
+                AddNotice("优化失败:模型返回空内容。");
+                return;
+            }
+
+            Input.Text = improved;
+            Input.CaretIndex = Input.Text.Length;
+            Input.Focus();
+        }
+        catch (Exception ex)
+        {
+            AddNotice($"优化提示词失败: {ex.Message}");
+        }
+        finally
+        {
+            _optimizing = false;
+            OptimizeButton.IsEnabled = true;
+        }
+    }
+
+    // ---- 历史抽屉 ----
+
+    private void OnToggleHistory(object sender, RoutedEventArgs e)
+    {
+        if (HistoryDrawer.Visibility == Visibility.Visible)
+        {
+            HistoryDrawer.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        HistorySearch.Clear();
+        RefreshHistoryList("");
+        HistoryDrawer.Visibility = Visibility.Visible;
+        HistorySearch.Focus();
+    }
+
+    private void OnCloseHistory(object sender, RoutedEventArgs e) =>
+        HistoryDrawer.Visibility = Visibility.Collapsed;
+
+    private void OnHistorySearch(object sender, TextChangedEventArgs e)
+    {
+        HistorySearchHint.Visibility = HistorySearch.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        RefreshHistoryList(HistorySearch.Text.Trim());
+    }
+
+    private void RefreshHistoryList(string query)
+    {
+        HistoryList.Children.Clear();
+
+        var items = ChatStore.List();
+        // 防御性再排一次:历史列表必须严格按更新时间倒序(最近活跃在最上),
+        // 不依赖 ChatStore.List 的实现细节。
+        items = items.OrderByDescending(s => s.UpdatedUtc).ToList();
+        if (query.Length > 0)
+        {
+            items = items.Where(s =>
+                s.Title.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || (ChatStore.Load(s.Id)?.Messages.Any(m =>
+                    m.Content?.Contains(query, StringComparison.OrdinalIgnoreCase) == true) ?? false)).ToList();
+        }
+
+        if (items.Count == 0)
+        {
+            var empty = new TextBlock
+            {
+                Text = query.Length > 0 ? "没有匹配的对话。" : "还没有历史对话。",
+                FontSize = 11.5,
+                Margin = new Thickness(0, 4, 0, 0),
+            };
+            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            HistoryList.Children.Add(empty);
+            return;
+        }
+
+        foreach (var item in items)
+            HistoryList.Children.Add(BuildHistoryRow(item));
+    }
+
+    private Border BuildHistoryRow(ChatSummary summary)
+    {
+        var title = new TextBlock
+        {
+            Text = summary.Title,
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        title.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+
+        var meta = new TextBlock
+        {
+            Text = $"{summary.UpdatedUtc.ToLocalTime():yyyy-MM-dd HH:mm} · {summary.MessageCount} 条消息",
+            FontSize = 10.5,
+            Margin = new Thickness(0, 2, 0, 0),
+        };
+        meta.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+
+        var info = new StackPanel();
+        info.Children.Add(title);
+        info.Children.Add(meta);
+
+        var remove = new Button
+        {
+            Content = "删除",
+            FontSize = 11,
+            Tag = summary.Id,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        remove.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
+        remove.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
+        remove.Click += OnDeleteChat;
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(info, 0);
+        Grid.SetColumn(remove, 1);
+        grid.Children.Add(info);
+        grid.Children.Add(remove);
+
+        var row = new Border
+        {
+            Child = grid,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 7, 8, 7),
+            Margin = new Thickness(0, 0, 0, 6),
+            Cursor = Cursors.Hand,
+            Tag = summary.Id,
+        };
+        row.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+        row.SetResourceReference(Border.BackgroundProperty, "BgInsetBrush");
+        row.MouseLeftButtonUp += OnLoadChat;
+        return row;
+    }
+
+    private void OnDeleteChat(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string id })
+            return;
+
+        ChatStore.Delete(id);
+        RefreshHistoryList(HistorySearch.Text.Trim());
+    }
+
+    private void OnLoadChat(object sender, MouseButtonEventArgs e)
+    {
+        if (_busy || sender is not Border { Tag: string id })
+            return;
+
+        var session = ChatStore.Load(id);
+        if (session is null)
+            return;
+
+        SaveChat();
+        _history.Clear();
+        _history.AddRange(session.Messages);
+        _sessionId = session.Id;
+        _createdUtc = session.CreatedUtc;
+        RedrawDialog();
+        HistoryDrawer.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>加载存档后重画对话:用户/助手气泡 + 思考折叠块 + 工具行,工具结果只进历史不上屏。</summary>
+    private void RedrawDialog()
+    {
+        Dialog.Children.Clear();
+
+        foreach (var message in _history)
+        {
+            switch (message.Role)
+            {
+                case "user" when !string.IsNullOrWhiteSpace(message.Content):
+                    AddBubble(message.Content!, mine: true);
+                    break;
+                case "assistant":
+                    if (!string.IsNullOrWhiteSpace(message.Reasoning))
+                        AddThinkingCard(message.Reasoning!);
+                    if (!string.IsNullOrWhiteSpace(message.Content))
+                        AddMarkdownBubble(message.Content!);
+                    if (message.ToolCalls is { Count: > 0 })
+                    {
+                        foreach (var call in message.ToolCalls)
+                            AddToolLine("› " + call.Function.Name);
+                    }
+                    break;
+            }
+        }
+
+        ScrollToEnd();
     }
 
     // ---- 对话渲染 ----
@@ -201,13 +1241,20 @@ public partial class AgentPanel : UserControl
             LineHeight = 19,
         };
         block.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        return AddBubbleCore(block, mine);
+    }
 
+    private void AddMarkdownBubble(string text) =>
+        AddBubbleCore(MarkdownLite.Render(text), mine: false);
+
+    private Border AddBubbleCore(UIElement child, bool mine)
+    {
         var bubble = new Border
         {
-            Child = block,
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(10, 8, 10, 8),
-            Margin = mine ? new Thickness(28, 0, 0, 8) : new Thickness(0, 0, 8, 8),
+            Child = child,
+            CornerRadius = new CornerRadius(2),
+            Padding = new Thickness(8, 6, 8, 6),
+            Margin = mine ? new Thickness(24, 0, 0, 6) : new Thickness(0, 0, 6, 6),
             HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
         };
         bubble.SetResourceReference(Border.BackgroundProperty, mine ? "AccentFillBrush" : "BgInsetBrush");
@@ -217,20 +1264,29 @@ public partial class AgentPanel : UserControl
         return bubble;
     }
 
-    private void AddToolLine(string text)
+    /// <summary>思考内容的灰色折叠块:默认收起,点标题展开。</summary>
+    private void AddThinkingCard(string thinking)
+    {
+        var card = new ThinkingCard(thinking);
+        Dialog.Children.Add(card.Root);
+        ScrollToEnd();
+    }
+
+    private TextBlock AddToolLine(string text)
     {
         var line = new TextBlock
         {
             Text = text,
             FontSize = 11,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 8),
+            Margin = new Thickness(0, 0, 0, 6),
         };
         line.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
         line.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
 
         Dialog.Children.Add(line);
         ScrollToEnd();
+        return line;
     }
 
     private void AddNotice(string text)
@@ -248,21 +1304,34 @@ public partial class AgentPanel : UserControl
         ScrollToEnd();
     }
 
-    /// <summary>命令卡片。模型给出命令后,必须有人点「执行」才会真的发到终端。</summary>
-    private async Task<bool> AskApprovalAsync(string command)
+    /// <summary>
+    /// 审批卡片。文案正式简洁:「命令执行确认」/「允许」/「拒绝」。
+    /// 停止(ct 取消)时按拒绝处理,不让循环卡在等人上。
+    /// </summary>
+    private async Task<bool> AskApprovalAsync(string title, string toolName, string detail, CancellationToken ct)
     {
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        var commandText = new TextBlock
+        var titleText = new TextBlock
         {
-            Text = command,
+            Text = title,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 6),
+        };
+        titleText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+
+        var detailText = new TextBlock
+        {
+            Text = toolName == "run_command" ? detail : $"{toolName}\n{detail}",
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
+            MaxHeight = 160,
         };
-        commandText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-        commandText.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
+        detailText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        detailText.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
 
-        var approve = MakeButton("执行", "AccentFillBrush");
+        var approve = MakeButton("允许", "AccentFillBrush");
         var reject = MakeButton("拒绝", null);
 
         var buttons = new StackPanel
@@ -275,13 +1344,14 @@ public partial class AgentPanel : UserControl
         buttons.Children.Add(approve);
 
         var stack = new StackPanel();
-        stack.Children.Add(commandText);
+        stack.Children.Add(titleText);
+        stack.Children.Add(detailText);
         stack.Children.Add(buttons);
 
         var card = new Border
         {
             Child = stack,
-            CornerRadius = new CornerRadius(8),
+            CornerRadius = new CornerRadius(2),
             BorderThickness = new Thickness(1),
             Padding = new Thickness(10),
             Margin = new Thickness(0, 0, 8, 8),
@@ -291,11 +1361,14 @@ public partial class AgentPanel : UserControl
 
         void Finish(bool ok)
         {
+            if (completion.Task.IsCompleted)
+                return;
+
             buttons.Visibility = Visibility.Collapsed;
 
             var verdict = new TextBlock
             {
-                Text = ok ? "已执行" : "已拒绝",
+                Text = ok ? "已允许" : "已拒绝",
                 FontSize = 11,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(0, 6, 0, 0),
@@ -309,6 +1382,7 @@ public partial class AgentPanel : UserControl
 
         approve.Click += (_, _) => Finish(true);
         reject.Click += (_, _) => Finish(false);
+        using var registration = ct.Register(() => Dispatcher.Invoke(() => Finish(false)));
 
         Dialog.Children.Add(card);
         ScrollToEnd();
@@ -349,5 +1423,205 @@ public partial class AgentPanel : UserControl
         {
             return json;
         }
+    }
+
+    // ---- 流式回答的活气泡 ----
+
+    /// <summary>
+    /// 一轮流式回答的 UI 状态:思考进灰色折叠块,正文进左侧气泡,边收边追加。
+    /// 回调来自 ChatAsync 的 await 续体,发起在 UI 线程,所以续体也在 UI 线程。
+    /// </summary>
+    private sealed class LiveReply
+    {
+        private readonly AgentPanel _panel;
+        private readonly StringBuilder _text = new();
+        private readonly StringBuilder _thinking = new();
+        private ThinkingCard? _thinkCard;
+        private Border? _bubble;
+        private TextBlock? _block;
+
+        public LiveReply(AgentPanel panel) => _panel = panel;
+
+        public bool HasText => _text.Length > 0;
+        public string Text => _text.ToString();
+        public string? Thinking => _thinking.Length > 0 ? _thinking.ToString() : null;
+
+        public void OnDelta(ChatDelta delta)
+        {
+            if (!string.IsNullOrEmpty(delta.Thinking))
+            {
+                _thinking.Append(delta.Thinking);
+                if (_thinkCard is null)
+                {
+                    _thinkCard = new ThinkingCard("");
+                    _panel.Dialog.Children.Add(_thinkCard.Root);
+                }
+                _thinkCard.Append(delta.Thinking);
+                _panel.ScrollToEnd();
+            }
+
+            if (!string.IsNullOrEmpty(delta.Text))
+            {
+                _text.Append(delta.Text);
+                if (_bubble is null)
+                {
+                    _block = new TextBlock
+                    {
+                        TextWrapping = TextWrapping.Wrap,
+                        FontSize = 12.5,
+                        LineHeight = 19,
+                    };
+                    _block.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+                    _bubble = _panel.AddBubbleCore(_block, mine: false);
+                }
+                _block!.Text = _text.ToString();
+                _panel.ScrollToEnd();
+            }
+        }
+
+        /// <summary>流结束:思考块收起。取消时也走这里,半截内容留在屏上。</summary>
+        public void Complete() => _thinkCard?.Collapse();
+
+        /// <summary>整轮拿到后:正文换成轻量 Markdown 渲染(代码块/加粗/行内代码)。</summary>
+        public void RenderFinal(ChatMessage reply)
+        {
+            if (string.IsNullOrWhiteSpace(reply.Content))
+                return;
+
+            if (_bubble is not null)
+                _bubble.Child = MarkdownLite.Render(reply.Content!);
+            else
+                _panel.AddMarkdownBubble(reply.Content!);
+            _panel.ScrollToEnd();
+        }
+    }
+
+    /// <summary>
+    /// 思考内容折叠块:流式时展开跟着长,结束后收起并报耗时(「思考了 8.3s」,Qoder 式);
+    /// 点标题仍能展开看内容,但话术只报时间,不写「点击展开」这类动词。
+    /// 历史重画没有计时数据,话术退化为「思考过程」。
+    /// </summary>
+    private sealed class ThinkingCard
+    {
+        private readonly TextBlock _header;
+        private readonly TextBlock _body;
+        private readonly System.Diagnostics.Stopwatch _sw = System.Diagnostics.Stopwatch.StartNew();
+        private bool _expanded = true;
+        private string _label = "思考中…";
+
+        public Border Root { get; }
+
+        public ThinkingCard(string text)
+        {
+            _header = new TextBlock
+            {
+                Text = RenderHeader(),
+                FontSize = 11,
+                Cursor = Cursors.Hand,
+            };
+            _header.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            _header.MouseLeftButtonUp += (_, _) => Toggle();
+
+            _body = new TextBlock
+            {
+                Text = text,
+                FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 0),
+            };
+            _body.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+
+            var stack = new StackPanel();
+            stack.Children.Add(_header);
+            stack.Children.Add(_body);
+
+            Root = new Border
+            {
+                Child = stack,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 6, 10, 6),
+                Margin = new Thickness(0, 0, 8, 8),
+            };
+            Root.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+            Root.SetResourceReference(Border.BackgroundProperty, "BgInsetBrush");
+
+            if (text.Length > 0)
+            {
+                // 历史重画:拿不到当初的耗时,只报「思考过程」。
+                _label = "思考过程";
+                Collapse();
+            }
+        }
+
+        public void Append(string piece) => _body.Text += piece;
+
+        public void Collapse()
+        {
+            _expanded = false;
+            _body.Visibility = Visibility.Collapsed;
+            if (_label == "思考中…")
+                _label = $"思考了 {Elapsed.Describe(_sw.Elapsed)}";
+            _header.Text = RenderHeader();
+        }
+
+        private void Toggle()
+        {
+            _expanded = !_expanded;
+            _body.Visibility = _expanded ? Visibility.Visible : Visibility.Collapsed;
+            _header.Text = RenderHeader();
+        }
+
+        private string RenderHeader() => (_expanded ? "▾ " : "▸ ") + _label;
+    }
+
+    // ---- 左缘拖拽调整宽度 ----
+
+    private double _resizeStartX;
+    private double _resizeStartWidth;
+
+    private void OnResizeStart(object sender, MouseButtonEventArgs e)
+    {
+        var col = GetAgentColumn();
+        if (col is null)
+            return;
+
+        _resizeStartX = PointToScreen(e.GetPosition(this)).X;
+        _resizeStartWidth = col.Width.IsAbsolute ? col.Width.Value : 368;
+        ResizeGrip.CaptureMouse();
+        ResizeGrip.MouseMove += OnResizeMove;
+        ResizeGrip.MouseLeftButtonUp += OnResizeEnd;
+    }
+
+    private void OnResizeMove(object sender, MouseEventArgs e)
+    {
+        var col = GetAgentColumn();
+        if (col is null)
+            return;
+
+        var dx = PointToScreen(e.GetPosition(this)).X - _resizeStartX;
+        col.Width = new GridLength(Math.Clamp(_resizeStartWidth - dx, 280, 720));
+    }
+
+    private void OnResizeEnd(object sender, MouseButtonEventArgs e)
+    {
+        ResizeGrip.ReleaseMouseCapture();
+        ResizeGrip.MouseMove -= OnResizeMove;
+        ResizeGrip.MouseLeftButtonUp -= OnResizeEnd;
+
+        var col = GetAgentColumn();
+        if (col is not null && col.Width.IsAbsolute)
+        {
+            AppPreferences.Instance.AgentPanelWidth = col.Width.Value;
+            AppPreferences.Instance.Save();
+        }
+    }
+
+    /// <summary>找到宿主 Grid 里当前面板所占的列定义。</summary>
+    private ColumnDefinition? GetAgentColumn()
+    {
+        if (Parent is not Grid grid)
+            return null;
+        var idx = Grid.GetColumn(this);
+        return idx < grid.ColumnDefinitions.Count ? grid.ColumnDefinitions[idx] : null;
     }
 }

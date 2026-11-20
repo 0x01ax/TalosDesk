@@ -47,6 +47,14 @@ internal sealed class VncReader
         return BinaryPrimitives.ReadInt32BigEndian(four);
     }
 
+    /// <summary>无符号 32 位:能力码/计数都用它,值域不会超 int。</summary>
+    public int U32()
+    {
+        Span<byte> four = stackalloc byte[4];
+        ReadExactly(four);
+        return (int)BinaryPrimitives.ReadUInt32BigEndian(four);
+    }
+
     public string Ascii(int length)
     {
         if (length <= 0)

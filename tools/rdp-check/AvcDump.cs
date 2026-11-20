@@ -24,7 +24,7 @@ internal static class AvcDump
         {
             if (!StoredCredential.TryGet(host, out var storedUser, out var storedPassword))
             {
-                Console.Error.WriteLine($"设备清单里没有 {host} 的账号口令。");
+                Console.Error.WriteLine($"设备清单里没有 {host} 的账号密码。");
                 return 2;
             }
 

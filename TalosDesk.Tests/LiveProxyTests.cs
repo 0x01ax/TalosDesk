@@ -15,11 +15,11 @@ namespace TalosDesk.Tests;
 /// 默认一项都不跑 —— 没设 TALOS_LIVE=1 就直接返回,所以日常 <c>dotnet test</c> 不碰外网。
 /// 要跑:
 ///   <code>
-///   $env:TALOS_LIVE='1'; $env:TALOS_PW='口令'
+///   $env:TALOS_LIVE='1'; $env:TALOS_PW='密码'
 ///   dotnet test TalosDesk.Tests\TalosDesk.Tests.csproj --filter FullyQualifiedName~LiveProxyTests
 ///   </code>
-/// 口令只走环境变量,不进代码也不进日志;没设就回落到主机清单里这台机器已存的那份(DPAPI
-/// 解开,只读不改),省得每跑一次都要在命令行里带口令。
+/// 密码只走环境变量,不进代码也不进日志;没设就回落到主机清单里这台机器已存的那份(DPAPI
+/// 解开,只读不改),省得每跑一次都要在命令行里带密码。
 /// </summary>
 public class LiveProxyTests
 {
@@ -34,7 +34,7 @@ public class LiveProxyTests
     private static string? Password =>
         Environment.GetEnvironmentVariable("TALOS_PW") is { Length: > 0 } fromEnv ? fromEnv : SavedPassword();
 
-    /// <summary>清单里存过这台机器的口令就用它。找不到就是 null,整组照旧空转。</summary>
+    /// <summary>清单里存过这台机器的密码就用它。找不到就是 null,整组照旧空转。</summary>
     private static string? SavedPassword()
     {
         DeviceStore.Instance.Load();

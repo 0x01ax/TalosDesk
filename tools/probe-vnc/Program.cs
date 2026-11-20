@@ -11,7 +11,7 @@ using TalosDesk.Vnc;
 //   B. 本地起一个假 VNC 服务端,把 RFB 3.8 全流程走一遍,逐字段比对客户端发回的字节;
 //   C. 发三帧(Raw + Hextile + LastRect / CopyRect / DesktopSize),验证解码后的像素;
 //   D. 校验客户端发回的 KeyEvent / PointerEvent / 滚轮字节;
-//   E. 负例:口令错误的 SecurityResult 要抛出带原因的异常。
+//   E. 负例:密码错误的 SecurityResult 要抛出带原因的异常。
 // 带 serve 参数时不跑自检,改成常驻假桌面:供界面里「手动连接 → VNC」实测用。
 if (args.Length > 0 && args[0] == "serve")
     return PreviewServer.Run(args.Length > 1 ? int.Parse(args[1]) : 15930);
@@ -124,7 +124,7 @@ Check("滚轮按下/抬起两个事件正确",
     server.Inputs.Exists(x => x == "pointer buttons=8 x=10 y=20")
     && server.Inputs.Exists(x => x == "pointer buttons=0 x=10 y=20"));
 
-// ---- E. 负例:口令错误 ----
+// ---- E. 负例:密码错误 ----
 const int BadPort = 15921;
 var bad = new BadPasswordServer();
 var badListener = new TcpListener(IPAddress.Loopback, BadPort);
@@ -145,7 +145,7 @@ catch (Exception ex)
 
 badThread.Join(2000);
 badListener.Stop();
-Check("错误口令被识别并给出服务端原因", message.Contains("VNC 认证失败") && message.Contains("Authentication failure"));
+Check("错误密码被识别并给出服务端原因", message.Contains("VNC 认证失败") && message.Contains("Authentication failure"));
 
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? "全部通过" : $"{failures} 项未通过");

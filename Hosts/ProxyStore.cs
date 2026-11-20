@@ -39,7 +39,7 @@ public sealed class ProxyRecord
     public int Port { get; set; } = 1080;
     public string User { get; set; } = "";
 
-    /// <summary>DPAPI 加密后的口令,只有当前用户能解开。匿名代理留空。</summary>
+    /// <summary>DPAPI 加密后的密码,只有当前用户能解开。匿名代理留空。</summary>
     public string? PasswordCipher { get; set; }
 
     public string Note { get; set; } = "";

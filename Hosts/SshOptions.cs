@@ -7,10 +7,10 @@ namespace TalosDesk.Hosts;
 ///
 /// 【为什么要有这个类型】
 /// 终端会话和 SFTP 文件面板是**两条独立的连接**,但它们必须用**同一套凭据**:
-/// 同一台机器、同一个用户、同一个口令/私钥、同一个代理档。
+/// 同一台机器、同一个用户、同一个密码/私钥、同一个代理档。
 ///
 /// 以前这些参数散在各个方法签名里,终端那边一份、SFTP 那边又一份 ——
-/// 迟早有一处漏掉某个参数(最典型的就是私钥口令),结果就是
+/// 迟早有一处漏掉某个参数(最典型的就是私钥密码),结果就是
 /// 「终端连上了,文件面板说认证失败」,而用户完全不知道为什么。
 ///
 /// 所以把「连什么、怎么认证、走哪条路」收成一处,两边都用它。
@@ -26,10 +26,10 @@ public sealed record SshOptions
     /// <summary>登录用户名。</summary>
     public required string User { get; init; }
 
-    /// <summary>账户口令。私有密钥没口令时它也是私钥口令。</summary>
+    /// <summary>账户密码。私有密钥没密码时它也是私钥密码。</summary>
     public string Password { get; init; } = "";
 
-    /// <summary>私钥文件路径。给了就先试公钥认证,失败再退回口令。</summary>
+    /// <summary>私钥文件路径。给了就先试公钥认证,失败再退回密码。</summary>
     public string? KeyPath { get; init; }
 
     /// <summary>为 false 时只记录指纹,不跟上次比对(设备重装后免得连不上)。</summary>
@@ -50,9 +50,9 @@ public sealed record SshOptions
     /// <summary>
     /// 拿一份主机清单里的记录,凑成连接参数。
     ///
-    /// 【口令从哪来】
-    /// 口令不存明文在清单里 —— 清单里只有 KeyPath,口令是 DPAPI 加密后存在
-    /// 密码库里的。所以这里要调用方把口令传进来(可能是当场问的,可能是解密出来的)。
+    /// 【密码从哪来】
+    /// 密码不存明文在清单里 —— 清单里只有 KeyPath,密码是 DPAPI 加密后存在
+    /// 密码库里的。所以这里要调用方把密码传进来(可能是当场问的,可能是解密出来的)。
     /// </summary>
     public static SshOptions FromDevice(DeviceRecord device, string password) => new()
     {
@@ -91,7 +91,7 @@ public sealed record SshOptions
         User = User,
         Password = Password,
         KeyPath = KeyPath,
-        // 同一个口令槽:私钥没口令时它是账户口令,有口令时它也是私钥口令。
+        // 同一个密码槽:私钥没密码时它是账户密码,有密码时它也是私钥密码。
         KeyPassphrase = Password,
         VerifyHostKey = VerifyHostKey,
         KnownFingerprint = KnownFingerprint,

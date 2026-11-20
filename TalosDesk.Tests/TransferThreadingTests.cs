@@ -22,6 +22,8 @@ namespace TalosDesk.Tests;
 ///
 /// 所以这里模拟「后台线程报进度」,断言它不会炸。
 /// </summary>
+// 【不能和其他 WPF 类并行跑】共用进程级 Application 与资源字典,并行会互相覆写主题状态。同集合串行。
+[Collection("WPF 共享 Application")]
 public class TransferJournalThreadingTests
 {
     [Fact]
@@ -114,6 +116,8 @@ public class TransferJournalThreadingTests
 /// 现在改成 <c>SetResourceReference</c>(DynamicResource 语义),
 /// 主题一换它自己就跟着变。这条测试把这件事钉住。
 /// </summary>
+// 【不能和其他 WPF 类并行跑】共用进程级 Application 与资源字典,并行会互相覆写主题状态。同集合串行。
+[Collection("WPF 共享 Application")]
 public class TabGroupThemeTests
 {
     [Fact]

@@ -17,7 +17,7 @@ namespace TalosDesk.Tests;
 ///   · REALPATH "." 返回的起始目录是什么(有些设备返回 "/",有些返回用户家目录)
 /// 这两点假服务端给不出真相,只能上真机验。
 ///
-/// 口令从环境变量 TALOS_SFTP_PASSWORD 读 —— 不写进代码,也不进仓库。
+/// 密码从环境变量 TALOS_SFTP_PASSWORD 读 —— 不写进代码,也不进仓库。
 /// 没设这个变量就整组空转,和实机测试一个路子。
 /// </summary>
 public class RealHostSftpTests

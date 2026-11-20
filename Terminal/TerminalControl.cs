@@ -652,20 +652,32 @@ public sealed class TerminalControl : FrameworkElement
     private void DrawScrollIndicator(DrawingContext dc, int top)
     {
         var total = _screen.TotalRows;
-        if (total <= _screen.Rows)
+        if (total <= _screen.Rows || ActualHeight <= 0)
             return;
 
-        var trackHeight = ActualHeight;
-        var thumbHeight = Math.Max(24.0, trackHeight * _screen.Rows / total);
-        var travel = trackHeight - thumbHeight;
-        var ratio = total <= _screen.Rows ? 0.0 : (double)top / (total - _screen.Rows);
-        var y = Math.Clamp(ratio * travel, 0, travel);
+        var (thumbHeight, y) = ScrollThumbGeometry(ActualHeight, _screen.Rows, total, top);
 
         var color = ThemeForeground;
         var brush = new SolidColorBrush(Color.FromArgb(0x30, color.R, color.G, color.B));
         brush.Freeze();
         dc.DrawRoundedRectangle(brush, null,
             new Rect(ActualWidth - 3.5, y, 3, thumbHeight), 1.5, 1.5);
+    }
+
+    /// <summary>
+    /// 滚动滑块的几何:滑块高度与位置。
+    ///
+    /// 【★ 轨道比最小滑块还短时不能硬套 24px】
+    /// 窗格被压得很矮(分屏/拖窗口)时轨道不足 24px,
+    /// 滑块比轨道还长 → 可滑动距离是负数 → Math.Clamp 上限小于下限直接抛异常,
+    /// 渲染定时器里一抛就是全局崩溃。所以滑块先收进轨道内,距离保底 0。
+    /// </summary>
+    internal static (double ThumbHeight, double Y) ScrollThumbGeometry(double trackHeight, int rows, int total, int top)
+    {
+        var thumbHeight = Math.Min(Math.Max(24.0, trackHeight * rows / total), trackHeight);
+        var travel = Math.Max(0, trackHeight - thumbHeight);
+        var ratio = total <= rows ? 0.0 : (double)top / (total - rows);
+        return (thumbHeight, Math.Clamp(ratio * travel, 0, travel));
     }
 
     private void DrawCursor(DrawingContext dc)

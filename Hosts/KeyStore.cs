@@ -132,7 +132,7 @@ public sealed class KeyStore
         : _keys.FirstOrDefault(k => string.Equals(k.Path, path, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// 解析一个私钥文件。带口令的 OpenSSH 新格式这里会抛异常并说明怎么转格式 ——
+    /// 解析一个私钥文件。带密码的 OpenSSH 新格式这里会抛异常并说明怎么转格式 ——
     /// 这正是我们要的:登记时就说清楚,而不是等到连接时才发现选错了文件。
     /// </summary>
     public static (string Algorithm, string Summary, string Fingerprint) Describe(string path)

@@ -6,12 +6,12 @@ namespace TalosDesk.Vnc;
 
 /// <summary>
 /// VNC 认证(RFB 里的 security type 2):服务端给 16 字节挑战,
-/// 客户端拿口令当 DES 密钥加密后回传。
+/// 客户端拿密码当 DES 密钥加密后回传。
 ///
 /// 两个容易踩的点:
-/// 1) 口令只取前 8 字节,不足的补 0;
+/// 1) 密码只取前 8 字节,不足的补 0;
 /// 2) 每个字节的位序要反过来 —— VNC 是把字节的 LSB 当 DES 密钥的最高位用的,
-///    不反转的话错误口令和正确口令都会「认证通过」在半数机器上,实际是废的。
+///    不反转的话错误密码和正确密码都会「认证通过」在半数机器上,实际是废的。
 /// </summary>
 public static class VncAuth
 {
@@ -30,7 +30,7 @@ public static class VncAuth
         return response;
     }
 
-    /// <summary>口令 → 8 字节 DES 密钥(截断补零 + 位序反转)。</summary>
+    /// <summary>密码 → 8 字节 DES 密钥(截断补零 + 位序反转)。</summary>
     public static byte[] BuildKey(string password)
     {
         var raw = Encoding.Latin1.GetBytes(password ?? string.Empty);

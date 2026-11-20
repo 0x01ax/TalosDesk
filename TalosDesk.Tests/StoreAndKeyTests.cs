@@ -43,10 +43,10 @@ public class DeviceRecordTests
     [Fact]
     public void AuthLabelReflectsKeyUsage()
     {
-        Assert.Equal("口令", new DeviceRecord().AuthLabel);
-        Assert.Equal("公钥 + 口令", new DeviceRecord { KeyPath = @"C:\k\id_rsa" }.AuthLabel);
+        Assert.Equal("密码", new DeviceRecord().AuthLabel);
+        Assert.Equal("公钥 + 密码", new DeviceRecord { KeyPath = @"C:\k\id_rsa" }.AuthLabel);
         Assert.Equal("无", new DeviceRecord { Protocol = HostProtocol.Serial }.AuthLabel);
-        Assert.Equal("账号 + 口令", new DeviceRecord { Protocol = HostProtocol.Rdp }.AuthLabel);
+        Assert.Equal("账号 + 密码", new DeviceRecord { Protocol = HostProtocol.Rdp }.AuthLabel);
     }
 
     [Fact]
@@ -77,7 +77,7 @@ public class DeviceRecordTests
 }
 
 /// <summary>
-/// 口令要能原样解回来。这条路径坏了的表现是「明明记住了密码,每次还要重输」,
+/// 密码要能原样解回来。这条路径坏了的表现是「明明记住了密码,每次还要重输」,
 /// 而且异常被 ReadPassword 吞掉,只进日志 —— 不测就只能等用户报障。
 /// </summary>
 public class SecretProtectorTests
@@ -113,7 +113,7 @@ public class SecretProtectorTests
 
 /// <summary>
 /// 私钥登记时就要解析出算法和指纹。这里用 .NET 自己导出的 PEM 当输入,
-/// 覆盖 PKCS#8 明文与带口令两条路径。
+/// 覆盖 PKCS#8 明文与带密码两条路径。
 /// </summary>
 public class PrivateKeyDescriptionTests
 {
@@ -156,9 +156,9 @@ public class PrivateKeyDescriptionTests
 
         try
         {
-            // 登记时不带口令,所以必须当场说清楚「这把钥匙有口令」,而不是留到连接时报认证失败
+            // 登记时不带密码,所以必须当场说清楚「这把钥匙有密码」,而不是留到连接时报认证失败
             var ex = Assert.Throws<SshException>(() => { KeyStore.Describe(path); });
-            Assert.Contains("口令", ex.Message);
+            Assert.Contains("密码", ex.Message);
         }
         finally
         {
