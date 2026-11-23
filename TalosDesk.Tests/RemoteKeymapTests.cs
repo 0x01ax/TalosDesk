@@ -12,7 +12,7 @@ public class RemoteKeymapTests
         var (mods, main) = RemoteKeymap.ParseCombo("ctrl+alt+del");
 
         Assert.Equal(new[] { RemoteKeymap.CtrlL, RemoteKeymap.AltL }, mods);
-        Assert.Equal(0xFF9F, main);
+        Assert.Equal(0xFFFF, main);   // 主键盘 Delete = XK_Delete
     }
 
     [Fact]
@@ -54,7 +54,7 @@ public class RemoteKeymapTests
     [InlineData("f5", 0xFFC2)]
     [InlineData("f12", 0xFFC9)]
     [InlineData("up", 0xFF52)]
-    [InlineData("delete", 0xFF9F)]
+    [InlineData("delete", 0xFFFF)]
     public void NamedKeysResolve(string name, int keysym)
     {
         var (_, main) = RemoteKeymap.ParseCombo(name);

@@ -247,7 +247,8 @@ public partial class VaultView : UserControl
 
         var button = new Button
         {
-            Style = (Style)FindResource("PrimaryButton"),
+            // 实心强调色底才配 OnAccent 字色;灰面 PrimaryButton 会字底同色。
+            Style = (Style)FindResource("AccentButton"),
             Content = row,
             Margin = new Thickness(0, 0, 6, 0),
             VerticalAlignment = VerticalAlignment.Center,

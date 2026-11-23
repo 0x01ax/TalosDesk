@@ -38,6 +38,10 @@ tools/**/*.log
 __pycache__/
 *.pyc
 
+# ---- 本机一次性调试脚本与第三方客户端(取证用),不入库 ----
+/drag2.ps1
+tools/tvnviewer/
+
 # ---- 编辑器 / OS ----
 .idea/
 .vscode/

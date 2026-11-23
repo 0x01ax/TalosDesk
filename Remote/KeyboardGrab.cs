@@ -61,6 +61,7 @@ internal static class KeyboardGrab
 
     private static HHOOK _hook;
     private static RemotePane? _target;
+    private static HWND _targetHwnd;
     private static readonly GrabState _state = new();
     private static HashSet<(int Vk, byte Mods)> _passthrough = [];
 
@@ -114,10 +115,14 @@ internal static class KeyboardGrab
     internal static void Attach(RemotePane pane)
     {
         _target = pane;
+        var source = System.Windows.PresentationSource.FromVisual(pane) as HwndSource;
+        _targetHwnd = source is null ? default : new HWND(source.Handle);
         _state.Pending.Clear();
         _state.UsedLocal.Clear();
         _state.IsForwarded = pane.IsKeyForwarded;
         _state.Send = pane.ForwardKey;
+        _state.TryBake = pane.TryBakeKey;
+        _state.SyncShift = pane.SyncShiftWithPhysical;
         SeedHeldModifiers();
         AppLog.Write($"键盘托管接管: {pane.Title}");
     }
@@ -127,6 +132,7 @@ internal static class KeyboardGrab
         if (!ReferenceEquals(_target, pane))
             return;
         _target = null;
+        _targetHwnd = default;
         _state.Pending.Clear();
         _state.UsedLocal.Clear();
         AppLog.Write($"键盘托管释放: {pane.Title}");
@@ -190,6 +196,11 @@ internal static class KeyboardGrab
             return PInvoke.CallNextHookEx(_hook, nCode, wParam, lParam);
         }
 
+        // 托管闸门:只有「本程序在前台 且 鼠标在窗口内」才吞键。WPF 的逻辑焦点
+        // 在窗口失活后仍挂在远程窗格上,不闸的话切到别的应用打字会被全系统吞掉。
+        if (!InGrabScope())
+            return PInvoke.CallNextHookEx(_hook, nCode, wParam, lParam);
+
         var swallow = ProcessKey(
             _state,
             (int)info.vkCode,
@@ -202,6 +213,23 @@ internal static class KeyboardGrab
             AppLog.Write($"kbd vk={info.vkCode} up={(info.flags & KBDLLHOOKSTRUCT_FLAGS.LLKHF_UP) != 0} swallow={swallow} mods={ModsMask(_state.Pending)} fwd={_state.IsForwarded(KeysymFromHook((int)info.vkCode, (int)info.scanCode, (info.flags & KBDLLHOOKSTRUCT_FLAGS.LLKHF_EXTENDED) != 0))}");
 
         return swallow ? new LRESULT(1) : PInvoke.CallNextHookEx(_hook, nCode, wParam, lParam);
+    }
+
+    /// <summary>
+    /// 闸门的两个条件:前台窗口是托管窗格所在的窗;光标落在该窗口矩形内。
+    /// 用户把鼠标移出程序去别处打字时两者必有一个不成立,击键原样放行。
+    /// </summary>
+    private static bool InGrabScope()
+    {
+        if (_targetHwnd == default)
+            return true;
+        if (PInvoke.GetForegroundWindow() != _targetHwnd)
+            return false;
+        if (!PInvoke.GetCursorPos(out var pt))
+            return false;
+        if (!PInvoke.GetWindowRect(_targetHwnd, out var rc))
+            return false;
+        return pt.X >= rc.left && pt.X < rc.right && pt.Y >= rc.top && pt.Y < rc.bottom;
     }
 
     /// <summary>
@@ -251,6 +279,9 @@ internal static class KeyboardGrab
 
         if (up)
         {
+            // 烘进过的键:抬起按当初烘的 keysym 发,不能按 vk 现算(Shift+A 烘的是 'A')。
+            if (s.TryBake(s, vk, scan, extended, true))
+                return true;
             if (!s.IsForwarded(keysym))
                 return false; // 按下时是直通/未识别,抬起也放行
             s.Send(false, keysym);
@@ -266,7 +297,13 @@ internal static class KeyboardGrab
             return false;
         }
 
+        // 字符烘进(VNC):大小写烧进 keysym,远端不收 Shift/CapsLock。
+        if (s.TryBake(s, vk, scan, extended, false))
+            return true;
+
         // 非直通:先把按着的修饰键补发下去,再发本键。
+        // 补发前先对齐 Shift:烘进把可打印键的 Shift 扣下了,方向键选择还得靠远端 Shift 按着。
+        s.SyncShift(s);
         foreach (var pending in s.Pending.ToArray())
         {
             s.Send(true, pending);
@@ -347,4 +384,14 @@ internal sealed class GrabState
 
     /// <summary>转发出口:窗格的 ForwardKey(down, keysym)。</summary>
     public Action<bool, int> Send { get; set; } = (_, _) => { };
+
+    /// <summary>
+    /// 字符烘进策略(VNC 窗格提供):返回 true = 这一击已由烘进处理完,
+    /// 状态机不再走「补发修饰键 + 发原 keysym」的老路。策略自己负责发送,
+    /// 包括扣下/补回远端 Shift。抬起也走这里(按 vk 查当初烘的 keysym)。
+    /// </summary>
+    public Func<GrabState, int, int, bool, bool, bool> TryBake { get; set; } = (_, _, _, _, _) => false;
+
+    /// <summary>发非打印键前把远端 Shift 对齐物理状态(Shift+方向键选择靠它)。</summary>
+    public Action<GrabState> SyncShift { get; set; } = _ => { };
 }
