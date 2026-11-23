@@ -152,7 +152,8 @@ internal static class HostPeek
 
         var button = new Button
         {
-            Style = (Style)Application.Current.FindResource("PrimaryButton"),
+            // 实心强调色底才配 OnAccent 字色;灰面 PrimaryButton 会字底同色。
+            Style = (Style)Application.Current.FindResource("AccentButton"),
             Content = label,
             Margin = new Thickness(8, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,

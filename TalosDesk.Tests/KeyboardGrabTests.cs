@@ -244,4 +244,67 @@ public class KeyboardGrabTests
         Assert.Contains((0xBC, (byte)1), set);
         Assert.DoesNotContain((VkT, (byte)1), set);
     }
+
+    [Fact]
+    public void BakedKeySwallowsShiftAndRemoteNeverSeesIt()
+    {
+        // 【用户诉求】Shift+字母出不来大写:VNC 烘进把 'A' 烧进 keysym,
+        // 远端一个 Shift 事件都收不到(那边 IME 吞一个 Shift 就翻一次中英文)。
+        var (state, log) = NewState();
+        state.TryBake = (s, vk, scan, ext, up) =>
+        {
+            if (vk != VkA)
+                return false;
+            if (up)
+            {
+                s.Send(false, 0x41);
+                return true;
+            }
+
+            foreach (var mod in new[] { KsShiftL, 0xFFE2 })
+                if (s.Pending.Remove(mod))
+                    s.UsedLocal.Add(mod);
+            s.Send(true, 0x41);
+            return true;
+        };
+        var passthrough = KeyboardGrab.BuildPassthrough([]);
+
+        Assert.True(KeyboardGrab.ProcessKey(state, VkShift, 0x2A, false, up: false, passthrough));
+        Assert.True(KeyboardGrab.ProcessKey(state, VkA, 0x1E, false, up: false, passthrough));
+        Assert.Equal([(true, 0x41)], log);                 // 只有烘进字符,没有 Shift
+
+        Assert.True(KeyboardGrab.ProcessKey(state, VkA, 0x1E, false, up: true, passthrough));
+        Assert.True(KeyboardGrab.ProcessKey(state, VkShift, 0x2A, false, up: true, passthrough));
+        Assert.Equal([(true, 0x41), (false, 0x41)], log);  // Shift 抬起被丢弃,不算单按
+    }
+
+    [Fact]
+    public void ShiftResyncedBeforeNonPrintableAfterBake()
+    {
+        // 烘进扣下了 Shift,但 Shift 还物理按着:敲方向键前必须补回远端 Shift,
+        // 不然 Shift+方向键的选择丢。
+        var (state, log) = NewState();
+        state.TryBake = (_, vk, _, _, up) => vk == VkA && !up;
+        state.SyncShift = s => s.Send(true, KsShiftL);
+        var passthrough = KeyboardGrab.BuildPassthrough([]);
+
+        Assert.True(KeyboardGrab.ProcessKey(state, VkA, 0x1E, false, up: false, passthrough));
+        Assert.True(KeyboardGrab.ProcessKey(state, 0x25, 0x4B, false, up: false, passthrough));
+        Assert.Equal([(true, KsShiftL), (true, 0xFF51)], log);
+    }
+
+    [Fact]
+    public void BakeRunsAfterPassthroughSoLocalShortcutsWin()
+    {
+        // 直通快捷键优先于烘进:Ctrl+T 还是本地新标签,烘进不能截胡。
+        var (state, log) = NewState();
+        var baked = false;
+        state.TryBake = (_, vk, _, _, _) => { baked = vk == VkT; return baked; };
+        var passthrough = KeyboardGrab.BuildPassthrough(["Ctrl+T"]);
+
+        KeyboardGrab.ProcessKey(state, VkControl, 0x1D, false, up: false, passthrough);
+        Assert.False(KeyboardGrab.ProcessKey(state, VkT, 0x14, false, up: false, passthrough));
+        Assert.False(baked);
+        Assert.Empty(log);
+    }
 }

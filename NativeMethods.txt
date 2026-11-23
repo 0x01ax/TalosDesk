@@ -65,3 +65,14 @@ Windows.Win32.UI.WindowsAndMessaging.CallNextHookEx
 Windows.Win32.UI.WindowsAndMessaging.KBDLLHOOKSTRUCT
 // 接管焦点时同步「已经按着的修饰键」,免得半路接管的 Ctrl 变成幽灵键。
 Windows.Win32.UI.Input.KeyboardAndMouse.GetAsyncKeyState
+// 托管闸门:只有「本程序在前台 且 鼠标在窗口内」才吞键。
+// WPF 的逻辑焦点在窗口失活后仍挂在远程窗格上,不闸的话切到别的应用打字会被全系统吞掉。
+Windows.Win32.UI.WindowsAndMessaging.GetForegroundWindow
+Windows.Win32.UI.WindowsAndMessaging.GetWindowRect
+Windows.Win32.UI.WindowsAndMessaging.GetCursorPos
+
+// ---- VNC 字符烘进(keysym 带大小写) ----
+// 远端 IME/服务端会吞 Shift/CapsLock(Shift+字母出不来大写),VNC 路径改成
+// 用本地键盘布局直接算出这一击的最终字符,把大小写烘进 keysym 发出去。
+Windows.Win32.UI.Input.KeyboardAndMouse.ToUnicodeEx
+Windows.Win32.UI.Input.KeyboardAndMouse.GetKeyboardLayout

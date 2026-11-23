@@ -60,7 +60,8 @@ internal static class RdpKeymap
             case 0xFF55: return ExtKey(0x49, ref scanCode, ref extended);       // PageUp
             case 0xFF56: return ExtKey(0x51, ref scanCode, ref extended);       // PageDown
             case 0xFF63: return ExtKey(0x52, ref scanCode, ref extended);       // Insert
-            case 0xFF9F: return ExtKey(0x53, ref scanCode, ref extended);       // Delete
+            case 0xFF9F: return ExtKey(0x53, ref scanCode, ref extended);       // KP_Delete
+            case 0xFFFF: return ExtKey(0x53, ref scanCode, ref extended);       // Delete(主键盘)
             case 0xFF51: return ExtKey(0x4B, ref scanCode, ref extended);       // Left
             case 0xFF52: return ExtKey(0x48, ref scanCode, ref extended);       // Up
             case 0xFF53: return ExtKey(0x4D, ref scanCode, ref extended);       // Right

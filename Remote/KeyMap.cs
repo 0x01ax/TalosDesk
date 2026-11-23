@@ -33,7 +33,9 @@ internal static class KeyMap
             Key.Enter => 0xFF0D,
             Key.Back => 0xFF08,
             Key.Escape => 0xFF1B,
-            Key.Delete => 0xFF9F,
+            // 主键盘 Delete = XK_Delete(0xFFFF)。0xFF9F 是小键盘那个,
+            // VNC 服务端做 SAS/快捷键判定只认主键盘键码。
+            Key.Delete => 0xFFFF,
             Key.Insert => 0xFF63,
             Key.Home => 0xFF50,
             Key.End => 0xFF57,

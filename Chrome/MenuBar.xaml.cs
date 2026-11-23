@@ -116,9 +116,10 @@ public partial class MenuBar : UserControl
             Placement = PlacementMode.Bottom,
             AllowsTransparency = true,
             PopupAnimation = PopupAnimation.Fade,
+            // 点外面自动收回去。Popup 默认 StaysOpen=true,不设这个
+            // 菜单会一直挂着 —— 注释里写了「点外面关掉」但以前没真做。
+            StaysOpen = false,
         };
-
-        // 点外面关掉。这是弹窗的常规行为,不做的话菜单会一直挂着。
         popup.Closed += (_, _) =>
         {
             if (ReferenceEquals(_popup, popup))

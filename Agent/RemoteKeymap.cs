@@ -61,7 +61,7 @@ public static class RemoteKeymap
         "tab" => 0xFF09,
         "space" => 0x20,
         "backspace" => 0xFF08,
-        "delete" or "del" => 0xFF9F,
+        "delete" or "del" => 0xFFFF,
         "insert" or "ins" => 0xFF63,
         "home" => 0xFF50,
         "end" => 0xFF57,

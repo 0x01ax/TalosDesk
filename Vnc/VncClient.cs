@@ -12,7 +12,8 @@ namespace TalosDesk.Vnc;
 /// 自研的 VNC(RFB 3.3 / 3.7 / 3.8)客户端,不外挂任何 VNC 程序或第三方库。
 ///
 /// 只做「能看能操作」这一层:握手、VNC 认证、ServerInit、Raw / CopyRect / Hextile
-/// 三种编码、DesktopSize 自适应,输入走 KeyEvent / PointerEvent。
+/// 三种编码、DesktopSize / ExtendedDesktopSize 自适应(后者还能主动请求改远端分辨率
+/// 做到 1:1 不缩放),输入走 KeyEvent / PointerEvent。
 /// ZRLE、Tight、Cursor 伪编码没协商,所以服务端不会发过来。
 /// </summary>
 public sealed class VncClient : IRemoteSession
@@ -21,6 +22,7 @@ public sealed class VncClient : IRemoteSession
     private const int EncodingCopyRect = 1;
     private const int EncodingHextile = 5;
     private const int EncodingDesktopSize = -223;
+    private const int EncodingExtendedDesktopSize = -228;
     private const int EncodingLastRect = -224;
 
     private const byte HextileRaw = 1;
@@ -39,6 +41,37 @@ public sealed class VncClient : IRemoteSession
     private byte[] _pixels = [];
     private int _width;
     private int _height;
+
+    /// <summary>
+    /// Hextile 的背景/前景色,跨 tile、跨矩形、跨更新持久。
+    ///
+    /// 协议里这两个颜色只在变化时才发(BackgroundSpecified/ForegroundSpecified),
+    /// 没发就沿用上一次的值 —— TightVNC 系服务端整片纯色桌面只在第一个 tile 报一次
+    /// 背景色,后面全省。以前把这俩放在 ReadHextile 的局部变量里,每个矩形清零重来,
+    /// 省掉背景色的那些纯色 tile 就全画成黑:壁纸、任务栏整片黑,图标文字却正常。
+    /// </summary>
+    private readonly byte[] _hextileBackground = new byte[4];
+    private readonly byte[] _hextileForeground = new byte[4];
+
+    /// <summary>
+    /// 服务端是否支持 ExtendedDesktopSize(-228)—— 也就是能不能改远端分辨率。
+    ///
+    /// 我们在 SetEncodings 里报了 -228,支持的服务端会在首个帧缓冲更新里回一个
+    /// ExtendedDesktopSize 矩形报告当前屏幕布局 —— 收到它就把这个置真。
+    /// 只有置真后 <see cref="Resize"/> 才敢发 SetDesktopSize(251):
+    /// 不支持的服务端不认这条消息,发了轻则被忽略、重则断流。
+    /// </summary>
+    private bool _supportsExtendedDesktopSize;
+
+    /// <summary>服务端报的第一个屏幕 id。发 SetDesktopSize 时原样回填,免得布局对不上被拒。</summary>
+    private int _screenId;
+
+    /// <summary>
+    /// 支持还没确认时收到的 Resize 请求先挂这儿,确认后补发一次。
+    /// 窗格布局可能先于首个 ExtendedDesktopSize 到达,不留这个就会错过第一次改分辨率。
+    /// </summary>
+    private int _pendingWidth;
+    private int _pendingHeight;
     private volatile bool _alive;
     private Thread? _loop;
 
@@ -319,11 +352,12 @@ public sealed class VncClient : IRemoteSession
         {
             _writer.U8(2);
             _writer.U8(0);
-            _writer.U16(5);
+            _writer.U16(6);
             _writer.S32(EncodingRaw);
             _writer.S32(EncodingCopyRect);
             _writer.S32(EncodingHextile);
             _writer.S32(EncodingDesktopSize);
+            _writer.S32(EncodingExtendedDesktopSize);
             _writer.S32(EncodingLastRect);
             _writer.Flush();
         }
@@ -406,7 +440,8 @@ public sealed class VncClient : IRemoteSession
         }
     }
 
-    private void ReadFramebufferUpdate()
+    /// <summary>internal 是给测试留的缝:脚本流摆好更新消息后直接喂进来解码。</summary>
+    internal void ReadFramebufferUpdate()
     {
         _reader.U8(); // padding
         var count = _reader.U16();
@@ -445,6 +480,12 @@ public sealed class VncClient : IRemoteSession
                     ApplyDesktopSize(w, h);
                     resized = true;
                     break;
+                case EncodingExtendedDesktopSize:
+                    // 头部的 w/h 是新的帧缓冲尺寸;矩形数据里是屏幕表。
+                    // 初次上报当前尺寸时不算变(返回 false),只是让我们学到「支持改分辨率」。
+                    if (ReadExtendedDesktopSize(w, h))
+                        resized = true;
+                    break;
                 case EncodingLastRect:
                     done = true;
                     continue;
@@ -452,7 +493,7 @@ public sealed class VncClient : IRemoteSession
                     throw new VncException($"服务端用了没协商的编码 {encoding}");
             }
 
-            if (encoding == EncodingDesktopSize)
+            if (encoding == EncodingDesktopSize || encoding == EncodingExtendedDesktopSize)
                 continue;
 
             minX = Math.Min(minX, x);
@@ -482,6 +523,61 @@ public sealed class VncClient : IRemoteSession
         _width = width;
         _height = height;
         _pixels = new byte[width * height * 4];
+    }
+
+    /// <summary>
+    /// 读一个 ExtendedDesktopSize(-228) 矩形。
+    ///
+    /// 矩形头部的 x/y 是结果码/变更来源(这里用不上),w/h 是新的帧缓冲尺寸;
+    /// 矩形数据是 U8 屏幕数 + 3 字节填充 + 每屏 16 字节(id U32 + x S16 + y S16 + w U16 + h U16 + flags U32)。
+    /// 数据必须整块读掉,否则流就错位了。
+    ///
+    /// 收到它就证明服务端支持改分辨率 —— 记下第一个屏幕 id 供 SetDesktopSize 回填,
+    /// 并把之前挂起的 Resize 请求补发。返回 true 表示尺寸真的变了(要重建画布);
+    /// 初次上报当前尺寸时返回 false。
+    /// </summary>
+    private bool ReadExtendedDesktopSize(int width, int height)
+    {
+        var screenCount = _reader.U8();
+        Span<byte> pad = stackalloc byte[3];
+        _reader.ReadExactly(pad);
+
+        if (screenCount is > 0 and <= 64)
+        {
+            for (var i = 0; i < screenCount; i++)
+            {
+                var id = _reader.U32();
+                var rest = new byte[12]; // x/y/w/h/flags,布局用不上,只为了把流读齐。
+                _reader.ReadExactly(rest);
+                if (i == 0)
+                    _screenId = id;
+            }
+        }
+
+        if (!_supportsExtendedDesktopSize)
+        {
+            _supportsExtendedDesktopSize = true;
+            _log("VNC 服务端支持 ExtendedDesktopSize,可协商改分辨率");
+
+            // 支持刚确认:把之前挂起、且与当前尺寸不同的请求补发出去。
+            if (_pendingWidth > 0 && _pendingHeight > 0 &&
+                (_pendingWidth != width || _pendingHeight != height))
+            {
+                var (pw, ph) = (_pendingWidth, _pendingHeight);
+                _pendingWidth = _pendingHeight = 0;
+                SendSetDesktopSize(pw, ph);
+            }
+        }
+
+        _pendingWidth = _pendingHeight = 0;
+
+        if (width <= 0 || height <= 0 || width > 16384 || height > 16384)
+            return false;
+        if (width == _width && height == _height)
+            return false;
+
+        ApplyDesktopSize(width, height);
+        return true;
     }
 
     private void ReadRaw(int x, int y, int w, int h)
@@ -542,8 +638,8 @@ public sealed class VncClient : IRemoteSession
 
     private void ReadHextile(int x, int y, int w, int h)
     {
-        var background = new byte[4];
-        var foreground = new byte[4];
+        var background = _hextileBackground;
+        var foreground = _hextileForeground;
         var tile = new byte[16 * 16 * 4];
 
         for (var top = 0; top < h; top += 16)
@@ -577,7 +673,9 @@ public sealed class VncClient : IRemoteSession
                     var count = _reader.U8();
                     for (var i = 0; i < count; i++)
                     {
-                        var colour = background;
+                        // 不带 SubrectsColoured 时所有子矩形同色 = 前景色。
+                        // 以前错拿背景色画,单色子矩形(文字笔画这类)就溶进底里看不见。
+                        var colour = foreground;
                         if ((sub & HextileSubrectsColoured) != 0)
                         {
                             var raw = new byte[4];
@@ -652,11 +750,62 @@ public sealed class VncClient : IRemoteSession
     public void RequestFullUpdate() => RequestUpdate(incremental: false);
 
     /// <summary>
-    /// VNC 的尺寸由服务端定,客户端只能靠 SetDesktopSize 碰运气(还要求服务端支持
-    /// 扩展),所以这里什么都不做 —— 窗格继续等比缩放,和以前一样。
+    /// 请求服务端把帧缓冲改成窗格尺寸,做到 1:1 不缩放(画质最锐)。
+    ///
+    /// 走 RFB 的 ExtendedDesktopSize 扩展:客户端发 SetDesktopSize(251),
+    /// 服务端支持就改分辨率并回一个 ExtendedDesktopSize(-228) 矩形确认。
+    /// 支持还没确认时先把请求挂起(确认后补发);服务端不支持(从未回过 -228)
+    /// 则退回等比缩放 —— 那时请求只是挂在 _pending 里,永远不会发出,和以前一样。
     /// </summary>
     public void Resize(int width, int height)
     {
+        if (!_alive || width <= 0 || height <= 0)
+            return;
+
+        if (!_supportsExtendedDesktopSize)
+        {
+            // 首个 -228 还没到:记下来,确认支持后补发。
+            _pendingWidth = width;
+            _pendingHeight = height;
+            return;
+        }
+
+        if (width == _width && height == _height)
+            return;
+
+        _pendingWidth = _pendingHeight = 0;
+        SendSetDesktopSize(width, height);
+    }
+
+    /// <summary>
+    /// 发 SetDesktopSize(251):新帧缓冲宽高 + 一张覆盖全屏的屏幕表(回填服务端给的屏幕 id)。
+    /// </summary>
+    private void SendSetDesktopSize(int width, int height)
+    {
+        lock (_sendLock)
+        {
+            try
+            {
+                _writer.U8(251);
+                _writer.U8(0);          // padding
+                _writer.U16(width);
+                _writer.U16(height);
+                _writer.U8(1);          // number-of-screens
+                _writer.U8(0);          // padding
+                _writer.S32(_screenId); // screen id(回填服务端报的)
+                _writer.U16(0);         // x-position
+                _writer.U16(0);         // y-position
+                _writer.U16(width);     // screen width
+                _writer.U16(height);    // screen height
+                _writer.S32(0);         // flags
+                _writer.Flush();
+                _log($"VNC 请求改分辨率 → {width}x{height}");
+            }
+            catch (Exception ex)
+            {
+                _log($"VNC 请求改分辨率失败: {ex.Message}");
+            }
+        }
     }
 
     public void SendKey(bool down, int keysym)

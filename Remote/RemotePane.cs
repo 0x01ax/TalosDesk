@@ -9,6 +9,8 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using TalosDesk.Rdp;
+using TalosDesk.Vnc;
+using Windows.Win32;
 
 namespace TalosDesk.Remote;
 
@@ -127,6 +129,15 @@ public sealed class RemotePane : Grid, IDisposable
     /// 用户看到的就是「第一次双击是打开文件,第二次变成属性」。
     /// </summary>
     private readonly HashSet<int> _downKeys = [];
+
+    /// <summary>VNC 字符烘进自维护的 Caps 状态:CapsLock 不再发远端(那边会吞),本端自己翻。</summary>
+    private bool _vncCaps;
+
+    /// <summary>烘进按下中的物理 vk → 已发远端的字符 keysym,抬起时按它发抬起。</summary>
+    private readonly Dictionary<int, int> _bakedDown = [];
+
+    // 取证开关:和键盘托管同一个环境变量,逐键落烘进决策。
+    private static readonly bool _kbdTrace = Environment.GetEnvironmentVariable("TALOS_KBD_TRACE") == "1";
     private bool _started;
     private bool _disposed;
     private bool _sawFrame;
@@ -490,8 +501,8 @@ public sealed class RemotePane : Grid, IDisposable
         _status.Text = "正在连接…";
 
         // 画面缩放交给合成器(见 _view 的说明和 UpdateViewTransform)。
-        // 这里不用设 BitmapScalingMode —— Stretch.None 不做重采样,
-        // 缩放是 RenderTransform 在 GPU 上做的,CPU 那条路根本不参与。
+        // 缩放质量按会话挑:连上会话那一刻设(见 Attach 处),VNC 无损源开
+        // HighQuality,RDP 高帧率走 Linear。这里不预设,免得盖掉会话的选择。
         //
         // 光标叠加层按远端像素的分数尺寸摆放,别跟着取整 ——
         // 125%/150% 缩放下取整会让光标热点差半格,点按钮总偏。
@@ -637,6 +648,10 @@ public sealed class RemotePane : Grid, IDisposable
 
         GotKeyboardFocus += (_, _) =>
         {
+            // 烘进的 Caps 初值:接管那一刻本机的 Caps 状态。用户所见即所得,
+            // 远端 Caps 亮不亮不再影响打出什么字符。
+            _vncCaps = (PInvoke.GetAsyncKeyState(0x14) & 1) != 0;
+            _bakedDown.Clear();
             Activated?.Invoke(this);
             KeyboardGrab.Attach(this);
         };
@@ -718,8 +733,10 @@ public sealed class RemotePane : Grid, IDisposable
 
         session.SendKey(true, 0xFFE3);    // Control_L
         session.SendKey(true, 0xFFE9);    // Alt_L
-        session.SendKey(true, 0xFF9F);    // Delete
-        session.SendKey(false, 0xFF9F);
+        // Delete 必须发主键盘的 XK_Delete(0xFFFF)。0xFF9F 是小键盘 Delete,
+        // 服务端做 SAS 判定只认主键盘那个 —— 发错了组合齐了也不触发解锁。
+        session.SendKey(true, 0xFFFF);    // Delete
+        session.SendKey(false, 0xFFFF);
         session.SendKey(false, 0xFFE9);
         session.SendKey(false, 0xFFE3);
     }
@@ -843,6 +860,13 @@ public sealed class RemotePane : Grid, IDisposable
         }
 
         _session = session;
+
+        // 缩放质量按协议挑。VNC 只协商无损编码(Raw/CopyRect/Hextile),源像素是
+        // 干净的,糊只糊在缩小这一步的双线性丢像素上 —— 开 HighQuality(Fant)
+        // 重采样,字边和图标轮廓能认出来。VNC 更新频率低,付得起这份重采样。
+        // RDP 帧率高(60fps 预算 16ms),继续走合成器的 Linear,不抢渲染线程。
+        RenderOptions.SetBitmapScalingMode(_view,
+            session is Vnc.VncClient ? BitmapScalingMode.HighQuality : BitmapScalingMode.Linear);
 
         _session.Frame += OnFrame;
         _session.Status += text => Dispatcher.InvokeAsync(() => _status.Text = text);
@@ -1033,6 +1057,27 @@ public sealed class RemotePane : Grid, IDisposable
         // [DIAG] 临时:窗格尺寸变化的时间点和尺寸。
         AppLog.Write($"[DIAG] 窗格尺寸变了 {ActualWidth:F0}x{ActualHeight:F0} " +
             $"宿主={_host.ActualWidth:F0}x{_host.ActualHeight:F0} 远端={_width}x{_height}");
+
+        // 【★ VNC 不进「等远端确认新尺寸」的锁】
+        //
+        // 这把锁是给 RDP 用的:RDP 改分辨率要一个来回,期间锁住缩放比,
+        // 免得旧分辨率的图被按新比例拉糊。VNC 不上这把锁,原因有二:
+        //   1. 服务端不一定支持 ExtendedDesktopSize(改分辨率)——不支持时远端永远不回
+        //      新尺寸,上锁就会死等 1.5 秒兜底计时器,这期间画面按旧比例摆在新窗格里=「缩放不对」。
+        //   2. 就算支持,与其冻住画面,不如先按当前窗格重摆(可能短暂降采样),
+        //      远端回了新尺寸再一次性 snap 到 1:1 —— 这比冻 1.5 秒更跟手。
+        // 所以 VNC 直接重摆,但仍要按防抖发一次改分辨率请求(现在 VNC 支持 ExtendedDesktopSize 了,
+        // 服务端会把帧缓冲改成窗格尺寸做到 1:1 清晰;不支持的服务端里 Resize 自己会 no-op)。
+        if (_session is Vnc.VncClient)
+        {
+            _awaitingRemoteSize = false;
+            _sizeLockTimer.Stop();
+            UpdateViewTransform();
+            UpdateCursorOverlay();
+            _resizeTimer.Stop();
+            _resizeTimer.Start();
+            return;
+        }
 
         // 尺寸变了,远端还没跟上:这段时间里**锁住缩放比**,等远端确认新尺寸再换。
         // 不锁的话,画面会先被按新比例拉一下(糊),远端换完分辨率又拉一次(再糊一次)。
@@ -1653,6 +1698,108 @@ public sealed class RemotePane : Grid, IDisposable
 
     /// <summary>这个键当前在远端是按下状态吗(键盘托管的状态机查它决定要不要补发抬起)。</summary>
     internal bool IsKeyForwarded(int keysym) => _downKeys.Contains(keysym);
+
+    /// <summary>
+    /// 字符烘进入口(键盘托管状态机回调):VNC 路径把可打印键的最终字符烧进 keysym。
+    ///
+    /// 【为什么】线路时序是对的,但远端 IME/服务端吞 Shift/CapsLock:
+    /// Shift+字母出不来大写、CapsLock 点不亮,而小写是好的。那就让大写和小写
+    /// 一样不依赖远端状态:本端按物理 Shift + 自维护 Caps 算出字符直接发。
+    /// CapsLock 两边沿全吞,只翻本端状态 —— 发过去也是被吞,还留个远端 Caps 幽灵态。
+    /// </summary>
+    internal bool TryBakeKey(GrabState s, int vk, int scan, bool extended, bool up)
+    {
+        if (_session is not VncClient)
+            return false;
+
+        if (vk == 0x14) // CapsLock
+        {
+            if (!up)
+                _vncCaps = !_vncCaps;
+            return true;
+        }
+
+        if (up)
+        {
+            if (!_bakedDown.Remove(vk, out var baked))
+                return false;
+            ForwardKey(false, baked);
+            SyncShiftWithPhysical(s);
+            return true;
+        }
+
+        if (!VncCharBake.IsPrintable(KeyInterop.KeyFromVirtualKey(vk)))
+            return false;
+        // Ctrl/Alt/Win 组合走老路:快捷键与控制字符不能被烘进拆掉。
+        if (ModHeld(s, 0xFFE3, 0xFFE4, 0x11, 0x11)
+            || ModHeld(s, 0xFFE9, 0xFFEA, 0x12, 0x12)
+            || ModHeld(s, 0xFFEB, 0xFFEC, 0x5B, 0x5C))
+            return false;
+
+        var shiftHeld = ShiftSideHeld(s) != 0;
+        var ch = VncCharBake.ToChar(vk, scan, shift: shiftHeld, caps: _vncCaps);
+        if (_kbdTrace)
+            AppLog.Write($"bake vk={vk} scan={scan} shift={shiftHeld} caps={_vncCaps} ch={(int)ch}");
+        if (ch == 0)
+            return false; // 死键/非 ASCII:退回老路径
+
+        // 大小写已在字符里:远端 Shift 放掉、Pending 里的 Shift 取消,
+        // 不让远端 IME 吞到单独一个 Shift 事件(吞一个就翻一次中英文,污染后续输入)。
+        DropServerShift();
+        foreach (var mod in new[] { 0xFFE1, 0xFFE2 })
+            if (s.Pending.Remove(mod))
+                s.UsedLocal.Add(mod);
+
+        _bakedDown[vk] = ch;
+        ForwardKey(true, ch);
+        return true;
+    }
+
+    /// <summary>把远端 Shift 对齐物理状态:烘进扣下了可打印键的 Shift,
+    /// Shift+方向键/Shift+点击的选择还得靠远端 Shift 按着。</summary>
+    internal void SyncShiftWithPhysical(GrabState s)
+    {
+        var held = ShiftSideHeld(s);
+        if (held != 0 && !_downKeys.Contains(held))
+            ForwardKey(true, held);
+        foreach (var mod in new[] { 0xFFE1, 0xFFE2 })
+            if (mod != held && _downKeys.Contains(mod))
+                ForwardKey(false, mod);
+    }
+
+    /// <summary>
+    /// Shift 按着没有:先查托管状态机(Pending + 已转发),再查物理异步态。
+    /// 钩子吞掉击键后键状态不再更新,GetAsyncKeyState 对被吞的修饰键是瞎的 ——
+    /// 只查它的话 Shift+字母会烘成小写(用户主诉的原样复现)。
+    /// 返回按住的那边的 keysym(0xFFE1/0xFFE2),没按 0。
+    /// </summary>
+    private static int ShiftSideHeld(GrabState s)
+    {
+        if (s.Pending.Contains(0xFFE1) || s.IsForwarded(0xFFE1))
+            return 0xFFE1;
+        if (s.Pending.Contains(0xFFE2) || s.IsForwarded(0xFFE2))
+            return 0xFFE2;
+        if (Held(0xA0))
+            return 0xFFE1;
+        if (Held(0xA1))
+            return 0xFFE2;
+        return 0;
+    }
+
+    /// <summary>Ctrl/Alt/Win 同理:状态机里挂着或物理按着都算按着。</summary>
+    private static bool ModHeld(GrabState s, int ks1, int ks2, int vk1, int vk2) =>
+        s.Pending.Contains(ks1) || s.IsForwarded(ks1)
+        || s.Pending.Contains(ks2) || s.IsForwarded(ks2)
+        || Held(vk1) || Held(vk2);
+
+    private void DropServerShift()
+    {
+        foreach (var mod in new[] { 0xFFE1, 0xFFE2 })
+            if (_downKeys.Contains(mod))
+                ForwardKey(false, mod);
+    }
+
+    private static bool Held(int vk) => (PInvoke.GetAsyncKeyState(vk) & 0x8000) != 0;
 
     /// <summary>
     /// 键盘托管的转发出口:低层钩子吞掉的击键从这里发给远端。
