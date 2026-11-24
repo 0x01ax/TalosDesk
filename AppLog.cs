@@ -230,4 +230,24 @@ internal static class AppLog
 
     private static StreamWriter Open(string path) =>
         new(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite));
+
+    /// <summary>
+    /// 以读写共享读日志。追加句柄是常驻的,而 File.ReadLines/ReadAllText 默认
+    /// FileShare.Read —— 读方的共享模式不容纳已存在的写句柄,会报「文件被占用」。
+    /// 面板与助手工具读日志统一走这里,别再各写各的打开方式。
+    /// </summary>
+    internal static IEnumerable<string> ReadLines() => ReadLines(FilePath);
+
+    /// <summary>路径重载是给测试留的缝:不碰全局状态,并行测试互不干扰。</summary>
+    internal static IEnumerable<string> ReadLines(string path)
+    {
+        if (!File.Exists(path))
+            yield break;
+
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = new StreamReader(fs, Encoding.UTF8);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+            yield return line;
+    }
 }
