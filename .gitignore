@@ -17,6 +17,7 @@ rdpcheck.png
 tools/**/*.ps1
 tools/**/*.cmd
 !tools/build.ps1
+!tools/build-single.ps1
 !tools/make-setup.ps1
 !tools/capture-window.ps1
 tools/artifacts/
