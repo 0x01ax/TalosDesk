@@ -270,6 +270,8 @@ TalosDesk/
     relay.py             本机 TCP 直通转发,真机演练里那个"能杀掉的中间盒"
     test.ps1             跑单元测试(可选 -Filter / -NoBuild)
     build.ps1            发布 + 组装免安装目录 + 压缩
+    build-single.ps1     单文件加固版(自包含 + Obfuscar 混淆)
+    obfuscar.xml         混淆白名单:UI/序列化命名空间保留原名
     make-setup.ps1       打安装包 exe
     installer/           安装器源码与卸载脚本
   TalosDesk.Tests/        xunit 测试工程:主工程以 InternalsVisibleTo 暴露内部类型
@@ -328,6 +330,7 @@ dotnet test TalosDesk.Tests\TalosDesk.Tests.csproj --filter FullyQualifiedName~L
 .\tools\build.ps1 -NoZip       # 只刷新免安装目录(开发阶段)
 .\tools\build.ps1             # 免安装目录 + 同名 zip(分发用)
 .\tools\build.ps1 -Setup       # 再加一个 TalosDesk-<版本>-setup.exe
+.\tools\build-single.ps1      # 单文件加固版 TalosDesk-<版本>-single.exe
 ```
 
 打包前会查进程占用:程序开着会直接报“先关掉再打包”,不会留下删一半的目录。
@@ -347,6 +350,18 @@ apphost:工作目录正好等于程序目录时(双击就是这种)宿主会判�
 开始菜单快捷方式,写卸载项;卸载跑安装目录里的 `uninstall.cmd`。
 
 要出压缩单文件,用 `-SingleFile`;第一次要能访问 NuGet 拉 runtime pack,之后走本地缓存。
+
+**单文件加固版**(`tools/build-single.ps1`):自包含单文件 + Obfuscar 改名混淆,
+一个 exe 双击即用,目标机不用装 .NET。流程是测试门禁 → 编译 → 混淆 bin 里的
+TalosDesk.dll → `publish --no-build` 把混淆后的 dll 打进单文件(顺序不能反)。
+混淆规则在 `tools/obfuscar.xml`:只改纯逻辑命名空间(Ssh/Rdp/Terminal/Sessions/
+Net/Remote/Vnc,918 个类型);UI 胶水层与 JSON 序列化类保留原名 —— BAML 按原名
+引用 code-behind/x:Name/事件处理器,System.Text.Json 反射属性名读写磁盘,
+这两类改名即坏。混淆映射落 `artifacts/obf-out/Mapping.txt`,排错留档不随包分发。
+防护边界实话:改名抬高反编译阅读成本、单文件 bundle 抬高静态分析成本,
+但不防决心破解(无反调试/防篡改/字符串加密,解包后 IL 仍可读);
+要更强得上商业壳(.NET Reactor / VMProtect 一类)。单文件混淆版同样跑
+`verify-t4.ps1 -Exe artifacts\single\TalosDesk.exe` 全量 44 项验收。
 
 ## 验证记录
 

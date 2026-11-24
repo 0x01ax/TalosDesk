@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Talos Desk 混淆规则(Obfuscar.GlobalTool,命令 obfuscar.console)。
+
+  原则:只改「纯逻辑」命名空间的名字;UI 胶水层与序列化类原样保留 ——
+  BAML(XAML 编译产物)按原名引用 code-behind 类型、x:Name 字段、事件处理器;
+  System.Text.Json 反射属性名读写用户目录里的 json。这两类改名即坏,且坏得安静。
+
+  保留名单(name 带 * 通配子命名空间;不带 * 是精确匹配,不会误伤子空间):
+    TalosDesk          根:MainWindow/App/偏好/快捷键目录(XAML + JSON)
+    TalosDesk.Agent*   面板/设置/知识库(XAML + JSON DTO)
+    TalosDesk.Chrome*  窗口框架控件(XAML)
+    TalosDesk.Hosts*   设备对话框 + 各 store 的 JSON DTO
+    TalosDesk.Views*   各视图(XAML)
+    TalosDesk.Theming* 主题资源
+    Windows.Win32*   CsWin32 生成的互操作样板(vtable/Guid 敏感,也不是核心 IP)
+
+  混淆对象:Ssh / Rdp / Terminal / Sessions / Net / Remote / Vnc ——
+  协议实现与终端引擎,真正体现工作量的部分。KeepPublicApi=false 连公开类型一起改:
+  没有外部程序集按名字引用它们(测试/探针工程编的是未混淆的源码)。
+
+  相对路径以本文件所在目录(tools)为基准解析。
+-->
+<Obfuscator>
+  <Var name="InPath" value="$(ProjectFileDirectory)\..\bin\Release\net10.0-windows\win-x64" />
+  <Var name="OutPath" value="$(ProjectFileDirectory)\..\artifacts\obf-out" />
+  <Var name="KeepPublicApi" value="false" />
+  <Var name="HidePublicApi" value="true" />
+  <Var name="HidePrivateApi" value="true" />
+  <Var name="RenameProperties" value="true" />
+  <Var name="RenameEvents" value="true" />
+  <Var name="RenameFields" value="true" />
+  <Var name="UseUnicodeNames" value="true" />
+  <Module file="$(InPath)\TalosDesk.dll">
+    <SkipNamespace name="TalosDesk" />
+    <SkipNamespace name="TalosDesk.Agent*" />
+    <SkipNamespace name="TalosDesk.Chrome*" />
+    <SkipNamespace name="TalosDesk.Hosts*" />
+    <SkipNamespace name="TalosDesk.Views*" />
+    <SkipNamespace name="TalosDesk.Theming*" />
+    <SkipNamespace name="Windows.Win32*" />
+  </Module>
+</Obfuscator>
