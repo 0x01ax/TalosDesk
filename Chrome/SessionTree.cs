@@ -628,7 +628,7 @@ public partial class SessionTree : UserControl
             Style = (Style)FindResource("TreeItem"),
             Content = row,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            ToolTip = $"{host.Target} · {host.ProtocolName}(双击连接)",
+            ToolTip = $"{host.Target} · {host.ProtocolName}",
             // 拖拽检测在树级预览事件里靠 Tag 认出主机行 —— 见 OnTreePreviewMouseLeftButtonDown。
             Tag = host,
         };

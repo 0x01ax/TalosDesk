@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -65,8 +66,34 @@ internal static class KeyboardGrab
     private static readonly GrabState _state = new();
     private static HashSet<(int Vk, byte Mods)> _passthrough = [];
 
+    // 钩子心跳:每次回调都刷新。低层钩子挂在 UI 线程消息循环上,UI 线程一旦被
+    // 重活(整幅重缩)卡过超时阈值,Windows 会静默摘除钩子 —— 句柄还在、回调不再来。
+    // 超过 500ms 没心跳就认定钩子已死,RemotePane 据此走 WPF 兜底,不再「只吞不转发」。
+    private static long _lastHookTick;
+
+    /// <summary>钩子是否还活着(最近 500ms 内有过回调)。接管但钩子已死时返回 false。</summary>
+    internal static bool HookAlive =>
+        _target is not null
+        && Stopwatch.GetTimestamp() - _lastHookTick < Stopwatch.Frequency / 2;
+
     /// <summary>钩子是否正接管这个窗格:接管时 WPF 层的 KeyDown/KeyUp 不再转发,只走钩子。</summary>
     internal static bool IsAttached(RemotePane pane) => ReferenceEquals(_target, pane);
+
+    /// <summary>
+    /// 心跳断了就重装一次钩子(句柄可能已被 Windows 静默作废,非空但不再回调)。
+    /// UI 线程调。装成功后刷心跳,避免连续击键反复重装;装失败不刷,
+    /// 下一键继续走 WPF 兜底,不会「吞了又不转发」。
+    /// </summary>
+    internal static void ReviveIfDead()
+    {
+        if (_target is null || HookAlive)
+            return;
+        Uninstall();
+        Install();
+        if (!_hook.IsNull)
+            _lastHookTick = Stopwatch.GetTimestamp();
+        AppLog.Write($"键盘托管钩子心跳中断,已重装 hook={!_hook.IsNull}");
+    }
 
     /// <summary>
     /// 接管期间用户物理按着的修饰键(挂起的 + 已转发远端的)。
@@ -114,7 +141,12 @@ internal static class KeyboardGrab
 
     internal static void Attach(RemotePane pane)
     {
+        // 钩子可能被 Windows 按超时静默摘过(句柄失效):接管前发现没了就重装。
+        if (_hook.IsNull)
+            Install();
+
         _target = pane;
+        _lastHookTick = Stopwatch.GetTimestamp();
         var source = System.Windows.PresentationSource.FromVisual(pane) as HwndSource;
         _targetHwnd = source is null ? default : new HWND(source.Handle);
         _state.Pending.Clear();
@@ -142,6 +174,26 @@ internal static class KeyboardGrab
     internal static void RefreshPassthrough() =>
         _passthrough = BuildPassthrough(ShortcutCatalog.All
             .Select(a => AppPreferences.Instance.GetShortcut(a.Id, a.DefaultGesture)));
+
+    /// <summary>这个 (虚拟键, 修饰掩码) 是不是本应用快捷键(直通本地、不发远端)。
+    /// 钩子失效走 WPF 兜底时靠它区分:直通键留给本地,其余才转发远端。</summary>
+    internal static bool IsPassthrough(int vk, byte mods) => _passthrough.Contains((vk, mods));
+
+    /// <summary>WPF 口径的直通判断(钩子失效走兜底时用):按键 + 当前修饰键折成
+    /// 和直通集合一致的 (vk, mods) 再比对。钩子死着时物理修饰键没被吞,
+    /// Keyboard.Modifiers 是准的,不用再补 HeldModifiers。</summary>
+    internal static bool IsPassthrough(Key key, ModifierKeys modifiers)
+    {
+        var vk = KeyInterop.VirtualKeyFromKey(key);
+        if (vk == 0)
+            return false;
+        byte mods = 0;
+        if ((modifiers & ModifierKeys.Control) != 0) mods |= ModCtrl;
+        if ((modifiers & ModifierKeys.Alt) != 0) mods |= ModAlt;
+        if ((modifiers & ModifierKeys.Shift) != 0) mods |= ModShift;
+        if ((modifiers & ModifierKeys.Windows) != 0) mods |= ModWin;
+        return _passthrough.Contains((vk, mods));
+    }
 
     /// <summary>把「Ctrl+T」这类键位文本翻成 (虚拟键, 修饰掩码) 集合。</summary>
     internal static HashSet<(int Vk, byte Mods)> BuildPassthrough(IEnumerable<string> gestures)
@@ -185,6 +237,10 @@ internal static class KeyboardGrab
     {
         if (nCode < 0 || _target is null)
             return PInvoke.CallNextHookEx(_hook, nCode, wParam, lParam);
+
+        // 回调来了就是活着 —— 心跳在闸门前刷:鼠标移出窗口时钩子只放行不吞,
+        // 若只在吞键时刷,静止 500ms 就会被误判成钩子已死。
+        _lastHookTick = Stopwatch.GetTimestamp();
 
         var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
 
@@ -231,6 +287,10 @@ internal static class KeyboardGrab
             return false;
         return pt.X >= rc.left && pt.X < rc.right && pt.Y >= rc.top && pt.Y < rc.bottom;
     }
+
+    /// <summary>闸门当前是否成立(前台窗口 + 光标在窗内)。不成立时钩子放行击键,
+    /// WPF 层看到键就得自己转发,不能按「钩子已吞」处理。</summary>
+    internal static bool InScope() => _target is not null && InGrabScope();
 
     /// <summary>
     /// 状态机本体(纯逻辑,单测直接喂事件序列)。返回 true = 吞掉,本地不再看到这个键。

@@ -41,13 +41,24 @@
         </Border>
 
         <Grid Grid.Row="1">
-            <ScrollViewer x:Name="DialogScroll" VerticalScrollBarVisibility="Auto"
-                          Margin="10,8,10,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="16" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <!-- 轮次导航轨:每个用户轮次一颗引导点,悬停预览、点击跳回当时 QA。 -->
+            <ScrollViewer x:Name="RailScroll" Grid.Column="0" Margin="4,12,0,0"
+                          VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel x:Name="TurnRail" />
+            </ScrollViewer>
+
+            <ScrollViewer x:Name="DialogScroll" Grid.Column="1" VerticalScrollBarVisibility="Auto"
+                          Margin="2,8,10,0">
                 <StackPanel x:Name="Dialog" />
             </ScrollViewer>
 
             <!-- 历史抽屉:盖在对话区上,搜索 + 列表 + 关闭 -->
-            <Border x:Name="HistoryDrawer" Background="{DynamicResource BgElevBrush}"
+            <Border x:Name="HistoryDrawer" Grid.ColumnSpan="2" Background="{DynamicResource BgElevBrush}"
                     BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
                     Margin="8,8,8,0" Visibility="Collapsed" Panel.ZIndex="5">
                 <Grid Margin="12,10">

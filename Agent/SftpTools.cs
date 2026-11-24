@@ -71,6 +71,41 @@ public static class SftpTools
         }
         """;
 
+    private const string MkdirSchema = """
+        {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "description": "SSH 会话的 id 或标题" },
+            "path": { "type": "string", "description": "要新建的远端目录绝对路径" }
+          },
+          "required": ["session", "path"]
+        }
+        """;
+
+    private const string DeleteSchema = """
+        {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "description": "SSH 会话的 id 或标题" },
+            "path": { "type": "string", "description": "要删除的远端文件/目录绝对路径" },
+            "directory": { "type": "boolean", "description": "删的是目录时填 true(目录须为空),默认 false 删文件" }
+          },
+          "required": ["session", "path"]
+        }
+        """;
+
+    private const string RenameSchema = """
+        {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "description": "SSH 会话的 id 或标题" },
+            "old_path": { "type": "string", "description": "远端原绝对路径" },
+            "new_path": { "type": "string", "description": "远端新绝对路径" }
+          },
+          "required": ["session", "old_path", "new_path"]
+        }
+        """;
+
     public static readonly IReadOnlyList<ToolSpec> Specs = new[]
     {
         new ToolSpec("sftp_list", "列出 SSH 主机上指定目录的文件(名称/类型/大小/修改时间)。", ListSchema),
@@ -78,6 +113,9 @@ public static class SftpTools
         new ToolSpec("sftp_write", "把文本内容整文件写入 SSH 主机(覆盖)。", WriteSchema),
         new ToolSpec("sftp_upload", "把本机文件上传到 SSH 主机。", UploadSchema),
         new ToolSpec("sftp_download", "把 SSH 主机上的文件下载到本机。", DownloadSchema),
+        new ToolSpec("sftp_mkdir", "在 SSH 主机上新建目录。", MkdirSchema),
+        new ToolSpec("sftp_delete", "删除 SSH 主机上的文件或空目录。不可撤销,先跟用户确认。", DeleteSchema),
+        new ToolSpec("sftp_rename", "重命名/移动 SSH 主机上的文件或目录。", RenameSchema),
     };
 
     public static async Task<string> ExecuteAsync(ToolCall call, ToolContext context, CancellationToken ct)
@@ -181,6 +219,32 @@ public static class SftpTools
                 var local = Require(args, "local_path");
                 client.Download(remote, local, null, ct);
                 return $"已下载 {remote} → {local}";
+            }
+
+            case "sftp_mkdir":
+            {
+                var path = Require(args, "path");
+                client.CreateDirectory(path);
+                return $"已新建目录 {path}";
+            }
+
+            case "sftp_delete":
+            {
+                var path = Require(args, "path");
+                var isDir = args.TryGetProperty("directory", out var dv) && dv.ValueKind == JsonValueKind.True;
+                if (isDir)
+                    client.DeleteDirectory(path);
+                else
+                    client.DeleteFile(path);
+                return $"已删除 {(isDir ? "目录" : "文件")} {path}";
+            }
+
+            case "sftp_rename":
+            {
+                var old = Require(args, "old_path");
+                var @new = Require(args, "new_path");
+                client.Rename(old, @new);
+                return $"已重命名 {old} → {@new}";
             }
 
             default:

@@ -158,7 +158,7 @@
                     <Button x:Name="AddCustomButton" Grid.Column="1" Style="{StaticResource FlatButton}"
                             Content="＋" Width="32" Margin="6,0,0,0" Padding="0"
                             Click="OnAddCustom" Foreground="{DynamicResource TextDimBrush}"
-                            ToolTip="添加自定义厂商(可加多个)" />
+                            ToolTip="添加自定义厂商" />
                     <Button x:Name="RemoveCustomButton" Grid.Column="2" Style="{StaticResource FlatButton}"
                             Content="删除" Margin="6,0,0,0" Padding="8,0"
                             Click="OnRemoveCustom" Foreground="{DynamicResource TextDimBrush}"
@@ -269,6 +269,8 @@
                 <TextBlock Text="单轮最多工具往返次数" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
                 <TextBox x:Name="StepsBox" Style="{StaticResource FieldBox}" Width="90"
                          HorizontalAlignment="Left" />
+                <TextBlock Text="1–64,默认 24。耗尽时模型会总结进度收尾,不会戛然而止。" FontSize="11"
+                           Margin="0,5,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
                 <!-- 视觉模型:可折叠,不配则 RDP/VNC 操作工具禁用 -->
                 <TextBlock x:Name="VisionHeader" Text="视觉模型(可选,点击展开)"

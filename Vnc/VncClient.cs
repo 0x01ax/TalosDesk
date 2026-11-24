@@ -11,16 +11,18 @@ namespace TalosDesk.Vnc;
 /// <summary>
 /// 自研的 VNC(RFB 3.3 / 3.7 / 3.8)客户端,不外挂任何 VNC 程序或第三方库。
 ///
-/// 只做「能看能操作」这一层:握手、VNC 认证、ServerInit、Raw / CopyRect / Hextile
-/// 三种编码、DesktopSize / ExtendedDesktopSize 自适应(后者还能主动请求改远端分辨率
+/// 只做「能看能操作」这一层:握手、VNC 认证、ServerInit、Tight / ZRLE / Raw / CopyRect / Hextile
+/// 五种编码、DesktopSize / ExtendedDesktopSize 自适应(后者还能主动请求改远端分辨率
 /// 做到 1:1 不缩放),输入走 KeyEvent / PointerEvent。
-/// ZRLE、Tight、Cursor 伪编码没协商,所以服务端不会发过来。
+/// Cursor 伪编码没协商,所以服务端不会发过来。
 /// </summary>
 public sealed class VncClient : IRemoteSession
 {
     private const int EncodingRaw = 0;
     private const int EncodingCopyRect = 1;
     private const int EncodingHextile = 5;
+    private const int EncodingTight = 7;
+    private const int EncodingZrle = 16;
     private const int EncodingDesktopSize = -223;
     private const int EncodingExtendedDesktopSize = -228;
     private const int EncodingLastRect = -224;
@@ -53,6 +55,12 @@ public sealed class VncClient : IRemoteSession
     private readonly byte[] _hextileBackground = new byte[4];
     private readonly byte[] _hextileForeground = new byte[4];
 
+    /// <summary>Tight 的四条 zlib 流跨矩形持久,解码器要活得跟连接一样久。</summary>
+    private readonly VncTightDecoder _tight = new();
+
+    /// <summary>ZRLE 的一条 zlib 流同样跨矩形持久。</summary>
+    private readonly VncZrleDecoder _zrle = new();
+
     /// <summary>
     /// 服务端是否支持 ExtendedDesktopSize(-228)—— 也就是能不能改远端分辨率。
     ///
@@ -62,6 +70,7 @@ public sealed class VncClient : IRemoteSession
     /// 不支持的服务端不认这条消息,发了轻则被忽略、重则断流。
     /// </summary>
     private bool _supportsExtendedDesktopSize;
+    private bool _desktopResizeSupportChecked;
 
     /// <summary>服务端报的第一个屏幕 id。发 SetDesktopSize 时原样回填,免得布局对不上被拒。</summary>
     private int _screenId;
@@ -352,7 +361,11 @@ public sealed class VncClient : IRemoteSession
         {
             _writer.U8(2);
             _writer.U8(0);
-            _writer.U16(6);
+            _writer.U16(8);
+            // 偏好顺序:服务端从上往下挑第一个支持的。Tight 带宽最省,放最前;
+            // ZRLE 次之(不支持 Tight 的服务端大多有它),再才是裸像素系。
+            _writer.S32(EncodingTight);
+            _writer.S32(EncodingZrle);
             _writer.S32(EncodingRaw);
             _writer.S32(EncodingCopyRect);
             _writer.S32(EncodingHextile);
@@ -476,6 +489,18 @@ public sealed class VncClient : IRemoteSession
                 case EncodingHextile:
                     ReadHextile(x, y, w, h);
                     break;
+                case EncodingTight:
+                {
+                    var block = _tight.Read(_reader, w, h);
+                    Blit(x, y, w, h, block, w * 4);
+                    break;
+                }
+                case EncodingZrle:
+                {
+                    var block = _zrle.Read(_reader, w, h);
+                    Blit(x, y, w, h, block, w * 4);
+                    break;
+                }
                 case EncodingDesktopSize:
                     ApplyDesktopSize(w, h);
                     resized = true;
@@ -500,6 +525,13 @@ public sealed class VncClient : IRemoteSession
             minY = Math.Min(minY, y);
             maxX = Math.Max(maxX, x + w);
             maxY = Math.Max(maxY, y + h);
+        }
+
+        if (!_desktopResizeSupportChecked)
+        {
+            _desktopResizeSupportChecked = true;
+            if (!_supportsExtendedDesktopSize)
+                _log("VNC 服务端不支持 ExtendedDesktopSize,固定分辨率将整窗适配");
         }
 
         if (resized)
@@ -871,5 +903,7 @@ public sealed class VncClient : IRemoteSession
 
         // 关流就够:HostLink 会按反序把底下的 socket / 跳板隧道一起拆掉。
         _link?.Dispose();
+        _tight.Dispose();
+        _zrle.Dispose();
     }
 }

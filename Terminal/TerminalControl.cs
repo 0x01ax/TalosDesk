@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -57,6 +59,11 @@ public sealed class TerminalControl : FrameworkElement
     private int _focusRow;
     private int _focusCol;
 
+    /// <summary>Ctrl+悬停压着的链接(绝对行 + 列区间),画下划线用;-1 表示没压着。</summary>
+    private int _hoverLinkRow = -1;
+    private int _hoverLinkStart;
+    private int _hoverLinkEnd;
+
     /// <summary>用户按键产生的输入(已转成终端序列,如 "\r"、"\x1b[A")。</summary>
     public event Action<string>? Input;
 
@@ -65,6 +72,9 @@ public sealed class TerminalControl : FrameworkElement
 
     /// <summary>用户按了 Ctrl+F。查找条长什么样、画在哪由宿主决定,这里只报一声。</summary>
     public event Action? SearchRequested;
+
+    /// <summary>用户 Ctrl+滚轮改了字号。宿主据此存偏好,新会话/重启后仍是这个字号。</summary>
+    public event Action<double>? FontSizeZoomed;
 
     public TerminalControl()
     {
@@ -78,6 +88,10 @@ public sealed class TerminalControl : FrameworkElement
 
         _typeface = BuildTypeface(MonoFont);
         _screen = new VtScreen(80, 24);
+
+        // 对端查询(CPR/DA/颜色/DECRQSS)的应答直接上线:vim 启动会连发一串,
+        // 不应答它的真彩/光标形状探测只能干等超时,表现出来就是「进 vim 卡一下」。
+        _screen.Reply += seq => Input?.Invoke(seq);
 
         // 覆盖层永远在最上;行视觉插在它前面,见 EnsureRowVisuals。
         _visuals = new VisualCollection(this) { _overlay };
@@ -164,11 +178,11 @@ public sealed class TerminalControl : FrameworkElement
 
     public static readonly DependencyProperty BackgroundProperty =
         DependencyProperty.Register(nameof(Background), typeof(Brush), typeof(TerminalControl),
-            new FrameworkPropertyMetadata(Brushes.Black, FrameworkPropertyMetadataOptions.AffectsRender));
+            new FrameworkPropertyMetadata(Brushes.Black, FrameworkPropertyMetadataOptions.AffectsRender, OnPaletteChanged));
 
     public static readonly DependencyProperty ForegroundProperty =
         DependencyProperty.Register(nameof(Foreground), typeof(Brush), typeof(TerminalControl),
-            new FrameworkPropertyMetadata(Brushes.WhiteSmoke, FrameworkPropertyMetadataOptions.AffectsRender));
+            new FrameworkPropertyMetadata(Brushes.WhiteSmoke, FrameworkPropertyMetadataOptions.AffectsRender, OnPaletteChanged));
 
     public static readonly DependencyProperty CursorBrushProperty =
         DependencyProperty.Register(nameof(CursorBrush), typeof(Brush), typeof(TerminalControl),
@@ -490,6 +504,7 @@ public sealed class TerminalControl : FrameworkElement
         {
             DrawSelection(dc, top, cols, rows);
             DrawSearchHits(dc, top, rows);
+            DrawHoverLink(dc, top, rows);
 
             // 回滚指示条:贴在右边缘,半透明,不去挤网格列数。
             if (_screen.HistoryCount > 0)
@@ -680,20 +695,66 @@ public sealed class TerminalControl : FrameworkElement
         return (thumbHeight, Math.Clamp(ratio * travel, 0, travel));
     }
 
+    /// <summary>Ctrl+悬停的链接画一条下划线:光有手型光标还不够,得看得出压着的是哪一段。</summary>
+    private void DrawHoverLink(DrawingContext dc, int top, int rows)
+    {
+        if (_hoverLinkRow < 0)
+            return;
+
+        // Ctrl 松手就收掉下划线(重绘由闪烁/输出节拍带起来,延迟不超过一帧)。
+        if ((Keyboard.Modifiers & ModifierKeys.Control) == 0)
+        {
+            _hoverLinkRow = -1;
+            return;
+        }
+
+        var y = _hoverLinkRow - top;
+        if (y < 0 || y >= rows)
+            return;
+
+        var baseline = (y + 1) * _cellHeight - 1.5;
+        dc.DrawLine(new Pen(Foreground, 1),
+            new Point(_hoverLinkStart * _cellWidth, baseline),
+            new Point((_hoverLinkEnd + 1) * _cellWidth, baseline));
+    }
+
     private void DrawCursor(DrawingContext dc)
     {
         // 往回翻的时候不显示光标,否则会以为光标停在了历史里。
-        if (_scrollOffset != 0 || !IsKeyboardFocusWithin)
+        // ?25l 藏光标(vim/less 全屏时)也不画 —— 真光标叠在 TUI 界面上很碍眼。
+        if (_scrollOffset != 0 || !IsKeyboardFocusWithin || !_screen.CursorVisible)
             return;
 
         var cx = _screen.CursorX * _cellWidth;
         var cy = _screen.CursorY * _cellHeight;
-        var rect = new Rect(cx, cy, _cellWidth, Math.Max(2, _cellHeight - 1));
 
-        if (_blinkOn)
+        // DECSCUSR:1/2 块、3/4 下划线、5/6 竖条;奇数闪偶数常亮。
+        // vim 切插入模式会把光标改成竖条,全画成块就看不出模式了。
+        var rect = _screen.CursorShape switch
+        {
+            3 or 4 => new Rect(cx, cy + _cellHeight - 3, _cellWidth, 2),
+            5 or 6 => new Rect(cx, cy, 2, Math.Max(2, _cellHeight - 1)),
+            _ => new Rect(cx, cy, _cellWidth, Math.Max(2, _cellHeight - 1)),
+        };
+
+        if (_blinkOn || _screen.CursorShape is 2 or 4 or 6)
             dc.DrawRectangle(CursorBrush, null, rect);
         else
             dc.DrawRectangle(null, new Pen(CursorBrush, 1), rect);
+    }
+
+    /// <summary>主题色同步进 VtScreen:OSC 10/11 颜色查询要答当前真在用的前/背景色。</summary>
+    private static void OnPaletteChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is not TerminalControl control || e.NewValue is not SolidColorBrush brush)
+            return;
+
+        var c = brush.Color;
+        var rgb = ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
+        if (e.Property == BackgroundProperty)
+            control._screen.DefaultBackground = rgb;
+        else if (e.Property == ForegroundProperty)
+            control._screen.DefaultForeground = rgb;
     }
 
     /// <summary>选中区域的纯文本,没选中时是空串。</summary>
@@ -838,10 +899,63 @@ public sealed class TerminalControl : FrameworkElement
         return (_screen.HistoryCount - _scrollOffset + row, col);
     }
 
+    // ---- 鼠标上报(xterm 协议)----
+    //
+    // 对端开了 ?1000/?1002/?1003 之后鼠标归对端应用(vim 点哪摆哪、less 点击、
+    // mc 拖拽);Shift 按住时让位给本地选区,这是各家终端的通行约定。
+    private int _mouseButtons; // 位 0 左 1 右 2 中
+    private int _lastMouseCol = -1;
+    private int _lastMouseRow = -1;
+
+    private bool MouseReporting => _screen.MouseClicks || _screen.MouseDrag || _screen.MouseAnyMove;
+
+    private bool MouseHeldByApp => MouseReporting && (Keyboard.Modifiers & ModifierKeys.Shift) == 0;
+
+    /// <summary>屏内 1 起坐标,鼠标协议要的就是这个(不是含历史的绝对行)。</summary>
+    private (int Col, int Row) PointToCell1(Point p)
+    {
+        var col = Math.Clamp((int)(p.X / _cellWidth), 0, _screen.Cols - 1) + 1;
+        var row = Math.Clamp((int)(p.Y / _cellHeight), 0, _screen.Rows - 1) + 1;
+        return (col, row);
+    }
+
+    private void SendMouse(int button, bool pressed, bool motion, Point p)
+    {
+        var (col, row) = PointToCell1(p);
+
+        // 移动报告按格子去重:像素级 MouseMove 洪水不该原样翻译成序列洪水。
+        if (motion && col == _lastMouseCol && row == _lastMouseRow)
+            return;
+        _lastMouseCol = col;
+        _lastMouseRow = row;
+        Send(TerminalMouseSeq.Encode(button, pressed, motion, col, row, _screen.MouseSgr));
+    }
+
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
         Focus();
+
+        // Ctrl+点击开链接:只在本地接管鼠标时生效,不抢选区也不发给对端。
+        if (!MouseHeldByApp && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            var url = UrlAtPoint(e.GetPosition(this));
+            if (url is not null)
+            {
+                OpenUrl(url);
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (MouseHeldByApp)
+        {
+            _mouseButtons |= 1;
+            SendMouse(TerminalMouseSeq.Left, true, false, e.GetPosition(this));
+            CaptureMouse();
+            e.Handled = true;
+            return;
+        }
 
         var (row, col) = PointToCell(e.GetPosition(this));
         _anchorRow = row;
@@ -858,8 +972,27 @@ public sealed class TerminalControl : FrameworkElement
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (!_dragging)
+
+        if (MouseHeldByApp && _mouseButtons != 0 && _screen.MouseDrag)
+        {
+            var button = (_mouseButtons & 1) != 0 ? TerminalMouseSeq.Left
+                : (_mouseButtons & 2) != 0 ? TerminalMouseSeq.Right
+                : TerminalMouseSeq.Middle;
+            SendMouse(button, true, true, e.GetPosition(this));
             return;
+        }
+
+        if (MouseHeldByApp && _mouseButtons == 0 && _screen.MouseAnyMove)
+        {
+            SendMouse(3, true, true, e.GetPosition(this));
+            return;
+        }
+
+        if (!_dragging)
+        {
+            UpdateHoverLink(e.GetPosition(this));
+            return;
+        }
 
         var (row, col) = PointToCell(e.GetPosition(this));
         if (row == _focusRow && col == _focusCol)
@@ -874,6 +1007,16 @@ public sealed class TerminalControl : FrameworkElement
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonUp(e);
+
+        if ((_mouseButtons & 1) != 0)
+        {
+            _mouseButtons &= ~1;
+            SendMouse(TerminalMouseSeq.Left, false, false, e.GetPosition(this));
+            ReleaseMouseCapture();
+            e.Handled = true;
+            return;
+        }
+
         if (!_dragging)
             return;
 
@@ -884,9 +1027,167 @@ public sealed class TerminalControl : FrameworkElement
         e.Handled = true;
     }
 
+    protected override void OnMouseRightButtonDown(MouseButtonEventArgs e)
+    {
+        base.OnMouseRightButtonDown(e);
+        if (!MouseHeldByApp)
+            return;
+
+        _mouseButtons |= 2;
+        SendMouse(TerminalMouseSeq.Right, true, false, e.GetPosition(this));
+        e.Handled = true;
+    }
+
+    protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseRightButtonUp(e);
+        if ((_mouseButtons & 2) != 0)
+        {
+            _mouseButtons &= ~2;
+            SendMouse(TerminalMouseSeq.Right, false, false, e.GetPosition(this));
+            e.Handled = true;
+            return;
+        }
+
+        // 远端没接管鼠标时右键归本地:弹上下文菜单(复制/粘贴/全选/查找/清屏)。
+        // 远端开了鼠标上报时右键归对端应用;Shift 按住让位本地,与左键选区同约定。
+        if (!MouseHeldByApp)
+        {
+            ShowContextMenu();
+            e.Handled = true;
+        }
+    }
+
+    // ---- 右键菜单 ----
+
+    private void ShowContextMenu()
+    {
+        var menu = BuildContextMenu();
+        menu.PlacementTarget = this;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+        menu.IsOpen = true;
+    }
+
+    /// <summary>菜单内容单独建不开弹,测试能钉条目与禁用态。</summary>
+    internal ContextMenu BuildContextMenu()
+    {
+        var menu = new ContextMenu();
+        if (TryFindResource("MenuDark") is Style menuStyle)
+            menu.Style = menuStyle;
+
+        var copy = MenuEntry("复制", CopySelection);
+        copy.IsEnabled = _hasSelection;
+        menu.Items.Add(copy);
+
+        var paste = MenuEntry("粘贴", PasteFromClipboard);
+        paste.IsEnabled = ClipboardHasText();
+        menu.Items.Add(paste);
+
+        menu.Items.Add(MenuEntry("全选", SelectAll));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(MenuEntry("查找", () => SearchRequested?.Invoke()));
+        menu.Items.Add(MenuEntry("清屏", () => Feed(new byte[] { 0x0C })));
+        return menu;
+    }
+
+    private MenuItem MenuEntry(string header, Action action)
+    {
+        var item = new MenuItem { Header = header };
+        if (TryFindResource("MenuItemDark") is Style itemStyle)
+            item.Style = itemStyle;
+        item.Click += (_, _) => action();
+        return item;
+    }
+
+    private static bool ClipboardHasText()
+    {
+        try
+        {
+            return Clipboard.ContainsText();
+        }
+        catch
+        {
+            // 剪贴板被别的进程占用:菜单照弹,粘贴项置灰而已。
+            return false;
+        }
+    }
+
+    /// <summary>全选:历史第一行到当前屏末行,回滚里的内容也能一次拷走。</summary>
+    public void SelectAll()
+    {
+        _anchorRow = 0;
+        _anchorCol = 0;
+        _focusRow = _screen.HistoryCount + _screen.Rows - 1;
+        _focusCol = Math.Max(0, _screen.Cols - 1);
+        _hasSelection = true;
+        _dirty = true;
+    }
+
+    protected override void OnMouseDown(MouseButtonEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.ChangedButton != MouseButton.Middle || !MouseHeldByApp)
+            return;
+
+        _mouseButtons |= 4;
+        SendMouse(TerminalMouseSeq.Middle, true, false, e.GetPosition(this));
+        e.Handled = true;
+    }
+
+    protected override void OnMouseUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.ChangedButton != MouseButton.Middle || (_mouseButtons & 4) == 0)
+            return;
+
+        _mouseButtons &= ~4;
+        SendMouse(TerminalMouseSeq.Middle, false, false, e.GetPosition(this));
+        e.Handled = true;
+    }
+
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         base.OnMouseWheel(e);
+
+        // Ctrl+滚轮缩放字号:本地动作,即使对端接管了鼠标也不转发
+        // (各家终端同此约定;Shift 才是让位给本地选区的那个键)。
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            var steps = Math.Max(1, Math.Abs(e.Delta) / 120) * (e.Delta > 0 ? 1 : -1);
+            // 范围与设置页滑杆一致,缩出来的字号设置页永远能表示。
+            var next = Math.Clamp(_fontSize + steps, 9, 28);
+            if (Math.Abs(next - _fontSize) >= 0.01)
+            {
+                TerminalFontSize = next;
+                FontSizeZoomed?.Invoke(next);
+            }
+            e.Handled = true;
+            return;
+        }
+
+        if (MouseHeldByApp)
+        {
+            var (col, row) = PointToCell1(e.GetPosition(this));
+            var notches = Math.Max(1, Math.Abs(e.Delta) / 120);
+            for (var i = 0; i < notches; i++)
+                Send(TerminalMouseSeq.Wheel(e.Delta > 0, col, row, _screen.MouseSgr));
+            e.Handled = true;
+            return;
+        }
+
+        // 备用屏没开上报(vim 没 set mouse=a)时滚轮翻译成方向键:
+        // 备用屏没有历史可滚,不翻译滚轮就是死的。
+        if (_screen.AltScreen)
+        {
+            var seq = TerminalKeySeq.Encode(e.Delta > 0 ? Key.Up : Key.Down,
+                false, false, false, _screen.ApplicationCursorKeys);
+            if (seq is not null)
+                for (var i = 0; i < 3; i++)
+                    Send(seq);
+            e.Handled = true;
+            return;
+        }
+
         ScrollBy(e.Delta > 0 ? 3 : -3);
         e.Handled = true;
     }
@@ -898,6 +1199,51 @@ public sealed class TerminalControl : FrameworkElement
             return;
         _scrollOffset = next;
         _dirty = true;
+    }
+
+    // ---- Ctrl+悬停链接 ----
+
+    /// <summary>鼠标所在格压着的链接;没压着返回 null。</summary>
+    private string? UrlAtPoint(Point p)
+    {
+        var (row, col) = PointToCell(p);
+        return TerminalLinks.TryGetUrlAt(_screen.RowText(row), col, out var url, out _, out _) ? url : null;
+    }
+
+    /// <summary>Ctrl+悬停时换 hand 光标并记下下划线区间;离开/松 Ctrl 就恢复。</summary>
+    private void UpdateHoverLink(Point p)
+    {
+        var row = -1;
+        var start = 0;
+        var end = 0;
+        if (!MouseHeldByApp && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            var (r, c) = PointToCell(p);
+            if (TerminalLinks.TryGetUrlAt(_screen.RowText(r), c, out _, out start, out end))
+                row = r;
+        }
+
+        Cursor = row >= 0 ? Cursors.Hand : Cursors.IBeam;
+        if (row == _hoverLinkRow && (row < 0 || (start == _hoverLinkStart && end == _hoverLinkEnd)))
+            return;
+        _hoverLinkRow = row;
+        _hoverLinkStart = start;
+        _hoverLinkEnd = end;
+        _dirty = true;
+    }
+
+    /// <summary>只可能收到 http/https(TerminalLinks 钉死),交给系统默认浏览器。</summary>
+    private static void OpenUrl(string url)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            // 没注册默认浏览器/被策略拦下:不该把终端会话搭进去。
+            AppLog.Write($"打开链接失败: {ex.Message}");
+        }
     }
 
     /// <summary>选中区域的纯文本,行尾空白裁掉,行间用 CRLF。</summary>
@@ -1030,27 +1376,15 @@ public sealed class TerminalControl : FrameworkElement
         if (HandleCustomShortcut(e))
             return;
 
-        string? seq = e.Key switch
-        {
-            Key.Enter => "\r",
-            Key.Back => "\x7f",
-            Key.Tab => "\t",
-            Key.Escape => "\x1b",
-            Key.Up => "\x1b[A",
-            Key.Down => "\x1b[B",
-            Key.Right => "\x1b[C",
-            Key.Left => "\x1b[D",
-            Key.Home => "\x1b[H",
-            Key.End => "\x1b[F",
-            Key.Delete => "\x1b[3~",
-            Key.PageUp => "\x1b[5~",
-            Key.PageDown => "\x1b[6~",
-            // 只有按住 Ctrl 才是控制字符。漏掉 ctrl 判断会把普通字母 d/z 当成 Ctrl+D/Ctrl+Z 吃掉,
-            // 结果就是键入里打不出 d(连 display 都敲不完)。
-            Key.D when ctrl => "\x04",
-            Key.Z when ctrl => "\x1a",
-            _ => null,
-        };
+        // 序列表单放 TerminalKeySeq(vim 那套 Ctrl/F/Alt/修饰光标键都在里面),
+        // 光标键是否走应用模式(SS3)看 DECCKM 当前状态。
+        // Alt 组合到达时 e.Key 是 Key.System、真键在 SystemKey —— 不解开 Alt+字母一个都发不出去。
+        // 但 Alt+F4 是关窗,不能被终端吃掉。
+        if (e.Key == Key.System && e.SystemKey == Key.F4)
+            return;
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var alt = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
+        var seq = TerminalKeySeq.Encode(key, ctrl, shift, alt, _screen.ApplicationCursorKeys);
 
         if (seq is null)
             return;
@@ -1088,6 +1422,12 @@ public sealed class TerminalControl : FrameworkElement
 
         // 终端里的换行是 CR;成段的 \r\n 原样送进去会被 shell 当成两行空命令。
         text = text.Replace("\r\n", "\r").Replace('\n', '\r');
+
+        // 括号粘贴(?2004h):包起来远端才知道这是一整段粘贴 ——
+        // vim 插入模式靠它关自动缩进,不包的话多行文本会被缩进成楼梯。
+        if (_screen.BracketedPaste)
+            text = "\x1b[200~" + text + "\x1b[201~";
+
         Send(text);
     }
 

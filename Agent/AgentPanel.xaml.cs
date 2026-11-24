@@ -30,10 +30,18 @@ public partial class AgentPanel : UserControl
         - run_command:在指定终端会话里执行一条命令,返回执行后的屏幕内容
         - sftp_list / sftp_read:查看 SSH 主机上的目录与文件内容
         - sftp_write / sftp_upload / sftp_download:写文件与传输文件
+        - sftp_mkdir / sftp_delete / sftp_rename:远端建目录/删除/重命名
+        - list_hosts / get_host:左树保存的主机清单(id/分组/协议/地址/账号/是否存密码)。连接前先查它,存过的凭据与代理会被自动复用
+        - save_host / delete_host:新建/更新/删除清单里的主机(与左树编辑主机同效)
+        - focus_session:把一个开着的会话切到前台
+        - list_forwards / add_forward / start_forward / stop_forward / remove_forward:端口转发规则与隧道
+        - get_clipboard / set_clipboard / remote_set_clipboard:本机剪贴板读写、向指定远程会话推剪贴板
+        - read_app_log / app_info:读应用日志尾部、报应用自身状态;排查异常先看日志
 
         终端与 SFTP 工具的 session 参数填 list_sessions 给出的会话 id;不填则用当前活动终端。
 
         工作方式:
+        - 用户提到主机名字/分组/「那台 X」时,先 list_hosts 找到对应 id 再 connect_session,不要凭口述猜地址与协议。
         - 用户要求连接某台主机时,一律用 connect_session 走内置客户端;
           不要在终端里跑 mstsc、ssh、telnet 这类系统客户端代替。
         - 先说要做什么,再调用工具;看到输出后再决定下一步。
@@ -49,6 +57,7 @@ public partial class AgentPanel : UserControl
         你还可以操作 RDP/VNC 远程桌面:
         - remote_screenshot:截取远程画面并解析,返回屏幕文字与可交互元素的像素坐标
         - remote_click / remote_type / remote_key:按坐标点击、输入文本、按组合键
+        - remote_scroll / remote_drag:滚轮翻页、按住拖拽(框选/拖图标/拉滚动条)
         操作远程桌面前必须先 remote_screenshot 看清画面,操作后再截屏确认结果。
         """;
 
@@ -82,6 +91,9 @@ public partial class AgentPanel : UserControl
     /// <summary>断开会话:主窗口按会话找到所属标签关掉,disconnect_session 工具用它。</summary>
     public Func<HostSession, bool>? DisconnectProvider { get; set; }
 
+    /// <summary>切会话到前台:主窗口激活所属标签,focus_session 工具用它。</summary>
+    public Func<HostSession, bool>? FocusProvider { get; set; }
+
     /// <summary>模型配置。设置窗口要改的就是这一份 —— 别处再 Load 一份就成了两份了。</summary>
     public Settings ModelSettings => _settings;
 
@@ -89,6 +101,7 @@ public partial class AgentPanel : UserControl
     {
         InitializeComponent();
         SyncApprovalCombo();
+        DialogScroll.ScrollChanged += OnDialogScrollChanged;
 
         Loaded += (_, _) =>
         {
@@ -482,6 +495,7 @@ public partial class AgentPanel : UserControl
             Settings = _settings,
             Connect = ConnectProvider,
             Disconnect = DisconnectProvider,
+            Focus = FocusProvider,
         };
         var mode = ApprovalPolicy.ParseMode(_settings.ApprovalMode);
 
@@ -555,6 +569,7 @@ public partial class AgentPanel : UserControl
         IChatClient client, List<ToolSpec> tools, ToolContext context, ApprovalMode mode, CancellationToken ct)
     {
         LiveReply? live = null;
+        ChatUsage? lastUsage = null;
 
         try
         {
@@ -571,27 +586,76 @@ public partial class AgentPanel : UserControl
                     live.Complete();
                 }
 
+                lastUsage = client.LastUsage;
                 _history.Add(reply);
                 live.RenderFinal(reply);
 
                 if (reply.ToolCalls is not { Count: > 0 })
                     break;
 
+                // 步数耗尽模型还想调工具:不执行了,让它拿已有结果收尾 ——
+                // 用户看到的是结论与下一步建议,不是戛然而止。
+                if (step == _settings.MaxSteps - 1)
+                {
+                    _history.Add(new ChatMessage
+                    {
+                        Role = "user",
+                        Content = "[系统] 已达单轮步数上限。请基于以上工具结果总结已完成进度与未完成事项,给出下一步建议;不要再调用工具。",
+                    });
+                    var wrap = new LiveReply(this);
+                    ChatMessage closing;
+                    try
+                    {
+                        closing = await client.ChatAsync(WireHistory(), Array.Empty<ToolSpec>(), wrap.OnDelta, ct);
+                    }
+                    finally
+                    {
+                        wrap.Complete();
+                    }
+                    _history.Add(closing);
+                    wrap.RenderFinal(closing);
+                    lastUsage = client.LastUsage;
+                    AddNotice("已达单轮步数上限,模型已总结进度。");
+                    break;
+                }
+
                 foreach (var call in reply.ToolCalls)
                 {
                     var payload = ApprovalPayload(call);
                     var approved = true;
-                    TextBlock? toolLine = null;
+                    var cardShown = false;
+                    string? judgeNote = null;
 
                     if (ApprovalPolicy.NeedsApproval(mode, call.Function.Name, payload))
                     {
-                        var title = call.Function.Name == "run_command" ? "命令执行确认" : "操作确认";
-                        approved = await AskApprovalAsync(title, call.Function.Name, payload, ct);
+                        // 智能档 + 命令 + 无硬写信号:问一次模型裁判。
+                        // 判只读就放行(名单只是快路径,语义交给模型);
+                        // 写/危险/裁判失败都回落人工确认,理由附在卡上。
+                        if (mode == ApprovalMode.Smart && call.Function.Name == "run_command"
+                            && !ApprovalPolicy.HasHardWriteSignal(payload ?? ""))
+                        {
+                            var verdict = await JudgeCachedAsync(payload ?? "", client, ct);
+                            if (verdict is { IsReadOnly: true })
+                                judgeNote = verdict.Reason.Length > 0 ? "只读: " + verdict.Reason : "只读";
+                            else
+                            {
+                                cardShown = true;
+                                approved = await AskApprovalAsync("命令执行确认",
+                                    call.Function.Name, payload ?? "", ct, verdict?.Reason);
+                            }
+                        }
+                        else
+                        {
+                            cardShown = true;
+                            var title = call.Function.Name == "run_command" ? "命令执行确认" : "操作确认";
+                            approved = await AskApprovalAsync(title, call.Function.Name, payload ?? "", ct);
+                        }
                     }
-                    else
-                    {
-                        toolLine = AddToolLine("› " + call.Function.Name);
-                    }
+
+                    TextBlock? toolLine = null;
+                    if (!cardShown)
+                        toolLine = AddToolLine("› " + call.Function.Name
+                            + (judgeNote is null ? "" : " · " + judgeNote));
 
                     var toolSw = System.Diagnostics.Stopwatch.StartNew();
                     var result = approved
@@ -611,12 +675,9 @@ public partial class AgentPanel : UserControl
                 }
 
                 SaveChat();
-
-                if (step == _settings.MaxSteps - 1)
-                    AddNotice("已达到单轮步数上限,如需继续请再发一条消息。");
             }
 
-            if (client.LastUsage is { } usage)
+            if (lastUsage is { } usage)
                 AddNotice($"本次用量:输入 {usage.PromptTokens} · 输出 {usage.CompletionTokens} tokens");
 
             return true;
@@ -668,7 +729,7 @@ public partial class AgentPanel : UserControl
         ActionButton.Content = "■";
         ActionButton.SetResourceReference(Control.BackgroundProperty, "LineStrongBrush");
         ActionButton.ToolTip = _queue.Count > 0
-            ? $"停止(排队 {_queue.Count})"
+            ? $"停止 · 排队 {_queue.Count}"
             : "停止";
     }
 
@@ -828,6 +889,10 @@ public partial class AgentPanel : UserControl
     {
         var tools = new List<ToolSpec>(TerminalTools.Specs);
         tools.AddRange(ConnectTools.Specs);
+        tools.AddRange(HostTools.Specs);
+        tools.AddRange(ForwardTools.Specs);
+        tools.AddRange(ClipboardTools.Specs);
+        tools.AddRange(DiagTools.Specs);
         tools.AddRange(SftpTools.Specs);
         if (_settings.IsVisionAvailable)
             tools.AddRange(RemoteTools.Specs);
@@ -841,9 +906,18 @@ public partial class AgentPanel : UserControl
         var name = call.Function.Name;
         if (name == "search_knowledge")
             return await KnowledgeTool.ExecuteAsync(call, context.Settings, ct);
+        if (name is "list_hosts" or "get_host" or "save_host" or "delete_host")
+            return await HostTools.ExecuteAsync(call, context, ct);
+        if (name is "list_forwards" or "add_forward" or "start_forward" or "stop_forward" or "remove_forward")
+            return await ForwardTools.ExecuteAsync(call, context, ct);
+        // remote_set_clipboard 归剪贴板模块:必须在 remote_ 前缀分流之前认掉。
+        if (name is "get_clipboard" or "set_clipboard" or "remote_set_clipboard")
+            return await ClipboardTools.ExecuteAsync(call, context, ct);
+        if (name is "read_app_log" or "app_info")
+            return await DiagTools.ExecuteAsync(call, context, ct);
         if (name.StartsWith("sftp_", StringComparison.Ordinal))
             return await SftpTools.ExecuteAsync(call, context, ct);
-        if (name == "connect_session")
+        if (name is "connect_session" or "focus_session")
             return await ConnectTools.ExecuteAsync(call, context, ct);
         if (name == "disconnect_session")
             return ConnectTools.DisconnectSession(call, context);
@@ -899,6 +973,7 @@ public partial class AgentPanel : UserControl
         SaveChat();
         _history.Clear();
         Dialog.Children.Clear();
+        ClearTurns();
         _sessionId = ChatStore.NewId();
         _createdUtc = DateTime.UtcNow;
         HistoryDrawer.Visibility = Visibility.Collapsed;
@@ -1204,6 +1279,7 @@ public partial class AgentPanel : UserControl
     private void RedrawDialog()
     {
         Dialog.Children.Clear();
+        ClearTurns();
 
         foreach (var message in _history)
         {
@@ -1241,7 +1317,10 @@ public partial class AgentPanel : UserControl
             LineHeight = 19,
         };
         block.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-        return AddBubbleCore(block, mine);
+        var bubble = AddBubbleCore(block, mine);
+        if (mine)
+            AddTurnDot(bubble, text);
+        return bubble;
     }
 
     private void AddMarkdownBubble(string text) =>
@@ -1262,6 +1341,75 @@ public partial class AgentPanel : UserControl
         Dialog.Children.Add(bubble);
         ScrollToEnd();
         return bubble;
+    }
+
+    // ---- 轮次导航轨 ----
+
+    private readonly List<(Border Anchor, Border Dot)> _turns = new();
+
+    /// <summary>会话级裁判缓存:同一条命令不重复问;失败不缓存,网络恢复后还能再判。</summary>
+    private readonly Dictionary<string, CommandVerdict> _judgeCache = new();
+
+    private async Task<CommandVerdict?> JudgeCachedAsync(string command, IChatClient client, CancellationToken ct)
+    {
+        if (_judgeCache.TryGetValue(command, out var cached))
+            return cached;
+        var verdict = await CommandJudge.JudgeAsync(client, command, ct);
+        if (verdict is not null)
+            _judgeCache[command] = verdict;
+        return verdict;
+    }
+
+    /// <summary>每个用户轮次一颗引导点:悬停预览问题,点击跳回当时那轮 QA。</summary>
+    private void AddTurnDot(Border anchor, string text)
+    {
+        var preview = text.ReplaceLineEndings(" ");
+        if (preview.Length > 80)
+            preview = preview[..80] + "…";
+        var dot = new Border
+        {
+            Width = 9,
+            Height = 3,
+            CornerRadius = new CornerRadius(1.5),
+            Margin = new Thickness(0, 0, 0, 6),
+            Cursor = System.Windows.Input.Cursors.Hand,
+            ToolTip = $"轮次 {_turns.Count + 1} · {preview}",
+        };
+        dot.SetResourceReference(Border.BackgroundProperty, "LineBrush");
+        dot.MouseLeftButtonUp += (_, _) => JumpToTurn(anchor);
+        _turns.Add((anchor, dot));
+        TurnRail.Children.Add(dot);
+    }
+
+    private void ClearTurns()
+    {
+        _turns.Clear();
+        TurnRail.Children.Clear();
+    }
+
+    private void JumpToTurn(Border anchor)
+    {
+        var y = anchor.TranslatePoint(new Point(0, 0), Dialog).Y;
+        DialogScroll.ScrollToVerticalOffset(Math.Max(0, y - 8));
+    }
+
+    /// <summary>滚动时点亮视口所在轮次的引导点,其余保持灰。</summary>
+    private void OnDialogScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (_turns.Count == 0)
+            return;
+        var offset = DialogScroll.VerticalOffset;
+        var active = -1;
+        for (var i = 0; i < _turns.Count; i++)
+        {
+            if (_turns[i].Anchor.TranslatePoint(new Point(0, 0), Dialog).Y <= offset + 24)
+                active = i;
+            else
+                break;
+        }
+        for (var i = 0; i < _turns.Count; i++)
+            _turns[i].Dot.SetResourceReference(Border.BackgroundProperty,
+                i == active ? "AccentFillBrush" : "LineBrush");
     }
 
     /// <summary>思考内容的灰色折叠块:默认收起,点标题展开。</summary>
@@ -1308,7 +1456,7 @@ public partial class AgentPanel : UserControl
     /// 审批卡片。文案正式简洁:「命令执行确认」/「允许」/「拒绝」。
     /// 停止(ct 取消)时按拒绝处理,不让循环卡在等人上。
     /// </summary>
-    private async Task<bool> AskApprovalAsync(string title, string toolName, string detail, CancellationToken ct)
+    private async Task<bool> AskApprovalAsync(string title, string toolName, string detail, CancellationToken ct, string? reason = null)
     {
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -1346,6 +1494,18 @@ public partial class AgentPanel : UserControl
         var stack = new StackPanel();
         stack.Children.Add(titleText);
         stack.Children.Add(detailText);
+        if (!string.IsNullOrWhiteSpace(reason))
+        {
+            var reasonText = new TextBlock
+            {
+                Text = "助手判定: " + reason,
+                FontSize = 11,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 6, 0, 0),
+            };
+            reasonText.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+            stack.Children.Add(reasonText);
+        }
         stack.Children.Add(buttons);
 
         var card = new Border

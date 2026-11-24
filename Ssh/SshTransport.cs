@@ -88,7 +88,13 @@ public sealed class SshTransport : IDisposable
         "umac-64@openssh.com",
     };
 
-    private static readonly string[] CompressionAlgorithms = { "none" };
+    // zlib@openssh.com(延迟启用)排最前:OpenSSH 的默认首选,认证成功后才开压缩,
+    // 认证前的口令/密钥交换不会被压进同一条流。"none" 永远垫底,任何服务器都能回退。
+    // TALOS_SSH_NO_COMPRESSION=1 只 offer none,用于对照排查压缩相关的互通问题。
+    private static readonly string[] CompressionAlgorithms =
+        Environment.GetEnvironmentVariable("TALOS_SSH_NO_COMPRESSION") == "1"
+            ? new[] { "none" }
+            : new[] { "zlib@openssh.com", "zlib", "none" };
 
     /// <summary>
     /// 老算法清单。默认仍 offer(老交换机要靠它们),但 TALOS_SSH_MODERN=1 时整体不 offer ——
@@ -119,6 +125,9 @@ public sealed class SshTransport : IDisposable
 
     private readonly Stream _stream;
     private readonly object _gate = new();
+    // 读线程与 Dispose 的互斥:读包期间持读锁,Dispose 先关流再拿写锁才释放密码器。
+    // 没有它,关停瞬间读线程正在解密时会撞上已释放的 BCrypt 密钥句柄(NRE 穿透读循环)。
+    private readonly ReaderWriterLockSlim _ioLock = new();
 
     private uint _inSequence;
     private uint _outSequence;
@@ -134,6 +143,13 @@ public sealed class SshTransport : IDisposable
     private bool _outEtm;
     private byte[] _sessionId = Array.Empty<byte>();
     private bool _disposed;
+    // zlib 压缩:一条连续流跨包保留窗口(RFC 4253 §6.2),重协商不重置。
+    private SshDeflater? _outDeflater;
+    private SshInflater? _inInflater;
+    // zlib@openssh.com 延迟启用:NEWKEYS 后只记意向,收到 USERAUTH_SUCCESS(52) 才真正开。
+    private bool _outCompDelayed;
+    private bool _inCompDelayed;
+    private bool _userAuthSucceeded;
 
     /// <summary>协商结果、错误细节都往这里写,由上层决定落到日志还是终端。</summary>
     public Action<string>? Log { get; set; }
@@ -153,6 +169,10 @@ public sealed class SshTransport : IDisposable
     public string MacClientToServer { get; private set; } = string.Empty;
 
     public string MacServerToClient { get; private set; } = string.Empty;
+
+    public string CompressionClientToServer { get; private set; } = "none";
+
+    public string CompressionServerToClient { get; private set; } = "none";
 
     public SshHostKey? HostKey { get; private set; }
 
@@ -189,6 +209,23 @@ public sealed class SshTransport : IDisposable
                 case 4: // DEBUG
                     continue;
                 default:
+                    if (packet[0] == 52) // USERAUTH_SUCCESS:延迟压缩从这里开始双向生效
+                    {
+                        _userAuthSucceeded = true;
+                        var activated = _outCompDelayed || _inCompDelayed;
+                        if (_outCompDelayed)
+                        {
+                            _outCompDelayed = false;
+                            _outDeflater ??= new SshDeflater();
+                        }
+                        if (_inCompDelayed)
+                        {
+                            _inCompDelayed = false;
+                            _inInflater ??= new SshInflater();
+                        }
+                        if (activated)
+                            Log?.Invoke($"zlib 压缩已启用(认证成功) c2s={CompressionClientToServer} s2c={CompressionServerToClient}");
+                    }
                     return packet;
             }
         }
@@ -262,7 +299,8 @@ public sealed class SshTransport : IDisposable
         var hostKeyPrefs = FilterIfModern(HostKeyAlgorithms);
         var cipherPrefs = FilterIfModern(PreferFirst(CipherAlgorithms, Environment.GetEnvironmentVariable("TALOS_SSH_FORCE_CIPHER")));
         var macPrefs = FilterIfModern(PreferFirst(MacAlgorithms, Environment.GetEnvironmentVariable("TALOS_SSH_FORCE_MAC")));
-        var clientInit = BuildKexInit(kexPrefs, hostKeyPrefs, cipherPrefs, macPrefs);
+        var compPrefs = PreferFirst(CompressionAlgorithms, Environment.GetEnvironmentVariable("TALOS_SSH_FORCE_COMPRESSION"));
+        var clientInit = BuildKexInit(kexPrefs, hostKeyPrefs, cipherPrefs, macPrefs, compPrefs);
         WritePacket(clientInit);
 
         serverInit ??= ReadPacket();
@@ -277,8 +315,10 @@ public sealed class SshTransport : IDisposable
         var macC2S = Pick(macPrefs, offer.MacC2S, "校验算法");
         var macS2C = Pick(macPrefs, offer.MacS2C, "校验算法");
 
-        if (!offer.CompC2S.Contains("none") || !offer.CompS2C.Contains("none"))
-            throw new SshException("服务端要求压缩,当前客户端不支持压缩通道");
+        var compC2S = Pick(compPrefs, offer.CompC2S, "压缩算法");
+        var compS2C = Pick(compPrefs, offer.CompS2C, "压缩算法");
+        CompressionClientToServer = compC2S;
+        CompressionServerToClient = compS2C;
 
         // 服务端预判了下一条包用的算法且判错了 —— 它多发的那一条要丢掉。
         if (offer.FirstKexPacketFollows &&
@@ -371,6 +411,7 @@ public sealed class SshTransport : IDisposable
         _outMac = outbound.Mac;
         _outAead = outbound.Aead;
         _outEtm = outbound.Etm;
+        ActivateCompressionOut(compC2S);
 
         Expect(ReadPacket(), 21, "NEWKEYS");
         _inCipher?.Dispose();
@@ -379,6 +420,7 @@ public sealed class SshTransport : IDisposable
         _inMac = inbound.Mac;
         _inAead = inbound.Aead;
         _inEtm = inbound.Etm;
+        ActivateCompressionIn(compS2C);
 
         KexAlgorithm = kexName;
         HostKeyAlgorithm = hostKeyName;
@@ -388,10 +430,61 @@ public sealed class SshTransport : IDisposable
         MacClientToServer = macC2S;
         MacServerToClient = macS2C;
 
-        Log?.Invoke($"密钥交换完成 kex={kexName} hostkey={hostKeyName} c2s={cipherC2S}/{macC2S} s2c={cipherS2C}/{macS2C} {hostKey.Summary} {hostKey.FingerprintSha256}");
+        Log?.Invoke($"密钥交换完成 kex={kexName} hostkey={hostKeyName} c2s={cipherC2S}/{macC2S} s2c={cipherS2C}/{macS2C} comp={compC2S}/{compS2C} {hostKey.Summary} {hostKey.FingerprintSha256}");
     }
 
-    private static byte[] BuildKexInit(string[] kex, string[] hostKey, string[] cipherPrefs, string[] macPrefs)
+    /// <summary>
+    /// NEWKEYS 后的出向压缩激活。压缩流跨重协商保留(RFC 4253 §6.2:重协商不清窗口),
+    /// 所以只有"从无到有"才新建;协商回 none 则释放降级。
+    /// </summary>
+    private void ActivateCompressionOut(string name)
+    {
+        if (name == "none")
+        {
+            _outDeflater?.Dispose();
+            _outDeflater = null;
+            _outCompDelayed = false;
+            return;
+        }
+        if (name == "zlib@openssh.com" && !_userAuthSucceeded)
+        {
+            _outCompDelayed = true;
+            return;
+        }
+        // 认证后重协商选到 delayed:OpenSSH 在已认证连接上收到 NEWKEYS 即启用,不等下一个 52。
+        _outCompDelayed = false;
+        _outDeflater ??= new SshDeflater();
+    }
+
+    private void ActivateCompressionIn(string name)
+    {
+        if (name == "none")
+        {
+            _inInflater?.Dispose();
+            _inInflater = null;
+            _inCompDelayed = false;
+            return;
+        }
+        if (name == "zlib@openssh.com" && !_userAuthSucceeded)
+        {
+            _inCompDelayed = true;
+            return;
+        }
+        _inCompDelayed = false;
+        _inInflater ??= new SshInflater();
+    }
+
+    /// <summary>入向解压:一包压缩 payload 恰好解出完整明文(SYNC_FLUSH 段边界)。</summary>
+    private byte[] InflatePayload(byte[] payload)
+    {
+        _inInflater!.Feed(payload);
+        var plain = _inInflater.Inflate();
+        if (plain.Length == 0 || plain.Length > MaxPacket)
+            throw new SshException($"解压后 payload 长度非法: {plain.Length}");
+        return plain;
+    }
+
+    private static byte[] BuildKexInit(string[] kex, string[] hostKey, string[] cipherPrefs, string[] macPrefs, string[] compPrefs)
     {
         var writer = new SshWriter().Byte(20);
         writer.Raw(RandomNumberGenerator.GetBytes(16)); // cookie
@@ -402,8 +495,8 @@ public sealed class SshTransport : IDisposable
         writer.NameList(cipherPrefs);
         writer.NameList(macPrefs);
         writer.NameList(macPrefs);
-        writer.NameList(CompressionAlgorithms);
-        writer.NameList(CompressionAlgorithms);
+        writer.NameList(compPrefs);
+        writer.NameList(compPrefs);
         writer.NameList(Array.Empty<string>());
         writer.NameList(Array.Empty<string>());
         writer.Bool(false);
@@ -558,7 +651,19 @@ public sealed class SshTransport : IDisposable
     private byte[] ReadPacket()
     {
         ThrowIfDisposed();
+        _ioLock.EnterReadLock();
+        try
+        {
+            return ReadPacketCore();
+        }
+        finally
+        {
+            _ioLock.ExitReadLock();
+        }
+    }
 
+    private byte[] ReadPacketCore()
+    {
         if (_inAead is not null)
             return ReadPacketAead();
         if (_inEtm)
@@ -607,7 +712,7 @@ public sealed class SshTransport : IDisposable
         Buffer.BlockCopy(plain, 5, payload, 0, payload.Length);
         if (Environment.GetEnvironmentVariable("TALOS_SSH_TRACE") == "1")
             Log?.Invoke($"[trace] seq={_inSequence} total={total} pad={padding} type={payload[0]} len={payload.Length} plain={Convert.ToHexString(plain.AsSpan(0, Math.Min(20, plain.Length)))}");
-        return payload;
+        return _inInflater is null ? payload : InflatePayload(payload);
     }
 
     /// <summary>AEAD(gcm/chacha):4 字节长度(gcm 明文)+ 密文 + 16 字节标签,无独立 MAC。</summary>
@@ -636,7 +741,7 @@ public sealed class SshTransport : IDisposable
         _inSequence++;
         if (Environment.GetEnvironmentVariable("TALOS_SSH_TRACE") == "1")
             Log?.Invoke($"[trace] aead seq={seq} plen={packetLength} pad={padding} type={payload[0]} len={payload.Length}");
-        return payload;
+        return _inInflater is null ? payload : InflatePayload(payload);
     }
 
     /// <summary>ETM:长度字段明文,密文区为分组整数倍,MAC 覆盖 序号||明文长度||密文。</summary>
@@ -674,13 +779,17 @@ public sealed class SshTransport : IDisposable
         _inSequence++;
         if (Environment.GetEnvironmentVariable("TALOS_SSH_TRACE") == "1")
             Log?.Invoke($"[trace] etm seq={_inSequence} plen={packetLength} pad={padding} type={payload[0]} len={payload.Length}");
-        return payload;
+        return _inInflater is null ? payload : InflatePayload(payload);
     }
 
     private void WritePacket(byte[] payload)
     {
         if (Environment.GetEnvironmentVariable("TALOS_SSH_TRACE") == "1")
             Log?.Invoke($"[trace] out seq={_outSequence} type={payload[0]} len={payload.Length} plain={Convert.ToHexString(payload.AsSpan(0, Math.Min(24, payload.Length)))}");
+
+        // 压缩发生在加密之前、trace 之后:日志里始终能看到明文类型和长度。
+        if (_outDeflater is not null)
+            payload = _outDeflater.Compress(payload);
 
         if (_outAead is not null)
         {
@@ -800,15 +909,7 @@ public sealed class SshTransport : IDisposable
             return;
         _disposed = true;
 
-        _inCipher?.Dispose();
-        _outCipher?.Dispose();
-        _inAead?.Dispose();
-        _outAead?.Dispose();
-        _inCipher = null;
-        _outCipher = null;
-        _inAead = null;
-        _outAead = null;
-
+        // 先关流:卡在 ReadBytes/Write 的线程据此抛异常退出,锁才能到手。
         try
         {
             _stream.Dispose();
@@ -817,5 +918,32 @@ public sealed class SshTransport : IDisposable
         {
             // 断开时对端往往已经走了,这里不需要上报
         }
+
+        // 再等读/写线程离开包层,才释放密码器与压缩流 —— 顺序倒过来就是
+        // "边解密边拆密码器"的竞态。锁顺序统一为 _gate → _ioLock,与 KeyExchange 一致。
+        lock (_gate)
+        {
+            _ioLock.EnterWriteLock();
+            try
+            {
+                _inCipher?.Dispose();
+                _outCipher?.Dispose();
+                _inAead?.Dispose();
+                _outAead?.Dispose();
+                _inInflater?.Dispose();
+                _outDeflater?.Dispose();
+                _inInflater = null;
+                _outDeflater = null;
+                _inCipher = null;
+                _outCipher = null;
+                _inAead = null;
+                _outAead = null;
+            }
+            finally
+            {
+                _ioLock.ExitWriteLock();
+            }
+        }
+        _ioLock.Dispose();
     }
 }

@@ -64,9 +64,76 @@ internal static class RemoteFit
         return true;
     }
 
+    /// <summary>
+    /// 整窗适配:横纵轴分别按宿主尺寸缩放,不留黑边也不裁画面。
+    ///
+    /// 只给无法协商改分辨率的 VNC 用。远端分辨率比例和窗格差得较多时画面会被
+    /// 拉扁或拉高,但完整桌面、任务栏和四角都看得见,鼠标也必须按两轴分别换算。
+    /// </summary>
+    internal static bool TryComputeStretch(
+        double hostWidth, double hostHeight,
+        int contentWidth, int contentHeight,
+        out double scaleX, out double scaleY, out double offsetX, out double offsetY)
+    {
+        scaleX = scaleY = offsetX = offsetY = 0;
+
+        if (contentWidth <= 0 || contentHeight <= 0 || hostWidth <= 0 || hostHeight <= 0)
+            return false;
+
+        scaleX = hostWidth / contentWidth;
+        scaleY = hostHeight / contentHeight;
+        return scaleX > 0 && scaleY > 0;
+    }
+
     /// <summary>留白对齐到物理像素格:换算成物理像素取整,再换回 DIP。</summary>
     private static double SnapOffset(double offsetDip, double dpi) =>
         dpi > 0 ? Math.Round(offsetDip * dpi) / dpi : offsetDip;
+
+    /// <summary>
+    /// 实际像素(1:1)模式的摆放:1 远端像素 = 1 设备像素。
+    ///
+    /// 位图是 96dpi 建的(1 像素 = 1 DIP),所以 WPF 单位缩放比就是 DPI 的倒数:
+    /// 100% 缩放屏上是 1.0,高 DPI 屏上也不会被系统再拉一道。
+    /// 画面比窗格小时居中;大时按平移量摆,并 Clamp 到「两头都不露边」的范围里。
+    ///
+    /// <para>和 <see cref="TryCompute"/> 一样,鼠标换算与画面摆放共用这一套口径。</para>
+    /// </summary>
+    /// <param name="panX">水平平移量(DIP,往右拖为正)。</param>
+    /// <param name="panY">垂直平移量(DIP,往下拖为正)。</param>
+    /// <param name="overflow">画面是否比窗格大(大了才需要平移手势)。</param>
+    internal static bool TryComputeActualPixels(
+        double hostWidth, double hostHeight,
+        int contentWidth, int contentHeight,
+        double panX, double panY,
+        out double scale, out double offsetX, out double offsetY,
+        out bool overflow,
+        double dpi = 1.0)
+    {
+        scale = 0;
+        offsetX = 0;
+        offsetY = 0;
+        overflow = false;
+
+        if (contentWidth <= 0 || contentHeight <= 0)
+            return false;
+        if (hostWidth <= 0 || hostHeight <= 0)
+            return false;
+        if (dpi <= 0)
+            return false;
+
+        scale = 1 / dpi;
+        var contentW = contentWidth * scale;
+        var contentH = contentHeight * scale;
+        overflow = contentW > hostWidth || contentH > hostHeight;
+
+        offsetX = contentW <= hostWidth
+            ? (hostWidth - contentW) / 2
+            : Math.Clamp(panX, hostWidth - contentW, 0);
+        offsetY = contentH <= hostHeight
+            ? (hostHeight - contentH) / 2
+            : Math.Clamp(panY, hostHeight - contentH, 0);
+        return true;
+    }
 
     /// <summary>
     /// 窗格坐标 → 远端像素坐标。落在画面外返回 false。
@@ -134,16 +201,25 @@ internal static class RemoteFit
         double scale, double offsetX, double offsetY,
         int contentWidth, int contentHeight,
         double pointX, double pointY,
+        out int remoteX, out int remoteY) =>
+        TryToRemoteScaled(scale, scale, offsetX, offsetY,
+            contentWidth, contentHeight, pointX, pointY, out remoteX, out remoteY);
+
+    /// <summary>横纵轴缩放比不同的坐标换算,供 VNC 整窗适配使用。</summary>
+    internal static bool TryToRemoteScaled(
+        double scaleX, double scaleY, double offsetX, double offsetY,
+        int contentWidth, int contentHeight,
+        double pointX, double pointY,
         out int remoteX, out int remoteY)
     {
         remoteX = 0;
         remoteY = 0;
 
-        if (scale <= 0 || contentWidth <= 0 || contentHeight <= 0)
+        if (scaleX <= 0 || scaleY <= 0 || contentWidth <= 0 || contentHeight <= 0)
             return false;
 
-        var px = (pointX - offsetX) / scale;
-        var py = (pointY - offsetY) / scale;
+        var px = (pointX - offsetX) / scaleX;
+        var py = (pointY - offsetY) / scaleY;
 
         if (px < 0 || py < 0 || px >= contentWidth || py >= contentHeight)
             return false;
@@ -159,16 +235,23 @@ internal static class RemoteFit
     internal static bool TryToLocalScaled(
         double scale, double offsetX, double offsetY,
         int remoteX, int remoteY,
+        out double pointX, out double pointY) =>
+        TryToLocalScaled(scale, scale, offsetX, offsetY, remoteX, remoteY, out pointX, out pointY);
+
+    /// <summary>横纵轴缩放比不同的反换算,和 <see cref="TryToRemoteScaled"/> 的整窗适配重载互逆。</summary>
+    internal static bool TryToLocalScaled(
+        double scaleX, double scaleY, double offsetX, double offsetY,
+        int remoteX, int remoteY,
         out double pointX, out double pointY)
     {
         pointX = 0;
         pointY = 0;
 
-        if (scale <= 0)
+        if (scaleX <= 0 || scaleY <= 0)
             return false;
 
-        pointX = offsetX + remoteX * scale;
-        pointY = offsetY + remoteY * scale;
+        pointX = offsetX + remoteX * scaleX;
+        pointY = offsetY + remoteY * scaleY;
         return true;
     }
 }

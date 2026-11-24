@@ -46,6 +46,8 @@ public sealed class VtScreen
         Csi,
         Osc,
         OscEsc,
+        Dcs,
+        DcsEsc,
         Charset,
     }
 
@@ -96,8 +98,21 @@ public sealed class VtScreen
 
     private readonly List<Cell[]> _history = new(MaxHistory);
 
+    // ---- 备用屏(vim / less / top 全屏 TUI 用 ?1049h 切进来)----
+    //
+    // 不实现它的话,vim 直接画在主屏上:滚动历史被刷成 vim 的界面碎片,
+    // 退出时 :q 的最后画面留在屏上跟 shell 提示符叠在一起。
+    // 备用屏是一张独立空白网格:进入时换过去、滚屏不落历史;
+    // 退出时换回主网格,连进入前的光标位置一起还原。
+    private Cell[]? _mainCells;
+    private bool _altScreen;
+    private int _altEnterX;
+    private int _altEnterY;
+
     private State _state = State.Ground;
     private readonly StringBuilder _param = new(32);
+    private readonly StringBuilder _osc = new(128);
+    private readonly StringBuilder _dcs = new(64);
     private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
     private char[] _chars = new char[4096];
     private int _savedX;
@@ -109,8 +124,44 @@ public sealed class VtScreen
     public int Rows => _rows;
     public int CursorX => _x;
     public int CursorY => _y;
-    public int HistoryCount => _history.Count;
-    public int TotalRows => _history.Count + _rows;
+
+    /// <summary>备用屏里不回滚历史(vim 画面不该进回滚),所以历史行数报 0。</summary>
+    public int HistoryCount => _altScreen ? 0 : _history.Count;
+    public int TotalRows => HistoryCount + _rows;
+    public bool AltScreen => _altScreen;
+
+    /// <summary>DECCKM(?1h):置真时光标键走应用模式(SS3),vim 里方向键靠它。</summary>
+    public bool ApplicationCursorKeys { get; private set; }
+
+    /// <summary>?25l 藏光标:全屏 TUI 自己画界面,真光标 blinking 在中间很碍眼。</summary>
+    public bool CursorVisible { get; private set; } = true;
+
+    /// <summary>?2004h:粘贴要包 200~/201~,vim 插入模式才不会被自动缩进搞成楼梯。</summary>
+    public bool BracketedPaste { get; private set; }
+
+    // ---- 鼠标上报(xterm 协议,vim 的 mouse / less 的点击全靠它)----
+    //
+    // 1000 只报按下/抬起,1002 加拖拽,1003 连空手移动也报,1006 换 SGR 编码。
+    // 应用没开上报时鼠标归终端自己(选区/回滚),开了才翻译成序列发给对端。
+    public bool MouseClicks { get; private set; }
+    public bool MouseDrag { get; private set; }
+    public bool MouseAnyMove { get; private set; }
+    public bool MouseSgr { get; private set; }
+
+    /// <summary>DECSCUSR(CSI Ps SP q)的光标形状:vim 切插入模式会把它改成竖条。</summary>
+    public int CursorShape { get; private set; } = 0;
+
+    /// <summary>
+    /// 对端查询的应答出口(CPR/DA/OSC 颜色/DECRQSS)。
+    ///
+    /// vim 启动会连发 ␛[6n、␛[>c、␛]10;?、␛P$q 一串查询:不应答的话它的
+    /// 真彩/光标形状探测只能干等超时,表现出来就是「进 vim 卡一下」。
+    /// </summary>
+    public event Action<string>? Reply;
+
+    /// <summary>OSC 10/11 颜色查询的应答值(RGB),宿主按当前主题填。</summary>
+    public uint DefaultForeground { get; set; } = 0xD7DAE0;
+    public uint DefaultBackground { get; set; } = 0x282C34;
 
     public VtScreen(int cols, int rows)
     {
@@ -139,6 +190,15 @@ public sealed class VtScreen
         for (var y = 0; y < copyRows; y++)
             Array.Copy(_cells, y * _cols, next, y * cols, copyCols);
 
+        // 备用屏期间主网格也要跟着新尺寸重建,不然退出备用屏时格子数对不上。
+        if (_altScreen && _mainCells is { } main)
+        {
+            var nextMain = NewGrid(cols * rows);
+            for (var y = 0; y < copyRows; y++)
+                Array.Copy(main, y * _cols, nextMain, y * cols, copyCols);
+            _mainCells = nextMain;
+        }
+
         _cells = next;
         _cols = cols;
         _rows = rows;
@@ -150,6 +210,15 @@ public sealed class VtScreen
     /// <summary>清屏。默认连历史一起清(切会话时用),保持会话内换命令不清历史。</summary>
     public void Reset(bool clearHistory = true)
     {
+        LeaveAltScreen(false);
+        ApplicationCursorKeys = false;
+        CursorVisible = true;
+        BracketedPaste = false;
+        MouseClicks = false;
+        MouseDrag = false;
+        MouseAnyMove = false;
+        MouseSgr = false;
+        CursorShape = 0;
         Array.Fill(_cells, Cell.Blank);
         _x = 0;
         _y = 0;
@@ -184,6 +253,11 @@ public sealed class VtScreen
     {
         if (absoluteRow < 0)
             return ReadOnlySpan<Cell>.Empty;
+        if (_altScreen)
+        {
+            // 备用屏没有历史:绝对行号就是屏内行号。
+            return absoluteRow >= _rows ? ReadOnlySpan<Cell>.Empty : _cells.AsSpan(absoluteRow * _cols, _cols);
+        }
         if (absoluteRow < _history.Count)
             return _history[absoluteRow];
         var live = absoluteRow - _history.Count;
@@ -232,6 +306,22 @@ public sealed class VtScreen
                 break;
             case State.OscEsc:
                 _state = c == '\\' ? State.Ground : (c == '\x1b' ? State.OscEsc : State.Osc);
+                if (_state == State.Ground)
+                    FinishOsc();
+                break;
+            case State.Dcs:
+                Dcs(c);
+                break;
+            case State.DcsEsc:
+                if (c == '\\')
+                {
+                    FinishDcs();
+                    _state = State.Ground;
+                }
+                else
+                {
+                    _state = c == '\x1b' ? State.DcsEsc : State.Dcs;
+                }
                 break;
             case State.Charset:
                 _state = State.Ground;
@@ -280,7 +370,12 @@ public sealed class VtScreen
                 _state = State.Csi;
                 break;
             case ']':
+                _osc.Clear();
                 _state = State.Osc;
+                break;
+            case 'P':
+                _dcs.Clear();
+                _state = State.Dcs;
                 break;
             case '(':
             case ')':
@@ -325,17 +420,84 @@ public sealed class VtScreen
         }
     }
 
-    /// <summary>OSC 里是窗口标题、超链接这类信息,屏幕不关心,整段丢掉。</summary>
+    /// <summary>
+    /// OSC 里是窗口标题、超链接这类信息,屏幕不关心;但 10/11/12 带 ? 的是
+    /// 前景/背景/光标颜色查询,不应答 vim 的真彩探测就会干等超时。
+    /// </summary>
     private void Osc(char c)
     {
         if (c == '\a')
         {
+            FinishOsc();
             _state = State.Ground;
             return;
         }
 
         if (c == '\x1b')
+        {
             _state = State.OscEsc;
+            return;
+        }
+
+        if (_osc.Length < 256)
+            _osc.Append(c);
+    }
+
+    private void FinishOsc()
+    {
+        var payload = _osc.ToString();
+        _osc.Clear();
+
+        var semi = payload.IndexOf(';');
+        if (semi <= 0 || semi == payload.Length - 1 || payload[(semi + 1)..] != "?")
+            return;
+
+        var rgb = payload[..semi] switch
+        {
+            "10" => DefaultForeground,
+            "11" => DefaultBackground,
+            "12" => DefaultForeground,
+            _ => (uint?)null,
+        };
+        if (rgb is not { } value)
+            return;
+
+        Reply?.Invoke($"\x1b]{payload[..semi]};rgb:{(value >> 16) & 0xFF:x4}/{(value >> 8) & 0xFF:x4}/{value & 0xFF:x4}\x07");
+    }
+
+    /// <summary>DCS 只服务 DECRQSS(␛P$q …␛\):vim 用它问光标形状/边距。</summary>
+    private void Dcs(char c)
+    {
+        if (c == '\x1b')
+        {
+            _state = State.DcsEsc;
+            return;
+        }
+
+        if (_dcs.Length < 64)
+            _dcs.Append(c);
+    }
+
+    private void FinishDcs()
+    {
+        var payload = _dcs.ToString();
+        _dcs.Clear();
+
+        if (!payload.StartsWith("$q", StringComparison.Ordinal))
+            return;
+
+        var reply = payload[2..] switch
+        {
+            // DECRQSS 的 Pt 带控制序列的中间字符:DECSCUSR 是「SP q」。
+            " q" or "q" => $"\x1bP1$r{CursorShape} q\x1b\\",
+            "m" => "\x1bP1$r0m\x1b\\",
+            "r" => $"\x1bP1$r1;{_rows}r\x1b\\",
+            _ => null,
+        };
+        if (reply is not null)
+            Reply?.Invoke(reply);
+        else
+            Reply?.Invoke("\x1bP0$r\x1b\\");
     }
 
     private void Csi(char c)
@@ -362,8 +524,10 @@ public sealed class VtScreen
 
     private void ExecuteCsi(char final, string raw)
     {
-        // 私有模式(?25h 这类)只影响渲染与输入协议,先整体忽略。
+        // 私有模式(?25h 这类)只影响渲染与输入协议,以前整体忽略 ——
+        // vim/less 全靠 ?1049/?25/?2004 这几条活,忽略就是「vim 不好用」的一半原因。
         var isPrivate = raw.Length > 0 && (raw[0] is '?' or '>' or '=' or '<');
+        var marker = isPrivate ? raw[0] : '\0';
         if (isPrivate)
             raw = raw[1..];
 
@@ -383,6 +547,12 @@ public sealed class VtScreen
 
         switch (final)
         {
+            case 'h' when isPrivate:
+                foreach (var p in parts) ApplyPrivateMode(p, true);
+                return;
+            case 'l' when isPrivate:
+                foreach (var p in parts) ApplyPrivateMode(p, false);
+                return;
             case 'H':
             case 'f':
                 _y = Math.Clamp(Math.Max(1, Arg(0)) - 1, 0, _rows - 1);
@@ -444,6 +614,21 @@ public sealed class VtScreen
                 break;
             case 'm':
                 ApplySgr(parts);
+                break;
+            case 'n': // 设备状态查询:5=状态 OK,6=光标位置报告(CPR)
+                if (!isPrivate && Arg(0, 0) == 6)
+                    Reply?.Invoke($"\x1b[{_y + 1};{_x + 1}R");
+                else if (!isPrivate && Arg(0, 0) == 5)
+                    Reply?.Invoke("\x1b[0n");
+                break;
+            case 'c': // 设备属性查询:DA1(裸 c)/ DA2(>c),vim 靠它认终端
+                if (marker == '>')
+                    Reply?.Invoke("\x1b[>1;95;0c");
+                else if (marker == '\0')
+                    Reply?.Invoke("\x1b[?62;1;2;6;9c");
+                break;
+            case 'q' when raw.EndsWith(' '): // DECSCUSR:CSI Ps SP q 光标形状
+                CursorShape = Arg(0, 0);
                 break;
             default:
                 break;
@@ -624,9 +809,96 @@ public sealed class VtScreen
 
     private void ScrollUp()
     {
-        PushHistory();
+        // 备用屏(vim 画面)滚屏不进回滚历史,否则退出后回滚里全是 TUI 碎片。
+        if (!_altScreen)
+            PushHistory();
         Array.Copy(_cells, _cols, _cells, 0, _cols * (_rows - 1));
         Array.Fill(_cells, Cell.Blank, _cols * (_rows - 1), _cols);
+    }
+
+    // ---- 私有模式 ----
+
+    /// <summary>
+    /// 只认全屏 TUI 必需的那几个私有模式,其余(鼠标上报/同步刷新这类)继续忽略。
+    /// 参数可能是 "1049" 也可能是带分号的复合形式,逐个套。
+    /// </summary>
+    private void ApplyPrivateMode(string param, bool on)
+    {
+        if (!int.TryParse(param, out var mode))
+            return;
+
+        switch (mode)
+        {
+            case 1: // DECCKM:光标键应用模式
+                ApplicationCursorKeys = on;
+                break;
+            case 25: // 光标可见性
+                CursorVisible = on;
+                break;
+            case 47:
+            case 1047:
+            case 1049: // 备用屏(1049 带存/恢光标)
+                if (on)
+                    EnterAltScreen(mode == 1049);
+                else
+                    LeaveAltScreen(mode == 1049);
+                break;
+            case 2004: // 括号粘贴
+                BracketedPaste = on;
+                break;
+            case 1000: // 鼠标点击上报
+                MouseClicks = on;
+                break;
+            case 1002: // 加拖拽
+                MouseDrag = on;
+                break;
+            case 1003: // 加空手移动
+                MouseAnyMove = on;
+                break;
+            case 1006: // SGR 编码
+                MouseSgr = on;
+                break;
+        }
+    }
+
+    private void EnterAltScreen(bool saveCursor)
+    {
+        if (_altScreen)
+            return;
+
+        if (saveCursor)
+        {
+            _altEnterX = _x;
+            _altEnterY = _y;
+        }
+
+        _mainCells = _cells;
+        _cells = NewGrid(_cols * _rows);
+        _altScreen = true;
+        if (saveCursor)
+        {
+            _x = 0;
+            _y = 0;
+        }
+
+        Revision++;
+    }
+
+    private void LeaveAltScreen(bool restoreCursor)
+    {
+        if (!_altScreen || _mainCells is null)
+            return;
+
+        _cells = _mainCells;
+        _mainCells = null;
+        _altScreen = false;
+        if (restoreCursor)
+        {
+            _x = Math.Clamp(_altEnterX, 0, _cols - 1);
+            _y = Math.Clamp(_altEnterY, 0, _rows - 1);
+        }
+
+        Revision++;
     }
 
     private void PushHistory()
@@ -655,8 +927,9 @@ public sealed class VtScreen
                 Array.Fill(_cells, Cell.Blank);
                 break;
             case 3:
-                // 只清回滚,不动屏幕 —— 与 xterm 的 ED 3 一致。
-                _history.Clear();
+                // 只清回滚,不动屏幕 —— 与 xterm 的 ED 3 一致。备用屏没历史可清。
+                if (!_altScreen)
+                    _history.Clear();
                 break;
             default:
                 Array.Fill(_cells, Cell.Blank, _y * _cols + _x, _cols * _rows - (_y * _cols + _x));

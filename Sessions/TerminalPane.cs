@@ -117,6 +117,14 @@ public sealed class TerminalPane : Grid, IDisposable
         // 字体/字号来自界面偏好,应用一次就够 —— 之后改了走 ApplyAppearance 热更新。
         TerminalAppearance.Apply(Terminal);
 
+        // Ctrl+滚轮缩放:存进偏好,新会话/重启后继承这个字号。
+        // 已开的其它窗格不强制同步 —— 逐窗格缩放是各家终端的通行行为。
+        Terminal.FontSizeZoomed += size =>
+        {
+            AppPreferences.Instance.TerminalFontSize = size;
+            AppPreferences.Instance.Save();
+        };
+
         Terminal.Input += OnTerminalInput;
         Terminal.GridResized += OnGridResized;
         Terminal.GotKeyboardFocus += (_, _) => Activated?.Invoke(this);
@@ -302,9 +310,9 @@ public sealed class TerminalPane : Grid, IDisposable
         row.Children.Add(magnifier);
         row.Children.Add(box);
         row.Children.Add(count);
-        row.Children.Add(GlyphButton("M4.6,9.4 L8,6 L11.4,9.4", "上一个 (Shift+Enter)", () => StepSearch(-1)));
-        row.Children.Add(GlyphButton("M4.6,6.6 L8,10 L11.4,6.6", "下一个 (Enter)", () => StepSearch(1)));
-        row.Children.Add(GlyphButton("M4.5,4.5 L11.5,11.5 M11.5,4.5 L4.5,11.5", "关闭 (Esc)", HideSearch));
+        row.Children.Add(GlyphButton("M4.6,9.4 L8,6 L11.4,9.4", "上一个 · Shift+Enter", () => StepSearch(-1)));
+        row.Children.Add(GlyphButton("M4.6,6.6 L8,10 L11.4,6.6", "下一个 · Enter", () => StepSearch(1)));
+        row.Children.Add(GlyphButton("M4.5,4.5 L11.5,11.5 M11.5,4.5 L4.5,11.5", "关闭 · Esc", HideSearch));
 
         var bar = new Border
         {

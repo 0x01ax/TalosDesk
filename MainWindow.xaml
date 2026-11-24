@@ -196,7 +196,7 @@
                             Margin="0,0,8,0">
                     <Button x:Name="QuickProtoButton" Style="{StaticResource OutlineButton}"
                             Height="24" MinWidth="64" Click="OnQuickProto"
-                            ToolTip="快速连接用的协议(地址里写 ssh:// 这类前缀可覆盖)"
+                            ToolTip="快速连接协议"
                             AutomationProperties.Name="快速连接协议" />
 
                     <Grid Width="232" Margin="6,0,0,0">
@@ -214,7 +214,7 @@
 
                     <Button x:Name="QuickHistoryButton" Style="{StaticResource OutlineButton}"
                             Height="24" Width="26" Margin="4,0,0,0" Content="▾"
-                            Click="OnQuickHistory" ToolTip="连接历史(输入框里 ↑/↓ 也能翻)"
+                            Click="OnQuickHistory" ToolTip="连接历史"
                             AutomationProperties.Name="连接历史" />
                     <Button Style="{StaticResource OutlineButton}" Height="24" Margin="4,0,0,0"
                             Content="存为主机" Click="OnQuickSave"
@@ -299,7 +299,7 @@
                         </StackPanel>
                         <Button x:Name="PaneCollapseButton" Style="{StaticResource PaneTabButton}"
                                 HorizontalAlignment="Right" Padding="6,0" Click="OnCollapseLeftColumn"
-                                ToolTip="收起左栏(工具栏「左栏」按钮可再展开)" AutomationProperties.Name="收起左栏">
+                                ToolTip="收起左栏" AutomationProperties.Name="收起左栏">
                             <Path Style="{StaticResource GlyphFit}" Width="12" Height="12"
                                   Data="M8.5,3.5 L4.5,8 L8.5,12.5 M12.5,3.5 L8.5,8 L12.5,12.5"
                                   Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
@@ -386,7 +386,7 @@
                     <Border Style="{StaticResource ToolDivider}" Margin="10,0" Height="11" />
                     <!-- 版本号:用户反馈问题时看右下角,比翻 exe 属性方便。 -->
                     <TextBlock x:Name="StatusVersion" Text="v—" Style="{StaticResource MonoMeta}"
-                               ToolTip="程序版本(打包时由 tools\build.ps1 注入)" />
+                               ToolTip="程序版本" />
                 </StackPanel>
             </Grid>
         </Border>

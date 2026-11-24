@@ -35,6 +35,12 @@ public sealed class ToolContext
     /// 没接时 disconnect_session 工具回一句人话,不炸。
     /// </summary>
     public Func<HostSession, bool>? Disconnect { get; init; }
+
+    /// <summary>
+    /// 把某个会话切到前台(主窗口实现:激活它所属的标签)。
+    /// 模型操作画面/终端前有时需要先让那一格可见;找不到标签返回 false。
+    /// </summary>
+    public Func<HostSession, bool>? Focus { get; init; }
 }
 
 public static class HostSessions

@@ -200,4 +200,116 @@ public class RemoteFitTests
         Assert.Equal(100, x);
         Assert.Equal(200, y);
     }
+
+    // ---- VNC 整窗适配:横纵轴分别缩放 ----
+
+    [Fact]
+    public void StretchFillsHostWithoutLetterboxOrCropping()
+    {
+        // 真机固定分辨率:1630x922 远端桌面放进 1227x778 主窗格。
+        Assert.True(RemoteFit.TryComputeStretch(1227, 778, 1630, 922,
+            out var sx, out var sy, out var ox, out var oy));
+
+        Assert.Equal(1227.0 / 1630, sx, 6);
+        Assert.Equal(778.0 / 922, sy, 6);
+        Assert.NotEqual(sx, sy);
+        Assert.Equal(0.0, ox, 6);
+        Assert.Equal(0.0, oy, 6);
+        Assert.Equal(1227.0, 1630 * sx, 6);
+        Assert.Equal(778.0, 922 * sy, 6);
+    }
+
+    [Fact]
+    public void StretchMouseMappingUsesBothAxes()
+    {
+        Assert.True(RemoteFit.TryComputeStretch(1227, 778, 1630, 922,
+            out var sx, out var sy, out var ox, out var oy));
+
+        // 宿主中心必须映射到远端中心,不能仍按单一等比比例换算。
+        Assert.True(RemoteFit.TryToRemoteScaled(sx, sy, ox, oy, 1630, 922,
+            613.5, 389, out var x, out var y));
+        Assert.Equal(815, x);
+        Assert.Equal(461, y);
+
+        Assert.True(RemoteFit.TryToLocalScaled(sx, sy, ox, oy, 815, 461,
+            out var lx, out var ly));
+        Assert.Equal(613.5, lx, 6);
+        Assert.Equal(389.0, ly, 6);
+    }
+
+    [Fact]
+    public void StretchRejectsInvalidInput()
+    {
+        Assert.False(RemoteFit.TryComputeStretch(0, 778, 1630, 922,
+            out _, out _, out _, out _));
+        Assert.False(RemoteFit.TryComputeStretch(1227, 778, 0, 922,
+            out _, out _, out _, out _));
+        Assert.False(RemoteFit.TryToRemoteScaled(1, 0, 0, 0, 100, 100,
+            10, 10, out _, out _));
+    }
+
+    // ---- 实际像素(1:1)模式 ----
+
+    [Fact]
+    public void ActualPixelsScaleIsOneOverDpi()
+    {
+        // 位图是 96dpi 建的:1 远端像素 = 1 设备像素 ⇒ WPF 缩放比 = 1/DPI
+        Assert.True(RemoteFit.TryComputeActualPixels(1000, 800, 1600, 900, 0, 0,
+            out var s, out _, out _, out _, dpi: 1.0));
+        Assert.Equal(1.0, s, 6);
+
+        Assert.True(RemoteFit.TryComputeActualPixels(1000, 800, 1600, 900, 0, 0,
+            out s, out _, out _, out _, dpi: 1.5));
+        Assert.Equal(1.0 / 1.5, s, 6);
+    }
+
+    [Fact]
+    public void ActualPixelsCentersWhenSmallerThanHost()
+    {
+        Assert.True(RemoteFit.TryComputeActualPixels(1000, 800, 400, 200, 0, 0,
+            out var s, out var ox, out var oy, out var overflow));
+
+        Assert.False(overflow);
+        Assert.Equal(300, ox, 6);
+        Assert.Equal(300, oy, 6);
+        Assert.Equal(1.0, s, 6);
+    }
+
+    [Fact]
+    public void ActualPixelsClampsPanSoNoEdgeIsExposed()
+    {
+        // 宿主 1000、画面 1600:平移只能在 [-600, 0] 里
+        Assert.True(RemoteFit.TryComputeActualPixels(1000, 800, 1600, 900, 500, -5000,
+            out _, out var ox, out var oy, out var overflow));
+
+        Assert.True(overflow);
+        Assert.Equal(0, ox, 6);    // 往右拖过头 → 钉在 0
+        Assert.Equal(-100, oy, 6); // 往下拖过头 → 钉在 hostH - contentH
+    }
+
+    [Fact]
+    public void ActualPixelsKeepsMouseMappingConsistent()
+    {
+        // 摆放和鼠标换算同一套口径:用 TryToRemoteScaled 验互逆
+        const double hostW = 1000, hostH = 800;
+        const int cw = 1600, ch = 900;
+        Assert.True(RemoteFit.TryComputeActualPixels(hostW, hostH, cw, ch, -200, -50,
+            out var s, out var ox, out var oy, out _));
+
+        Assert.True(RemoteFit.TryToRemoteScaled(s, ox, oy, cw, ch, ox + 100.5, oy + 200.5,
+            out var x, out var y));
+        Assert.Equal(100, x);
+        Assert.Equal(200, y);
+    }
+
+    [Fact]
+    public void ActualPixelsRejectsInvalidInput()
+    {
+        Assert.False(RemoteFit.TryComputeActualPixels(1000, 800, 0, 900, 0, 0,
+            out _, out _, out _, out _));
+        Assert.False(RemoteFit.TryComputeActualPixels(0, 800, 1600, 900, 0, 0,
+            out _, out _, out _, out _));
+        Assert.False(RemoteFit.TryComputeActualPixels(1000, 800, 1600, 900, 0, 0,
+            out _, out _, out _, out _, dpi: 0));
+    }
 }

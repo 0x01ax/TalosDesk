@@ -152,7 +152,7 @@ class StubServer(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
 
-def serve(sshd_port, password, host_key, stop, quirk, authlog):
+def serve(sshd_port, password, host_key, stop, quirk, authlog, compress):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", sshd_port))
@@ -166,7 +166,7 @@ def serve(sshd_port, password, host_key, stop, quirk, authlog):
             continue
         except OSError:
             return
-        threading.Thread(target=handle, args=(client, password, host_key, quirk, authlog), daemon=True).start()
+        threading.Thread(target=handle, args=(client, password, host_key, quirk, authlog, compress), daemon=True).start()
 
     listener.close()
 
@@ -197,10 +197,14 @@ def install_quirk_hook():
     paramiko.AuthHandler._parse_userauth_request = poisoned_parse
 
 
-def handle(client, password, host_key, quirk, authlog):
+def handle(client, password, host_key, quirk, authlog, compress):
     try:
         transport = paramiko.Transport(client)
         transport.add_server_key(host_key)
+        if compress:
+            # paramiko 默认只 offer none;开了才 offer zlib@openssh.com/zlib,
+            # 用来验证客户端的延迟压缩(认证成功后才启用)。
+            transport.use_compression(True)
         server = StubServer(password, quirk, authlog)
         transport.start_server(server=server)
 
@@ -291,6 +295,8 @@ def main():
     parser.add_argument("--quirk", action="store_true",
                         help="模拟老 Comware:只收密码,publickey 先到则毒化连接")
     parser.add_argument("--authlog", help="把每次认证尝试(方式+结果)追加到这个文件")
+    parser.add_argument("--compress", action="store_true",
+                        help="offer zlib@openssh.com/zlib 压缩,验证客户端压缩通道")
     args = parser.parse_args()
 
     if args.quirk:
@@ -306,7 +312,7 @@ def main():
     host_key = paramiko.RSAKey.generate(2048)
     stop = threading.Event()
     threading.Thread(target=serve,
-                     args=(sshd_port, args.password, host_key, stop, args.quirk, args.authlog),
+                     args=(sshd_port, args.password, host_key, stop, args.quirk, args.authlog, args.compress),
                      daemon=True).start()
 
     # 等 sshd 真的开始监听再对外开网关,否则第一个连接会撞空。

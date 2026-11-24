@@ -42,6 +42,13 @@ $name = "TalosDesk-$Version-win-x64"
 $out = Join-Path $artifacts $name
 $zip = Join-Path $artifacts "$name.zip"
 
+# 进程门禁放最前:以前放在测试+发布之后,进程没停时先白跑几分钟
+# 全量测试和自包含发布才报错 —— 现在秒报,不浪费一轮编译。
+$running = Get-Process TalosDesk -ErrorAction SilentlyContinue
+if ($running) {
+    throw "TalosDesk 还在运行(pid=$($running.Id -join ',')),先关掉再打包:免安装目录的文件被占用会删不掉"
+}
+
 Write-Host "== 测试门禁" -ForegroundColor Cyan
 # 打包前必须全绿:发布包带着坏测试出去,比晚发一天代价大。
 & dotnet test (Join-Path $desk 'TalosDesk.Tests\TalosDesk.Tests.csproj') --nologo -v quiet
@@ -70,11 +77,6 @@ if ($SingleFile) {
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败,退出码 $LASTEXITCODE" }
 
 Write-Host "== 组装 $name" -ForegroundColor Cyan
-# 目录里的 exe/dll 被占用时 Remove-Item 会直接报错,而且报得很难看懂。先查一遍给人话说清楚。
-$running = Get-Process TalosDesk -ErrorAction SilentlyContinue
-if ($running) {
-    throw "TalosDesk 还在运行(pid=$($running.Id -join ',')),先关掉再打包:免安装目录的文件被占用会删不掉"
-}
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Path $out | Out-Null
 Copy-Item (Join-Path $publish '*') $out -Force

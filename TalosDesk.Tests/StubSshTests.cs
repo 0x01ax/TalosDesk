@@ -328,8 +328,22 @@ internal sealed class StubSsh : IDisposable
         // 生成 2048 位主机密钥要一两秒,给足余量。
         for (var i = 0; i < 240; i++)
         {
-            if (File.Exists(ready) && int.TryParse(File.ReadAllText(ready).Trim(), out var port))
-                return new StubSsh(process, port, control, authLog);
+            // 共享读 + 失败重试:stub 进程正在写 ready.txt 时独占读会撞
+            // IOException(FileShare.None),不能把这种时序竞态当测试失败。
+            try
+            {
+                if (File.Exists(ready))
+                {
+                    using var fs = new FileStream(ready, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    using var rd = new StreamReader(fs);
+                    if (int.TryParse(rd.ReadToEnd().Trim(), out var port))
+                        return new StubSsh(process, port, control, authLog);
+                }
+            }
+            catch (IOException)
+            {
+                // 正被写:下一轮再读。
+            }
 
             Thread.Sleep(100);
         }
