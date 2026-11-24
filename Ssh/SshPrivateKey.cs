@@ -12,13 +12,10 @@ namespace TalosDesk.Ssh;
 /// 用户私钥。支持两种文件形态:
 ///
 /// 1. OpenSSH 新格式(ssh-keygen 默认的 -----BEGIN OPENSSH PRIVATE KEY-----),
-///    内嵌公钥,所以不用从私钥反推;目前只认无密码的。
+///    内嵌公钥,所以不用从私钥反推;无密码和带密码的都认 ——
+///    带密码的走 bcrypt_pbkdf + aes256-ctr/cbc(见 BCryptPbkdf)。
 /// 2. PEM:PKCS#1 RSA、SEC1 EC、PKCS#8(含带密码的 ENCRYPTED PRIVATE KEY,
 ///    这两种 .NET 自己就能解)。
-///
-/// 带密码的 OpenSSH 新格式要用 bcrypt_pbkdf(OpenBSD 的 Blowfish 变体)解,
-/// .NET 和 BouncyCastle 都没有现成的这个函数,所以这里如实报错并给出导出命令,
-/// 而不是假装支持然后在连接时报「认证失败」。
 /// </summary>
 public sealed class SshPrivateKey : ISshSigningKey
 {
@@ -68,7 +65,7 @@ public sealed class SshPrivateKey : ISshSigningKey
 
         var cipher = reader.Text();
         var kdf = reader.Text();
-        reader.String(); // kdfoptions,只有加密时才有内容
+        var kdfOptions = reader.String();
         var count = reader.UInt32();
         if (count != 1)
             throw new SshException($"这个文件里装了 {count} 个密钥,只支持单密钥文件");
@@ -78,17 +75,18 @@ public sealed class SshPrivateKey : ISshSigningKey
 
         if (cipher != "none")
         {
-            _ = kdf;
-            throw new SshException(string.IsNullOrEmpty(passphrase)
-                ? "这个私钥带密码保护。目前只能读无密码的 OpenSSH 私钥:请先运行 ssh-keygen -p -N \"\" -f 你的私钥 导出一份无密码副本。"
-                : "带密码的 OpenSSH 新格式私钥需要 bcrypt_pbkdf,当前没有实现。请先运行 ssh-keygen -p -m PEM 转成 PEM 格式再选它(或 -N \"\" 去掉密码)。");
+            if (string.IsNullOrEmpty(passphrase))
+                throw new SshException("这个私钥带密码保护,请填私钥密码");
+            privatePart = DecryptOpenSsh(privatePart, cipher, kdf, kdfOptions, passphrase);
         }
 
         var priv = new SshReader(privatePart);
         var check1 = priv.UInt32();
         var check2 = priv.UInt32();
         if (check1 != check2)
-            throw new SshException("私钥校验值不一致,文件可能被改坏了");
+            throw new SshException(cipher == "none"
+                ? "私钥校验值不一致,文件可能被改坏了"
+                : "私钥密码不对(校验值不一致)");
 
         var type = priv.Text();
         var key = new SshPrivateKey { PublicBlob = publicBlob };
@@ -162,6 +160,66 @@ public sealed class SshPrivateKey : ISshSigningKey
 
         key.Comment = priv.Remaining > 0 ? priv.Text() : "";
         return key;
+    }
+
+    /// <summary>
+    /// 解 OpenSSH 新格式的加密私钥段:bcrypt_pbkdf 从口令+盐推出 48 字节
+    /// (前 32 是 aes256 密钥,后 16 是 IV),再按容器里写的 cipher 解密。
+    /// ssh-keygen 默认 aes256-ctr;老一点的密钥可能是 aes256-cbc。
+    /// </summary>
+    private static byte[] DecryptOpenSsh(byte[] encrypted, string cipher, string kdf, byte[] kdfOptions, string passphrase)
+    {
+        if (kdf != "bcrypt")
+            throw new SshException($"不支持的私钥 KDF: {kdf}(只支持 bcrypt)");
+
+        var options = new SshReader(kdfOptions);
+        var salt = options.String();
+        var rounds = (int)options.UInt32();
+        if (rounds < 1)
+            throw new SshException("私钥的 bcrypt 轮数不合法");
+
+        var material = BCryptPbkdf.Derive(Encoding.UTF8.GetBytes(passphrase), salt, 48, rounds);
+        var keyBytes = material[..32];
+        var iv = material[32..48];
+
+        using var aes = Aes.Create();
+        aes.Key = keyBytes;
+        aes.IV = iv;
+        aes.Padding = PaddingMode.None;   // 私钥段自带 1..8 的序号填充,不用密码层补位
+
+        switch (cipher)
+        {
+            case "aes256-ctr":
+                aes.Mode = CipherMode.ECB;
+                return CtrCrypt(aes, encrypted);
+            case "aes256-cbc":
+                if (encrypted.Length % 16 != 0)
+                    throw new SshException("aes256-cbc 私钥段长度不是 16 的倍数");
+                aes.Mode = CipherMode.CBC;
+                return aes.CreateDecryptor().TransformFinalBlock(encrypted, 0, encrypted.Length);
+            default:
+                throw new SshException($"不支持的私钥加密算法: {cipher}(支持 aes256-ctr / aes256-cbc)");
+        }
+
+        // CTR 是流模式:拿 ECB 加密「IV 计数器」当密钥流,逐块异或。
+        static byte[] CtrCrypt(Aes aes, byte[] data)
+        {
+            var counter = (byte[])aes.IV.Clone();
+            var stream = new byte[data.Length];
+            var block = new byte[16];
+            using var encryptor = aes.CreateEncryptor();
+            for (var offset = 0; offset < data.Length; offset += 16)
+            {
+                encryptor.TransformBlock(counter, 0, 16, block, 0);
+                var take = Math.Min(16, data.Length - offset);
+                for (var i = 0; i < take; i++)
+                    stream[offset + i] = (byte)(data[offset + i] ^ block[i]);
+                for (var i = 15; i >= 0 && ++counter[i] == 0; i--)
+                {
+                }
+            }
+            return stream;
+        }
     }
 
     // ---- PEM ----

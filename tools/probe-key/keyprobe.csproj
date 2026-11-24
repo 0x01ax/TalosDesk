@@ -12,8 +12,11 @@
   <ItemGroup>
     <Compile Include="..\..\Ssh\SshWire.cs" Link="SshWire.cs" />
     <Compile Include="..\..\Ssh\SshCrypto.cs" Link="SshCrypto.cs" />
+    <Compile Include="..\..\Ssh\Umac.cs" Link="Umac.cs" />
     <Compile Include="..\..\Ssh\SshHostKey.cs" Link="SshHostKey.cs" />
     <Compile Include="..\..\Ssh\SshPrivateKey.cs" Link="SshPrivateKey.cs" />
+    <Compile Include="..\..\Ssh\BCryptPbkdf.cs" Link="BCryptPbkdf.cs" />
+    <Compile Include="..\..\Ssh\BCryptPbkdf.Constants.cs" Link="BCryptPbkdf.Constants.cs" />
     <Compile Include="SshExceptionStub.cs" />
     <Compile Include="Program.cs" />
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />

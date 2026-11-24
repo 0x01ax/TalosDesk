@@ -66,6 +66,7 @@ public sealed class SftpClient : IDisposable
     private const byte FxpClose = 4;
     private const byte FxpRead = 5;
     private const byte FxpWrite = 6;
+    private const byte FxpStat = 7;
     private const byte FxpOpendir = 11;
     private const byte FxpReaddir = 12;
     private const byte FxpRemove = 13;
@@ -76,6 +77,7 @@ public sealed class SftpClient : IDisposable
     private const byte FxpHandle = 102;
     private const byte FxpData = 103;
     private const byte FxpName = 104;
+    private const byte FxpAttrs = 105;
 
     private const uint OpenRead = 0x01;
     private const uint OpenWrite = 0x02;
@@ -475,6 +477,30 @@ public sealed class SftpClient : IDisposable
             .ToList();
     }
 
+    /// <summary>
+    /// STAT:查一个路径的属性。不存在时返回 null(服务端回「文件不存在」),
+    /// 续传前靠它判断对面已经有多少字节。
+    /// </summary>
+    public SftpEntry? Stat(string path)
+    {
+        var id = ++_id;
+        byte[] packet;
+        try
+        {
+            packet = Expect(id, new SshWriter().Byte(FxpStat).UInt32(id).String(path).ToArray(), FxpAttrs, "STAT");
+        }
+        catch (SftpException ex) when (ex.Code == 2)
+        {
+            return null;
+        }
+
+        var attributes = ReadAttributes(new SshReader(packet, 5));
+        var trimmed = path.TrimEnd('/');
+        var name = trimmed[(trimmed.LastIndexOf('/') + 1)..];
+        var directory = attributes.Permissions is { } mode && (mode & 0xF000) == 0x4000;
+        return new SftpEntry(name, path, directory, attributes.Size ?? 0, attributes.Modified ?? DateTime.MinValue);
+    }
+
     public void CreateDirectory(string path)
     {
         var id = ++_id;
@@ -499,8 +525,12 @@ public sealed class SftpClient : IDisposable
         Call(id, new SshWriter().Byte(18).UInt32(id).String(oldPath).String(newPath).ToArray());
     }
 
-    /// <summary>下载。每块一次往返,所以分块大小就是带宽和时延的折中。</summary>
-    public void Download(string remotePath, string localPath, Action<long>? progress, CancellationToken token)
+    /// <summary>
+    /// 下载。每块一次往返,所以分块大小就是带宽和时延的折中。
+    /// <paramref name="resume"/> 为 true 时从本机已有文件的末尾接着下:
+    /// 本机长度 ≥ 远端长度视为已完成/已过期,前者直接收尾,后者从头重下。
+    /// </summary>
+    public void Download(string remotePath, string localPath, Action<long>? progress, CancellationToken token, bool resume = false)
     {
         lock (_gate)
         {
@@ -511,8 +541,26 @@ public sealed class SftpClient : IDisposable
                 if (!string.IsNullOrEmpty(directory))
                     Directory.CreateDirectory(directory);
 
-                using var file = File.Create(localPath);
                 long offset = 0;
+                if (resume && File.Exists(localPath))
+                {
+                    var localLength = new FileInfo(localPath).Length;
+                    var remote = Stat(remotePath);
+                    if (remote is { IsDirectory: false } && localLength > 0 && remote.Size >= localLength)
+                    {
+                        if (remote.Size == localLength)
+                        {
+                            progress?.Invoke(localLength);
+                            return;   // 已经下完了,一个字节都不用再拉
+                        }
+                        offset = localLength;
+                    }
+                }
+
+                using var file = offset > 0
+                    ? new FileStream(localPath, FileMode.Open, FileAccess.Write, FileShare.None)
+                    : File.Create(localPath);
+                file.Seek(offset, SeekOrigin.Begin);
 
                 while (true)
                 {
@@ -543,16 +591,38 @@ public sealed class SftpClient : IDisposable
         }
     }
 
-    public void Upload(string localPath, string remotePath, Action<long>? progress, CancellationToken token)
+    /// <summary>
+    /// 上传。<paramref name="resume"/> 为 true 时从远端已有文件的末尾接着传:
+    /// 远端长度等于本机长度视为已完成;远端比本机还长说明对面是旧文件,从头重传。
+    /// </summary>
+    public void Upload(string localPath, string remotePath, Action<long>? progress, CancellationToken token, bool resume = false)
     {
         lock (_gate)
         {
             using var file = File.OpenRead(localPath);
-            var handle = OpenFile(remotePath, OpenWrite | OpenCreate | OpenTruncate, "OPEN(写)");
+
+            long offset = 0;
+            var flags = OpenWrite | OpenCreate | OpenTruncate;
+            if (resume)
+            {
+                var remote = Stat(remotePath);
+                if (remote is { IsDirectory: false } && remote.Size > 0 && remote.Size <= file.Length)
+                {
+                    if (remote.Size == file.Length)
+                    {
+                        progress?.Invoke(file.Length);
+                        return;   // 对面已经是完整的了
+                    }
+                    offset = remote.Size;
+                    flags = OpenWrite;   // 不截断,接着写
+                }
+            }
+
+            var handle = OpenFile(remotePath, flags, "OPEN(写)");
             try
             {
                 var buffer = new byte[BlockSize];
-                long offset = 0;
+                file.Seek(offset, SeekOrigin.Begin);
 
                 while (true)
                 {

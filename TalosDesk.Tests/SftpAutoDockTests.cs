@@ -279,6 +279,9 @@ internal sealed class StubSftp : IDisposable
         File.WriteAllText(Path.Combine(_root, name), content);
     }
 
+    /// <summary>根目录里某个名字对应的本机路径 —— 二进制内容直接落盘用。</summary>
+    public string RootPath(string name) => Path.Combine(_root, name);
+
     public void MakeDirectory(string name)
     {
         Directory.CreateDirectory(Path.Combine(_root, name));

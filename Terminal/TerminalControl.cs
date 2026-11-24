@@ -136,6 +136,13 @@ public sealed class TerminalControl : FrameworkElement
 
     public (int Cols, int Rows) GridSize => (_screen.Cols, _screen.Rows);
 
+    /// <summary>可打印文本钩子(会话日志录制用),VtScreen 原样转发。</summary>
+    public event Action<string>? TextWritten
+    {
+        add => _screen.TextWritten += value;
+        remove => _screen.TextWritten -= value;
+    }
+
     protected override int VisualChildrenCount => _visuals.Count;
 
     protected override Visual GetVisualChild(int index) => _visuals[index];

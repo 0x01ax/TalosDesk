@@ -29,6 +29,9 @@ public partial class SftpView : UserControl
     /// </summary>
     public const string RemoteDragFormat = "TalosDesk.RemoteEntry";
 
+    /// <summary>多选拖拽:一次带走好几个远端条目。</summary>
+    public const string RemoteMultiDragFormat = "TalosDesk.RemoteEntries";
+
     /// <summary>拖拽里带的那份远端信息。</summary>
     private sealed record RemoteDragPayload(string FullPath, string Name, bool IsDirectory, long Size);
 
@@ -38,10 +41,15 @@ public partial class SftpView : UserControl
     private SftpClient? _client;
     private string _localPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private string _remotePath = "/";
-    private string? _selectedLocalFile;
-    private SftpEntry? _selectedRemoteEntry;
-    private Border? _selectedLocalRow;
-    private Border? _selectedRemoteRow;
+
+    // 选中模型:两栏各自一份「行清单 + 选中集合」。Ctrl 逐个加减,Shift 选一段,
+    // 单击只留当前行 —— 上传/下载按钮和拖拽都作用于整个选区。
+    private readonly List<(Border Row, string Path, bool IsDirectory)> _localItems = new();
+    private readonly HashSet<Border> _localSelection = new();
+    private int _localAnchor = -1;
+    private readonly List<(Border Row, SftpEntry Entry)> _remoteItems = new();
+    private readonly HashSet<Border> _remoteSelection = new();
+    private int _remoteAnchor = -1;
 
     public SftpView()
     {
@@ -214,8 +222,9 @@ public partial class SftpView : UserControl
         var client = _client;
         _client = null;
 
-        _selectedRemoteEntry = null;
-        _selectedRemoteRow = null;
+        _remoteItems.Clear();
+        _remoteSelection.Clear();
+        _remoteAnchor = -1;
         DisconnectButton.IsEnabled = false;
         ConnectButton.IsEnabled = true;
         RemoteTitle.Text = "远端";
@@ -234,8 +243,9 @@ public partial class SftpView : UserControl
     {
         LocalPathBox.Text = _localPath;
         LocalList.Children.Clear();
-        _selectedLocalFile = null;
-        _selectedLocalRow = null;
+        _localItems.Clear();
+        _localSelection.Clear();
+        _localAnchor = -1;
 
         DirectoryInfo info;
         try
@@ -259,10 +269,18 @@ public partial class SftpView : UserControl
         try
         {
             foreach (var directory in info.GetDirectories().OrderBy(d => d.Name, StringComparer.CurrentCultureIgnoreCase))
-                LocalList.Children.Add(BuildLocalRow(directory.Name, true, "", directory.FullName));
+            {
+                var row = BuildLocalRow(directory.Name, true, "", directory.FullName);
+                LocalList.Children.Add(row);
+                _localItems.Add((row, directory.FullName, true));
+            }
 
             foreach (var file in info.GetFiles().OrderBy(f => f.Name, StringComparer.CurrentCultureIgnoreCase))
-                LocalList.Children.Add(BuildLocalRow(file.Name, false, HumanSize(file.Length), file.FullName));
+            {
+                var row = BuildLocalRow(file.Name, false, HumanSize(file.Length), file.FullName);
+                LocalList.Children.Add(row);
+                _localItems.Add((row, file.FullName, false));
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -283,7 +301,7 @@ public partial class SftpView : UserControl
         // 表现就是「双击文件夹毫无反应」。
         // Preview 是从根往下传的,必经这一行,孩子标 Handled 也拦不住。
         WireRow(row,
-            onClick: () => SelectLocalRow(row, isDirectory ? null : fullPath),
+            onClick: mods => SelectLocal(row, mods),
             onDoubleClick: () =>
             {
                 if (isDirectory)
@@ -291,10 +309,15 @@ public partial class SftpView : UserControl
             },
             dragFactory: () =>
             {
-                if (isDirectory)
+                if (up)
                     return null;
 
-                return new DataObject(DataFormats.FileDrop, new[] { fullPath });
+                // 拖的是选中行之一就把整个选区带走;否则只带这一行。
+                // 目录也能拖 —— 对面接收时走递归上传。
+                var paths = _localSelection.Contains(row) && _localSelection.Count > 1
+                    ? _localItems.Where(t => _localSelection.Contains(t.Row)).Select(t => t.Path).ToArray()
+                    : new[] { fullPath };
+                return new DataObject(DataFormats.FileDrop, paths);
             });
 
         // ".." 是导航项,不是文件,没有可重命名的东西。
@@ -316,7 +339,7 @@ public partial class SftpView : UserControl
     /// 【拖拽的启动条件】按下后移动超过系统的最小拖动距离才起拖,
     /// 否则双击时手抖一下就变成拖拽,双击打开目录就废了。
     /// </summary>
-    private void WireRow(Border row, Action onClick, Action onDoubleClick, Func<DataObject?>? dragFactory)
+    private void WireRow(Border row, Action<ModifierKeys> onClick, Action onDoubleClick, Func<DataObject?>? dragFactory)
     {
         Point downPoint = default;
         var dragging = false;
@@ -329,7 +352,7 @@ public partial class SftpView : UserControl
             if (e.ClickCount >= 2)
                 Dispatcher.BeginInvoke(() => onDoubleClick(), DispatcherPriority.Input);
             else
-                onClick();
+                onClick(Keyboard.Modifiers);
 
             // 【★ 按下就抓住鼠标】
             //
@@ -376,13 +399,56 @@ public partial class SftpView : UserControl
         };
     }
 
-    private void SelectLocalRow(Border row, string? file)
+    private void SelectLocal(Border row, ModifierKeys mods)
     {
-        if (_selectedLocalRow is not null)
-            _selectedLocalRow.SetResourceReference(Border.BackgroundProperty, "Transparent");
-        _selectedLocalRow = row;
-        _selectedLocalFile = file;
-        row.SetResourceReference(Border.BackgroundProperty, "AccentFillBrush");
+        var index = _localItems.FindIndex(t => ReferenceEquals(t.Row, row));
+        ApplyClick(_localItems.Select(t => t.Row).ToList(), _localSelection, ref _localAnchor, index, mods);
+        PaintSelection(_localItems.Select(t => t.Row), _localSelection);
+    }
+
+    /// <summary>
+    /// 通用的单击选中逻辑:Ctrl 加减、Shift 从锚点选一段、裸击只留当前行。
+    /// index 为 -1 表示点的是「..」这类导航行 —— 清空选区。
+    /// </summary>
+    private static void ApplyClick(IReadOnlyList<Border> rows, HashSet<Border> selection, ref int anchor, int index, ModifierKeys mods)
+    {
+        if (index < 0)
+        {
+            selection.Clear();
+            anchor = -1;
+            return;
+        }
+
+        if ((mods & ModifierKeys.Shift) != 0 && anchor >= 0)
+        {
+            selection.Clear();
+            var (lo, hi) = anchor <= index ? (anchor, index) : (index, anchor);
+            for (var i = lo; i <= hi; i++)
+                selection.Add(rows[i]);
+        }
+        else if ((mods & ModifierKeys.Control) != 0)
+        {
+            if (!selection.Remove(rows[index]))
+                selection.Add(rows[index]);
+            anchor = index;
+        }
+        else
+        {
+            selection.Clear();
+            selection.Add(rows[index]);
+            anchor = index;
+        }
+    }
+
+    private static void PaintSelection(IEnumerable<Border> rows, HashSet<Border> selection)
+    {
+        foreach (var row in rows)
+        {
+            if (selection.Contains(row))
+                row.SetResourceReference(Border.BackgroundProperty, "AccentFillBrush");
+            else
+                row.Background = Brushes.Transparent;
+        }
     }
 
     private void NavigateLocal(string path)
@@ -464,8 +530,9 @@ public partial class SftpView : UserControl
 
         RemotePathText.Text = _remotePath;
         RemoteList.Children.Clear();
-        _selectedRemoteEntry = null;
-        _selectedRemoteRow = null;
+        _remoteItems.Clear();
+        _remoteSelection.Clear();
+        _remoteAnchor = -1;
 
         IReadOnlyList<SftpEntry> entries;
         try
@@ -487,7 +554,11 @@ public partial class SftpView : UserControl
         }
 
         foreach (var entry in entries)
-            RemoteList.Children.Add(BuildRemoteRow(entry.Name, entry.IsDirectory, entry.SizeText, entry.FullPath, entry));
+        {
+            var row = BuildRemoteRow(entry.Name, entry.IsDirectory, entry.SizeText, entry.FullPath, entry);
+            RemoteList.Children.Add(row);
+            _remoteItems.Add((row, entry));
+        }
 
         SetStatus($"{_remotePath} · {entries.Count} 项");
     }
@@ -499,7 +570,7 @@ public partial class SftpView : UserControl
 
         // 双击用 Preview(隧道)事件,理由见 BuildLocalRow 的说明。
         WireRow(row,
-            onClick: () => SelectRemoteRow(row, entry),
+            onClick: mods => SelectRemote(row, mods),
             onDoubleClick: () =>
             {
                 if (isDirectory)
@@ -512,10 +583,20 @@ public partial class SftpView : UserControl
                 if (entry is null)
                     return null;
 
-                // 远端文件 → 拖到本机那一栏 = 下载。
-                var payload = new RemoteDragPayload(entry.FullPath, entry.Name, entry.IsDirectory, entry.Size);
+                // 远端条目 → 拖到本机那一栏 = 下载。选中行之一被拖时整个选区一起走。
                 var data = new DataObject();
-                data.SetData(RemoteDragFormat, payload);
+                if (_remoteSelection.Contains(row) && _remoteSelection.Count > 1)
+                {
+                    var payloads = _remoteItems
+                        .Where(t => _remoteSelection.Contains(t.Row))
+                        .Select(t => new RemoteDragPayload(t.Entry.FullPath, t.Entry.Name, t.Entry.IsDirectory, t.Entry.Size))
+                        .ToArray();
+                    data.SetData(RemoteMultiDragFormat, payloads);
+                }
+                else
+                {
+                    data.SetData(RemoteDragFormat, new RemoteDragPayload(entry.FullPath, entry.Name, entry.IsDirectory, entry.Size));
+                }
                 data.SetData("Text", entry.FullPath);
                 return data;
             });
@@ -533,12 +614,9 @@ public partial class SftpView : UserControl
             folder.Click += (_, _) => _ = NewRemoteFolderAsync();
             menu.Items.Add(folder);
 
-            if (!entry.IsDirectory)
-            {
-                var download = new MenuItem { Header = "下载到本机", Style = (Style)FindResource("MenuItemDark") };
-                download.Click += (_, _) => _ = DownloadEntryAsync(entry);
-                menu.Items.Add(download);
-            }
+            var download = new MenuItem { Header = "下载到本机", Style = (Style)FindResource("MenuItemDark") };
+            download.Click += (_, _) => _ = DownloadRemoteAsync(new RemoteDragPayload(entry.FullPath, entry.Name, entry.IsDirectory, entry.Size));
+            menu.Items.Add(download);
 
             var delete = new MenuItem { Header = "删除", Style = (Style)FindResource("MenuItemDark") };
             delete.Click += (_, _) => _ = DeleteEntryAsync(entry);
@@ -549,13 +627,11 @@ public partial class SftpView : UserControl
         return row;
     }
 
-    private void SelectRemoteRow(Border row, SftpEntry? entry)
+    private void SelectRemote(Border row, ModifierKeys mods)
     {
-        if (_selectedRemoteRow is not null)
-            _selectedRemoteRow.SetResourceReference(Border.BackgroundProperty, "Transparent");
-        _selectedRemoteRow = row;
-        _selectedRemoteEntry = entry;
-        row.SetResourceReference(Border.BackgroundProperty, "AccentFillBrush");
+        var index = _remoteItems.FindIndex(t => ReferenceEquals(t.Row, row));
+        ApplyClick(_remoteItems.Select(t => t.Row).ToList(), _remoteSelection, ref _remoteAnchor, index, mods);
+        PaintSelection(_remoteItems.Select(t => t.Row), _remoteSelection);
     }
 
     private async Task NavigateRemoteAsync(string path)
@@ -660,9 +736,18 @@ public partial class SftpView : UserControl
             await UploadLocalAsync(path);
     }
 
-    /// <summary>本机那一栏接收远端条目 → 下载。</summary>
+    /// <summary>本机那一栏接收远端条目 → 下载。单个和多选两种拖拽格式都认。</summary>
     private async void OnLocalDrop(object sender, DragEventArgs e)
     {
+        if (e.Data.GetDataPresent(RemoteMultiDragFormat) &&
+            e.Data.GetData(RemoteMultiDragFormat) is RemoteDragPayload[] payloads && payloads.Length > 0)
+        {
+            e.Handled = true;
+            foreach (var pick in payloads)
+                await DownloadRemoteAsync(pick);
+            return;
+        }
+
         if (!e.Data.GetDataPresent(RemoteDragFormat))
             return;
 
@@ -691,7 +776,7 @@ public partial class SftpView : UserControl
     /// <summary>本机那一栏:远端条目可以放下来 → 下载。</summary>
     private void OnLocalDragOver(object sender, DragEventArgs e)
     {
-        if (e.Data.GetDataPresent(RemoteDragFormat))
+        if (e.Data.GetDataPresent(RemoteDragFormat) || e.Data.GetDataPresent(RemoteMultiDragFormat))
         {
             e.Effects = DragDropEffects.Copy;
             e.Handled = true;
@@ -772,30 +857,61 @@ public partial class SftpView : UserControl
 
     private async Task UploadFileAsync(SftpClient client, string localPath, string remotePath)
     {
-        var name = System.IO.Path.GetFileName(localPath);
         var size = new FileInfo(localPath).Length;
-        var view = AddTransfer($"↑ {name}  →  {remotePath}");
-        SetStatus($"正在上传 {name}");
+        await RunTransferAsync(client, upload: true, localPath, remotePath, size, resume: false);
+    }
+
+    private async Task DownloadFileAsync(SftpClient client, string remotePath, string localPath, long size)
+        => await RunTransferAsync(client, upload: false, localPath, remotePath, size, resume: false);
+
+    /// <summary>
+    /// 一次传输的统一入口:上传/下载、首传/续传都走这里。
+    /// 失败时传输行上会亮出「续传」按钮 —— 点它就从断点接着来,
+    /// 而不是把已经传了一半的文件截掉重传。
+    /// </summary>
+    private async Task RunTransferAsync(SftpClient client, bool upload, string localPath, string remotePath, long size, bool resume)
+    {
+        var name = System.IO.Path.GetFileName(upload ? localPath : remotePath);
+        var title = upload ? $"↑ {name}  →  {remotePath}" : $"↓ {remotePath}  →  {localPath}";
+        var view = AddTransfer(title, () =>
+        {
+            var current = _client;
+            if (current is null)
+            {
+                SetStatus("先连一台主机");
+                return;
+            }
+            _ = RunTransferAsync(current, upload, localPath, remotePath, size, resume: true);
+        });
+        SetStatus($"正在{(upload ? "上传" : "下载")} {name}{(resume ? "(续传)" : "")}");
 
         // 全局流水也记一笔 —— 左栏「传输」那一格读的是它。
-        var journal = TransferJournal.Start($"↑ {name}", "上传", size);
+        var journal = TransferJournal.Start(title, upload ? "上传" : "下载", size);
 
         try
         {
-            await Task.Run(() => client.Upload(localPath, remotePath, done =>
+            await Task.Run(() =>
             {
-                Report(view, done, size);
-                ReportJournalProgress(journal, done, size);
-            }, CancellationToken.None));
+                void Progress(long done)
+                {
+                    Report(view, done, size);
+                    ReportJournalProgress(journal, done, size);
+                }
+
+                if (upload)
+                    client.Upload(localPath, remotePath, Progress, CancellationToken.None, resume);
+                else
+                    client.Download(remotePath, localPath, Progress, CancellationToken.None, resume);
+            });
             FinishTransfer(view, "完成", ok: true);
             TransferJournal.Finish(journal, ok: true);
-            SetStatus($"已上传 {name}");
+            SetStatus($"已{(upload ? "上传" : "下载")} {name}");
         }
         catch (Exception ex)
         {
             FinishTransfer(view, $"失败: {ex.Message}", ok: false);
             TransferJournal.Finish(journal, ok: false, ex.Message);
-            SetStatus($"上传失败:{ex.Message}");
+            SetStatus($"{(upload ? "上传" : "下载")}失败:{ex.Message}");
         }
     }
 
@@ -858,36 +974,28 @@ public partial class SftpView : UserControl
         }
     }
 
-    private async Task DownloadFileAsync(SftpClient client, string remotePath, string localPath, long size)
-    {
-        var name = System.IO.Path.GetFileName(localPath);
-        var view = AddTransfer($"↓ {remotePath}  →  {localPath}");
-        SetStatus($"正在下载 {name}…");
-
-        var journal = TransferJournal.Start($"↓ {remotePath}", "下载", size);
-
-        try
-        {
-            await Task.Run(() => client.Download(remotePath, localPath, done =>
-            {
-                Report(view, done, size);
-                ReportJournalProgress(journal, done, size);
-            }, CancellationToken.None));
-            FinishTransfer(view, "完成", ok: true);
-            TransferJournal.Finish(journal, ok: true);
-            SetStatus($"已下载 {name}");
-        }
-        catch (Exception ex)
-        {
-            FinishTransfer(view, $"失败: {ex.Message}", ok: false);
-            TransferJournal.Finish(journal, ok: false, ex.Message);
-            SetStatus($"下载失败:{ex.Message}");
-        }
-    }
-
     // ---- 传输 ----
 
     private async void OnUpload(object sender, RoutedEventArgs e)
+    {
+        if (_client is null)
+        {
+            SetStatus("先连一台主机");
+            return;
+        }
+
+        var picks = _localItems.Where(t => _localSelection.Contains(t.Row)).ToList();
+        if (picks.Count == 0)
+        {
+            SetStatus("先在左边选文件或目录(Ctrl/Shift 可多选)");
+            return;
+        }
+
+        foreach (var pick in picks)
+            await UploadLocalAsync(pick.Path);
+    }
+
+    private async void OnDownload(object sender, RoutedEventArgs e)
     {
         var client = _client;
         if (client is null)
@@ -896,25 +1004,21 @@ public partial class SftpView : UserControl
             return;
         }
 
-        var path = _selectedLocalFile;
-        if (path is null || !File.Exists(path))
+        var picks = _remoteItems.Where(t => _remoteSelection.Contains(t.Row)).Select(t => t.Entry).ToList();
+        if (picks.Count == 0)
         {
-            SetStatus("先在左边选一个文件");
+            SetStatus("先在右边选文件或目录(Ctrl/Shift 可多选)");
             return;
         }
 
-        await UploadLocalAsync(path);
-    }
-    private async void OnDownload(object sender, RoutedEventArgs e)
-    {
-        var entry = _selectedRemoteEntry;
-        if (entry is null || entry.IsDirectory)
+        foreach (var entry in picks)
         {
-            SetStatus("先在右边选一个文件");
-            return;
+            if (entry.IsDirectory)
+                await DownloadDirectoryAsync(client, entry.FullPath, System.IO.Path.Combine(_localPath, entry.Name));
+            else
+                await DownloadFileAsync(client, entry.FullPath, System.IO.Path.Combine(_localPath, entry.Name), entry.Size);
         }
-
-        await DownloadEntryAsync(entry);
+        LoadLocal();
     }
 
     private async Task DownloadEntryAsync(SftpEntry entry)
@@ -924,29 +1028,8 @@ public partial class SftpView : UserControl
             return;
 
         var target = System.IO.Path.Combine(_localPath, entry.Name);
-        var view = AddTransfer($"↓ {entry.FullPath}  →  {target}");
-        SetStatus($"正在下载 {entry.Name}");
-
-        var journal = TransferJournal.Start($"↓ {entry.FullPath}", "下载", entry.Size);
-
-        try
-        {
-            await Task.Run(() => client.Download(entry.FullPath, target, done =>
-            {
-                Report(view, done, entry.Size);
-                ReportJournalProgress(journal, done, entry.Size);
-            }, CancellationToken.None));
-            FinishTransfer(view, "完成", ok: true);
-            TransferJournal.Finish(journal, ok: true);
-            SetStatus($"已下载 {entry.Name}");
-            LoadLocal();
-        }
-        catch (Exception ex)
-        {
-            FinishTransfer(view, $"失败: {ex.Message}", ok: false);
-            TransferJournal.Finish(journal, ok: false, ex.Message);
-            SetStatus($"下载失败: {ex.Message}");
-        }
+        await DownloadFileAsync(client, entry.FullPath, target, entry.Size);
+        LoadLocal();
     }
 
     private async Task DeleteEntryAsync(SftpEntry entry)
@@ -980,7 +1063,22 @@ public partial class SftpView : UserControl
 
     // ---- 传输记录 ----
 
-    private (Border Row, TextBlock State) AddTransfer(string title)
+    /// <summary>传输记录里的一行:名字、状态,外加一个只在失败时露面的「续传」按钮。</summary>
+    private sealed class TransferView
+    {
+        public TransferView(Border row, TextBlock state, Button retry)
+        {
+            Row = row;
+            State = state;
+            Retry = retry;
+        }
+
+        public Border Row { get; }
+        public TextBlock State { get; }
+        public Button Retry { get; }
+    }
+
+    private TransferView AddTransfer(string title, Action? retry)
     {
         var name = new TextBlock
         {
@@ -1001,12 +1099,37 @@ public partial class SftpView : UserControl
         };
         state.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
 
+        var retryButton = new Button
+        {
+            Content = "续传",
+            FontSize = 11,
+            Padding = new Thickness(8, 2, 8, 2),
+            Margin = new Thickness(8, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+            Style = (Style)FindResource("OutlineButton"),
+        };
+        retryButton.SetResourceReference(ForegroundProperty, "TextDimBrush");
+        if (retry is not null)
+        {
+            retryButton.Click += (_, _) =>
+            {
+                retryButton.Visibility = Visibility.Collapsed;
+                state.Text = "进行中";
+                state.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+                retry();
+            };
+        }
+
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.Children.Add(name);
         Grid.SetColumn(state, 1);
         grid.Children.Add(state);
+        Grid.SetColumn(retryButton, 2);
+        grid.Children.Add(retryButton);
 
         var row = new Border
         {
@@ -1014,10 +1137,10 @@ public partial class SftpView : UserControl
             Child = grid,
         };
         TransferList.Children.Add(row);
-        return (row, state);
+        return new TransferView(row, state, retryButton);
     }
 
-    private void Report((Border Row, TextBlock State) view, long done, long total)
+    private void Report(TransferView view, long done, long total)
     {
         Dispatcher.Invoke(() =>
         {
@@ -1027,12 +1150,14 @@ public partial class SftpView : UserControl
         });
     }
 
-    private void FinishTransfer((Border Row, TextBlock State) view, string text, bool ok)
+    private void FinishTransfer(TransferView view, string text, bool ok)
     {
         Dispatcher.Invoke(() =>
         {
             view.State.Text = text;
             view.State.SetResourceReference(TextBlock.ForegroundProperty, ok ? "OkBrush" : "DangerBrush");
+            // 失败才露出续传按钮;成功或没给重试入口的行保持干净。
+            view.Retry.Visibility = ok ? Visibility.Collapsed : Visibility.Visible;
         });
     }
 
@@ -1100,12 +1225,12 @@ public partial class SftpView : UserControl
         };
         row.MouseEnter += (_, _) =>
         {
-            if (!ReferenceEquals(row, _selectedLocalRow) && !ReferenceEquals(row, _selectedRemoteRow))
+            if (!_localSelection.Contains(row) && !_remoteSelection.Contains(row))
                 row.SetResourceReference(Border.BackgroundProperty, "HoverFillBrush");
         };
         row.MouseLeave += (_, _) =>
         {
-            if (!ReferenceEquals(row, _selectedLocalRow) && !ReferenceEquals(row, _selectedRemoteRow))
+            if (!_localSelection.Contains(row) && !_remoteSelection.Contains(row))
                 row.Background = Brushes.Transparent;
         };
         return row;

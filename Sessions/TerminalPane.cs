@@ -244,6 +244,43 @@ public sealed class TerminalPane : Grid, IDisposable
     /// <summary>屏幕最后几行的文本。</summary>
     public string ScreenText(int lines) => Terminal.GetText(lines);
 
+    // ---- 会话日志录制 ----
+
+    private SessionRecorder? _recorder;
+
+    /// <summary>是不是正在把会话录到文件。</summary>
+    public bool IsRecording => _recorder is { IsRecording: true };
+
+    /// <summary>正在录的文件路径;没在录是 null。状态栏拿它明示录到哪。</summary>
+    public string? RecordingPath => _recorder?.FilePath;
+
+    /// <summary>
+    /// 会话日志录制开关:开录返回文件路径,停录返回 null。
+    /// 录的是可打印文本(VT 序列不进日志)。targetPath 是用户挑的文件,
+    /// 不给就落默认目录 session-logs、默认名「标题-时间.log」。
+    /// 重连不中断录制:同一窗格同一份文件,新输出接在旧记录后面。
+    /// </summary>
+    public string? ToggleRecording(string? targetPath = null)
+    {
+        if (IsRecording)
+        {
+            Terminal.TextWritten -= OnLoggedText;
+            _recorder!.Stop();
+            AppLog.Write($"会话日志停录 {Title}");
+            return null;
+        }
+
+        _recorder ??= new SessionRecorder();
+        var path = targetPath is null
+            ? _recorder.Start(Title)
+            : _recorder.StartFile(targetPath, Title);
+        Terminal.TextWritten += OnLoggedText;
+        AppLog.Write($"会话日志开录 {Title} → {path}");
+        return path;
+    }
+
+    private void OnLoggedText(string text) => _recorder?.Write(text);
+
     // ---- 查找 ----
 
     /// <summary>
@@ -476,6 +513,8 @@ public sealed class TerminalPane : Grid, IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        Terminal.TextWritten -= OnLoggedText;
+        _recorder?.Stop();
         _session?.Dispose();
         _session = null;
     }
