@@ -116,4 +116,28 @@ public class AppLogTests
         Assert.Contains("写到第二个文件", ReadLog(second));
         Assert.DoesNotContain("写到第二个文件", ReadLog(first));
     }
+
+    [Fact]
+    public void ReadLinesWorksWhileAppendHandleIsOpen()
+    {
+        // 面板报过「文件被占用」:Flush 只刷盘不关句柄,等价于真实常驻追加;
+        // 读方若用 File.ReadLines(默认 FileShare.Read)在这里必炸。
+        // 别的测试类会并行往全局 AppLog 写,行数不可精确断言,认标记行。
+        var path = TempLogPath();
+        AppLog.Redirect(path);
+        AppLog.Write("甲行");
+        AppLog.Write("乙行");
+        AppLog.Flush();
+
+        var lines = AppLog.ReadLines(path).ToArray();
+        Assert.Contains(lines, l => l.Contains("甲行"));
+        Assert.Contains(lines, l => l.Contains("乙行"));
+    }
+
+    [Fact]
+    public void ReadLinesOnMissingFileIsEmpty()
+    {
+        // 走路径重载:不依赖全局 Redirect,免得并行测试把文件建出来。
+        Assert.Empty(AppLog.ReadLines(TempLogPath()).ToArray());
+    }
 }

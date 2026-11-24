@@ -1,5 +1,4 @@
 using System.IO;
-using System.Text;
 using System.Text.Json;
 
 namespace TalosDesk.Agent;
@@ -75,20 +74,15 @@ public static class DiagTools
         if (!File.Exists(path))
             return "(还没有日志文件)";
 
-        // 日志正被后台线程追加写:共享读 + 从尾部取,别独占也别全量读大文件。
+        // 日志正被后台线程追加写:走 AppLog 的读写共享读,从尾部取,别独占也别全量读大文件。
         var tail = new List<string>();
-        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-        using (var reader = new StreamReader(fs, Encoding.UTF8))
+        foreach (var line in AppLog.ReadLines())
         {
-            string? line;
-            while ((line = reader.ReadLine()) is not null)
-            {
-                if (string.IsNullOrEmpty(keyword)
-                    || line.Contains(keyword, StringComparison.OrdinalIgnoreCase))
-                    tail.Add(line);
-                if (tail.Count > lines)
-                    tail.RemoveAt(0);
-            }
+            if (string.IsNullOrEmpty(keyword)
+                || line.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+                tail.Add(line);
+            if (tail.Count > lines)
+                tail.RemoveAt(0);
         }
 
         return tail.Count == 0 ? "(没有匹配的日志行)" : string.Join("\r\n", tail);

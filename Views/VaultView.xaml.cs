@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -340,9 +341,8 @@ public partial class VaultView : UserControl
         string text;
         try
         {
-            text = System.IO.File.Exists(AppLog.FilePath)
-                ? string.Join(Environment.NewLine, System.IO.File.ReadLines(AppLog.FilePath).TakeLast(300))
-                : "";
+            // 走 AppLog 的读写共享读:File.ReadLines 默认共享读,会跟常驻追加句柄冲突。
+            text = string.Join(Environment.NewLine, AppLog.ReadLines().TakeLast(300));
         }
         catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
         {
