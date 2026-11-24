@@ -165,6 +165,46 @@ public class ApprovalPolicyTests
     public void WriteOrUnsafeCommandsAreNotReadOnly(string command) =>
         Assert.False(ApprovalPolicy.IsReadOnlyCommand(command));
 
+    // ---- 名单扩充:排查刚需查询走快路径,写子命令仍拦 ----
+
+    [Theory]
+    [InlineData("fail2ban-client status sshd")]
+    [InlineData("fail2ban-client get sshd bantime")]
+    [InlineData("iptables -L -n")]
+    [InlineData("iptables -S")]
+    [InlineData("ufw status numbered")]
+    [InlineData("firewall-cmd --list-all")]
+    [InlineData("systemctl cat nginx")]
+    [InlineData("crontab -l")]
+    [InlineData("ip addr show")]
+    [InlineData("ip route")]
+    [InlineData("docker inspect web")]
+    [InlineData("kubectl logs web-0")]
+    [InlineData("redis-cli info memory")]
+    [InlineData("npm ls --depth=0")]
+    [InlineData("pip show requests")]
+    [InlineData("Test-Connection 10.0.0.1")]
+    public void OpsQueryCommandsAreReadOnly(string command) =>
+        Assert.True(ApprovalPolicy.IsReadOnlyCommand(command));
+
+    [Theory]
+    [InlineData("fail2ban-client unban 1.2.3.4")]
+    [InlineData("iptables -F")]
+    [InlineData("ufw disable")]
+    [InlineData("ip link set eth0 up")]
+    [InlineData("route add 10.0.0.0 mask 255.0.0.0 1.2.3.4")]
+    [InlineData("hostnamectl set-hostname x")]
+    [InlineData("timedatectl set-time 2026-01-01")]
+    [InlineData("ifconfig eth0 up")]
+    [InlineData("crontab -r")]
+    [InlineData("find . -delete")]
+    [InlineData("find . -exec rm {} ;")]
+    [InlineData("sort -o out.txt in.txt")]
+    [InlineData("dmesg -c")]
+    [InlineData("history -c")]
+    public void WriteSubcommandsAndSwitchesAreNotReadOnly(string command) =>
+        Assert.False(ApprovalPolicy.IsReadOnlyCommand(command));
+
     // ---- 危险模式 ----
 
     [Theory]

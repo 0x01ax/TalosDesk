@@ -38,9 +38,16 @@ tools/**/*.log
 __pycache__/
 *.pyc
 
-# ---- 本机一次性调试脚本与第三方客户端(取证用),不入库 ----
+# ---- 本机一次性调试脚本与第三方客户端(取证用,不入库) ----
 /drag2.ps1
+/tail88.ps1
+/cu-evidence/
 tools/tvnviewer/
+
+# ---- 本机取证抓包转储与探针输出 ----
+tools/**/*.bin
+!tools/**/TestData/**/*.bin
+tools/raw-probe-out.txt
 
 # ---- 编辑器 / OS ----
 .idea/

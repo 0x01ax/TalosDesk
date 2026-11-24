@@ -33,7 +33,7 @@ public class RemoteToolsTests
     public void VisionToolsCoverScreenshotClickTypeKey()
     {
         Assert.Equal(
-            new[] { "remote_screenshot", "remote_click", "remote_type", "remote_key" },
+            new[] { "remote_screenshot", "remote_click", "remote_type", "remote_key", "remote_scroll", "remote_drag" },
             RemoteTools.Specs.Select(s => s.Name));
     }
 }

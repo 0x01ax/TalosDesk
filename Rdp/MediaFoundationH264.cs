@@ -1,4 +1,5 @@
 ﻿using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Windows.Win32;
 using Windows.Win32.Media.MediaFoundation;
 
@@ -95,9 +96,49 @@ internal static class MediaFoundationH264
     private static readonly object _startupLock = new();
     private static int _startupCount;
 
+    /// <summary>
+    /// 系统里有没有 Media Foundation 组件(mfplat.dll)。
+    ///
+    /// 【为什么必须探】MF 不是 Windows 的必有组件:Server 默认不装「Media Foundation」
+    /// 功能,N/KN 版(欧盟/韩国无媒体版)整个剥掉了它。这些机器上 mfplat.dll 不存在,
+    /// CsWin32 生成的 DllImport 第一次调用就抛 DllNotFoundException —— 不探的话
+    /// RDP 一连上就崩,而不是「画面差一点但能用」。
+    ///
+    /// 只探 DLL 和导出函数在不在,不做 MFStartup(那是 COM 初始化,有副作用)。
+    /// 结果进程级缓存:组件不会在运行中凭空出现。
+    /// </summary>
+    public static bool IsAvailable
+    {
+        get
+        {
+            if (_mfAvailable is { } cached)
+                return cached;
+
+            var ok = NativeLibrary.TryLoad("mfplat.dll", out var handle);
+            if (ok)
+            {
+                ok = NativeLibrary.TryGetExport(handle, "MFStartup", out _);
+                NativeLibrary.Free(handle);
+            }
+
+            _mfAvailable = ok;
+            return ok;
+        }
+    }
+
+    private static bool? _mfAvailable;
+
     private static bool EnsureStarted(out string note)
     {
         note = "";
+
+        // 组件缺席直接判失败,别走到 DllImport 抛异常那一步 ——
+        // 调用方(渲染循环)拿的是 bool,异常穿透上去就是崩。
+        if (!IsAvailable)
+        {
+            note = "系统未安装 Media Foundation 组件(mfplat.dll 缺失)";
+            return false;
+        }
 
         lock (_startupLock)
         {
@@ -107,10 +148,20 @@ internal static class MediaFoundationH264
                 return true;
             }
 
-            var hr = PInvoke.MFStartup(MF_VERSION, MF_STARTUP_LITE);
-            if (hr.Failed)
+            try
             {
-                note = $"MFStartup 失败 0x{hr.Value:X8}";
+                var hr = PInvoke.MFStartup(MF_VERSION, MF_STARTUP_LITE);
+                if (hr.Failed)
+                {
+                    note = $"MFStartup 失败 0x{hr.Value:X8}";
+                    return false;
+                }
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+            {
+                // 探针过了但加载仍失败(例如 DLL 在而依赖的组件被剥):
+                // 同样按「不可用」处理,不向上抛。
+                note = $"Media Foundation 加载失败: {ex.Message}";
                 return false;
             }
 
@@ -1279,6 +1330,10 @@ internal static class MediaFoundationH264
     /// 不是 I420 的 [Y][U 平面][V 平面]。
     /// 按 I420 读会拿到「U、V 交替」的字节,色度彻底串掉 ——
     /// 表现是满屏彩色噪点。判据见 tools/rdp-check/AvcLayout.cs。
+    ///
+    /// 【性能】四个色度乘积按 2×2 块共享(U/V 本来就是四个像素一份),
+    /// 大帧按行并行。每个像素的运算顺序与标量版完全一致(double 结合顺序不动),
+    /// 输出位精确 —— 由 YuvConversionTests 对着标量参考实现逐字节钉住。
     /// </summary>
     public static byte[] Yuv420ToBgra(byte[] nv12, int width, int height)
     {
@@ -1289,32 +1344,62 @@ internal static class MediaFoundationH264
         var uvOffset = width * height;
         var chromaWidth = width / 2;
 
-        for (var y = 0; y < height; y++)
+        void ConvertRow(int y)
         {
             var row = y * width;
             // NV12 里一行色度是 chromaWidth 对(U,V 成对)。
-            var chromaRow = (y / 2) * chromaWidth * 2;
+            var chromaRow = uvOffset + (y / 2) * chromaWidth * 2;
 
-            for (var x = 0; x < width; x++)
+            var x = 0;
+            for (; x + 1 < width; x += 2)
             {
-                var yy = nv12[row + x];
-                var chroma = uvOffset + chromaRow + (x / 2) * 2;
-                var u = nv12[chroma] - 128;
-                var v = nv12[chroma + 1] - 128;
+                // x 是偶数,(x/2)*2 == x:一对 U/V 供本行相邻两个像素。
+                var chroma = chromaRow + x;
+                double u = nv12[chroma] - 128;
+                double v = nv12[chroma + 1] - 128;
 
-                var r = yy + 1.5748 * v;
-                var g = yy - 0.1873 * u - 0.4681 * v;
-                var b = yy + 1.8556 * u;
+                // 色度乘积提升到块级:四个像素只算一遍。
+                var rAdd = 1.5748 * v;
+                var gSubU = 0.1873 * u;
+                var gSubV = 0.4681 * v;
+                var bAdd = 1.8556 * u;
 
                 var i = (row + x) * 4;
-                bgra[i] = (byte)Math.Clamp(b, 0, 255);
-                bgra[i + 1] = (byte)Math.Clamp(g, 0, 255);
-                bgra[i + 2] = (byte)Math.Clamp(r, 0, 255);
-                // XRGB_8888 的第 4 字节「不用」,但上屏时按 alpha 合成,
-                // 必须是 0xFF 才不透出底色。
+                for (var k = 0; k < 2; k++)
+                {
+                    var yy = nv12[row + x + k];
+                    // G 保持 (yy - 0.1873u) - 0.4681v 的结合顺序,位精确的前提。
+                    bgra[i] = (byte)Math.Clamp(yy + bAdd, 0, 255);
+                    bgra[i + 1] = (byte)Math.Clamp((yy - gSubU) - gSubV, 0, 255);
+                    bgra[i + 2] = (byte)Math.Clamp(yy + rAdd, 0, 255);
+                    // XRGB_8888 的第 4 字节「不用」,但上屏时按 alpha 合成,
+                    // 必须是 0xFF 才不透出底色。
+                    bgra[i + 3] = 0xFF;
+                    i += 4;
+                }
+            }
+
+            // 奇数宽的最后一列:色度索引与标量版 (x/2)*2 一致。
+            if (x < width)
+            {
+                var yy = nv12[row + x];
+                var chroma = chromaRow + (x / 2) * 2;
+                var u = nv12[chroma] - 128;
+                var v = nv12[chroma + 1] - 128;
+                var i = (row + x) * 4;
+                bgra[i] = (byte)Math.Clamp(yy + 1.8556 * u, 0, 255);
+                bgra[i + 1] = (byte)Math.Clamp(yy - 0.1873 * u - 0.4681 * v, 0, 255);
+                bgra[i + 2] = (byte)Math.Clamp(yy + 1.5748 * v, 0, 255);
                 bgra[i + 3] = 0xFF;
             }
         }
+
+        // 小帧并行收益不抵调度开销;256×256 以上才按行拆。
+        if (width * height >= 65536)
+            Parallel.For(0, height, ConvertRow);
+        else
+            for (var y = 0; y < height; y++)
+                ConvertRow(y);
 
         return bgra;
     }

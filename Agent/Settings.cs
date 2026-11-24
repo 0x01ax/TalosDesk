@@ -21,8 +21,9 @@ public sealed class Settings
     /// <summary>对话框模型选择器里当前选中的厂商 id。</summary>
     public string ActiveProviderId { get; set; } = ProviderCatalog.CustomId;
 
-    /// <summary>一次对话里最多往返几步。防止模型陷在「看输出再试一次」里出不来。</summary>
-    public int MaxSteps { get; set; } = 8;
+    /// <summary>一次对话里最多往返几步。防止模型陷在「看输出再试一次」里出不来;
+    /// 耗尽时不戛然而止,会让模型拿已有结果总结收尾。</summary>
+    public int MaxSteps { get; set; } = 24;
 
     /// <summary>审批模式:manual(人工确认) / smart(智能确认) / auto(自动执行)。</summary>
     public string ApprovalMode { get; set; } = "manual";

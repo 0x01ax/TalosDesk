@@ -787,7 +787,7 @@ public partial class SettingsWindow : Window
 
         _settings.ApprovalMode = ApprovalPolicy.ModeId(ApprovalPolicy.ParseMode(TagOf(ApprovalBox)));
         if (int.TryParse(StepsBox.Text.Trim(), out var steps))
-            _settings.MaxSteps = Math.Clamp(steps, 1, 20);
+            _settings.MaxSteps = Math.Clamp(steps, 1, 64);
 
         _settings.VisionBaseUrl = VisionBaseUrlBox.Text.Trim();
         _settings.VisionModel = VisionModelBox.Text.Trim();

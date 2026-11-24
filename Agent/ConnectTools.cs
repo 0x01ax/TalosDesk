@@ -37,6 +37,16 @@ public static class ConnectTools
         }
         """;
 
+    private const string FocusSchema = """
+        {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "description": "要切到前台的会话 id 或标题(list_sessions 可查)" }
+          },
+          "required": ["session"]
+        }
+        """;
+
     public static readonly IReadOnlyList<ToolSpec> Specs = new[]
     {
         new ToolSpec(
@@ -50,6 +60,10 @@ public static class ConnectTools
             "关闭/断开一个开着的会话(RDP/SSH/Telnet/VNC/串口标签)。" +
             "关闭不可撤销,执行前先跟用户确认要关的是哪个会话。",
             DisconnectSchema),
+        new ToolSpec(
+            "focus_session",
+            "把一个开着的会话切到前台(激活它所属的标签),让用户和后续屏幕操作都落在这一格。",
+            FocusSchema),
     };
 
     public static async Task<string> ExecuteAsync(ToolCall call, ToolContext context, CancellationToken ct)
@@ -60,6 +74,9 @@ public static class ConnectTools
                 ? "{}"
                 : call.Function.Arguments);
             var args = doc.RootElement;
+
+            if (call.Function.Name == "focus_session")
+                return FocusSession(args, context);
 
             var host = args.TryGetProperty("host", out var h) ? h.GetString()?.Trim() : null;
             if (string.IsNullOrEmpty(host))
@@ -147,6 +164,24 @@ public static class ConnectTools
         {
             return $"关闭会话失败: {ex.Message}";
         }
+    }
+
+    /// <summary>
+    /// focus_session:把会话所属标签切到前台。纯界面操作,同步就够。
+    /// </summary>
+    public static string FocusSession(JsonElement args, ToolContext context)
+    {
+        var selector = args.TryGetProperty("session", out var s) ? s.GetString() : null;
+        var session = HostSessions.Resolve(context.Sessions(), selector);
+        if (session is null)
+            return $"没有叫 {selector ?? "(未指定)"} 的会话。先 list_sessions 看当前开着什么。";
+
+        if (context.Focus is null)
+            return "当前窗口没接切换能力,切不了前台。";
+
+        return context.Focus(session)
+            ? $"已把 {session.Title}({session.Protocol})切到前台。"
+            : $"没切到 {session.Title}:找不到它所属的标签(可能已关闭或分离到独立窗口)。";
     }
 
     /// <summary>

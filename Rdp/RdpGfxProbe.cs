@@ -150,6 +150,24 @@ public static class RdpGfxProbe
     public static (uint Version, uint Flags)[]? CapsSetsOverride { get; set; }
 
     /// <summary>
+    /// 测试钩子:覆盖「本机能不能解 H.264」的判定。null = 走真实探针
+    /// (<see cref="MediaFoundationH264.IsAvailable"/>)。
+    /// 能力集降级与否必须能在没有 MF 的机器上也被测试钉住,所以留这个口子。
+    /// </summary>
+    internal static Func<bool>? AvcAvailableOverride { get; set; }
+
+    private static bool _avcFallbackLogged;
+
+    /// <summary>降级只记一次:每次连接都刷一行会把日志淹掉。</summary>
+    private static void LogAvcFallbackOnce()
+    {
+        if (_avcFallbackLogged)
+            return;
+        _avcFallbackLogged = true;
+        AppLog.Write("RDP: 系统无 Media Foundation 组件,H.264 不可用,能力集已置 AVC_DISABLED —— 服务端改发位图/渐进编码,画面正常但帧率较低。");
+    }
+
+    /// <summary>
     /// 拼一条 CAPS_ADVERTISE,两档让服务端自己挑。
     ///
     /// 默认:8.0 + 10.4。
@@ -178,7 +196,16 @@ public static class RdpGfxProbe
             return WithHeader(CmdCapsAdvertise, custom.ToArray());
         }
 
-        var body = AdvertiseAvc
+        // 【组件缺席时的降级】没有 Media Foundation 的机器(Server 未装该功能、
+        // N/KN 无媒体版)解不了 H.264 —— 能力集就不能签这份承诺,否则服务端发来
+        // AVC 帧我们只能整块丢掉,画面大面积缺块。置 AVC_DISABLED 让服务端改发
+        // 位图/渐进编码:帧率低一点,但画面完整。探针实验用的 CapsSetsOverride
+        // 是调用方显式给的清单,不做干预。
+        var avcReady = AvcAvailableOverride?.Invoke() ?? MediaFoundationH264.IsAvailable;
+        if (!avcReady)
+            LogAvcFallbackOnce();
+
+        var body = AdvertiseAvc && avcReady
             ? new RdpWriter()
                 // ★ 只报 8.1 档。10.x 档带 AVC420_ENABLED(0x10)是非法组合,
                 // 服务端会直接停发(实测 0 帧),详见 AdvertiseAvc 的说明。
@@ -187,7 +214,7 @@ public static class RdpGfxProbe
             : new RdpWriter()
                 .UInt16(2)
                 .UInt32(Version8).UInt32(4).UInt32(0)                // 8.0:不用 thin client,缓存按默认
-                .UInt32(Version104).UInt32(4).UInt32(AvcThinClient);  // 10.4:优先 YUV444 的 H.264
+                .UInt32(Version104).UInt32(4).UInt32(avcReady ? AvcThinClient : AvcDisabled);  // 10.4:有 MF 优先 YUV444 的 H.264,没有则明说别发
 
         return WithHeader(CmdCapsAdvertise, body.ToArray());
     }

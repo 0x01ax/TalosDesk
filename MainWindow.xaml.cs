@@ -148,6 +148,10 @@ public partial class MainWindow : Window
         // 一个标签一格画面,关标签就是断会话。
         AgentHost.DisconnectProvider = session => CloseAgentSession(session);
 
+        // 助手切会话到前台(focus_session 工具):激活所属标签,
+        // 与用户点标签条同一条路,分离出去的会话碰不到。
+        AgentHost.FocusProvider = session => FocusAgentSession(session);
+
         // 会话清单也只列还在主窗口里的:分离出去的会话在独立窗口上,
         // 主窗口这边碰不到它,列出来只会让用户以为助手能管它。
         // 每个窗格一个 id(s1/s2…),模型按 id 或标题指定目标主机。
@@ -621,6 +625,22 @@ public partial class MainWindow : Window
         return true;
     }
 
+    /// <summary>
+    /// 助手 focus_session 的出口:按会话的窗格找到所属标签激活。
+    /// 工具在后台线程跑,激活是界面操作,切回 UI 线程再做。
+    /// </summary>
+    private bool FocusAgentSession(HostSession session)
+    {
+        var tab = _tabs.FirstOrDefault(t => !_detached.ContainsKey(t)
+            && (session.Terminal is not null && t.Panes.Contains(session.Terminal)
+                || session.Remote is not null && ReferenceEquals(t.Remote, session.Remote)));
+        if (tab is null)
+            return false;
+
+        Dispatcher.Invoke(() => ActivateTab(tab));
+        return true;
+    }
+
     /// <summary>把当前会话分离到独立窗口(已在独立窗口里则收回来)。</summary>
     private void DetachActiveTab()
     {
@@ -871,7 +891,7 @@ public partial class MainWindow : Window
                     new() { Header = "" },
                     new() { Header = "左右分屏", Action = () => OnSplit(this, new RoutedEventArgs()), Hint = "Alt+Shift+D" },
                     new() { Header = "上下分屏", Action = OnSplitVertical, Hint = "Alt+Shift+V" },
-                    new() { Header = "关闭分屏(标签并入邻组)", Action = CloseActiveGroup, Hint = "Alt+Shift+W" },
+                    new() { Header = "关闭分屏", Action = CloseActiveGroup, Hint = "Alt+Shift+W" },
                     new() { Header = "" },
                     new() { Header = "关闭当前标签", Action = CloseActiveTab },
                     new() { Header = "关闭其他标签", Action = CloseOtherTabs },
@@ -921,7 +941,7 @@ public partial class MainWindow : Window
         ToolBarHost.Children.Clear();
 
         // 左栏开关常驻工具栏:整栏收起后,这是唯一的展开入口。
-        _leftPaneToggle = AddToolButton("IconSidebar", "左栏(会话/工具/传输)", ToggleLeftColumn);
+        _leftPaneToggle = AddToolButton("IconSidebar", "左栏", ToggleLeftColumn);
         AddToolSeparator();
 
         AddToolButton("IconNewDoc", "新建会话", NewTabFromMenu);
@@ -936,7 +956,7 @@ public partial class MainWindow : Window
 
         // CAD 是安全序列,本机拦不到也发不出,只能走协议按钮 ——
         // 原来藏在 Shift+右键菜单里找不到,提上工具栏(有活远程会话才显示)。
-        _cadButton = AddToolButton("IconCad", "发送 Ctrl+Alt+Del(远程桌面)", () => _active?.Remote?.SendCtrlAltDel());
+        _cadButton = AddToolButton("IconCad", "发送 Ctrl+Alt+Del", () => _active?.Remote?.SendCtrlAltDel());
         RefreshCadButton();
 
         AddToolSeparator();
@@ -1646,11 +1666,8 @@ public partial class MainWindow : Window
             AppLog.Write($"{t.Title} 远程会话结束 code={code}");
             UpdateStatus();
             RebuildTabStrip();
-
-            // 断开必须主动告诉用户。之前这里只写日志,界面上一点动静都没有,
-            // 用户只看到画面停在断前那一帧,像是卡住了。
-            Notify($"「{t.Title}」连接已断开", t.DisconnectReason, ToastKind.Error,
-                "重新连接", () => ReconnectTab(t));
+            // 断开不弹右上角提示(用户嫌吵):窗格中央的断开遮罩 + 状态栏红点
+            // 已经足够表达「断了、可重连」,重连入口也在那两处。
         };
         tab.RemoteGridChanged += t =>
         {
@@ -2331,14 +2348,8 @@ public partial class MainWindow : Window
         AppLog.Write($"{pane.Title} 退出 code={code}");
         UpdateStatus();
         RebuildTabStrip();
-
-        // 本机 shell 退出是用户自己敲 exit,正常收工,不用打扰。
-        // SSH/Telnet/串口这类连着远端的会话断开,是意外,要主动提示。
-        if (pane.IsLocal)
-            return;
-
-        Notify($"「{pane.Title}」连接已断开", DescribeSessionExit(code), ToastKind.Error,
-            "重新连接", () => pane.Reconnect());
+        // 断开不弹右上角提示:终端窗格自己会进可重连态(回车/Ctrl+Shift+R),
+        // 状态栏也有红点,不需要再叠一条 toast。
     }
 
     /// <summary>快捷键/菜单:当前标签的终端断开了就原地重连(历史保留);还连着就什么都不做。</summary>
@@ -2346,27 +2357,6 @@ public partial class MainWindow : Window
     {
         if (_active?.ActivePane is { CanReconnect: true } pane)
             pane.Reconnect();
-    }
-
-    /// <summary>把终端会话的退出码翻译成一句人话。</summary>
-    private static string DescribeSessionExit(int code) => code switch
-    {
-        0 => "远端会话已正常结束",
-        -1 => "远端会话被信号终止",
-        _ => $"连接已断开,退出码 {code}",
-    };
-
-    /// <summary>
-    /// 重新连一个断掉的远程标签。标签还在,只是连接没了 —— 重连比关掉重开省事。
-    /// </summary>
-    private void ReconnectTab(SessionTab tab)
-    {
-        if (!_tabs.Contains(tab))
-            return;
-
-        tab.ReconnectRemote();
-        UpdateStatus();
-        RebuildTabStrip();
     }
 
     // ---- 主动提示 ----
@@ -2618,7 +2608,7 @@ public partial class MainWindow : Window
             Margin = new Thickness(2, 0, 4, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Height = 24,
-            ToolTip = "关闭分屏:标签并入邻组,会话不关 (Alt+Shift+W)",
+            ToolTip = "关闭分屏",
         };
         button.Click += (_, _) => CloseGroup(group);
         return button;
@@ -2700,7 +2690,7 @@ public partial class MainWindow : Window
         // chip 自己的 MouseLeftButtonDown 根本收不到 —— 挂在这里是死代码。
         chip.Tag = tab;
 
-        chip.ToolTip = $"{tab.Title}(单击切换;条内拖动换序/换屏,拖出标签条单独开窗)";
+        chip.ToolTip = tab.Title;
 
         // 右键菜单:分离到独立窗口,和拖出来的效果一样。
         chip.MouseRightButtonUp += (_, _) => ShowTabMenu(chip, tab);

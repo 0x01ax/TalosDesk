@@ -129,4 +129,169 @@ public class VtScreenTests
         Assert.InRange(screen.CursorX, 0, 7);
         Assert.InRange(screen.CursorY, 0, 1);
     }
+
+    // ---- 私有模式(vim 这类全屏 TUI 的命脉)----
+
+    [Fact]
+    public void AltScreenHidesMainContentAndLeavingRestoresIt()
+    {
+        var screen = NewScreen();
+        Feed(screen, "shell");
+        Feed(screen, "\u001b[?1049h"); // vim 进场
+
+        Assert.True(screen.AltScreen);
+        Assert.Equal("", screen.RowText(0)); // 备用屏是独立空白网格
+        Feed(screen, "vim");
+        Assert.Equal("vim", screen.RowText(0));
+
+        Feed(screen, "\u001b[?1049l"); // :q 退场
+        Assert.False(screen.AltScreen);
+        Assert.Equal("shell", screen.RowText(0));
+        Assert.Equal(5, screen.CursorX); // 1049 带存/恢光标
+    }
+
+    [Fact]
+    public void AltScreenScrollingDoesNotEnterHistory()
+    {
+        var screen = NewScreen(20, 4);
+        Feed(screen, "\u001b[?1049h");
+        for (var i = 0; i < 10; i++)
+            Feed(screen, $"line{i}\r\n");
+
+        Assert.Equal(0, screen.HistoryCount);
+        Assert.Equal(4, screen.TotalRows);
+    }
+
+    [Fact]
+    public void CursorVisibilityFollowsPrivateMode25()
+    {
+        var screen = NewScreen();
+        Assert.True(screen.CursorVisible);
+
+        Feed(screen, "\u001b[?25l");
+        Assert.False(screen.CursorVisible);
+
+        Feed(screen, "\u001b[?25h");
+        Assert.True(screen.CursorVisible);
+    }
+
+    [Fact]
+    public void BracketedPasteFollowsPrivateMode2004()
+    {
+        var screen = NewScreen();
+        Feed(screen, "\u001b[?2004h");
+        Assert.True(screen.BracketedPaste);
+
+        Feed(screen, "\u001b[?2004l");
+        Assert.False(screen.BracketedPaste);
+    }
+
+    [Fact]
+    public void DecckmTogglesApplicationCursorKeys()
+    {
+        var screen = NewScreen();
+        Feed(screen, "\u001b[?1h");
+        Assert.True(screen.ApplicationCursorKeys);
+
+        Feed(screen, "\u001b[?1l");
+        Assert.False(screen.ApplicationCursorKeys);
+    }
+
+    [Fact]
+    public void ResetRestoresMainScreenAndDefaultModes()
+    {
+        var screen = NewScreen();
+        Feed(screen, "\u001b[?1049h\u001b[?25l\u001b[?1h\u001b[?2004h");
+
+        screen.Reset();
+
+        Assert.False(screen.AltScreen);
+        Assert.True(screen.CursorVisible);
+        Assert.False(screen.ApplicationCursorKeys);
+        Assert.False(screen.BracketedPaste);
+    }
+
+    // ---- 对端查询应答(vim 启动会连发,不应答就是「进 vim 卡一下」)----
+
+    private static string CollectReplies(VtScreen screen, string input)
+    {
+        var sb = new System.Text.StringBuilder();
+        screen.Reply += seq => sb.Append(seq);
+        Feed(screen, input);
+        return sb.ToString();
+    }
+
+    [Fact]
+    public void CursorPositionReportAnswersWithCursorCell()
+    {
+        var screen = NewScreen(20, 5);
+        Feed(screen, "\u001b[3;7H"); // 光标摆到 (3,7)
+
+        var reply = CollectReplies(screen, "\u001b[6n");
+
+        Assert.Equal("\u001b[3;7R", reply);
+    }
+
+    [Fact]
+    public void DeviceAttributesQueriesGetAnswers()
+    {
+        var screen = NewScreen();
+
+        Assert.Equal("\u001b[?62;1;2;6;9c", CollectReplies(screen, "\u001b[c"));
+        Assert.Equal("\u001b[>1;95;0c", CollectReplies(screen, "\u001b[>c"));
+    }
+
+    [Fact]
+    public void OscColorQueryAnswersWithThemeColors()
+    {
+        var screen = NewScreen();
+        screen.DefaultBackground = 0x112233;
+
+        var reply = CollectReplies(screen, "\u001b]11;?\a");
+
+        Assert.Equal("\u001b]11;rgb:0011/0022/0033\a", reply);
+    }
+
+    [Fact]
+    public void OscTitleIsSwallowedWithoutReply()
+    {
+        var screen = NewScreen();
+
+        Assert.Equal("", CollectReplies(screen, "\u001b]0;some title\a"));
+    }
+
+    [Fact]
+    public void DecrqssCursorShapeGetsValidReply()
+    {
+        var screen = NewScreen();
+
+        // ␛P$q q␛\ 问 DECSCUSR:应答要带 1$r 前缀表示「请求有效」。
+        Assert.Equal("\u001bP1$r0 q\u001b\\", CollectReplies(screen, "\u001bP$q q\u001b\\"));
+        Assert.Equal("\u001bP0$r\u001b\\", CollectReplies(screen, "\u001bP$q z\u001b\\"));
+    }
+
+    [Fact]
+    public void DecscusrSetsCursorShape()
+    {
+        var screen = NewScreen();
+        Feed(screen, "\u001b[5 q"); // vim 插入模式:竖条
+        Assert.Equal(5, screen.CursorShape);
+
+        Feed(screen, "\u001b[2 q");
+        Assert.Equal(2, screen.CursorShape);
+    }
+
+    [Fact]
+    public void MouseReportingModesToggle()
+    {
+        var screen = NewScreen();
+        Feed(screen, "\u001b[?1002h\u001b[?1006h");
+        Assert.True(screen.MouseDrag);
+        Assert.True(screen.MouseSgr);
+        Assert.False(screen.MouseAnyMove);
+
+        Feed(screen, "\u001b[?1002l\u001b[?1006l");
+        Assert.False(screen.MouseDrag);
+        Assert.False(screen.MouseSgr);
+    }
 }

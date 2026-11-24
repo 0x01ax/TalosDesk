@@ -16,37 +16,91 @@ public class RdpGfxProbeTests
     [Fact]
     public void CapsAdvertiseHasTheSpecLayout()
     {
-        var pdu = RdpGfxProbe.BuildCapsAdvertise();
+        // 钉住「有 MF」时的布局:不依赖跑测试的机器装没装 Media Foundation。
+        try
+        {
+            RdpGfxProbe.AvcAvailableOverride = () => true;
+            var pdu = RdpGfxProbe.BuildCapsAdvertise();
 
-        // 8 字节头 + 2 字节套数 + 两套各 12 字节
-        Assert.Equal(34, pdu.Length);
+            // 8 字节头 + 2 字节套数 + 两套各 12 字节
+            Assert.Equal(34, pdu.Length);
 
-        Assert.Equal(0x12, pdu[0]);          // cmdId = CAPS_ADVERTISE(小端低字节)
-        Assert.Equal(0x00, pdu[1]);
-        Assert.Equal(0x00, pdu[2]);          // flags 必须为 0
-        Assert.Equal(0x00, pdu[3]);
-        Assert.Equal(34u, BitConverter.ToUInt32(pdu, 4));   // length 含这 8 字节头
+            Assert.Equal(0x12, pdu[0]);          // cmdId = CAPS_ADVERTISE(小端低字节)
+            Assert.Equal(0x00, pdu[1]);
+            Assert.Equal(0x00, pdu[2]);          // flags 必须为 0
+            Assert.Equal(0x00, pdu[3]);
+            Assert.Equal(34u, BitConverter.ToUInt32(pdu, 4));   // length 含这 8 字节头
 
-        Assert.Equal(2, BitConverter.ToUInt16(pdu, 8));     // capsSetCount
+            Assert.Equal(2, BitConverter.ToUInt16(pdu, 8));     // capsSetCount
 
-        // 第一套:8.0
-        Assert.Equal(0x00080004u, BitConverter.ToUInt32(pdu, 10));
-        Assert.Equal(4u, BitConverter.ToUInt32(pdu, 14));   // capsDataLength
-        Assert.Equal(0u, BitConverter.ToUInt32(pdu, 18));   // 不用 thin client
+            // 第一套:8.0
+            Assert.Equal(0x00080004u, BitConverter.ToUInt32(pdu, 10));
+            Assert.Equal(4u, BitConverter.ToUInt32(pdu, 14));   // capsDataLength
+            Assert.Equal(0u, BitConverter.ToUInt32(pdu, 18));   // 不用 thin client
 
-        // 第二套:10.4,flags=0x40 即 AVC_THINCLIENT
-        //
-        // 【★ 1.0.18 改版】默认档从 8.0+10.3(AVC_DISABLED=0x20)换成 8.0+10.4(AVC_THINCLIENT=0x40)。
-        // 之前 10.3 档置 AVC_DISABLED = 明说「别发 H.264」,服务端于是只发 CA_PROGRESSIVE 位图。
-        // 现在 AVC444/AVC444v2 的常驻解码会话已落地(见 RdpAvc444Session),
-        // 可以正式签这份承诺:10.4 档置 AVC_THINCLIENT = 「我优先要 YUV444 的 H.264」。
-        //
-        // 规范依据(MS-RDPEGFX):
-        //   2.2.3.7 RDPGFX_CAPSET_VERSION104 的 flags 含 SMALL_CACHE/AVC_DISABLED/AVC_THINCLIENT。
-        //   2.2.3.6 AVC_THINCLIENT 置上时 MUST NOT 同时置 AVC_DISABLED。
-        Assert.Equal(0x000A0400u, BitConverter.ToUInt32(pdu, 22));
-        Assert.Equal(4u, BitConverter.ToUInt32(pdu, 26));
-        Assert.Equal(0x40u, BitConverter.ToUInt32(pdu, 30));
+            // 第二套:10.4,flags=0x40 即 AVC_THINCLIENT
+            //
+            // 【★ 1.0.18 改版】默认档从 8.0+10.3(AVC_DISABLED=0x20)换成 8.0+10.4(AVC_THINCLIENT=0x40)。
+            // 之前 10.3 档置 AVC_DISABLED = 明说「别发 H.264」,服务端于是只发 CA_PROGRESSIVE 位图。
+            // 现在 AVC444/AVC444v2 的常驻解码会话已落地(见 RdpAvc444Session),
+            // 可以正式签这份承诺:10.4 档置 AVC_THINCLIENT = 「我优先要 YUV444 的 H.264」。
+            //
+            // 规范依据(MS-RDPEGFX):
+            //   2.2.3.7 RDPGFX_CAPSET_VERSION104 的 flags 含 SMALL_CACHE/AVC_DISABLED/AVC_THINCLIENT。
+            //   2.2.3.6 AVC_THINCLIENT 置上时 MUST NOT 同时置 AVC_DISABLED。
+            Assert.Equal(0x000A0400u, BitConverter.ToUInt32(pdu, 22));
+            Assert.Equal(4u, BitConverter.ToUInt32(pdu, 26));
+            Assert.Equal(0x40u, BitConverter.ToUInt32(pdu, 30));
+        }
+        finally
+        {
+            RdpGfxProbe.AvcAvailableOverride = null;
+        }
+    }
+
+    [Fact]
+    public void CapsAdvertiseDisablesAvcWhenMediaFoundationMissing()
+    {
+        // 没有 MF 的机器(Server 未装功能、N/KN 无媒体版)不能承诺解 H.264:
+        // 10.4 档必须置 AVC_DISABLED(0x20) 而不是 AVC_THINCLIENT(0x40),
+        // 否则服务端发来 AVC 帧只能整块丢掉,画面大面积缺块。
+        try
+        {
+            RdpGfxProbe.AvcAvailableOverride = () => false;
+            var pdu = RdpGfxProbe.BuildCapsAdvertise();
+
+            Assert.Equal(34, pdu.Length);
+            Assert.Equal(2, BitConverter.ToUInt16(pdu, 8));
+            Assert.Equal(0x000A0400u, BitConverter.ToUInt32(pdu, 22));   // 仍是 10.4 档
+            Assert.Equal(0x20u, BitConverter.ToUInt32(pdu, 30));          // AVC_DISABLED
+        }
+        finally
+        {
+            RdpGfxProbe.AvcAvailableOverride = null;
+        }
+    }
+
+    [Fact]
+    public void AvcSwitchFallsBackToBitmapCapsWhenMediaFoundationMissing()
+    {
+        // AdvertiseAvc 是探针实验开关,但组件缺席时承诺 AVC420 同样是空头支票 ——
+        // 必须回落到默认的「8.0 + 10.4(AVC_DISABLED)」两档。
+        try
+        {
+            RdpGfxProbe.AvcAvailableOverride = () => false;
+            RdpGfxProbe.AdvertiseAvc = true;
+            var pdu = RdpGfxProbe.BuildCapsAdvertise();
+
+            Assert.Equal(34, pdu.Length);
+            Assert.Equal(2, BitConverter.ToUInt16(pdu, 8));
+            Assert.Equal(0x00080004u, BitConverter.ToUInt32(pdu, 10));
+            Assert.Equal(0x20u, BitConverter.ToUInt32(pdu, 30));
+        }
+        finally
+        {
+            RdpGfxProbe.AdvertiseAvc = false;
+            RdpGfxProbe.AvcAvailableOverride = null;
+        }
     }
 
     [Fact]
@@ -64,6 +118,7 @@ public class RdpGfxProbeTests
         // 真正的锅其实是非法 flags 组合。
         try
         {
+            RdpGfxProbe.AvcAvailableOverride = () => true;
             RdpGfxProbe.AdvertiseAvc = true;
             var pdu = RdpGfxProbe.BuildCapsAdvertise();
 
@@ -78,6 +133,7 @@ public class RdpGfxProbeTests
         {
             RdpGfxProbe.AdvertiseAvc = false;
             RdpGfxProbe.AvcFlags = 0x12;
+            RdpGfxProbe.AvcAvailableOverride = null;
         }
     }
 
@@ -87,6 +143,7 @@ public class RdpGfxProbeTests
         // 对照组:版本档位不变、只把 flags 置 0 —— 服务端反应不同就能分清是谁导致的。
         try
         {
+            RdpGfxProbe.AvcAvailableOverride = () => true;
             RdpGfxProbe.AdvertiseAvc = true;
             RdpGfxProbe.AvcFlags = 0;
             var pdu = RdpGfxProbe.BuildCapsAdvertise();
@@ -99,6 +156,7 @@ public class RdpGfxProbeTests
         {
             RdpGfxProbe.AdvertiseAvc = false;
             RdpGfxProbe.AvcFlags = 0x12;
+            RdpGfxProbe.AvcAvailableOverride = null;
         }
     }
 

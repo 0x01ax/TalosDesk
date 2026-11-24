@@ -63,6 +63,34 @@ public static class RemoteTools
         }
         """;
 
+    private const string ScrollSchema = """
+        {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "description": "RDP/VNC 会话的 id 或标题" },
+            "x": { "type": "integer", "description": "滚轮作用点横坐标(截屏口径)" },
+            "y": { "type": "integer", "description": "滚轮作用点纵坐标" },
+            "delta": { "type": "integer", "description": "滚动量,正向上负向下;120 约一格,默认 -360(向下三格)" }
+          },
+          "required": ["session", "x", "y"]
+        }
+        """;
+
+    private const string DragSchema = """
+        {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "description": "RDP/VNC 会话的 id 或标题" },
+            "x": { "type": "integer", "description": "起点横坐标(截屏口径)" },
+            "y": { "type": "integer", "description": "起点纵坐标" },
+            "x2": { "type": "integer", "description": "终点横坐标" },
+            "y2": { "type": "integer", "description": "终点纵坐标" },
+            "button": { "type": "string", "description": "left / right,默认 left" }
+          },
+          "required": ["session", "x", "y", "x2", "y2"]
+        }
+        """;
+
     public static readonly IReadOnlyList<ToolSpec> Specs = new[]
     {
         new ToolSpec(
@@ -72,6 +100,8 @@ public static class RemoteTools
         new ToolSpec("remote_click", "在 RDP/VNC 远程桌面的指定像素坐标点击鼠标。", ClickSchema),
         new ToolSpec("remote_type", "向 RDP/VNC 远程桌面敲入一段文本(焦点须已在目标输入框)。", TypeSchema),
         new ToolSpec("remote_key", "向 RDP/VNC 远程桌面发送组合键,如 ctrl+alt+del、enter。", KeySchema),
+        new ToolSpec("remote_scroll", "在 RDP/VNC 远程桌面指定坐标滚动滚轮(翻列表/页面/文档)。", ScrollSchema),
+        new ToolSpec("remote_drag", "在 RDP/VNC 远程桌面按住鼠标从起点拖到终点(拖图标/框选/拉滚动条)。", DragSchema),
     };
 
     private const string VisionPrompt = """
@@ -104,6 +134,8 @@ public static class RemoteTools
                 "remote_click" => await ClickAsync(args, pane, ct),
                 "remote_type" => await TypeAsync(args, pane, ct),
                 "remote_key" => KeyCombo(args, pane),
+                "remote_scroll" => Scroll(args, pane),
+                "remote_drag" => await DragAsync(args, pane, ct),
                 _ => $"没有这个工具: {call.Function.Name}",
             };
         }
@@ -262,5 +294,62 @@ public static class RemoteTools
         });
 
         return $"已发送 {keys}";
+    }
+
+    // ---- 滚轮与拖拽 ----
+
+    private static string Scroll(JsonElement args, RemotePane pane)
+    {
+        if (!args.TryGetProperty("x", out var xv) || !xv.TryGetInt32(out var x)
+            || !args.TryGetProperty("y", out var yv) || !yv.TryGetInt32(out var y))
+            return "x/y 必须是整数像素坐标";
+
+        var delta = -360;
+        if (args.TryGetProperty("delta", out var dv) && dv.TryGetInt32(out var d))
+            delta = Math.Clamp(d, -1200, 1200);
+
+        var (width, _) = pane.ScreenSize;
+        (x, y) = ScaleBack(x, y, width);
+
+        var ok = pane.Dispatcher.Invoke(() => pane.AgentWheel(x, y, delta));
+        return ok
+            ? $"已在 ({x},{y}) 滚动 {delta}(正向上)"
+            : $"坐标 ({x},{y}) 超出画面或会话已断开";
+    }
+
+    /// <summary>
+    /// 拖拽:起点按下 → 分步移动 → 终点抬起。步数随距离走(每 24px 一步,最少 6 步),
+    /// 每步间隔 30ms —— 一步瞬移过去很多应用认不出拖拽(框选/拖图标都靠中间移动事件)。
+    /// </summary>
+    private static async Task<string> DragAsync(JsonElement args, RemotePane pane, CancellationToken ct)
+    {
+        if (!args.TryGetProperty("x", out var xv) || !xv.TryGetInt32(out var x)
+            || !args.TryGetProperty("y", out var yv) || !yv.TryGetInt32(out var y)
+            || !args.TryGetProperty("x2", out var x2v) || !x2v.TryGetInt32(out var x2)
+            || !args.TryGetProperty("y2", out var y2v) || !y2v.TryGetInt32(out var y2))
+            return "x/y/x2/y2 必须是整数像素坐标";
+
+        var button = args.TryGetProperty("button", out var b) ? b.GetString() : "left";
+        var mask = button == "right" ? 4 : 1;
+
+        var (width, _) = pane.ScreenSize;
+        (x, y) = ScaleBack(x, y, width);
+        (x2, y2) = ScaleBack(x2, y2, width);
+
+        var steps = Math.Max(6, (Math.Abs(x2 - x) + Math.Abs(y2 - y)) / 24);
+        var ok = await pane.Dispatcher.InvokeAsync(() => pane.AgentPointer(x, y, mask)).Task;
+        if (!ok)
+            return $"起点 ({x},{y}) 超出画面或会话已断开";
+
+        for (var i = 1; i <= steps; i++)
+        {
+            var px = x + (x2 - x) * i / steps;
+            var py = y + (y2 - y) * i / steps;
+            await pane.Dispatcher.InvokeAsync(() => pane.AgentPointer(px, py, mask)).Task;
+            await Task.Delay(30, ct);
+        }
+
+        pane.Dispatcher.Invoke(() => pane.AgentPointer(x2, y2, 0));
+        return $"已从 ({x},{y}) 拖到 ({x2},{y2}) [{button ?? "left"}]";
     }
 }

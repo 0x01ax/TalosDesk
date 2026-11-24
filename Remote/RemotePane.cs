@@ -239,6 +239,46 @@ public sealed class RemotePane : Grid, IDisposable
     private byte[]? _back;
     private int _backW, _backH;
 
+    // ---- VNC 预缩放(见 LanczosScaler)----
+    //
+    // _bitmap 永远是远端原始尺寸(智能体截屏要原始像素);真上屏的是 _scaled
+    // 这张设备像素尺寸的画布,NearestNeighbor 1:1 摆上去不再二次采样。
+    // 缩放比/窗口一变只记 _rescaleAll,下一轮上屏整幅重缩;平时只缩脏区。
+    private WriteableBitmap? _scaled;
+    private LanczosScaler? _scaler;
+    private double _devScaleX = 1;
+    private double _devScaleY = 1;
+    private double _pendingDevScaleX = 1;
+    private double _pendingDevScaleY = 1;
+    private bool _rescaleAll;
+
+    // 整幅重缩(窗口缩放/改分辨率)放后台线程:1630x922 的 Lanczos-3 在 UI 线程
+    // 要 150~200ms,低层键盘钩子的回调就挂在 UI 线程消息循环上,卡这么久会被
+    // Windows 按超时静默摘除 —— 钩子没了 IsAttached 还 true,击键只吞不转发,
+    // 表现就是「键盘完全失灵」。后台算完回 UI 线程 WritePixels,尖峰彻底消失。
+    private bool _bgRescaleRunning;
+
+    // ---- 拖动跟手:大面积更新的快速路径 ----
+    //
+    // 拖远端窗口时服务端每帧送大面积/整屏更新,逐脏区在 UI 线程做 Lanczos
+    // 重缩单帧要几百毫秒 —— 输入和渲染都被堵死,就是「不跟手」的根源。
+    // 快速模式直接呈现原始画布,缩放交给 GPU 合成器(只重传脏区纹理);
+    // 画面静止一小段后后台整幅精修,换回 Lanczos 画布 —— 静止清晰度不变。
+    private bool _fastMode;
+    private readonly DispatcherTimer _refineTimer;
+
+    /// <summary>增量重缩复用的目的缓冲,免得每块脏区新分配一大块 byte[]。</summary>
+    private byte[]? _regionBuf;
+
+    /// <summary>脏区超过整屏 1/16 就走快速路径:再小的更新 CPU 重缩也追不上帧率。</summary>
+    private const long FastModeDirtyDivisor = 16;
+
+    /// <summary>快速模式下画面静止这么久就精修回 Lanczos 画布。</summary>
+    private static readonly TimeSpan RefineQuiet = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>预缩放只给 VNC 用:RDP 自己的 gfx 管线帧率太高,CPU 重缩吃不消。</summary>
+    private bool UsePreScale => _session is Vnc.VncClient;
+
     /// <summary>
     /// 待上屏的脏矩形(闭区间)。
     ///
@@ -537,6 +577,10 @@ public sealed class RemotePane : Grid, IDisposable
         };
         _presentTimer.Tick += (_, _) => Present();
 
+        // 快速路径的精修闹钟:大面积更新每来一轮就拨后,静止到点才整幅重缩。
+        _refineTimer = new DispatcherTimer { Interval = RefineQuiet };
+        _refineTimer.Tick += (_, _) => RefineAfterQuiet();
+
         // 悬停鼠标位置的补发计时器。
         //
         // 【为什么不用 DispatcherTimer 的低优先级】这里要跟的是人的手,
@@ -677,6 +721,12 @@ public sealed class RemotePane : Grid, IDisposable
         MouseRightButtonUp += (_, e) => Release(e.ChangedButton);
         MouseWheel += OnWheel;
 
+        // 中键拖拽 = 1:1 模式下的平移手势。中键点击本来就不转发给远端,
+        // 拿它做平移不抢任何现有输入;适应模式下中键依旧什么都不做。
+        // (WPF 没有 MouseMiddleButtonDown 这种便利事件,走 MouseDown 判 ChangedButton。)
+        MouseDown += (_, e) => { if (e.ChangedButton == MouseButton.Middle) OnMiddleDown(e.GetPosition(_host)); };
+        MouseUp += (_, e) => { if (e.ChangedButton == MouseButton.Middle) OnMiddleUp(); };
+
         // 鼠标出了窗格:远端光标跟着藏回来,本地箭头恢复。
         MouseLeave += (_, _) =>
         {
@@ -708,16 +758,92 @@ public sealed class RemotePane : Grid, IDisposable
         };
         if (_remoteMenu.Items.Count == 0)
         {
+            if (TryFindResource("MenuDark") is Style menuStyle)
+                _remoteMenu.Style = menuStyle;
+
             var cad = new MenuItem { Header = "发送 Ctrl+Alt+Del" };
             if (TryFindResource("MenuItemDark") is Style style)
                 cad.Style = style;
-            if (TryFindResource("MenuDark") is Style menuStyle)
-                _remoteMenu.Style = menuStyle;
             cad.Click += (_, _) => SendCtrlAltDel();
             _remoteMenu.Items.Add(cad);
+
+            // 呈现模式切换。菜单只建一次,勾选态每次开菜单时刷新。
+            var zoom = new MenuItem { Header = "实际像素", IsCheckable = true };
+            if (TryFindResource("MenuItemDark") is Style zoomStyle)
+                zoom.Style = zoomStyle;
+            zoom.Click += (_, _) => SetActualPixels(zoom.IsChecked);
+            _remoteMenu.Items.Add(zoom);
+            _zoomMenuItem = zoom;
         }
 
+        if (_zoomMenuItem is { } zoomItem)
+            zoomItem.IsChecked = _actualPixels;
         _remoteMenu.IsOpen = true;
+    }
+
+    /// <summary>切适应/1:1。切回时平移归零,画面重新居中。</summary>
+    private void SetActualPixels(bool on)
+    {
+        if (_actualPixels == on)
+            return;
+
+        _actualPixels = on;
+        _panX = 0;
+        _panY = 0;
+
+        // 1:1 必须看原始画布;切回适应时预缩放画布就绪就换回去。
+        var dpi0 = VisualTreeHelper.GetDpi(this);
+        if (on)
+        {
+            _fastMode = false;
+            _refineTimer.Stop();
+            if (_bitmap is { } raw && !ReferenceEquals(_view.Source, raw))
+            {
+                _view.Source = raw;
+                _view.Width = raw.PixelWidth / dpi0.DpiScaleX;
+                _view.Height = raw.PixelHeight / dpi0.DpiScaleY;
+            }
+        }
+        else if (_scaled is { } sb && !(_rescaleAll && _bgRescaleRunning)
+            && !ReferenceEquals(_view.Source, sb))
+        {
+            _view.Source = sb;
+            _view.Width = sb.PixelWidth / dpi0.DpiScaleX;
+            _view.Height = sb.PixelHeight / dpi0.DpiScaleY;
+        }
+
+        UpdateViewTransform();
+        UpdateCursorOverlay();
+    }
+
+    /// <summary>1:1 下画面是否比窗格大(大了才需要平移)。</summary>
+    private bool HasOverflow()
+    {
+        if (!_actualPixels || _width <= 0)
+            return false;
+        var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        return RemoteFit.TryComputeActualPixels(_host.ActualWidth, _host.ActualHeight,
+            _width, _height, _panX, _panY,
+            out _, out _, out _, out var overflow, dpi) && overflow;
+    }
+
+    private void OnMiddleDown(Point start)
+    {
+        if (!HasOverflow())
+            return;
+
+        _panning = true;
+        _panStart = start;
+        CaptureMouse();
+    }
+
+    private void OnMiddleUp()
+    {
+        if (!_panning)
+            return;
+
+        _panning = false;
+        ReleaseMouseCapture();
     }
 
     /// <summary>
@@ -782,6 +908,21 @@ public sealed class RemotePane : Grid, IDisposable
             return false;
 
         session.SendKey(down, keysym);
+        return true;
+    }
+
+    /// <summary>按远端像素坐标发滚轮,delta 为正向上(120 约一格)。越界拒绝。</summary>
+    public bool AgentWheel(int x, int y, int delta)
+    {
+        var session = _session;
+        if (session is null || !IsAlive)
+            return false;
+
+        var (width, height) = ScreenSize;
+        if (x < 0 || y < 0 || x >= width || y >= height)
+            return false;
+
+        session.SendWheel(x, y, 0, delta);
         return true;
     }
 
@@ -861,12 +1002,10 @@ public sealed class RemotePane : Grid, IDisposable
 
         _session = session;
 
-        // 缩放质量按协议挑。VNC 只协商无损编码(Raw/CopyRect/Hextile),源像素是
-        // 干净的,糊只糊在缩小这一步的双线性丢像素上 —— 开 HighQuality(Fant)
-        // 重采样,字边和图标轮廓能认出来。VNC 更新频率低,付得起这份重采样。
-        // RDP 帧率高(60fps 预算 16ms),继续走合成器的 Linear,不抢渲染线程。
-        RenderOptions.SetBitmapScalingMode(_view,
-            session is Vnc.VncClient ? BitmapScalingMode.HighQuality : BitmapScalingMode.Linear);
+        // 缩放滤镜不固定:按设备像素比分档挑(整数倍=位精确/放大=Linear/缩小=Fant),
+        // 见 ApplyScalingMode。这里先垫一个保守默认,首次摆画面时就会被校正。
+        // RDP 帧率高(60fps 预算 16ms),始终走合成器的 Linear,不抢渲染线程。
+        RenderOptions.SetBitmapScalingMode(_view, BitmapScalingMode.HighQuality);
 
         _session.Frame += OnFrame;
         _session.Status += text => Dispatcher.InvokeAsync(() => _status.Text = text);
@@ -914,6 +1053,8 @@ public sealed class RemotePane : Grid, IDisposable
         // 而不是断前那一帧又闪回来(像是没断开)。
         _presentTimer.Stop();
         _firstScreenTimer.Stop();
+        _refineTimer.Stop();
+        _fastMode = false;
         lock (_gate)
         {
             _drainScheduled = false;
@@ -986,6 +1127,7 @@ public sealed class RemotePane : Grid, IDisposable
         // 新会话接手,旧会话留下的东西不算数了。
         _closed = false;
         _sawFrame = false;
+        _fastMode = false;
 
         // 首屏覆盖图也要重置:新会话的画面得重新攒齐才能整屏呈现,
         // 不然会拿旧会话的覆盖进度直接放行,首屏只出半张。
@@ -1053,10 +1195,6 @@ public sealed class RemotePane : Grid, IDisposable
         // 最小化会量到 0,不能拿它去改远端分辨率。
         if (ActualWidth < 1 || ActualHeight < 1)
             return;
-
-        // [DIAG] 临时:窗格尺寸变化的时间点和尺寸。
-        AppLog.Write($"[DIAG] 窗格尺寸变了 {ActualWidth:F0}x{ActualHeight:F0} " +
-            $"宿主={_host.ActualWidth:F0}x{_host.ActualHeight:F0} 远端={_width}x{_height}");
 
         // 【★ VNC 不进「等远端确认新尺寸」的锁】
         //
@@ -1279,8 +1417,37 @@ public sealed class RemotePane : Grid, IDisposable
 
     /// <summary>
     /// 把后备缓冲的脏区上屏。只在 UI 线程调用。
+    /// 外壳只干一件事:PresentCore 无论抛什么,_drainScheduled 都必须复位 ——
+    /// 以前异常直接捅穿 Dispatcher,这个标志永久卡 true,后续帧再也不排上屏,
+    /// 画面就此冻结(用户看到的「键鼠完全没反应」有一大半是它)。
     /// </summary>
     private void Present()
+    {
+        try
+        {
+            PresentCore();
+        }
+        catch (Exception ex)
+        {
+            // 带上现场快照:光一句 Message 定不了位 —— 把画布/后备缓冲/脏盒/
+            // 缩放器的尺寸都记下来,下一次复发直接对着数字找越界的那一块。
+            string state;
+            lock (_gate)
+            {
+                var sample = string.Join(";", _dirty.Take(8).Select(d => $"({d.Item1},{d.Item2})-({d.Item3},{d.Item4})"));
+                state = $"画布={_bitmap?.PixelWidth}x{_bitmap?.PixelHeight} 后备={_backW}x{_backH} " +
+                    $"脏盒={_dirty.Count}[{sample}] 缩放器={_scaler?.DstWidth}x{_scaler?.DstHeight} " +
+                    $"预缩放={_scaled?.PixelWidth}x{_scaled?.PixelHeight} 整幅重缩={_rescaleAll}/{_bgRescaleRunning}";
+            }
+            AppLog.Write($"上屏异常(已兜底,下一帧重试): {ex.Message} | {state} | {ex.StackTrace}");
+            lock (_gate)
+            {
+                _drainScheduled = false;
+            }
+        }
+    }
+
+    private void PresentCore()
     {
         if (_disposed || _closed)
             return;
@@ -1290,7 +1457,8 @@ public sealed class RemotePane : Grid, IDisposable
         int bw, bh;
         lock (_gate)
         {
-            if (_back is null || _dirty.Count == 0)
+            // 没脏区也没待整幅重缩:这一轮没活干。
+            if (_back is null || (_dirty.Count == 0 && !_rescaleAll))
             {
                 _drainScheduled = false;
                 return;
@@ -1313,12 +1481,46 @@ public sealed class RemotePane : Grid, IDisposable
             _view.Width = _width;
             _view.Height = _height;
 
+            // 旧坐标系的脏盒一律作废:远端刚换了分辨率,_dirty 里攒的还是旧尺寸的
+            // 矩形,拿它们喂新画布会越界(WritePixels 直接抛「缓冲区不够大」)。
+            // 整幅标脏,下面按新尺寸把整帧搬一遍。
+            lock (_gate)
+            {
+                _dirty.Clear();
+                _dirty.Add((0, 0, _width - 1, _height - 1));
+            }
+
             // 远端确认了新分辨率 —— 解锁缩放比,这一次性换到新的比例上。
             _awaitingRemoteSize = false;
             _sizeLockTimer.Stop();
 
             GridChanged?.Invoke(this);
             UpdateViewTransform();
+        }
+
+        // 预缩放画布:源尺寸或设备比变了就重建,并整幅重缩一遍。
+        var preScale = UsePreScale;
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var dpiX = dpi.DpiScaleX;
+        var dpiY = dpi.DpiScaleY;
+        var swapSource = false;
+        if (preScale)
+        {
+            var devX = _pendingDevScaleX;
+            var devY = _pendingDevScaleY;
+            if (_scaler is null || _scaled is null
+                || _scaler.SrcWidth != bw || _scaler.SrcHeight != bh
+                || Math.Abs(devX - _devScaleX) > 1e-9
+                || Math.Abs(devY - _devScaleY) > 1e-9)
+            {
+                _devScaleX = devX;
+                _devScaleY = devY;
+                _scaler = new LanczosScaler(bw, bh, devX, devY);
+                _scaled = new WriteableBitmap(Math.Max(1, _scaler.DstWidth), Math.Max(1, _scaler.DstHeight),
+                    96, 96, PixelFormats.Bgra32, null);
+                _rescaleAll = true;
+                swapSource = true;
+            }
         }
 
         // 直接往 WriteableBitmap 的后备存储里搬脏区,只走一遍内存。
@@ -1331,6 +1533,7 @@ public sealed class RemotePane : Grid, IDisposable
         // 纯 memcpy,不写日志、不碰 UI。
         _bitmap.Lock();
         var stale = false;
+        var enterFast = false;
         var dirtyPixels = 0L;
         var boxes = 0;
         try
@@ -1339,7 +1542,7 @@ public sealed class RemotePane : Grid, IDisposable
             {
                 // 两次取尺寸之间尺寸可能变过(重连/改窗口),那这一轮作废 ——
                 // 脏标记不动,下面按新尺寸重新排一次。
-                if (_dirty.Count == 0 || _back is null || _backW != bw || _backH != bh)
+                if (_back is null || _backW != bw || _backH != bh)
                 {
                     stale = true;
                 }
@@ -1351,13 +1554,16 @@ public sealed class RemotePane : Grid, IDisposable
                     var dstStride = _bitmap.BackBufferStride;
                     var srcStride = bw * 4;
                     boxes = _dirty.Count;
+                    var dirtyBoxes = _dirty.ToArray();
 
-                    foreach (var (bl, bt, br, bb) in _dirty)
+                    foreach (var (bl, bt, br, bb) in dirtyBoxes)
                     {
-                        var x = Math.Max(0, bl);
-                        var y = Math.Max(0, bt);
-                        var width = Math.Min(bw, br + 1) - x;
-                        var height = Math.Min(bh, bb + 1) - y;
+                        // 脏盒四边先夹进后备缓冲:任何一条漏网的旧坐标/越界盒,
+                        // 夹完最多白拷一块,绝不能让 Marshal.Copy 读越界。
+                        var x = Math.Clamp(bl, 0, bw - 1);
+                        var y = Math.Clamp(bt, 0, bh - 1);
+                        var width = Math.Clamp(br + 1, 0, bw) - x;
+                        var height = Math.Clamp(bb + 1, 0, bh) - y;
                         if (width <= 0 || height <= 0)
                             continue;
 
@@ -1383,7 +1589,84 @@ public sealed class RemotePane : Grid, IDisposable
                         dirtyPixels += (long)width * height;
                     }
 
-                    _dirty.Clear();
+                    // 预缩放:整幅重缩走后台线程(不卡 UI/键盘钩子),增量脏区
+                    // 在 UI 线程顺手缩。读 _back 写 _scaled 都在 _gate 里。
+                    //
+                    // 【快速路径】拖窗口时大面积更新每帧都来,CPU 重缩追不上 ——
+                    // 直接呈现原始画布(上面已拷好),缩放交给 GPU 合成器,
+                    // 静止后由 RefineAfterQuiet 整幅精修回锐利画布。
+                    if (preScale && _scaler is { } scaler && _scaled is { } scaledBmp)
+                    {
+                        if (_fastMode || (!_actualPixels && !_rescaleAll
+                            && dirtyPixels * FastModeDirtyDivisor > (long)bw * bh))
+                        {
+                            enterFast = !_fastMode;
+                            _fastMode = true;
+                        }
+                        else
+                        {
+                            if (_rescaleAll && !_bgRescaleRunning)
+                                StartBackgroundRescale(scaler, bw, bh, srcStride);
+
+                            // 增量脏区:外扩滤波 tap 后映射到目的矩形,夹到画幅内再写。
+                            if (!_rescaleAll && dirtyBoxes.Length > 0)
+                            {
+                                foreach (var (bl, bt, br, bb) in dirtyBoxes)
+                                {
+                                    // 脏盒同样先夹进源画幅:旧坐标系的盒子喂给新缩放器,
+                                    // 反查出来的目的矩形会整个飘出画幅。
+                                    var sl = Math.Clamp(bl, 0, bw - 1);
+                                    var st = Math.Clamp(bt, 0, bh - 1);
+                                    var sr = Math.Clamp(br, 0, bw - 1);
+                                    var sbot = Math.Clamp(bb, 0, bh - 1);
+                                    if (sr < sl || sbot < st)
+                                        continue;
+
+                                    var (dx0, dy0, dx1, dy1) = scaler.DestRectFor(sl, st, sr, sbot);
+                                    dx0 = Math.Clamp(dx0, 0, scaledBmp.PixelWidth - 1);
+                                    dx1 = Math.Clamp(dx1, 0, scaledBmp.PixelWidth - 1);
+                                    dy0 = Math.Clamp(dy0, 0, scaledBmp.PixelHeight - 1);
+                                    dy1 = Math.Clamp(dy1, 0, scaledBmp.PixelHeight - 1);
+                                    var rw = dx1 - dx0 + 1;
+                                    var rh = dy1 - dy0 + 1;
+                                    if (rw <= 0 || rh <= 0)
+                                        continue;
+
+                                    // 目的缓冲常驻复用:WritePixels 当场拷走,下一块再用同一块。
+                                    var need = rw * rh * 4;
+                                    if (_regionBuf is null || _regionBuf.Length < need)
+                                        _regionBuf = new byte[need];
+                                    var buf = _regionBuf;
+                                    scaler.RescaleRegion(_back, srcStride, buf, rw * 4, dx0, dy0, dx1, dy1);
+
+                                    // 最后一道闸:矩形/跨距/缓冲三者必须自洽,不自洽就跳过这一块
+                                    // 并记下现场 —— 宁可少画一块(下一帧补),不能把整轮上屏炸掉。
+                                    if (dx0 + rw > scaledBmp.PixelWidth || dy0 + rh > scaledBmp.PixelHeight
+                                        || buf.Length < (rh - 1) * (rw * 4) + rw * 4)
+                                    {
+                                        AppLog.Write($"增量重缩越界已跳过: rect=({dx0},{dy0},{rw},{rh}) " +
+                                            $"预缩放={scaledBmp.PixelWidth}x{scaledBmp.PixelHeight} buf={buf.Length} 源盒=({sl},{st})-({sr},{sbot})");
+                                        continue;
+                                    }
+
+                                    // 【源矩形 vs 目的坐标】WritePixels 的 sourceRect 是「源缓冲内」
+                                    // 要拷的子矩形,destX/destY 才是写进位图的位置。buf 是 rw×rh 的
+                                    // 紧凑缓冲、从 (0,0) 起 —— 源矩形必须是 (0,0,rw,rh),目的坐标
+                                    // 放 (dx0,dy0)。以前把 (dx0,dy0) 填进源矩形、目的给 (0,0),
+                                    // 只要脏区不在左上角,WPF 就按 (dy0+rh) 行去算源缓冲大小,
+                                    // 必抛「缓冲区不够大」—— 光标闪烁那种小脏区每帧炸,画面永不更新。
+                                    scaledBmp.WritePixels(new Int32Rect(0, 0, rw, rh), buf, rw * 4, dx0, dy0);
+                                }
+                            }
+                        }
+                    }
+
+                    // 整幅重缩进行中:这一批脏盒不缩也不清 —— 快照是开工那一刻的,
+                    // 现在缩进去也会被落地的整幅结果盖掉;留着,落地后下一轮再缩,
+                    // 重缩期间到达的帧才不丢。
+                    // 快速模式的脏盒则直接清:像素已在原始画布上,GPU 直接呈现。
+                    if (!_rescaleAll || _fastMode)
+                        _dirty.Clear();
                 }
             }
         }
@@ -1397,6 +1680,34 @@ public sealed class RemotePane : Grid, IDisposable
             // 脏标记还在,重新排一轮:下一轮按新尺寸重建画布。
             SchedulePresent("drain");
             return;
+        }
+
+        // 快速路径:这一轮有更新就把精修闹钟拨后 —— 拖动一直在继续就不精修,
+        // 真静止了才整幅重缩换回锐利画布。刚进快速模式还要把 Source 换成原始画布。
+        if (_fastMode && boxes > 0)
+        {
+            if (enterFast)
+            {
+                _view.Source = _bitmap;
+                _view.Width = bw / dpiX;
+                _view.Height = bh / dpiY;
+                UpdateViewTransform();
+            }
+
+            _refineTimer.Stop();
+            _refineTimer.Start();
+        }
+
+        // 预缩放画布这轮刚建好:后台重缩没在跑才立刻换 Source;
+        // 在跑就等结果落地再换(ApplyBackgroundRescale),不然重缩这一两百毫秒
+        // 里 _scaled 还是空的,用户看到黑屏一闪。等待期间继续显示全分辨率画布。
+        // 快速模式/实际像素下不换:前者正靠原始画布跟手,后者恒看原始画布。
+        if (swapSource && !_fastMode && !_actualPixels && !_bgRescaleRunning && _scaled is { } sb)
+        {
+            _view.Source = sb;
+            _view.Width = sb.PixelWidth / dpiX;
+            _view.Height = sb.PixelHeight / dpiY;
+            UpdateViewTransform();
         }
 
         _lastPresentTicks = Stopwatch.GetTimestamp();
@@ -1436,9 +1747,11 @@ public sealed class RemotePane : Grid, IDisposable
         }
 
         // 还有贴片在排队(上屏期间又进来新的),接着排下一轮。
+        // 整幅重缩在后台跑时不排:脏盒是故意留着的,落地回调自会排下一轮,
+        // 这里再排就是每 15ms 空转一圈。
         lock (_gate)
         {
-            if (_dirty.Count > 0)
+            if (_dirty.Count > 0 && !(_rescaleAll && _bgRescaleRunning))
             {
                 SchedulePresent("drain");
                 return;
@@ -1446,6 +1759,92 @@ public sealed class RemotePane : Grid, IDisposable
 
             _drainScheduled = false;
         }
+    }
+
+    /// <summary>
+    /// 整幅重缩的后台工序:持 _gate 快照一份源帧(纯 memcpy,几毫秒),
+    /// 然后把 Lanczos 计算丢给线程池。_rescaleAll 保持 true 直到结果落地 ——
+    /// 期间增量脏区照常上屏,不被整幅重缩堵住。
+    /// </summary>
+    private void StartBackgroundRescale(LanczosScaler scaler, int bw, int bh, int srcStride)
+    {
+        byte[] snapshot;
+        lock (_gate)
+        {
+            if (_back is null || _backW != bw || _backH != bh)
+                return;
+            snapshot = new byte[bw * bh * 4];
+            Buffer.BlockCopy(_back, 0, snapshot, 0, snapshot.Length);
+        }
+
+        _bgRescaleRunning = true;
+        var dstW = scaler.DstWidth;
+        var dstH = scaler.DstHeight;
+
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            var buf = new byte[dstW * dstH * 4];
+            try
+            {
+                scaler.RescaleRegion(snapshot, srcStride, buf, dstW * 4, 0, 0, dstW - 1, dstH - 1);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write($"后台重缩失败: {ex.Message}");
+            }
+
+            Dispatcher.InvokeAsync(() => ApplyBackgroundRescale(scaler, buf));
+        });
+    }
+
+    /// <summary>后台重缩结果回 UI 线程落地。缩放器已重建(窗口又变了)就丢弃这份过期结果。</summary>
+    private void ApplyBackgroundRescale(LanczosScaler scaler, byte[] buf)
+    {
+        _bgRescaleRunning = false;
+
+        if (_disposed || _closed)
+            return;
+
+        if (!ReferenceEquals(scaler, _scaler) || _scaled is not { } bmp
+            || bmp.PixelWidth != scaler.DstWidth || bmp.PixelHeight != scaler.DstHeight)
+        {
+            // 画布换了:这份结果过期。_rescaleAll 仍 true,下一轮按新缩放器重缩。
+            SchedulePresent("rescale");
+            return;
+        }
+
+        bmp.WritePixels(new Int32Rect(0, 0, bmp.PixelWidth, bmp.PixelHeight),
+            buf, bmp.PixelWidth * 4, 0, 0);
+        _rescaleAll = false;
+
+        // 结果落地才换 Source:重缩期间一直显示全分辨率画布,没有黑屏闪。
+        // 实际像素模式恒看原始画布,精修结果只落缓冲不换呈现。
+        if (!_actualPixels && !ReferenceEquals(_view.Source, bmp))
+        {
+            var dpi = VisualTreeHelper.GetDpi(this);
+            _view.Source = bmp;
+            _view.Width = bmp.PixelWidth / dpi.DpiScaleX;
+            _view.Height = bmp.PixelHeight / dpi.DpiScaleY;
+            UpdateViewTransform();
+        }
+
+        SchedulePresent("rescale-done");
+    }
+
+    /// <summary>
+    /// 快速路径的精修闹钟:大面积更新停了一小段,画面静止了 —— 退出快速模式,
+    /// 排一轮整幅重缩(后台线程算,落地时 ApplyBackgroundRescale 换回设备像素画布)。
+    /// 精修期间原始画布照常上屏,画面不冻结;用户又拖起来就再进快速模式。
+    /// </summary>
+    private void RefineAfterQuiet()
+    {
+        _refineTimer.Stop();
+        if (_disposed || _closed || !_fastMode)
+            return;
+
+        _fastMode = false;
+        _rescaleAll = true;
+        SchedulePresent("refine");
     }
 
     /// <summary>
@@ -1519,9 +1918,25 @@ public sealed class RemotePane : Grid, IDisposable
     /// 不能重新按当前窗格尺寸算一遍 —— 锁定期里(等远端换分辨率)两者是不一致的,
     /// 按「理想值」算就会点偏。
     /// </summary>
-    private double _appliedScale;
+    private double _appliedScaleX;
+    private double _appliedScaleY;
     private double _appliedOffsetX;
     private double _appliedOffsetY;
+
+    /// <summary>
+    /// 呈现模式:false = 适应窗格(等比缩放),true = 实际像素 1:1。
+    ///
+    /// 服务端分辨率改不动时(TightVNC 这类不支持 ExtendedDesktopSize 的),
+    /// 缩小呈现必然发糊 —— WPF 最好的 Fant 滤镜也变不出丢掉的像素。
+    /// 1:1 让 1 个远端像素落 1 个设备像素,看小字时切过来就是锐的;
+    /// 画面比窗格大时中键拖拽平移。
+    /// </summary>
+    private bool _actualPixels;
+    private double _panX;
+    private double _panY;
+    private bool _panning;
+    private Point _panStart;
+    private MenuItem? _zoomMenuItem;
 
     /// <summary>
     /// 把画面按「等比缩放 + 居中留白」摆到宿主画布上。
@@ -1538,46 +1953,105 @@ public sealed class RemotePane : Grid, IDisposable
         if (_width <= 0 || _height <= 0)
             return;
 
-        // 【★ 尺寸在「变」的时候,先别换缩放比】
-        //
-        // 助手面板一开一合,窗格宽度就变了。流程是:
-        //   尺寸变了 → 立刻换缩放比(画面按新的比例摆)→ 400ms 后才通知远端改分辨率
-        //   → 远端回了新尺寸的帧 → 位图重建 → 画面又按新的比例摆
-        //
-        // 中间那 400ms 里,远端位图还是老分辨率,却被 GPU 按新比例拉了一下 ——
-        // 用户看到的就是「画面糊了 / 错位了一下」。等远端换了分辨率,又是一次突变。
-        //
-        // 所以:等远端确认了新尺寸再换缩放比。这期间画面按老比例显示,
-        // 可能露出边,但**始终是清晰的**——露边比糊掉好。
+        // 这把锁只给 RDP:等远端确认新分辨率后再换比例,避免旧图先被拉糊。
+        // VNC 在 OnSizeChanged 里已经放行,固定分辨率服务端直接整窗适配。
         if (_awaitingRemoteSize)
             return;
 
-        if (!TryGetScale(out var scale, out var offsetX, out var offsetY))
+        if (!TryGetScale(out var scaleX, out var scaleY, out var offsetX, out var offsetY))
             return;
 
         // 记下实际摆上去的值:鼠标换算和光标叠加层都以它为准。
-        _appliedScale = scale;
+        _appliedScaleX = scaleX;
+        _appliedScaleY = scaleY;
         _appliedOffsetX = offsetX;
         _appliedOffsetY = offsetY;
 
-        // [DIAG] 临时:把缩放口径和远端尺寸都打出来,用来核对画面有没有被拉变形。
-        AppLog.Write($"[DIAG] 摆画面 宿主={_host.ActualWidth:F0}x{_host.ActualHeight:F0} " +
-            $"远端={_width}x{_height} 缩放={scale:F4} 留白=({offsetX:F1},{offsetY:F1}) " +
-            $"呈现={_width * scale:F0}x{_height * scale:F0} " +
-            $"远端比={_width / (double)_height:F4} 呈现比={(_width * scale) / (_height * scale):F4}");
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var dpiX = dpi.DpiScaleX;
+        var dpiY = dpi.DpiScaleY;
 
-        // 画面按原始像素摆,靠 ScaleTransform 放大/缩小。
+        // VNC 预缩放:这里只记目标设备比,画布重建/整幅重缩在下一轮 Present 做。
+        // 横纵轴分别记,固定分辨率服务端靠它把完整桌面铺满窗格。
+        // 阈值给 0.0005:窗口拖拽时的连续微变不该每帧都整幅重缩。
+        if (UsePreScale && (Math.Abs(scaleX * dpiX - _pendingDevScaleX) > 0.0005
+                            || Math.Abs(scaleY * dpiY - _pendingDevScaleY) > 0.0005))
+        {
+            _pendingDevScaleX = scaleX * dpiX;
+            _pendingDevScaleY = scaleY * dpiY;
+            if (_scaled is not null)
+            {
+                _rescaleAll = true;
+                SchedulePresent("rescale");
+            }
+        }
+
+        ApplyScalingMode(scaleX, scaleY, dpiX, dpiY);
+
         if (_view.RenderTransform is not ScaleTransform st)
         {
             st = new ScaleTransform(1, 1);
             _view.RenderTransform = st;
         }
 
-        st.ScaleX = scale;
-        st.ScaleY = scale;
+        double displayX;
+        double displayY;
+        if (!_actualPixels && UsePreScale && _view.Source is BitmapSource source
+            && source.PixelWidth > 0 && source.PixelHeight > 0)
+        {
+            // 当前不管是旧预缩放图还是原始图,先按它现有的像素尺寸铺满宿主。
+            // 后台重缩完成后换成新画布,这里再按新尺寸复算,期间不露灰边。
+            displayX = _host.ActualWidth / source.PixelWidth;
+            displayY = _host.ActualHeight / source.PixelHeight;
+        }
+        else
+        {
+            // 实际像素模式恒为 1/dpi;RDP 和画布未就绪时按目标缩放比摆原始尺寸位图。
+            displayX = !_actualPixels && UsePreScale && _scaled is not null ? 1 / dpiX : scaleX;
+            displayY = !_actualPixels && UsePreScale && _scaled is not null ? 1 / dpiY : scaleY;
+        }
+
+        st.ScaleX = displayX;
+        st.ScaleY = displayY;
 
         Canvas.SetLeft(_view, offsetX);
         Canvas.SetTop(_view, offsetY);
+    }
+
+    /// <summary>
+    /// 按设备像素比挑 VNC 的缩放滤镜。
+    ///
+    /// 原生查看器的锐利感来自 GDI 的 HALFTONE:放大时是窄滤镜,笔画对比度保得住。
+    /// WPF 的 Fant 是宽核低通,**放大**时把 1px 文字的边缘磨得发软 —— 与原生对照
+    /// 「左锐右糊」的差距就在这。Fant 只在**缩小**时才是最优解(正确平均、不锯齿)。
+    /// 所以:设备像素整数倍用 NearestNeighbor(位精确,零重采样);
+    /// 放大用 Linear(与 HALFTONE 同族的窄滤镜,锐);缩小保持 Fant。
+    /// </summary>
+    private void ApplyScalingMode(double scaleX, double scaleY, double dpiX, double dpiY)
+    {
+        BitmapScalingMode mode;
+        if (_session is not Vnc.VncClient)
+        {
+            mode = BitmapScalingMode.Linear;
+        }
+        else if (!_fastMode && ReferenceEquals(_view.Source, _scaled) && !(_rescaleAll && _bgRescaleRunning))
+        {
+            // 最终预缩放画布就是设备像素尺寸,上屏不再采样。
+            // 呈现的是原始画布时(快速模式/重缩等待期)绝不能走这条 ——
+            // NearestNeighbor 缩原始图会锯齿,得交给下面的 GPU 滤镜。
+            mode = BitmapScalingMode.NearestNeighbor;
+        }
+        else
+        {
+            var deviceX = scaleX * dpiX;
+            var deviceY = scaleY * dpiY;
+            mode = Math.Abs(deviceX - 1) < 0.005 && Math.Abs(deviceY - 1) < 0.005
+                ? BitmapScalingMode.NearestNeighbor
+                : deviceX > 1 || deviceY > 1 ? BitmapScalingMode.Linear
+                : BitmapScalingMode.HighQuality;
+        }
+
+        RenderOptions.SetBitmapScalingMode(_view, mode);
     }
 
     /// <summary>把一帧并进后备缓冲,撑大脏包围盒。只在 _gate 内调用。</summary>
@@ -1687,8 +2161,24 @@ public sealed class RemotePane : Grid, IDisposable
         // 直通的本地快捷键还会把幽灵修饰键漏给远端。只标 Handled 挡 WPF 默认行为。
         if (KeyboardGrab.IsAttached(this))
         {
-            e.Handled = true;
-            return;
+            // 钩子活着且闸门成立:这一键已被钩子吞掉/直通处理,WPF 不碰。
+            // 闸门不成立(鼠标在窗外)时钩子只放行,键落到这里就得自己转发。
+            if (KeyboardGrab.HookAlive && KeyboardGrab.InScope())
+            {
+                e.Handled = true;
+                return;
+            }
+
+            // 钩子被 Windows 按超时静默摘了(句柄还在、回调不来):不能继续只吞不转发,
+            // 不然键盘完全失灵。顺手重装钩子,这一键走 WPF 兜底 ——
+            // 直通键(本应用快捷键)留给本地,其余照发远端。
+            KeyboardGrab.ReviveIfDead();
+            if (KeyboardGrab.IsPassthrough(Normalize(e), Keyboard.Modifiers))
+                return;
+
+            // 钩子死前状态机可能正挂着修饰键没抬起,兜底不经过状态机,
+            // 先清掉远端的幽灵按住态(物理真按着的不放,组合键还得靠它)。
+            ReleaseHeldModifiers();
         }
 
         _session?.SendKey(true, keysym);
@@ -1799,6 +2289,24 @@ public sealed class RemotePane : Grid, IDisposable
                 ForwardKey(false, mod);
     }
 
+    /// <summary>钩子失效兜底时清「幽灵修饰键」:远端记着按下、物理却已松开的。
+    /// 钩子死前状态机可能挂在半路(修饰键已转发但抬起被吞了)。物理真按着的不放 ——
+    /// 兜底模式下修饰键也走 WPF 逐个转发,Ctrl+C 这类组合还得靠它按着。</summary>
+    private void ReleaseHeldModifiers()
+    {
+        foreach (var (mod, vk1, vk2) in new[]
+        {
+            (0xFFE1, 0xA0, 0xA1), (0xFFE2, 0xA0, 0xA1),
+            (0xFFE3, 0xA2, 0xA3), (0xFFE4, 0xA2, 0xA3),
+            (0xFFE9, 0xA4, 0xA5), (0xFFEA, 0xA4, 0xA5),
+            (0xFFEB, 0x5B, 0x5C), (0xFFEC, 0x5B, 0x5C),
+        })
+        {
+            if (_downKeys.Contains(mod) && !Held(vk1) && !Held(vk2))
+                ForwardKey(false, mod);
+        }
+    }
+
     private static bool Held(int vk) => (PInvoke.GetAsyncKeyState(vk) & 0x8000) != 0;
 
     /// <summary>
@@ -1824,10 +2332,21 @@ public sealed class RemotePane : Grid, IDisposable
             return;
 
         // 同 OnKeyDown:接管时抬起也归钩子管(含它补的平衡抬起),这里不重复发。
+        // 钩子已死则走兜底:直通键留本地,其余补发抬起 —— 钩子死前按下的键
+        // 远端还挂着,不补抬起就是一个幽灵按住态。
         if (KeyboardGrab.IsAttached(this))
         {
-            e.Handled = true;
-            return;
+            if (KeyboardGrab.HookAlive && KeyboardGrab.InScope())
+            {
+                e.Handled = true;
+                return;
+            }
+
+            KeyboardGrab.ReviveIfDead();
+            if (KeyboardGrab.IsPassthrough(Normalize(e), Keyboard.Modifiers))
+                return;
+
+            ReleaseHeldModifiers();
         }
 
         _session?.SendKey(false, keysym);
@@ -1849,6 +2368,19 @@ public sealed class RemotePane : Grid, IDisposable
 
     private void OnMouseMove(object sender, MouseEventArgs e)
     {
+        // 1:1 平移中:只改偏移不往远端发鼠标,不然远端光标会跟着乱跑。
+        if (_panning)
+        {
+            var p = e.GetPosition(_host);
+            _panX += p.X - _panStart.X;
+            _panY += p.Y - _panStart.Y;
+            _panStart = p;
+            UpdateViewTransform();
+            UpdateCursorOverlay();
+            e.Handled = true;
+            return;
+        }
+
         // 服务端不单独发光标位置,远端光标就镜像本端鼠标(和 mstsc 同一套逻辑),
         // 所以没按键时也要记位置 —— 悬停高亮、光标形状都靠它摆。
         if (!TryMapPoint(e.GetPosition(_host), out var x, out var y))
@@ -1993,60 +2525,89 @@ public sealed class RemotePane : Grid, IDisposable
     /// </summary>
     private bool TryMapPoint(Point point, out int x, out int y)
     {
-        // 用「实际摆上去的」缩放比,不是按当前窗格尺寸现算的理想值。
-        // 锁定期里(等远端换分辨率)两者不一样,用理想值算会点偏。
-        if (_appliedScale > 0)
+        // 用实际摆上去的两轴缩放比;VNC 整窗适配时横纵轴比例不同。
+        if (_appliedScaleX > 0 && _appliedScaleY > 0)
         {
-            return RemoteFit.TryToRemoteScaled(_appliedScale, _appliedOffsetX, _appliedOffsetY,
+            return RemoteFit.TryToRemoteScaled(_appliedScaleX, _appliedScaleY,
+                _appliedOffsetX, _appliedOffsetY,
                 _width, _height, point.X, point.Y, out x, out y);
         }
 
-        return RemoteFit.TryToRemote(_host.ActualWidth, _host.ActualHeight,
-            _width, _height, point.X, point.Y, out x, out y,
-            VisualTreeHelper.GetDpi(this).DpiScaleX);
+        if (!TryGetScale(out var scaleX, out var scaleY, out var offsetX, out var offsetY))
+        {
+            x = y = 0;
+            return false;
+        }
+
+        return RemoteFit.TryToRemoteScaled(scaleX, scaleY, offsetX, offsetY,
+            _width, _height, point.X, point.Y, out x, out y);
     }
 
     /// <summary>远端像素坐标 → 宿主画布坐标,和 <see cref="TryMapPoint"/> 互逆。</summary>
     private bool TryMapPointBack(int x, int y, out Point point)
     {
-        if (_appliedScale > 0)
+        double scaleX;
+        double scaleY;
+        double offsetX;
+        double offsetY;
+        if (_appliedScaleX > 0 && _appliedScaleY > 0)
         {
-            if (!RemoteFit.TryToLocalScaled(_appliedScale, _appliedOffsetX, _appliedOffsetY,
-                    x, y, out var lx, out var ly))
-            {
-                point = default;
-                return false;
-            }
-
-            point = new Point(lx, ly);
-            return true;
+            scaleX = _appliedScaleX;
+            scaleY = _appliedScaleY;
+            offsetX = _appliedOffsetX;
+            offsetY = _appliedOffsetY;
         }
-
-        if (!RemoteFit.TryToLocal(_host.ActualWidth, _host.ActualHeight,
-                _width, _height, x, y, out var px, out var py,
-                VisualTreeHelper.GetDpi(this).DpiScaleX))
+        else if (!TryGetScale(out scaleX, out scaleY, out offsetX, out offsetY))
         {
             point = default;
             return false;
         }
 
-        point = new Point(px, py);
+        if (!RemoteFit.TryToLocalScaled(scaleX, scaleY, offsetX, offsetY, x, y, out var lx, out var ly))
+        {
+            point = default;
+            return false;
+        }
+
+        point = new Point(lx, ly);
         return true;
     }
 
     /// <summary>
-    /// 画面在窗格里的等比缩放比例和居中留白(两边共用,口径必须一致)。
-    ///
-    /// 单位是 DIP:画面按远端原始像素摆(1 像素 = 1 DIP,位图是 96dpi 创建的),
-    /// 再整体缩放 s 倍。留白是窗格和缩放后画面之间的空隙。
+    /// 画面在窗格里的缩放比例和留白(摆放、鼠标、光标共用同一套口径)。
+    /// VNC 默认整窗适配,横纵轴各自缩放;RDP 仍等比缩放并居中留白。
     /// </summary>
-    private bool TryGetScale(out double scale, out double offsetX, out double offsetY)
+    private bool TryGetScale(out double scaleX, out double scaleY, out double offsetX, out double offsetY)
     {
-        // 用宿主画布的尺寸,不用 _view 的 —— _view 现在是按原始像素摆的,
-        // 它自己的尺寸不是「窗口有多大」。DPI 传进去是为了留白对齐物理像素格。
-        return RemoteFit.TryCompute(_host.ActualWidth, _host.ActualHeight,
-            _width, _height, out scale, out offsetX, out offsetY,
-            VisualTreeHelper.GetDpi(this).DpiScaleX);
+        var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+
+        if (_actualPixels)
+        {
+            if (!RemoteFit.TryComputeActualPixels(_host.ActualWidth, _host.ActualHeight,
+                    _width, _height, _panX, _panY,
+                    out scaleX, out offsetX, out offsetY, out _, dpi))
+            {
+                scaleY = 0;
+                return false;
+            }
+
+            scaleY = scaleX;
+            return true;
+        }
+
+        if (_session is Vnc.VncClient)
+            return RemoteFit.TryComputeStretch(_host.ActualWidth, _host.ActualHeight,
+                _width, _height, out scaleX, out scaleY, out offsetX, out offsetY);
+
+        if (!RemoteFit.TryCompute(_host.ActualWidth, _host.ActualHeight,
+                _width, _height, out scaleX, out offsetX, out offsetY, dpi))
+        {
+            scaleY = 0;
+            return false;
+        }
+
+        scaleY = scaleX;
+        return true;
     }
 
     /// <summary>收到远端光标形状/可见性变化(已在 UI 线程)。</summary>
@@ -2075,15 +2636,16 @@ public sealed class RemotePane : Grid, IDisposable
 
         // 缩放口径和画面共用:用**实际摆上去的**那套缩放比,
         // 不按当前窗格尺寸现算 —— 锁定期里画面是老比例,光标必须跟着老比例。
-        var scale = _appliedScale;
-        if (scale <= 0)
+        var scaleX = _appliedScaleX;
+        var scaleY = _appliedScaleY;
+        if (scaleX <= 0 || scaleY <= 0)
         {
-            if (!TryGetScale(out scale, out _, out _))
+            if (!TryGetScale(out scaleX, out scaleY, out _, out _))
                 return;
         }
 
-        _cursorImage.Width = shape.Width * scale;
-        _cursorImage.Height = shape.Height * scale;
+        _cursorImage.Width = shape.Width * scaleX;
+        _cursorImage.Height = shape.Height * scaleY;
 
         // 【位图只在形状真的变了才重写】原来每次鼠标移动都 WritePixels 一遍:
         // 一帧 32×32 就是 4KB 的拷贝 + 一次 WriteableBitmap 脏标记,
@@ -2104,8 +2666,8 @@ public sealed class RemotePane : Grid, IDisposable
             _cursorShapeDirty = false;
         }
 
-        Canvas.SetLeft(_cursorImage, at.X - shape.HotspotX * scale);
-        Canvas.SetTop(_cursorImage, at.Y - shape.HotspotY * scale);
+        Canvas.SetLeft(_cursorImage, at.X - shape.HotspotX * scaleX);
+        Canvas.SetTop(_cursorImage, at.Y - shape.HotspotY * scaleY);
 
         _cursorLayer.Visibility = Visibility.Visible;
         // 只有叠加层真的盖在画面上才接管命中、藏本地箭头;留白区外不挡输入。
@@ -2123,6 +2685,7 @@ public sealed class RemotePane : Grid, IDisposable
         _sizeLockTimer.Stop();
         _presentTimer.Stop();
         _firstScreenTimer.Stop();
+        _refineTimer.Stop();
         _pointerFlushTimer.Stop();
         _session?.Dispose();
         _session = null;
