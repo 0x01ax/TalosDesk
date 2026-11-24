@@ -99,7 +99,9 @@ public sealed class SshConnection : IDisposable
         try
         {
             connection = new SshConnection(transport, output, log);
+            var sw = Stopwatch.StartNew();
             connection.OpenShell(options.Cols, options.Rows);
+            log?.Invoke($"[ssh-timing] channel+pty+shell={sw.ElapsedMilliseconds}ms");
 
             connection._reader.Start();
             connection._writer.Start();
@@ -233,7 +235,9 @@ public sealed class SshConnection : IDisposable
         SshConnectOptions options, Action<byte[]> output, Action<string>? log)
     {
         // 建连本身交给 ProxyConnector:直连、SOCKS5、HTTP CONNECT、跳板机都是从这里拿到一条流。
+        var sw = Stopwatch.StartNew();
         var link = ProxyConnector.Connect(options, log);
+        var tcpMs = sw.ElapsedMilliseconds;
         if (link.Route != "直连")
             log?.Invoke($"[proxy] {link.Route}");
 
@@ -241,6 +245,7 @@ public sealed class SshConnection : IDisposable
         try
         {
             transport.Handshake();
+            var handshakeMs = sw.ElapsedMilliseconds;
 
             var hostKey = transport.HostKey ?? throw new SshException("服务端没有提供主机密钥");
             if (options.VerifyHostKey &&
@@ -253,6 +258,7 @@ public sealed class SshConnection : IDisposable
             }
 
             Authenticate(transport, options, output, log);
+            log?.Invoke($"[ssh-timing] tcp={tcpMs}ms auth={sw.ElapsedMilliseconds - handshakeMs}ms");
             return (link, transport);
         }
         catch
@@ -290,9 +296,18 @@ public sealed class SshConnection : IDisposable
             if (key is not null && TryPublicKey(transport, user, key, output, log))
                 return;
 
-            // 私钥文件没配或没被接受时,看看 ssh-agent 里有没有能用的密钥(需服务端已授权对应公钥)。
-            if (TryAgentKeys(transport, user, output, log))
-                return;
+            // 有密码就不顺带试 ssh-agent:WAN 链路上每把密钥的探测都是一个 RTT
+            // 加服务端一次公钥核验,而用户已经给了这台设备的明确凭据,密码就是意图路径。
+            // 没密码时才回落到 agent(标准客户端行为)。
+            if (string.IsNullOrEmpty(password))
+            {
+                if (TryAgentKeys(transport, user, output, log))
+                    return;
+            }
+            else
+            {
+                log?.Invoke("已有密码,跳过 ssh-agent 公钥探测");
+            }
         }
 
         var triedKeyboard = false;
@@ -627,6 +642,10 @@ public sealed class SshConnection : IDisposable
                     _channelOpen = true;
                     RequestPty(cols, rows);
                     RequestShell();
+                    // pty-req 与 shell 连着发、再一起等两条回复:服务端按序处理通道请求,
+                    // 回复也按序回来。比"等 pty 成功再发 shell"省一个 RTT(OpenSSH 同样做法)。
+                    WaitRequestReply("pty-req");
+                    WaitRequestReply("shell");
                     return;
                 }
 
@@ -661,8 +680,6 @@ public sealed class SshConnection : IDisposable
             .UInt32(0)
             .String(new byte[] { 0 })
             .ToArray());
-
-        WaitRequestReply("pty-req");
     }
 
     private void RequestShell()
@@ -673,8 +690,6 @@ public sealed class SshConnection : IDisposable
             .String("shell")
             .Bool(true)
             .ToArray());
-
-        WaitRequestReply("shell");
     }
 
     private void WaitRequestReply(string what)

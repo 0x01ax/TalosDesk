@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using TalosDesk.Ssh;
@@ -25,6 +26,9 @@ public sealed class SshSession : ITerminalSession
     private int _cols;
     private int _rows;
     private Action<byte[]>? _output;
+    // 从窗格发起连接到服务端第一个字节落到屏幕的总耗时:用户感知的「缓几秒」就是它。
+    private readonly Stopwatch _sinceStart = Stopwatch.StartNew();
+    private bool _firstOutputLogged;
 
     /// <summary>连接建立之后回调,给外面记主机指纹用。</summary>
     public event Action<string>? HostKeyLearned;
@@ -176,6 +180,12 @@ public sealed class SshSession : ITerminalSession
 
     private void Emit(byte[] data)
     {
+        if (!_firstOutputLogged)
+        {
+            _firstOutputLogged = true;
+            _log($"[ssh-timing] first-output={_sinceStart.ElapsedMilliseconds}ms");
+        }
+
         Action<byte[]>? handler;
         lock (_sync)
         {
