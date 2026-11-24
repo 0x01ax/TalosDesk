@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO;
 using System.Numerics;
 using System.Security.Cryptography;
@@ -181,11 +182,26 @@ public sealed class SshTransport : IDisposable
     /// <summary>版本交换 + 第一次密钥交换。</summary>
     public void Handshake()
     {
-        ExchangeVersions();
+        var sw = Stopwatch.StartNew();
+        SendVersion();
+        // RFC 4253 §4.2 允许版本行后立刻发 KEXINIT(OpenSSH 的做法),理论上省一个 RTT。
+        // 但真机 A/B(artifacts/ssh-ab.log,交替各 3 次)显示目标服务端反而慢约 40ms:
+        // 它要等收齐客户端版本行才发自己的 KEXINIT,提前发只多占一次服务端处理。
+        // 所以默认走"先读服务端版本行再发 KEXINIT"的稳妥序;TALOS_SSH_EARLY_KEXINIT=1 可显式开启对照。
+        byte[]? earlyInit = null;
+        if (Environment.GetEnvironmentVariable("TALOS_SSH_EARLY_KEXINIT") == "1")
+        {
+            earlyInit = BuildClientInit();
+            WritePacket(earlyInit);
+        }
+        ReadServerVersion();
+        var bannerMs = sw.ElapsedMilliseconds;
         lock (_gate)
         {
-            KeyExchange(null);
+            KeyExchange(null, earlyInit);
         }
+        // 阶段计时常设:登录慢的时候不用猜,日志里直接看是版本行、KEX 还是后面的认证。
+        Log?.Invoke($"[ssh-timing] banner={bannerMs}ms kex={sw.ElapsedMilliseconds - bannerMs}ms");
     }
 
     /// <summary>读一条消息。遇到服务端发起的重协商会在内部处理掉,不会漏给上层。</summary>
@@ -242,12 +258,15 @@ public sealed class SshTransport : IDisposable
 
     // ---- 版本交换 ----
 
-    private void ExchangeVersions()
+    private void SendVersion()
     {
         var banner = Encoding.ASCII.GetBytes(ClientVersion + "\r\n");
         _stream.Write(banner, 0, banner.Length);
         _stream.Flush();
+    }
 
+    private void ReadServerVersion()
+    {
         // 服务端可能在版本行之前先发几行说明文字,最多容忍 30 行。
         for (var i = 0; i < 30; i++)
         {
@@ -288,7 +307,8 @@ public sealed class SshTransport : IDisposable
     // ---- 密钥交换 ----
 
     /// <param name="serverInit">服务端已发来的 KEXINIT;首次握手传 null。</param>
-    private void KeyExchange(byte[]? serverInit)
+    /// <param name="clientInitSent">首次握手若已提前发过 KEXINIT(对照开关开启时),传进来复用;否则传 null 当场发。</param>
+    private void KeyExchange(byte[]? serverInit, byte[]? clientInitSent = null)
     {
         ThrowIfDisposed();
 
@@ -300,8 +320,9 @@ public sealed class SshTransport : IDisposable
         var cipherPrefs = FilterIfModern(PreferFirst(CipherAlgorithms, Environment.GetEnvironmentVariable("TALOS_SSH_FORCE_CIPHER")));
         var macPrefs = FilterIfModern(PreferFirst(MacAlgorithms, Environment.GetEnvironmentVariable("TALOS_SSH_FORCE_MAC")));
         var compPrefs = PreferFirst(CompressionAlgorithms, Environment.GetEnvironmentVariable("TALOS_SSH_FORCE_COMPRESSION"));
-        var clientInit = BuildKexInit(kexPrefs, hostKeyPrefs, cipherPrefs, macPrefs, compPrefs);
-        WritePacket(clientInit);
+        var clientInit = clientInitSent ?? BuildClientInit();
+        if (clientInitSent is null)
+            WritePacket(clientInit);
 
         serverInit ??= ReadPacket();
         if (serverInit.Length < 17 || serverInit[0] != 20)
@@ -482,6 +503,17 @@ public sealed class SshTransport : IDisposable
         if (plain.Length == 0 || plain.Length > MaxPacket)
             throw new SshException($"解压后 payload 长度非法: {plain.Length}");
         return plain;
+    }
+
+    /// <summary>按当前偏好表构造我方 KEXINIT。首次握手提前发、重协商当场发,共用这一份。</summary>
+    private static byte[] BuildClientInit()
+    {
+        var kexPrefs = FilterIfModern(KexAlgorithms);
+        var hostKeyPrefs = FilterIfModern(HostKeyAlgorithms);
+        var cipherPrefs = FilterIfModern(PreferFirst(CipherAlgorithms, Environment.GetEnvironmentVariable("TALOS_SSH_FORCE_CIPHER")));
+        var macPrefs = FilterIfModern(PreferFirst(MacAlgorithms, Environment.GetEnvironmentVariable("TALOS_SSH_FORCE_MAC")));
+        var compPrefs = PreferFirst(CompressionAlgorithms, Environment.GetEnvironmentVariable("TALOS_SSH_FORCE_COMPRESSION"));
+        return BuildKexInit(kexPrefs, hostKeyPrefs, cipherPrefs, macPrefs, compPrefs);
     }
 
     private static byte[] BuildKexInit(string[] kex, string[] hostKey, string[] cipherPrefs, string[] macPrefs, string[] compPrefs)

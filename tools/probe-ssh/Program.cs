@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using TalosDesk.Hosts;
 using TalosDesk.Ssh;
 
 // SSH 协商探针:只做到 KEXINIT 交换就停,不认证、不建通道。
@@ -24,6 +26,11 @@ if (args.Length >= 1 && args[0].Equals("hs", StringComparison.OrdinalIgnoreCase)
 // 可用 TALOS_SSH_FORCE_CIPHER/MAC 强制新算法验证完整会话)。读服务端 sshd 日志靠它。
 if (args.Length >= 1 && args[0].Equals("login", StringComparison.OrdinalIgnoreCase))
     return LoginMode(args);
+
+// loginstore <host> <port> [command...]:从本机设备清单取设备,DPAPI 进程内解密密码登录。
+// 密码不上命令行、不进输出。配合产品代码的 [ssh-timing] 阶段日志量真机登录耗时。
+if (args.Length >= 1 && args[0].Equals("loginstore", StringComparison.OrdinalIgnoreCase))
+    return LoginStoreMode(args);
 
 // 自检模式:用 RFC 8439 官方向量验证手写的 ChaCha20 / Poly1305 以及 OpenSSH chachapoly 分组封装,
 // 本地全绿了才值得去公网真机重试(避免拿不稳定的链路去试错原始算法)。
@@ -264,7 +271,6 @@ static int LoginMode(string[] a)
     var pass = a[4];
     var command = a.Length > 5 ? string.Join(' ', a.Skip(5)) : "";
 
-    var outbuf = new StringBuilder();
     var options = new SshConnectOptions
     {
         Host = host,
@@ -275,11 +281,58 @@ static int LoginMode(string[] a)
         Cols = 200,
         Rows = 50,
     };
+    return LoginCore(options, command);
+}
 
+static int LoginStoreMode(string[] a)
+{
+    if (a.Length < 3)
+    {
+        Console.Error.WriteLine("用法: sshprobe loginstore <host> <port> [command...]");
+        return 2;
+    }
+    var host = a[1];
+    var port = int.TryParse(a[2], out var pp) ? pp : 22;
+    var command = a.Length > 3 ? string.Join(' ', a.Skip(3)) : "";
+
+    DeviceStore.Instance.Load();
+    var device = DeviceStore.Instance.Devices.FirstOrDefault(d => d.Host == host && d.Port == port);
+    if (device is null)
+    {
+        Console.Error.WriteLine($"设备清单里没有 {host}:{port}");
+        return 2;
+    }
+
+    var options = new SshConnectOptions
+    {
+        Host = host,
+        Port = port,
+        User = device.User,
+        Password = DeviceStore.ReadPassword(device) ?? "",
+        VerifyHostKey = false,
+        Cols = 200,
+        Rows = 50,
+    };
+    return LoginCore(options, command);
+}
+
+static int LoginCore(SshConnectOptions options, string command)
+{
+    var outbuf = new StringBuilder();
+    var swFirst = Stopwatch.StartNew();
+    var firstLogged = false;
     SshConnection? conn = null;
     try
     {
-        conn = SshConnection.Open(options, bytes => outbuf.Append(Encoding.UTF8.GetString(bytes)),
+        conn = SshConnection.Open(options, bytes =>
+        {
+            if (!firstLogged)
+            {
+                firstLogged = true;
+                Console.WriteLine($"    [probe-timing] first-output={swFirst.ElapsedMilliseconds}ms");
+            }
+            outbuf.Append(Encoding.UTF8.GetString(bytes));
+        },
             line => Console.WriteLine("    " + line));
     }
     catch (Exception ex)
