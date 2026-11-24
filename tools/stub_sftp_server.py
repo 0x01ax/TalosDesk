@@ -162,18 +162,32 @@ class StubSftpInterface(paramiko.SFTPServerInterface):
 
 
 class StubServer(paramiko.ServerInterface):
-    """认证一律放行,其它都走默认。"""
+    """认证一律放行,其它都走默认。
+
+    require_key=True 时只认公钥:none/密码都拒 ——
+    用来逼客户端真的拿出私钥(验带口令私钥的解密链路)。
+    """
+
+    def __init__(self, require_key=False):
+        super().__init__()
+        self.require_key = require_key
 
     def check_auth_password(self, username, password):
+        if self.require_key:
+            return paramiko.AUTH_FAILED
         return paramiko.AUTH_SUCCESSFUL
 
     def check_auth_publickey(self, username, key):
         return paramiko.AUTH_SUCCESSFUL
 
     def check_auth_none(self, username):
+        if self.require_key:
+            return paramiko.AUTH_FAILED
         return paramiko.AUTH_SUCCESSFUL
 
     def get_allowed_auths(self, username):
+        if self.require_key:
+            return "publickey"
         return "password,publickey,none"
 
     def check_channel_request(self, kind, chanid):
@@ -182,7 +196,7 @@ class StubServer(paramiko.ServerInterface):
         return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
 
-def serve(host, port, root, no_sftp, ready):
+def serve(host, port, root, no_sftp, ready, require_key=False):
     host_key = paramiko.RSAKey.generate(2048)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -201,10 +215,10 @@ def serve(host, port, root, no_sftp, ready):
 
     while True:
         client, _ = sock.accept()
-        threading.Thread(target=handle, args=(client, host_key, root, no_sftp), daemon=True).start()
+        threading.Thread(target=handle, args=(client, host_key, root, no_sftp, require_key), daemon=True).start()
 
 
-def handle(client, host_key, root, no_sftp):
+def handle(client, host_key, root, no_sftp, require_key=False):
     try:
         transport = paramiko.Transport(client)
         transport.add_server_key(host_key)
@@ -214,7 +228,7 @@ def handle(client, host_key, root, no_sftp):
         if not no_sftp:
             transport.set_subsystem_handler("sftp", paramiko.SFTPServer, StubSftpInterface, root)
 
-        transport.start_server(server=StubServer())
+        transport.start_server(server=StubServer(require_key))
 
         channel = transport.accept(20)
         if channel is None:
@@ -239,13 +253,15 @@ def main():
     parser.add_argument("--password", default="test")
     parser.add_argument("--no-sftp", action="store_true",
                         help="模拟不支持 SFTP 的网络设备")
+    parser.add_argument("--require-key", action="store_true",
+                        help="只认公钥认证:none/密码都拒,逼客户端用私钥")
     parser.add_argument("--ready", default="", help="就绪后把端口写到这个文件")
     args = parser.parse_args()
 
     root = os.path.abspath(args.root)
     os.makedirs(root, exist_ok=True)
 
-    serve(args.host, args.port, root, args.no_sftp, args.ready)
+    serve(args.host, args.port, root, args.no_sftp, args.ready, args.require_key)
 
 
 if __name__ == "__main__":

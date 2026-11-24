@@ -2758,10 +2758,55 @@ public partial class MainWindow : Window
         var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = target };
 
         menu.Items.Add(BuildMenuEntry("分离到独立窗口", () => DetachTab(tab)));
+        if (tab.ActivePane is { } logPane)
+        {
+            if (logPane.IsRecording)
+            {
+                menu.Items.Add(BuildMenuEntry("停止会话日志录制",
+                    () => { logPane.ToggleRecording(); UpdateStatus(); }));
+            }
+            else
+            {
+                // 默认路径默认名一键开录,不打扰;想录到别处走另一条,才弹保存对话框。
+                menu.Items.Add(BuildMenuEntry("录制会话日志",
+                    () => { logPane.ToggleRecording(); UpdateStatus(); }));
+                menu.Items.Add(BuildMenuEntry("录制到指定文件…",
+                    () =>
+                    {
+                        var path = PromptRecordingPath(logPane.Title);
+                        if (path is null)
+                            return;
+                        logPane.ToggleRecording(path);
+                        UpdateStatus();
+                    }));
+            }
+        }
         menu.Items.Add(new Separator());
         menu.Items.Add(BuildMenuEntry("关闭会话", () => CloseTab(tab)));
 
         menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 「录制到指定文件…」才走这里:默认目录 session-logs、预填默认名「标题-时间.log」,
+    /// 改路径改名都行;点取消返回 null,就不录。
+    /// 已存在的文件是追加不是覆盖,所以关掉覆盖警告。
+    /// </summary>
+    private string? PromptRecordingPath(string title)
+    {
+        var dir = SessionRecorder.DefaultDirectory;
+        Directory.CreateDirectory(dir);
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "录制会话日志到",
+            InitialDirectory = dir,
+            FileName = SessionRecorder.DefaultFileName(title),
+            Filter = "会话日志|*.log|所有文件|*.*",
+            DefaultExt = ".log",
+            AddExtension = true,
+            OverwritePrompt = false,
+        };
+        return dialog.ShowDialog(this) == true ? dialog.FileName : null;
     }
 
     /// <summary>
@@ -2884,6 +2929,7 @@ public partial class MainWindow : Window
         // 状态点默认是灰的(就绪)。有会话断了就转红 —— 颜色是这条提示的一部分。
         StatusDot.SetResourceReference(Shape.FillProperty, "TextFaintBrush");
         StatusSession.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        StatusSession.ToolTip = null;
 
         if (_view != AppViewKind.Terminal)
         {
@@ -2931,6 +2977,14 @@ public partial class MainWindow : Window
             StatusDot.SetResourceReference(Shape.FillProperty, "DangerBrush");
             StatusSession.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
             StatusSession.Text += " · 已断开";
+        }
+
+        // 录制中要有明示:状态栏跟一句录到哪个文件,悬停看全路径。
+        if (pane.IsRecording)
+        {
+            var recPath = pane.RecordingPath;
+            StatusSession.Text += $" · 录制中 → {System.IO.Path.GetFileName(recPath)}";
+            StatusSession.ToolTip = recPath;
         }
 
         // 远程图形会话不分屏。

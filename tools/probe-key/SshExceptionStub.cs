@@ -12,3 +12,13 @@ public sealed class SshException : Exception
     {
     }
 }
+
+// 同理:ISshSigningKey 的真身在 SshAgent.cs,拉进来会带上整条命名管道客户端,
+// 探针只需要接口形状。
+public interface ISshSigningKey
+{
+    string Algorithm { get; }
+    string Summary { get; }
+    byte[] PublicBlob { get; }
+    byte[] Sign(byte[] data);
+}

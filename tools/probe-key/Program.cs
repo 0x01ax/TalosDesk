@@ -73,7 +73,8 @@ foreach (var (name, keygenArgs, pass) in cases)
     }
 }
 
-// 带密码的 OpenSSH 新格式目前明确不支持,确认报的是人话而不是让人误以为认证失败。
+// 带密码的 OpenSSH 新格式现在走 bcrypt_pbkdf + aes256-ctr:带对口令要能读能签,
+// 缺口令/错口令要报人话。
 var encKey = Path.Combine(dir, "openssh-enc");
 var encStart = Process.Start(new ProcessStartInfo("ssh-keygen", $"-t ed25519 -f \"{encKey}\" -N secret -C probe -q")
 {
@@ -82,8 +83,23 @@ var encStart = Process.Start(new ProcessStartInfo("ssh-keygen", $"-t ed25519 -f 
 });
 encStart!.WaitForExit();
 
-failures += ExpectFailure("openssh-enc+pass", () => SshPrivateKey.Load(encKey, "secret"), "bcrypt_pbkdf");
-failures += ExpectFailure("openssh-enc+nopass", () => SshPrivateKey.Load(encKey, ""), "带密码");
+try
+{
+    var enc = SshPrivateKey.Load(encKey, "secret");
+    var encPub = File.ReadAllText(encKey + ".pub").Split(' ', StringSplitOptions.RemoveEmptyEntries);
+    var blobOk = enc.PublicBlob.SequenceEqual(Convert.FromBase64String(encPub[1]));
+    var sigOk = enc.Sign(Encoding.UTF8.GetBytes("talos-key-test:openssh-enc")).Length > 0;
+    if (!blobOk || !sigOk) failures++;
+    Console.WriteLine($"{"openssh-enc+pass",-20} blob={blobOk} sign={sigOk}");
+}
+catch (Exception ex)
+{
+    failures++;
+    Console.WriteLine($"{"openssh-enc+pass",-20} 抛错 {ex.GetType().Name}: {ex.Message}");
+}
+
+failures += ExpectFailure("openssh-enc+nopass", () => SshPrivateKey.Load(encKey, ""), "请填私钥密码");
+failures += ExpectFailure("openssh-enc+wrongpass", () => SshPrivateKey.Load(encKey, "wrong"), "密码不对");
 
 Directory.Delete(dir, recursive: true);
 Console.WriteLine(failures == 0 ? "全部通过" : $"失败 {failures} 项");

@@ -25,8 +25,9 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
 - 选中复制:鼠标拖选高亮,Ctrl+C 有选区就复制、没选区才是中断
 - SSH 会话:自研传输层(版本交换 / 密钥交换 / 加解密 / 重协商)、口令与 keyboard-interactive 认证、
   主机指纹校验、pty 尺寸跟随窗口变化
-- SSH 认证补充:私钥(OpenSSH 新格式 / PKCS#1 / SEC1 / PKCS#8)、带口令的 PEM 私钥、ssh-agent;
-  MAC 支持 umac-128。带口令的 OpenSSH 新格式要用 bcrypt_pbkdf,当前如实拒绝并给出转换命令
+- SSH 认证补充:私钥(OpenSSH 新格式 / PKCS#1 / SEC1 / PKCS#8)、带口令的 PEM 私钥、
+  带口令的 OpenSSH 新格式私钥(bcrypt_pbkdf + aes256-ctr/cbc,自研移植 OpenBSD 实现)、ssh-agent;
+  MAC 支持 umac-128。口令错/缺口令当场报人话,不留到连接时伪装成认证失败
 - SSH 端口转发:自研 `tcpip-forward` / `cancel-tcpip-forward` 与 `direct-tcpip` / `forwarded-tcpip` 通道,
   本地 `-L` 与远端 `-R`、动态端口、撤销后服务端端口确实回收
 - Telnet 与串口会话:与 SSH 共用同一套窗格 / 标签生命周期
@@ -65,6 +66,11 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
 - 终端查找:Ctrl+F 在回滚缓冲(5000 行)里找子串,命中全部点亮、当前那处另用一种颜色,
   Enter / Shift+Enter 前后翻,计数如实显示。选中一行文本再按 Ctrl+F 会把它带进查找框;
   输出还在往下刷时会重算命中,但尽量停在原来那一行附近
+- 会话日志录制:标签右键一键开录/停录,默认名「标题-时间.log」落
+  %LOCALAPPDATA%\TalosDesk\session-logs,不弹框;「录制到指定文件…」才弹「另存为」
+  (预填默认名,可改名换路径,取消就不录),指定已存在的文件是追加不是覆盖。
+  可打印文本(VT 序列不进日志)逐段落盘,每写必刷;录制中状态栏明示文件名
+  (悬停看全路径),重连不中断同一份文件
 - 工作区(Vault):左侧九个分区导航(208px,可折叠到 56px)、主机区分格/列表/树三种看法、
   搜索、排序、新建主机、本机终端;选中主机从右侧升起 380px 详情面板(删除/编辑/连接)
 - 主机清单:名称/地址/端口/用户/口令(DPAPI)/私钥/分组/备注,支持分组归并与“最近连接”排序
@@ -83,19 +89,22 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
   这条连路(`HostLink`)不分协议:SSH 会话、SFTP、端口转发、监控、RDP、VNC、Telnet 都从
   同一个出口拿流,只是串口是一根物理线,不经过它
 - SFTP:自研 SFTP v3(独立连接 + sftp 子系统),本机/远端双栏、可拖分隔、上传/下载、
-  传输进度与历史;两侧都能新建目录,右键可重命名与删除
+  传输进度与历史;两侧都能新建目录,右键可重命名与删除。Ctrl/Shift 多选,按钮与拖拽
+  都作用于整个选区;目录递归上传/下载;失败行亮出「续传」按钮,重连后从已有长度接着传
+  (STAT 比对两边长度:相等即完成,对面更长则从头重来)
 - 智能体:OpenAI 兼容接口直连,三个工具(run_command / read_terminal / list_sessions),
   run_command 必须人点「执行」才发到终端;面板在终端视图右侧可开合(368px)。
   接口密钥只在内存里是明文,`settings.json` 里存的是 DPAPI 密文(跟设备口令同一套),
   老版本留下的明文会在读入时自动换成密文
 - 深色主题集中在 `Themes/Dark.xaml`,XAML 里不写十六进制;标题栏跟随深色
-- 测试:`TalosDesk.Tests` 是 xunit 工程,400 项盖住屏幕网格、终端查找的列号映射、SSH 报文逐字节、
-  私钥解析、DPAPI、代理握手与跳板链路(含 RDP/VNC/Telnet 走的那个协议无关入口)、
+- 测试:`TalosDesk.Tests` 是 xunit 工程,1203 项盖住屏幕网格、终端查找的列号映射、SSH 报文逐字节、
+  私钥解析(含 bcrypt_pbkdf 标准向量与 ssh-keygen 现生成加密钥的端到端)、DPAPI、代理握手与跳板链路(含 RDP/VNC/Telnet 走的那个协议无关入口)、
   连路的拆解顺序、转发探活与退避、RDP 诊断开关的默认值与通道声明位、
   以及三层位图解码(更新解析、未压缩行序与 5/5/5~5/6/5 展开、交错 RLE、RDP 6.0 平面编码)、
   GFX 能力集与绘图命令(CA_PROGRESSIVE、CLEARCODEC、PLANAR、AVC420/AVC444/AVC444v2
   的线格式解析与跨块配对)、光标形状(Color/New/Large 三种与反色像素)、
-  日志队列的并发不丢行与后台自落盘、终端逐行重绘的比对边界、模型密钥的落盘形态;
+  日志队列的并发不丢行与后台自落盘、终端逐行重绘的比对边界、模型密钥的落盘形态、
+  会话录制的落盘与重连追加、SFTP 续传的七种长度组合(对着 paramiko 假服务端);
   `tools/test.ps1` 一条命令跑完。
   其中 8 项实机验证(203.0.113.27),靠环境变量开关
 - 打包:`tools/build.ps1` 出免安装目录 + zip,加 `-Setup` 再出安装包 exe
@@ -124,17 +133,16 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
   路径解析把设备根钉死为前缀挡 `..` 越界,任何 WRITE/SET 一律回 STATUS_MEDIA_WRITE_PROTECTED。
   279/279 单测绿(含逐字节应答校验与喂 IRP 序列的目录/读集成测试)。设备宣告默认仍关闭(Connect 的
   driveRedirection 参数,只在探针里开),以免默认把本地盘暴露给远端。
-- SFTP:续传、多选传输、改权限、远端文本编辑;上传/下载只处理单个文件,目录要自己进去
+- SFTP:改权限、远端文本编辑还没做
 - 监控:只能采 SSH 设备且需要已存口令;RDP / VNC / 串口没有采集项,如实写“采不到”
 - 密钥:只登记路径与指纹,不能“先试一下这把钥匙能不能登录这台”
 - 端口转发:探活只做在转发连接上(终端会话靠人在敲,没加);重连十次仍失败就停下等人点「重试」,
   不做无限重试;`-R` 重连后端口若被服务端重新分配,规则里存的老端口不会自动改
-- 终端:会话日志还不能录到文件;查找是固定子串(不分大小写),不跨行、不支持正则
+- 终端:查找是固定子串(不分大小写),不跨行、不支持正则
 - 设置:只有接口地址 / 密钥 / 模型 / 工具往返次数四项,终端字体字号、主题、快捷键还不能配
 
 **协议层明确不支持**
 
-- 带口令的 OpenSSH 新格式私钥:要 bcrypt_pbkdf,选中时直接提示转 PEM,不在连接时才失败
 - RDP 的 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响)
 - RDP 位图的色度二次采样(AYCoCg + CS)与部分 FastPath 更新类型(调色板)
 
@@ -159,7 +167,7 @@ TalosDesk/
     VaultView.Keys.cs            密钥页:登记/移除私钥,文件丢失时标红
     VaultView.Proxies.cs         代理页:代理档卡片、增删改、被哪些设备用着
     MonitorProbe.cs              采样实现(TCP 延迟 + /proc)
-    SftpView.xaml(.cs)           SFTP 双栏 + 传输队列 + 新建目录/重命名/删除
+    SftpView.xaml(.cs)           SFTP 双栏 + 多选/拖拽 + 传输队列(失败续传) + 新建目录/重命名/删除
     ForwardDialog.xaml(.cs)      新建/编辑转发规则(不在这里建连)
     ProxyDialog.xaml(.cs)        新建/编辑代理档(跳板机选设备,或填代理地址)
     PromptDialog.xaml(.cs)       单值输入框:重命名、新建目录共用
@@ -183,7 +191,8 @@ TalosDesk/
     SshPortForward.cs    端口转发:global request + direct-tcpip / forwarded-tcpip 通道
     HeartbeatWatch.cs    探活的判定规则(一个周期探一次,三个周期没回音就判死) —— 纯函数
     ProxyConnector.cs    连路:直连 / SOCKS5 / HTTP CONNECT / 跳板隧道,统一交回一条 HostLink
-    SshPrivateKey.cs     私钥装载(OpenSSH / PEM 格式)
+    SshPrivateKey.cs     私钥装载(OpenSSH / PEM 格式,含带口令新格式的解密)
+    BCryptPbkdf.cs(.Constants.cs)  bcrypt_pbkdf 与 Blowfish 常量表(移植自 OpenBSD)
     SshAgent.cs          ssh-agent 客户端(命名管道)
     Umac.cs              UMAC-128(RFC 4418)
   Terminal/
@@ -194,6 +203,7 @@ TalosDesk/
     TerminalControl.cs   自绘渲染、选区、滚动、查找高亮、键盘映射
   Sessions/
     TerminalPane.cs      一个窗格 = 一个终端 + 一个会话,自己管生命周期
+    SessionRecorder.cs   会话日志录制:可打印文本落盘,每写必刷;默认名/指定文件(追加)
     SessionTab.cs        一个标签 = 1~2 个窗格,分屏用三列 + GridSplitter
     SshSession.cs / TelnetSession.cs / SerialSession.cs  具体协议会话
   Remote/
@@ -366,7 +376,8 @@ apphost:工作目录正好等于程序目录时(双击就是这种)宿主会判�
 | 跳板机 | 203.0.113.27 当跳板,经 `direct-tcpip` 连它自己的 22 | exec 命令与 SFTP 都通;通道空闲 1.5 秒后再发请求仍正常 |
 | SOCKS5 / HTTP 代理 | 本机起会真转发的 SOCKS5 与 HTTP CONNECT,目标 203.0.113.27:22 | SSH 完整握手并执行命令;代理侧收到的目标就是原样地址 |
 | 跳板链成环 | A 经 B、B 经 A(纯数据,不建连) | 建连前就报“跳板链成环了:又回到了「乙」” |
-| 单元测试 | `tools/test.ps1` | 400 项全过,6 秒;开 `TALOS_LIVE=1` 连真机时 22 秒。其中 3 项起本机假 SSH 服务端,8 项连 203.0.113.27 |
+| 单元测试 | `tools/test.ps1` | 1203 项全过,16 秒;开 `TALOS_LIVE=1` 连真机时 22 秒。其中 3 项起本机假 SSH 服务端,8 项连 203.0.113.27 |
+| 会话录制 / SFTP 多选续传 / 带口令私钥 | `tools/verify-t4.ps1`:免安装版 + paramiko 假服务端(--require-key) | 44 项全过:默认开录不弹框、落盘「标题-时间.log」;「录制到指定文件…」才弹框,改名 t4-custom.log 落盘无误;状态栏明示文件名;Ctrl/Shift 多选、目录递归、多选拖拽都通;杀服务端断在 6.2MB/12MB → 重连点续传 → SHA256 逐字节一致(`artifacts/t4-verify/`) |
 | 代理档页面 | 启动免安装目录里的 exe → 点「代理档」→ 新建 | 空状态文案与计数正确(`artifacts/ui-proxy-page.png`);类型切到 SOCKS5 时端口自动变 1080(`ui-proxy-socks.png`) |
 | 终端查找 | `tools/shot-term-search.ps1`:开会话、echo 三行、Ctrl+F 找 hello | 计数 1/6(`artifacts/ui-term-search.png`);按两次 Enter 变 3/12,当前高亮跟着走(`ui-term-search-next.png`) |
 | 转发探活 | 假 SSH 服务端 + 冻结网关(两端不报错、字节不再流动) | 心跳判定成立:3 秒后上报「心跳超时:N 秒没有收到任何数据」 |

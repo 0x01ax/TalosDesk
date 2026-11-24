@@ -159,6 +159,14 @@ public sealed class VtScreen
     /// </summary>
     public event Action<string>? Reply;
 
+    /// <summary>
+    /// 可打印文本钩子:会话日志录制走这里。只含可见字符与换行,不含 VT 序列 ——
+    /// 录下来的是能直接读的明文日志,不是裸字节流。每批 Feed 触发一次;
+    /// 没人订阅时不采集,零开销。
+    /// </summary>
+    public event Action<string>? TextWritten;
+    private StringBuilder? _capture;
+
     /// <summary>OSC 10/11 颜色查询的应答值(RGB),宿主按当前主题填。</summary>
     public uint DefaultForeground { get; set; } = 0xD7DAE0;
     public uint DefaultBackground { get; set; } = 0x282C34;
@@ -243,8 +251,13 @@ public sealed class VtScreen
 
         // Decoder 是有状态的:多字节字符被切在两次读取之间时能接上。
         var produced = _decoder.GetChars(bytes, _chars.AsSpan(), flush: false);
+        var sink = TextWritten;
+        _capture = sink is null ? null : new StringBuilder(produced);
         for (var i = 0; i < produced; i++)
             FeedChar(_chars[i]);
+        if (sink is not null && _capture is { Length: > 0 } captured)
+            sink(captured.ToString());
+        _capture = null;
 
         Revision++;
     }
@@ -341,6 +354,7 @@ public sealed class VtScreen
                 break;
             case '\n':
                 LineFeed();
+                _capture?.Append('\n');
                 break;
             case '\b':
                 if (_x > 0)
@@ -348,6 +362,7 @@ public sealed class VtScreen
                 break;
             case '\t':
                 _x = Math.Min(_cols - 1, (_x / 8 + 1) * 8);
+                _capture?.Append('\t');
                 break;
             case '\a':
             case '\0':
@@ -356,6 +371,7 @@ public sealed class VtScreen
             default:
                 if (c < ' ')
                     break;
+                _capture?.Append(c);
                 Put(c);
                 break;
         }

@@ -98,7 +98,7 @@
                     AllowDrop 挂在 ScrollViewer 上而不是里面的 StackPanel ——
                     StackPanel 只跟内容一样高,拖到空白处就落不下了。
                 -->
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,4,0,8"
+                <ScrollViewer x:Name="LocalScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,4,0,8"
                               AllowDrop="True" DragOver="OnLocalDragOver" Drop="OnLocalDrop">
                     <StackPanel x:Name="LocalList" />
                 </ScrollViewer>
@@ -137,7 +137,7 @@
                 <!--
                     远端这一栏是「上传落点」:本机的文件拖进来就传到当前远端目录。
                 -->
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,4,0,8"
+                <ScrollViewer x:Name="RemoteScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,4,0,8"
                               AllowDrop="True" DragOver="OnRemoteDragOver" Drop="OnRemoteDrop">
                     <StackPanel x:Name="RemoteList" />
                 </ScrollViewer>
@@ -160,7 +160,7 @@
                             FontSize="11" Foreground="{DynamicResource TextFaintBrush}" Content="清空已完成" />
                 </Grid>
 
-                <ScrollViewer Grid.Row="1" MaxHeight="132" VerticalScrollBarVisibility="Auto">
+                <ScrollViewer x:Name="TransferScroll" Grid.Row="1" MaxHeight="132" VerticalScrollBarVisibility="Auto">
                     <StackPanel x:Name="TransferList" Margin="12,0,12,8" />
                 </ScrollViewer>
             </Grid>
