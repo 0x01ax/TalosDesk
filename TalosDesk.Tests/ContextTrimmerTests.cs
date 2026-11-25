@@ -149,4 +149,15 @@ public class ContextTrimmerTests
         Assert.Equal(first, ContextTrimmer.MessageTokens(m));
         Assert.Equal(first, ContextTrimmer.EstimateTokens(m.Content));
     }
+
+    [Fact]
+    public void PromptTokensMatchesEstimateAndCaches()
+    {
+        // 系统提示缓存与直算同口径;不同提示词各自缓存互不干扰。
+        var prompt = Blob('p') + "运维助手";
+        var expected = ContextTrimmer.EstimateTokens(prompt);
+        Assert.Equal(expected, ContextTrimmer.PromptTokens(prompt));
+        Assert.Equal(expected, ContextTrimmer.PromptTokens(prompt));
+        Assert.Equal(ContextTrimmer.EstimateTokens("另一段"), ContextTrimmer.PromptTokens("另一段"));
+    }
 }

@@ -35,6 +35,13 @@ public static class ChatStore
 
     public static string NewId() => DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-") + Guid.NewGuid().ToString("N")[..6];
 
+    /// <summary>
+    /// 摘要缓存:列表页只要标题/条数,不必每次开抽屉都把全部存档完整反序列化一遍。
+    /// 按文件修改时间+长度认新鲜度;Save/Delete 主动失效,不依赖时间戳分辨率。
+    /// </summary>
+    private static readonly object CacheGate = new();
+    private static readonly Dictionary<string, (DateTime Stamp, long Length, ChatSummary Summary)> SummaryCache = new();
+
     /// <summary>全部存档摘要,按更新时间倒序。读坏的单个文件跳过,不拖垮整列表。</summary>
     public static IReadOnlyList<ChatSummary> List()
     {
@@ -42,19 +49,42 @@ public static class ChatStore
             return Array.Empty<ChatSummary>();
 
         var summaries = new List<ChatSummary>();
+        var seen = new HashSet<string>();
         foreach (var file in System.IO.Directory.EnumerateFiles(Directory, "*.json"))
         {
             try
             {
+                var info = new FileInfo(file);
+                seen.Add(file);
+                lock (CacheGate)
+                {
+                    if (SummaryCache.TryGetValue(file, out var hit)
+                        && hit.Stamp == info.LastWriteTimeUtc && hit.Length == info.Length)
+                    {
+                        summaries.Add(hit.Summary);
+                        continue;
+                    }
+                }
+
                 var session = JsonSerializer.Deserialize<ChatSession>(File.ReadAllText(file), JsonOptions);
                 if (session is null || string.IsNullOrEmpty(session.Id))
                     continue;
-                summaries.Add(new ChatSummary(session.Id, session.Title, session.UpdatedUtc, session.Messages.Count));
+                var summary = new ChatSummary(session.Id, session.Title, session.UpdatedUtc, session.Messages.Count);
+                lock (CacheGate)
+                    SummaryCache[file] = (info.LastWriteTimeUtc, info.Length, summary);
+                summaries.Add(summary);
             }
             catch (Exception ex)
             {
                 AppLog.Write($"读取对话存档失败 {file}: {ex.Message}");
             }
+        }
+
+        // 文件已删的缓存条目顺手清掉,缓存不无限长。
+        lock (CacheGate)
+        {
+            foreach (var key in SummaryCache.Keys.Where(k => !seen.Contains(k)).ToList())
+                SummaryCache.Remove(key);
         }
 
         return summaries.OrderByDescending(s => s.UpdatedUtc).ToList();
@@ -79,15 +109,22 @@ public static class ChatStore
 
     public static void Save(ChatSession session)
     {
+        var path = PathOf(session.Id);
+        var tmp = path + ".tmp";
         try
         {
             System.IO.Directory.CreateDirectory(Directory);
             session.UpdatedUtc = DateTime.UtcNow;
-            File.WriteAllText(PathOf(session.Id), JsonSerializer.Serialize(session, JsonOptions));
+            // 先写临时文件再原子替换:写一半崩溃/断电不会损坏已有存档。
+            File.WriteAllText(tmp, JsonSerializer.Serialize(session, JsonOptions));
+            File.Move(tmp, path, overwrite: true);
+            lock (CacheGate)
+                SummaryCache.Remove(path);
         }
         catch (Exception ex)
         {
             AppLog.Write($"保存对话存档失败: {ex.Message}");
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* 清不掉就算了 */ }
         }
     }
 
@@ -98,6 +135,8 @@ public static class ChatStore
             var path = PathOf(id);
             if (File.Exists(path))
                 File.Delete(path);
+            lock (CacheGate)
+                SummaryCache.Remove(path);
         }
         catch (Exception ex)
         {

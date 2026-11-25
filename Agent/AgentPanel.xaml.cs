@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -75,6 +76,8 @@ public partial class AgentPanel : UserControl
     private bool _optimizing;
     private CancellationTokenSource? _optimizeCts;
     private DispatcherTimer? _saveTimer;
+    private DispatcherTimer? _searchTimer;
+    private Task _saveChain = Task.CompletedTask;
     private readonly SemaphoreSlim _toolGate = new(4);
     private string _sessionId = ChatStore.NewId();
     private DateTime _createdUtc = DateTime.UtcNow;
@@ -105,6 +108,12 @@ public partial class AgentPanel : UserControl
         InitializeComponent();
         SyncApprovalCombo();
         DialogScroll.ScrollChanged += OnDialogScrollChanged;
+
+        // 退出时把链上还没落盘的存档冲刷掉,最多等 2 秒,不拖死关机。
+        Dispatcher.ShutdownStarted += (_, _) =>
+        {
+            try { _saveChain.Wait(2000); } catch { /* 存档失败已有日志 */ }
+        };
 
         Loaded += (_, _) =>
         {
@@ -145,6 +154,9 @@ public partial class AgentPanel : UserControl
             return;
 
         e.Handled = true;
+        // 优化提示词跑着时回车不另起一轮:■ 才是取消入口。
+        if (_optimizing)
+            return;
         await SendAsync();
     }
 
@@ -563,11 +575,17 @@ public partial class AgentPanel : UserControl
         AddNotice("正在压缩上下文…");
         var summary = await ContextCompactor.SummarizeAsync(client, old, ct);
         if (summary is null)
+        {
+            if (!ct.IsCancellationRequested)
+                AddNotice("压缩失败:模型没返回摘要,本轮按窗口裁剪兜底。");
             return;
+        }
 
         _history.Clear();
         _history.Add(new ChatMessage { Role = "user", Content = "[上下文摘要]\n" + summary });
         _history.AddRange(recent);
+        // 历史已被替换:不重画的话 _drawnStart 还是旧值,点「加载更早」会白屏。
+        RedrawDialog();
         SaveChat();
         AddNotice("上下文已压缩。");
     }
@@ -1054,13 +1072,16 @@ public partial class AgentPanel : UserControl
         if (_history.Count == 0)
             return;
 
-        ChatStore.Save(new ChatSession
+        // 消息入列后不再改:UI 线程只取浅快照,序列化与写盘挪后台,
+        // 长对话不再在回合结尾顿 UI。链式串行保证后一次快照不被前一次盖掉。
+        var session = new ChatSession
         {
             Id = _sessionId,
             Title = ChatStore.TitleFrom(_history),
             CreatedUtc = _createdUtc,
-            Messages = _history,
-        });
+            Messages = _history.ToList(),
+        };
+        _saveChain = _saveChain.ContinueWith(_ => ChatStore.Save(session), TaskScheduler.Default);
         RefreshUsageLabel();
     }
 
@@ -1292,30 +1313,57 @@ public partial class AgentPanel : UserControl
     private void OnHistorySearch(object sender, TextChangedEventArgs e)
     {
         HistorySearchHint.Visibility = HistorySearch.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        RefreshHistoryList(HistorySearch.Text.Trim());
+        // 防抖:每敲一个字都全量搜一遍存档太贵,停手 300ms 再搜。
+        if (_searchTimer is null)
+        {
+            _searchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+            _searchTimer.Tick += (_, _) =>
+            {
+                _searchTimer!.Stop();
+                RefreshHistoryList(HistorySearch.Text.Trim());
+            };
+        }
+        _searchTimer.Stop();
+        _searchTimer.Start();
     }
 
     private void RefreshHistoryList(string query)
     {
-        HistoryList.Children.Clear();
-
         var items = ChatStore.List();
         // 防御性再排一次:历史列表必须严格按更新时间倒序(最近活跃在最上),
         // 不依赖 ChatStore.List 的实现细节。
         items = items.OrderByDescending(s => s.UpdatedUtc).ToList();
-        if (query.Length > 0)
+        if (query.Length == 0)
         {
-            items = items.Where(s =>
+            BuildHistoryRows(items);
+            return;
+        }
+
+        // 全文搜索要读每个存档的消息体:挪后台线程,回来时查询词变了就丢弃。
+        _ = Task.Run(() =>
+        {
+            var matches = items.Where(s =>
                 s.Title.Contains(query, StringComparison.OrdinalIgnoreCase)
                 || (ChatStore.Load(s.Id)?.Messages.Any(m =>
                     m.Content?.Contains(query, StringComparison.OrdinalIgnoreCase) == true) ?? false)).ToList();
-        }
+            if (Dispatcher.HasShutdownStarted)
+                return;
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (HistorySearch.Text.Trim() == query)
+                    BuildHistoryRows(matches);
+            }));
+        });
+    }
 
+    private void BuildHistoryRows(IReadOnlyList<ChatSummary> items)
+    {
+        HistoryList.Children.Clear();
         if (items.Count == 0)
         {
             var empty = new TextBlock
             {
-                Text = query.Length > 0 ? "没有匹配的对话。" : "还没有历史对话。",
+                Text = HistorySearch.Text.Trim().Length > 0 ? "没有匹配的对话。" : "还没有历史对话。",
                 FontSize = 11.5,
                 Margin = new Thickness(0, 4, 0, 0),
             };
@@ -1412,51 +1460,118 @@ public partial class AgentPanel : UserControl
     }
 
     /// <summary>加载存档后重画对话:只画最近一块,长存档不再全量同步渲染冻 UI。</summary>
-    private void RedrawDialog() => RedrawFrom(Math.Max(0, _history.Count - DrawChunk), null);
+    private void RedrawDialog() => RedrawFrom(Math.Max(0, _history.Count - DrawChunk));
 
     private const int DrawChunk = 80;
     private int _drawnStart;
+    private bool _suppressScroll;
+    private int? _insertAt;
+    private int? _turnInsertAt;
 
     /// <summary>
-    /// 从 start 起画到末尾;顶部「加载更早」按块往前扩,扩时重建已画部分
-    /// 并锚回原先第一条可见消息,视线不跳。轮次导航轨随重建一致重画。
+    /// 从 start 起画到末尾;顶部「加载更早」按块往前扩(头部插入,不重建已画部分)。
+    /// 重画期间抑制逐条 ScrollToEnd,画完统一滚一次。
     /// </summary>
-    private void RedrawFrom(int start, int? anchorIndex)
+    private void RedrawFrom(int start)
     {
         start = Math.Clamp(start, 0, _history.Count);
-        Dialog.Children.Clear();
-        ClearTurns();
-        _drawnStart = start;
-
-        if (start > 0)
+        _suppressScroll = true;
+        try
         {
-            var earlier = new Button
-            {
-                Content = $"加载更早({start} 条)",
-                FontSize = 11,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 6),
-            };
-            earlier.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
-            earlier.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
-            earlier.Click += (_, _) => RedrawFrom(Math.Max(0, _drawnStart - DrawChunk), _drawnStart);
-            Dialog.Children.Add(earlier);
+            Dialog.Children.Clear();
+            ClearTurns();
+            _drawnStart = start;
+
+            if (start > 0)
+                Dialog.Children.Add(MakeEarlierButton(start));
+
+            for (var i = start; i < _history.Count; i++)
+                DrawMessage(_history[i], i);
         }
-
-        for (var i = start; i < _history.Count; i++)
-            DrawMessage(_history[i], i);
-
-        if (anchorIndex is int anchor)
+        finally
         {
-            var target = Dialog.Children.Cast<UIElement>()
-                .FirstOrDefault(e => (e as FrameworkElement)?.Tag as int? == anchor);
-            if (target is FrameworkElement fe)
-            {
-                Dispatcher.BeginInvoke(() => fe.BringIntoView());
-                return;
-            }
+            _suppressScroll = false;
         }
         ScrollToEnd();
+    }
+
+    private Button MakeEarlierButton(int count)
+    {
+        var earlier = new Button
+        {
+            Content = $"加载更早({count} 条)",
+            FontSize = 11,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 6),
+        };
+        earlier.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
+        earlier.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
+        earlier.Click += (_, _) => LoadEarlier();
+        return earlier;
+    }
+
+    /// <summary>
+    /// 加载更早:头部插入一块,已画元素不动;锚回原先第一条可见消息视线不跳,
+    /// 轮次轨同步头部插入并重编号。
+    /// </summary>
+    private void LoadEarlier()
+    {
+        var newStart = Math.Max(0, _drawnStart - DrawChunk);
+        if (newStart == _drawnStart)
+            return;
+
+        // 锚点:当前第一个带消息下标的元素(跳过按钮)。
+        var anchor = Dialog.Children.Cast<UIElement>()
+            .FirstOrDefault(el => (el as FrameworkElement)?.Tag is int) as FrameworkElement;
+
+        if (_drawnStart > 0 && Dialog.Children.Count > 0 && Dialog.Children[0] is Button old)
+            Dialog.Children.Remove(old);
+
+        var insertIndex = 0;
+        if (newStart > 0)
+        {
+            Dialog.Children.Insert(0, MakeEarlierButton(newStart));
+            insertIndex = 1;
+        }
+
+        _insertAt = insertIndex;
+        _turnInsertAt = 0;
+        _suppressScroll = true;
+        try
+        {
+            for (var i = newStart; i < _drawnStart; i++)
+                DrawMessage(_history[i], i);
+        }
+        finally
+        {
+            _insertAt = null;
+            _turnInsertAt = null;
+            _suppressScroll = false;
+        }
+        _drawnStart = newStart;
+        RenumberTurns();
+        if (anchor is not null)
+            Dispatcher.BeginInvoke(() => anchor.BringIntoView());
+    }
+
+    private void RenumberTurns()
+    {
+        for (var i = 0; i < _turns.Count; i++)
+            _turns[i].Dot.ToolTip = $"轮次 {i + 1} · {_turns[i].Preview}";
+    }
+
+    /// <summary>对话元素入口:平时追加到末尾;加载更早时按 _insertAt 头部插入。</summary>
+    private void AddDialogChild(UIElement child)
+    {
+        if (_insertAt is int i)
+        {
+            Dialog.Children.Insert(i, child);
+            _insertAt = i + 1;
+        }
+        else
+        {
+            Dialog.Children.Add(child);
+        }
     }
 
     /// <summary>画一条历史消息:用户/助手气泡 + 思考折叠块 + 工具行;Tag 记下标供锚定。</summary>
@@ -1514,14 +1629,15 @@ public partial class AgentPanel : UserControl
         };
         bubble.SetResourceReference(Border.BackgroundProperty, mine ? "AccentFillBrush" : "BgInsetBrush");
 
-        Dialog.Children.Add(bubble);
+        AddDialogChild(bubble);
         ScrollToEnd();
         return bubble;
     }
 
     // ---- 轮次导航轨 ----
 
-    private readonly List<(Border Anchor, Border Dot)> _turns = new();
+    private readonly List<(Border Anchor, Border Dot, string Preview)> _turns = new();
+    private int _activeTurn = -1;
 
     /// <summary>会话级裁判缓存:同一条命令不重复问;失败不缓存,网络恢复后还能再判。</summary>
     private readonly Dictionary<string, CommandVerdict> _judgeCache = new();
@@ -1558,13 +1674,24 @@ public partial class AgentPanel : UserControl
         };
         dot.SetResourceReference(Border.BackgroundProperty, "LineBrush");
         dot.MouseLeftButtonUp += (_, _) => JumpToTurn(anchor);
-        _turns.Add((anchor, dot));
-        TurnRail.Children.Add(dot);
+        // 加载更早时轨也头部插入,点序与消息序一致;插完统一重编号。
+        if (_turnInsertAt is int ti)
+        {
+            _turns.Insert(ti, (anchor, dot, preview));
+            TurnRail.Children.Insert(ti, dot);
+            _turnInsertAt = ti + 1;
+        }
+        else
+        {
+            _turns.Add((anchor, dot, preview));
+            TurnRail.Children.Add(dot);
+        }
     }
 
     private void ClearTurns()
     {
         _turns.Clear();
+        _activeTurn = -1;
         TurnRail.Children.Clear();
     }
 
@@ -1574,7 +1701,7 @@ public partial class AgentPanel : UserControl
         DialogScroll.ScrollToVerticalOffset(Math.Max(0, y - 8));
     }
 
-    /// <summary>滚动时点亮视口所在轮次的引导点,其余保持灰。</summary>
+    /// <summary>滚动时点亮视口所在轮次的引导点:只动状态变化的两颗,不每帧全量刷。</summary>
     private void OnDialogScrollChanged(object sender, ScrollChangedEventArgs e)
     {
         if (_turns.Count == 0)
@@ -1588,16 +1715,20 @@ public partial class AgentPanel : UserControl
             else
                 break;
         }
-        for (var i = 0; i < _turns.Count; i++)
-            _turns[i].Dot.SetResourceReference(Border.BackgroundProperty,
-                i == active ? "AccentFillBrush" : "LineBrush");
+        if (active == _activeTurn)
+            return;
+        if (_activeTurn >= 0 && _activeTurn < _turns.Count)
+            _turns[_activeTurn].Dot.SetResourceReference(Border.BackgroundProperty, "LineBrush");
+        if (active >= 0)
+            _turns[active].Dot.SetResourceReference(Border.BackgroundProperty, "AccentFillBrush");
+        _activeTurn = active;
     }
 
     /// <summary>思考内容的灰色折叠块:默认收起,点标题展开。</summary>
     private Border AddThinkingCard(string thinking)
     {
         var card = new ThinkingCard(thinking);
-        Dialog.Children.Add(card.Root);
+        AddDialogChild(card.Root);
         ScrollToEnd();
         return card.Root;
     }
@@ -1614,7 +1745,7 @@ public partial class AgentPanel : UserControl
         line.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
         line.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
 
-        Dialog.Children.Add(line);
+        AddDialogChild(line);
         ScrollToEnd();
         return line;
     }
@@ -1749,6 +1880,8 @@ public partial class AgentPanel : UserControl
 
     private void ScrollToEnd()
     {
+        if (_suppressScroll)
+            return;
         Dispatcher.InvokeAsync(DialogScroll.ScrollToEnd, DispatcherPriority.Background);
     }
 
@@ -1779,10 +1912,10 @@ public partial class AgentPanel : UserControl
         private readonly StringBuilder _text = new();
         private readonly StringBuilder _thinking = new();
         private readonly StringBuilder _pendingThink = new();
+        private readonly StringBuilder _pendingText = new();
         private ThinkingCard? _thinkCard;
         private Border? _bubble;
         private TextBlock? _block;
-        private bool _textDirty;
         private DispatcherTimer? _flush;
 
         public LiveReply(AgentPanel panel) => _panel = panel;
@@ -1822,7 +1955,7 @@ public partial class AgentPanel : UserControl
                     _block.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
                     _bubble = _panel.AddBubbleCore(_block, mine: false);
                 }
-                _textDirty = true;
+                _pendingText.Append(delta.Text);
                 EnsureFlush();
             }
         }
@@ -1838,17 +1971,18 @@ public partial class AgentPanel : UserControl
 
         private void Flush()
         {
-            if (_pendingThink.Length == 0 && !_textDirty)
+            if (_pendingThink.Length == 0 && _pendingText.Length == 0)
                 return;
             if (_pendingThink.Length > 0)
             {
                 _thinkCard!.Append(_pendingThink.ToString());
                 _pendingThink.Clear();
             }
-            if (_textDirty)
+            if (_pendingText.Length > 0)
             {
-                _block!.Text = _text.ToString();
-                _textDirty = false;
+                // Inlines 增量追加:只布局新增的 Run,不再全量重赋 Text 重排整段。
+                _block!.Inlines.Add(new Run(_pendingText.ToString()));
+                _pendingText.Clear();
             }
             _panel.ScrollToEnd();
         }
@@ -1933,7 +2067,7 @@ public partial class AgentPanel : UserControl
             }
         }
 
-        public void Append(string piece) => _body.Text += piece;
+        public void Append(string piece) => _body.Inlines.Add(new Run(piece));
 
         public void Collapse()
         {

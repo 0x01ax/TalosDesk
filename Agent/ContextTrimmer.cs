@@ -39,6 +39,14 @@ public static class ContextTrimmer
     }
 
     /// <summary>
+    /// 系统提示的 token 缓存:提示词只有固定几种组合(基础/视觉/知识库),
+    /// 每步裁剪与压缩判定都重算同一段常量是浪费。不同提示词各自缓存,互不干扰。
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> PromptCache = new();
+
+    public static int PromptTokens(string prompt) => PromptCache.GetOrAdd(prompt, EstimateTokens);
+
+    /// <summary>
     /// 一条消息实际会发出去的 token。口径与 Wire 一致:
     /// Content 与 tool_calls 的参数都算(写文件类参数可能很大);
     /// ThinkingRaw 算(Claude 多轮必须原样回传);Reasoning 不算(只展示不回传,
@@ -103,7 +111,7 @@ public static class ContextTrimmer
         if (budget <= 0)
             return list;
 
-        var systemTokens = EstimateTokens(systemPrompt);
+        var systemTokens = PromptTokens(systemPrompt);
         var total = systemTokens + list.Sum(MessageTokens);
         if (total <= budget)
             return list;
