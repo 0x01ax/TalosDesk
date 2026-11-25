@@ -71,6 +71,7 @@ public partial class AgentPanel : UserControl
 
         用户建了内置知识库(运维手册/配置文档等)。回答专业问题前先调用 search_knowledge 检索,
         引用检索结果时说明出处;检索不到再凭自身知识回答,并注明未经资料核实。
+        被问「知识库里有什么资料」时用 list_knowledge 列出全部,不要只凭一次检索的片段以偏概全。
         """;
 
     private readonly List<ChatMessage> _history = new();
@@ -1018,7 +1019,10 @@ public partial class AgentPanel : UserControl
         if (_settings.IsVisionAvailable)
             tools.AddRange(RemoteTools.Specs);
         if (KnowledgeStore.HasDocuments())
+        {
             tools.Add(KnowledgeTool.Spec);
+            tools.Add(KnowledgeTool.ListSpec);
+        }
         // 自我升级的写入端始终可用:哪怕库还是空的,也能存下第一条经验。
         tools.Add(KnowledgeWriter.SaveKnowledgeSpec);
         tools.Add(KnowledgeWriter.SaveLessonSpec);
@@ -1030,6 +1034,8 @@ public partial class AgentPanel : UserControl
         var name = call.Function.Name;
         if (name == "search_knowledge")
             return await KnowledgeTool.ExecuteAsync(call, context.Settings, ct);
+        if (name == "list_knowledge")
+            return KnowledgeTool.ListDocuments();
         if (name == "save_knowledge")
             return await KnowledgeWriter.SaveKnowledgeAsync(call, context.Settings, ct);
         if (name == "save_lesson")

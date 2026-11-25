@@ -106,8 +106,13 @@ public static class KnowledgeTool
 
     public static readonly ToolSpec Spec = new(
         "search_knowledge",
-        "在用户内置知识库里检索资料(运维手册/配置文档等),返回最相关的原文片段与出处。回答专业问题前先查它。",
+        "在用户内置知识库里检索资料(运维手册/配置文档等),返回最相关的原文片段与出处。回答专业问题前先查它。想看库里收录了哪些资料用 list_knowledge,不要用本工具猜。",
         Schema);
+
+    public static readonly ToolSpec ListSpec = new(
+        "list_knowledge",
+        "列出知识库收录了哪些资料(名称/块数/导入时间)。被问「你有什么资料」「知识库里有什么」时用它列全,不要用 search_knowledge 以偏概全。",
+        """{ "type": "object", "properties": {} }""");
 
     public static async Task<string> ExecuteAsync(ToolCall call, Settings settings, CancellationToken ct)
     {
@@ -128,11 +133,14 @@ public static class KnowledgeTool
 
             var store = KnowledgeStore.LoadShared();
             var hits = await store.SearchAsync(query!, settings, topK, ct);
+            // 结果头部附库全貌:否则 topK 集中在一篇时,模型会误以为库里只有这一篇。
+            var summary = LibrarySummary(store);
             if (hits.Count == 0)
-                return "(知识库里没有相关内容)";
+                return "(知识库里没有相关内容)\n" + summary;
 
-            return string.Join("\n\n", hits.Select((h, i) =>
+            var body = string.Join("\n\n", hits.Select((h, i) =>
                 $"[{i + 1}] 出处: {h.DocName} 第{h.ChunkIndex + 1}块\n{h.Text}"));
+            return summary + "\n\n" + body;
         }
         catch (OperationCanceledException)
         {
@@ -143,4 +151,35 @@ public static class KnowledgeTool
             return $"知识库检索失败: {ex.Message}";
         }
     }
+
+    /// <summary>list_knowledge:列出全部资料,让模型能如实回答「库里有什么」。</summary>
+    public static string ListDocuments() => ListDocuments(KnowledgeStore.LoadShared());
+
+    internal static string ListDocuments(KnowledgeStore store)
+    {
+        if (store.Docs.Count == 0)
+            return "(知识库是空的,还没导入任何资料)";
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"知识库共 {store.Docs.Count} 份资料 / {store.ChunkCount} 块:");
+        for (var i = 0; i < store.Docs.Count; i++)
+        {
+            var d = store.Docs[i];
+            sb.AppendLine($"{i + 1}. {d.Name} —— {d.Chunks.Count} 块,导于 {d.AddedUtc.ToLocalTime():yyyy-MM-dd HH:mm}");
+        }
+        return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>库全貌一行:数量 + 资料名(截断)。附在检索结果前,防模型以偏概全。</summary>
+    internal static string LibrarySummary(KnowledgeStore store)
+    {
+        if (store.Docs.Count == 0)
+            return "[知识库是空的]";
+        var names = store.Docs.Select(d => ShortName(d.Name)).ToList();
+        var shown = string.Join("、", names.Take(10));
+        var more = store.Docs.Count > 10 ? $" 等 {store.Docs.Count} 份" : "";
+        return $"[库内共 {store.Docs.Count} 份资料: {shown}{more}]";
+    }
+
+    private static string ShortName(string name) => name.Length <= 24 ? name : name[..24] + "…";
 }

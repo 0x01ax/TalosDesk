@@ -38,7 +38,7 @@ public static class ApprovalPolicy
     /// <summary>这些工具天生只读,任何模式下都不拦。</summary>
     public static bool IsReadOnlyTool(string name) => name is
         "read_terminal" or "list_sessions" or "sftp_list" or "sftp_read"
-        or "remote_screenshot" or "search_knowledge"
+        or "remote_screenshot" or "search_knowledge" or "list_knowledge"
         or "list_hosts" or "get_host" or "list_forwards"
         or "get_clipboard" or "read_app_log" or "app_info"
         // 自我升级的沉淀只写本地知识库/守则库,不碰任何远端状态,
