@@ -59,7 +59,7 @@ public static class TerminalTools
     {
         new ToolSpec(
             "run_command",
-            "在指定终端会话(SSH/Telnet/串口/本机)里执行一条命令,等输出稳定后返回屏幕末尾内容。",
+            "在指定终端会话(SSH/Telnet/串口/本机)里执行一条命令,返回命令发出后新增的输出(含回显);提示符重现或输出沉默即收尾。",
             RunCommandSchema),
         new ToolSpec(
             "read_terminal",
@@ -134,20 +134,39 @@ public static class TerminalTools
         if (args.TryGetProperty("timeout_seconds", out var t) && t.TryGetInt32(out var seconds))
             timeout = Math.Clamp(seconds, 3, 120);
 
-        pane.Send(command + "\r");
-
-        // 命令发出去到出第一屏之间有延迟,先给它一个起步窗口;
-        // 之后按「多久没有新输出」判断收尾,这比死等固定时长准。
-        await Task.Delay(600, ct);
-        var deadline = DateTime.UtcNow.AddSeconds(timeout);
-        while (DateTime.UtcNow < deadline)
+        // 增量采集:只收命令发出后新增的明文输出,长输出不丢头部;
+        // 收尾靠提示符重现(TUI 等无提示符场景用沉默兜底),不再死等固定起步时长。
+        // 取整屏(GetText 会夹到 Rows):窗口高时短输出只占屏幕上半,末几行是空白够不到提示符。
+        var promptLine = CommandOutput.PromptLineOf(pane.ScreenText(1000));
+        var sigil = CommandOutput.SigilOf(promptLine);
+        var output = new CommandOutput();
+        void OnText(string chunk) => output.Append(chunk);
+        pane.Terminal.TextWritten += OnText;
+        try
         {
-            if (DateTime.UtcNow - pane.LastOutputUtc > TimeSpan.FromMilliseconds(800))
-                break;
-            await Task.Delay(120, ct);
+            pane.Send(command + "\r");
+            var started = DateTime.UtcNow;
+            var deadline = started.AddSeconds(timeout);
+            while (DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(80, ct);
+                var quiet = DateTime.UtcNow - pane.LastOutputUtc > TimeSpan.FromMilliseconds(800);
+                if (output.HasText && (output.PromptReturned(promptLine, sigil) || quiet))
+                    break;
+                // 一个字都没收到且沉默超过起步窗口:死会话/无回显,别空等。
+                if (!output.HasText && quiet && DateTime.UtcNow - started > TimeSpan.FromSeconds(3))
+                    break;
+            }
+        }
+        finally
+        {
+            pane.Terminal.TextWritten -= OnText;
         }
 
-        var text = pane.ScreenText(30);
+        var text = output.Snapshot().TrimEnd();
+        // 钩子没收到东西(备用屏 TUI 等)退回屏幕快照。
+        if (text.Length == 0)
+            text = pane.ScreenText(30);
         return string.IsNullOrWhiteSpace(text) ? "(没有输出)" : text;
     }
 

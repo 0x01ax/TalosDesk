@@ -146,7 +146,7 @@ public sealed class ClaudeClient : IChatClient
         {
             var body = await response.Content.ReadAsStringAsync(ct);
             if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"模型返回 {(int)response.StatusCode}: {Shorten(body)}");
+                throw new ChatHttpException((int)response.StatusCode, Shorten(body), LlmClient.RetryAfter(response));
             return body;
         }
     }
@@ -240,7 +240,7 @@ public sealed class ClaudeClient : IChatClient
             if (!response.IsSuccessStatusCode)
             {
                 var body = await response.Content.ReadAsStringAsync(deadline.Token);
-                throw new InvalidOperationException($"模型返回 {(int)response.StatusCode}: {Shorten(body)}");
+                throw new ChatHttpException((int)response.StatusCode, Shorten(body), LlmClient.RetryAfter(response));
             }
 
             var result = new ChatMessage { Role = "assistant" };

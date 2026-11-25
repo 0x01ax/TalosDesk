@@ -79,4 +79,74 @@ public class ContextTrimmerTests
         Assert.Single(kept);
         Assert.Equal(Blob('c'), kept[0].Content);
     }
+
+    [Fact]
+    public void SkipsToolBlockAndKeepsTrimmingBehindIt()
+    {
+        var withCall = new ChatMessage
+        {
+            Role = "assistant",
+            Content = Blob('b'),
+            ToolCalls = new List<ToolCall> { new() { Id = "t1" } },
+        };
+        var toolResult = new ChatMessage { Role = "tool", ToolCallId = "t1", Content = Blob('r') };
+        var history = new List<ChatMessage>
+        {
+            withCall, toolResult, User(Blob('a')), User(Blob('d')), User(Blob('c')),
+        };
+
+        // 开头就是工具链:旧行为会一条都裁不掉。新行为整块跳过继续往后丢,
+        // 预算 = 250 - 50 = 200,总量 500 → 丢 a、d,工具块与最后一条保留。
+        var kept = ContextTrimmer.Apply(history, "", 250, 50);
+        Assert.Equal(3, kept.Count);
+        Assert.Same(withCall, kept[0]);
+        Assert.Same(toolResult, kept[1]);
+        Assert.Equal(Blob('c'), kept[2].Content);
+    }
+
+    [Fact]
+    public void NeverDropsTheLastMessage()
+    {
+        // 最后一条是当前问题,预算再紧也不能丢。
+        var history = new List<ChatMessage> { User(Blob('a')) };
+        var kept = ContextTrimmer.Apply(history, "", 60, 50);
+        Assert.Single(kept);
+
+        var two = new List<ChatMessage> { User(Blob('a')), User(Blob('c')) };
+        var keptTwo = ContextTrimmer.Apply(two, "", 60, 50);
+        Assert.Single(keptTwo);
+        Assert.Equal(Blob('c'), keptTwo[0].Content);
+    }
+
+    [Fact]
+    public void MessageTokensCountsWhatIsActuallySent()
+    {
+        // tool_calls 参数算进去(写文件类参数可能很大)。
+        var withCall = new ChatMessage
+        {
+            Role = "assistant",
+            ToolCalls = new List<ToolCall>
+            {
+                new() { Id = "t1", Function = new FunctionCall { Name = "sftp_write", Arguments = Blob('x') } },
+            },
+        };
+        Assert.True(ContextTrimmer.MessageTokens(withCall) >= 100);
+
+        // Reasoning 只展示不回传,不算;ThinkingRaw(Claude 必须回传)算。
+        var reasoningOnly = new ChatMessage { Role = "assistant", Content = "ok", Reasoning = Blob('r') };
+        Assert.Equal(ContextTrimmer.EstimateTokens("ok"), ContextTrimmer.MessageTokens(reasoningOnly));
+        var thinkingRaw = new ChatMessage { Role = "assistant", Content = "ok", ThinkingRaw = Blob('t') };
+        Assert.True(ContextTrimmer.MessageTokens(thinkingRaw) >= 100);
+    }
+
+    [Fact]
+    public void MessageTokensCacheStaysConsistent()
+    {
+        // 缓存后重复调用与首算一致,且与口径公式对得上。
+        var m = new ChatMessage { Role = "user", Content = Blob('a') };
+        var first = ContextTrimmer.MessageTokens(m);
+        Assert.Equal(100, first);
+        Assert.Equal(first, ContextTrimmer.MessageTokens(m));
+        Assert.Equal(first, ContextTrimmer.EstimateTokens(m.Content));
+    }
 }

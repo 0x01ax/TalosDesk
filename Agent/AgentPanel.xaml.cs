@@ -27,7 +27,7 @@ public partial class AgentPanel : UserControl
         - 操作分工:终端类会话(SSH/Telnet/串口/本机)用 run_command/read_terminal;画面类会话(RDP/VNC)用 remote_screenshot/remote_click/remote_type/remote_key
         - list_sessions:看当前开着哪些会话(id/协议/连接状态)
         - read_terminal:读某个终端会话屏幕的最后若干行,不执行命令
-        - run_command:在指定终端会话里执行一条命令,返回执行后的屏幕内容
+        - run_command:在指定终端会话里执行一条命令,返回执行后新增的输出
         - sftp_list / sftp_read:查看 SSH 主机上的目录与文件内容
         - sftp_write / sftp_upload / sftp_download:写文件与传输文件
         - sftp_mkdir / sftp_delete / sftp_rename:远端建目录/删除/重命名
@@ -73,6 +73,9 @@ public partial class AgentPanel : UserControl
     private bool _busy;
     private bool _syncingApproval;
     private bool _optimizing;
+    private CancellationTokenSource? _optimizeCts;
+    private DispatcherTimer? _saveTimer;
+    private readonly SemaphoreSlim _toolGate = new(4);
     private string _sessionId = ChatStore.NewId();
     private DateTime _createdUtc = DateTime.UtcNow;
 
@@ -117,6 +120,11 @@ public partial class AgentPanel : UserControl
     /// </summary>
     private async void OnAction(object sender, RoutedEventArgs e)
     {
+        if (_optimizing)
+        {
+            _optimizeCts?.Cancel();
+            return;
+        }
         if (_busy && Input.Text.Trim().Length == 0)
             StopAll();
         else
@@ -579,7 +587,7 @@ public partial class AgentPanel : UserControl
                 ChatMessage reply;
                 try
                 {
-                    reply = await client.ChatAsync(WireHistory(), tools, live.OnDelta, ct);
+                    reply = await ChatWithRetryAsync(client, tools, live, ct);
                 }
                 finally
                 {
@@ -606,7 +614,7 @@ public partial class AgentPanel : UserControl
                     ChatMessage closing;
                     try
                     {
-                        closing = await client.ChatAsync(WireHistory(), Array.Empty<ToolSpec>(), wrap.OnDelta, ct);
+                        closing = await ChatWithRetryAsync(client, Array.Empty<ToolSpec>(), wrap, ct);
                     }
                     finally
                     {
@@ -617,6 +625,15 @@ public partial class AgentPanel : UserControl
                     lastUsage = client.LastUsage;
                     AddNotice("已达单轮步数上限,模型已总结进度。");
                     break;
+                }
+
+                // 同一步多个只读且并发安全的调用:并行跑省墙钟,行与历史仍按原序。
+                if (reply.ToolCalls.Count > 1
+                    && reply.ToolCalls.All(c => ApprovalPolicy.IsParallelSafeTool(c.Function.Name)))
+                {
+                    await RunParallelToolsAsync(reply.ToolCalls, context, ct);
+                    SaveChatSoon();
+                    continue;
                 }
 
                 foreach (var call in reply.ToolCalls)
@@ -670,11 +687,13 @@ public partial class AgentPanel : UserControl
                     {
                         Role = "tool",
                         ToolCallId = call.Id,
-                        Content = result,
+                        // 大结果(读文件/长日志)入历史前先限长:tool 消息裁剪器丢不得,
+                        // 不截就会一直占着窗口反复触发压缩。
+                        Content = ToolResultCap.Apply(result),
                     });
                 }
 
-                SaveChat();
+                SaveChatSoon();
             }
 
             if (lastUsage is { } usage)
@@ -700,14 +719,93 @@ public partial class AgentPanel : UserControl
         catch (Exception ex)
         {
             AddNotice("出错: " + ex.Message);
+            if (_queue.Count > 0)
+                AddNotice($"队列还有 {_queue.Count} 条未执行,下一轮完成后会自动续发。");
             AppLog.Write($"智能体失败: {ex}");
             return false;
+        }
+    }
+
+    /// <summary>
+    /// 并行跑同一步里的只读工具(白名单见 ApprovalPolicy.IsParallelSafeTool,都不需要审批)。
+    /// 操作行先按原序建好,结果数组按下标回填,历史顺序不乱;并发体里不碰 UI。
+    /// </summary>
+    private async Task RunParallelToolsAsync(IReadOnlyList<ToolCall> calls, ToolContext context, CancellationToken ct)
+    {
+        var lines = calls.Select(c => AddToolLine("› " + c.Function.Name)).ToArray();
+        var results = new string[calls.Count];
+        var elapsed = new TimeSpan[calls.Count];
+
+        await Task.WhenAll(Enumerable.Range(0, calls.Count).Select(async i =>
+        {
+            await _toolGate.WaitAsync(ct);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                results[i] = await RouteAsync(calls[i], context, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                results[i] = "已取消";
+            }
+            catch (Exception ex)
+            {
+                results[i] = $"工具执行失败: {ex.Message}";
+            }
+            finally
+            {
+                elapsed[i] = sw.Elapsed;
+                _toolGate.Release();
+            }
+        }));
+
+        for (var i = 0; i < calls.Count; i++)
+        {
+            lines[i].Text += " · " + Elapsed.Describe(elapsed[i]);
+            _history.Add(new ChatMessage
+            {
+                Role = "tool",
+                ToolCallId = calls[i].Id,
+                Content = ToolResultCap.Apply(results[i]),
+            });
+        }
+    }
+
+    /// <summary>
+    /// 瞬时错误重试:429/5xx/网络层异常退避 1s/3s 再试(有 Retry-After 听它的)。
+    /// 只在还没收到任何流式增量时才能重 —— 半截回答已上屏,重发会接出两份。
+    /// 配置类错误(401/400)不重,重试也没用。
+    /// </summary>
+    private async Task<ChatMessage> ChatWithRetryAsync(
+        IChatClient client, IReadOnlyList<ToolSpec> tools, LiveReply live, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await client.ChatAsync(WireHistory(), tools, live.OnDelta, ct);
+            }
+            catch (Exception ex) when (attempt < ChatRetry.MaxAttempts
+                && !live.HasText && !live.HasThinking
+                && ChatRetry.IsTransient(ex) && !ct.IsCancellationRequested)
+            {
+                var delay = ChatRetry.DelayFor(attempt, (ex as ChatHttpException)?.RetryAfterSeconds);
+                AddNotice($"模型接口瞬时错误,{delay.TotalSeconds:0} 秒后重试({attempt}/{ChatRetry.MaxAttempts - 1})…");
+                await Task.Delay(delay, ct);
+            }
         }
     }
 
     /// <summary>单一形态按钮:发送(↑) / 加入排队(↪) / 停止(■)。纯图标,排队数在清单里看。</summary>
     private void UpdateActionButton()
     {
+        if (_optimizing)
+        {
+            ActionButton.Content = "■";
+            ActionButton.ToolTip = "取消优化";
+            ActionButton.SetResourceReference(Control.BackgroundProperty, "LineStrongBrush");
+            return;
+        }
         if (!_busy)
         {
             ActionButton.Content = "↑";
@@ -952,6 +1050,7 @@ public partial class AgentPanel : UserControl
 
     private void SaveChat()
     {
+        _saveTimer?.Stop();
         if (_history.Count == 0)
             return;
 
@@ -963,6 +1062,22 @@ public partial class AgentPanel : UserControl
             Messages = _history,
         });
         RefreshUsageLabel();
+    }
+
+    /// <summary>工具步之间的存档防抖:500ms 内的连续步只写一次盘;回合结束/切换/新建走 SaveChat 强制落。</summary>
+    private void SaveChatSoon()
+    {
+        if (_saveTimer is null)
+        {
+            _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+            _saveTimer.Tick += (_, _) =>
+            {
+                _saveTimer!.Stop();
+                SaveChat();
+            };
+        }
+        _saveTimer.Stop();
+        _saveTimer.Start();
     }
 
     private void OnNewChat(object sender, RoutedEventArgs e)
@@ -990,7 +1105,7 @@ public partial class AgentPanel : UserControl
     private (int Used, int Window) ContextUsage()
     {
         var window = _settings.ActiveEndpoint().ContextWindow ?? Settings.DefaultContextWindow;
-        var used = _history.Sum(m => ContextTrimmer.EstimateTokens(m.Content) + ContextTrimmer.EstimateTokens(m.Reasoning));
+        var used = _history.Sum(ContextTrimmer.MessageTokens);
         return (used, window);
     }
 
@@ -1101,8 +1216,16 @@ public partial class AgentPanel : UserControl
 
         if (_optimizing)
             return;
+        if (_busy)
+        {
+            AddNotice("本轮结束后再优化。");
+            return;
+        }
         _optimizing = true;
+        _optimizeCts = new CancellationTokenSource();
         OptimizeButton.IsEnabled = false;
+        UpdateActionButton();
+        var original = text;
         try
         {
             var client = ChatClients.Create(_settings.ActiveEndpoint());
@@ -1111,7 +1234,7 @@ public partial class AgentPanel : UserControl
                 new() { Role = "system", Content = OptimizeSystemPrompt },
                 new() { Role = "user", Content = text },
             };
-            var reply = await client.ChatAsync(messages, Array.Empty<ToolSpec>(), null, CancellationToken.None);
+            var reply = await client.ChatAsync(messages, Array.Empty<ToolSpec>(), null, _optimizeCts.Token);
             var improved = reply.Content?.Trim();
             if (string.IsNullOrEmpty(improved))
             {
@@ -1119,9 +1242,19 @@ public partial class AgentPanel : UserControl
                 return;
             }
 
+            // 等待期间用户改过输入就不覆盖,免得吞掉人家刚敲的字。
+            if (Input.Text.Trim() != original)
+            {
+                AddNotice("输入已修改,优化结果未覆盖。");
+                return;
+            }
             Input.Text = improved;
             Input.CaretIndex = Input.Text.Length;
             Input.Focus();
+        }
+        catch (OperationCanceledException)
+        {
+            AddNotice("已取消优化。");
         }
         catch (Exception ex)
         {
@@ -1130,7 +1263,10 @@ public partial class AgentPanel : UserControl
         finally
         {
             _optimizing = false;
+            _optimizeCts?.Dispose();
+            _optimizeCts = null;
             OptimizeButton.IsEnabled = true;
+            UpdateActionButton();
         }
     }
 
@@ -1275,34 +1411,74 @@ public partial class AgentPanel : UserControl
         HistoryDrawer.Visibility = Visibility.Collapsed;
     }
 
-    /// <summary>加载存档后重画对话:用户/助手气泡 + 思考折叠块 + 工具行,工具结果只进历史不上屏。</summary>
-    private void RedrawDialog()
+    /// <summary>加载存档后重画对话:只画最近一块,长存档不再全量同步渲染冻 UI。</summary>
+    private void RedrawDialog() => RedrawFrom(Math.Max(0, _history.Count - DrawChunk), null);
+
+    private const int DrawChunk = 80;
+    private int _drawnStart;
+
+    /// <summary>
+    /// 从 start 起画到末尾;顶部「加载更早」按块往前扩,扩时重建已画部分
+    /// 并锚回原先第一条可见消息,视线不跳。轮次导航轨随重建一致重画。
+    /// </summary>
+    private void RedrawFrom(int start, int? anchorIndex)
     {
+        start = Math.Clamp(start, 0, _history.Count);
         Dialog.Children.Clear();
         ClearTurns();
+        _drawnStart = start;
 
-        foreach (var message in _history)
+        if (start > 0)
         {
-            switch (message.Role)
+            var earlier = new Button
             {
-                case "user" when !string.IsNullOrWhiteSpace(message.Content):
-                    AddBubble(message.Content!, mine: true);
-                    break;
-                case "assistant":
-                    if (!string.IsNullOrWhiteSpace(message.Reasoning))
-                        AddThinkingCard(message.Reasoning!);
-                    if (!string.IsNullOrWhiteSpace(message.Content))
-                        AddMarkdownBubble(message.Content!);
-                    if (message.ToolCalls is { Count: > 0 })
-                    {
-                        foreach (var call in message.ToolCalls)
-                            AddToolLine("› " + call.Function.Name);
-                    }
-                    break;
-            }
+                Content = $"加载更早({start} 条)",
+                FontSize = 11,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 6),
+            };
+            earlier.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
+            earlier.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
+            earlier.Click += (_, _) => RedrawFrom(Math.Max(0, _drawnStart - DrawChunk), _drawnStart);
+            Dialog.Children.Add(earlier);
         }
 
+        for (var i = start; i < _history.Count; i++)
+            DrawMessage(_history[i], i);
+
+        if (anchorIndex is int anchor)
+        {
+            var target = Dialog.Children.Cast<UIElement>()
+                .FirstOrDefault(e => (e as FrameworkElement)?.Tag as int? == anchor);
+            if (target is FrameworkElement fe)
+            {
+                Dispatcher.BeginInvoke(() => fe.BringIntoView());
+                return;
+            }
+        }
         ScrollToEnd();
+    }
+
+    /// <summary>画一条历史消息:用户/助手气泡 + 思考折叠块 + 工具行;Tag 记下标供锚定。</summary>
+    private void DrawMessage(ChatMessage message, int index)
+    {
+        switch (message.Role)
+        {
+            case "user" when !string.IsNullOrWhiteSpace(message.Content):
+                AddBubble(message.Content!, mine: true).Tag = index;
+                break;
+            case "assistant":
+                if (!string.IsNullOrWhiteSpace(message.Reasoning))
+                    AddThinkingCard(message.Reasoning!).Tag = index;
+                if (!string.IsNullOrWhiteSpace(message.Content))
+                    AddMarkdownBubble(message.Content!).Tag = index;
+                if (message.ToolCalls is { Count: > 0 })
+                {
+                    foreach (var call in message.ToolCalls)
+                        AddToolLine("› " + call.Function.Name).Tag = index;
+                }
+                break;
+        }
     }
 
     // ---- 对话渲染 ----
@@ -1323,7 +1499,7 @@ public partial class AgentPanel : UserControl
         return bubble;
     }
 
-    private void AddMarkdownBubble(string text) =>
+    private Border AddMarkdownBubble(string text) =>
         AddBubbleCore(MarkdownLite.Render(text), mine: false);
 
     private Border AddBubbleCore(UIElement child, bool mine)
@@ -1356,7 +1532,12 @@ public partial class AgentPanel : UserControl
             return cached;
         var verdict = await CommandJudge.JudgeAsync(client, command, ct);
         if (verdict is not null)
+        {
+            // 会话级缓存也加上限:长会话命令千变万化,只增不减会慢慢吃内存。
+            if (_judgeCache.Count >= 512)
+                _judgeCache.Clear();
             _judgeCache[command] = verdict;
+        }
         return verdict;
     }
 
@@ -1413,11 +1594,12 @@ public partial class AgentPanel : UserControl
     }
 
     /// <summary>思考内容的灰色折叠块:默认收起,点标题展开。</summary>
-    private void AddThinkingCard(string thinking)
+    private Border AddThinkingCard(string thinking)
     {
         var card = new ThinkingCard(thinking);
         Dialog.Children.Add(card.Root);
         ScrollToEnd();
+        return card.Root;
     }
 
     private TextBlock AddToolLine(string text)
@@ -1596,18 +1778,24 @@ public partial class AgentPanel : UserControl
         private readonly AgentPanel _panel;
         private readonly StringBuilder _text = new();
         private readonly StringBuilder _thinking = new();
+        private readonly StringBuilder _pendingThink = new();
         private ThinkingCard? _thinkCard;
         private Border? _bubble;
         private TextBlock? _block;
+        private bool _textDirty;
+        private DispatcherTimer? _flush;
 
         public LiveReply(AgentPanel panel) => _panel = panel;
 
         public bool HasText => _text.Length > 0;
+        public bool HasThinking => _thinking.Length > 0;
         public string Text => _text.ToString();
         public string? Thinking => _thinking.Length > 0 ? _thinking.ToString() : null;
 
         public void OnDelta(ChatDelta delta)
         {
+            // 增量只进缓冲,上屏交给 50ms 批刷:长回答几千个碎片,
+            // 逐片全量重赋 Text 是 O(n²) 拷贝加布局,体感无差 CPU 大降。
             if (!string.IsNullOrEmpty(delta.Thinking))
             {
                 _thinking.Append(delta.Thinking);
@@ -1616,8 +1804,8 @@ public partial class AgentPanel : UserControl
                     _thinkCard = new ThinkingCard("");
                     _panel.Dialog.Children.Add(_thinkCard.Root);
                 }
-                _thinkCard.Append(delta.Thinking);
-                _panel.ScrollToEnd();
+                _pendingThink.Append(delta.Thinking);
+                EnsureFlush();
             }
 
             if (!string.IsNullOrEmpty(delta.Text))
@@ -1634,13 +1822,45 @@ public partial class AgentPanel : UserControl
                     _block.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
                     _bubble = _panel.AddBubbleCore(_block, mine: false);
                 }
-                _block!.Text = _text.ToString();
-                _panel.ScrollToEnd();
+                _textDirty = true;
+                EnsureFlush();
             }
         }
 
-        /// <summary>流结束:思考块收起。取消时也走这里,半截内容留在屏上。</summary>
-        public void Complete() => _thinkCard?.Collapse();
+        private void EnsureFlush()
+        {
+            if (_flush is not null)
+                return;
+            _flush = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+            _flush.Tick += (_, _) => Flush();
+            _flush.Start();
+        }
+
+        private void Flush()
+        {
+            if (_pendingThink.Length == 0 && !_textDirty)
+                return;
+            if (_pendingThink.Length > 0)
+            {
+                _thinkCard!.Append(_pendingThink.ToString());
+                _pendingThink.Clear();
+            }
+            if (_textDirty)
+            {
+                _block!.Text = _text.ToString();
+                _textDirty = false;
+            }
+            _panel.ScrollToEnd();
+        }
+
+        /// <summary>流结束:停批刷把剩余增量上屏,思考块收起。取消时也走这里,半截内容留在屏上。</summary>
+        public void Complete()
+        {
+            _flush?.Stop();
+            _flush = null;
+            Flush();
+            _thinkCard?.Collapse();
+        }
 
         /// <summary>整轮拿到后:正文换成轻量 Markdown 渲染(代码块/加粗/行内代码)。</summary>
         public void RenderFinal(ChatMessage reply)

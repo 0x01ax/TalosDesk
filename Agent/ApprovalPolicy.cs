@@ -43,6 +43,13 @@ public static class ApprovalPolicy
         or "get_clipboard" or "read_app_log" or "app_info";
 
     /// <summary>
+    /// 同一步里可以并行跑的工具:只读且不共享可变状态。
+    /// sftp_read 内部有锁,并发安全;sftp_list/read_terminal/list_* 没锁或读 UI 线程状态,不并行。
+    /// </summary>
+    public static bool IsParallelSafeTool(string name) => name is
+        "sftp_read" or "search_knowledge" or "read_app_log" or "app_info";
+
+    /// <summary>
     /// 这次调用要不要人确认。payload 是命令文本或写入内容(危险模式用它判)。
     /// </summary>
     public static bool NeedsApproval(ApprovalMode mode, string toolName, string? payload)

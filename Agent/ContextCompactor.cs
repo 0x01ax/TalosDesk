@@ -38,7 +38,7 @@ public static class ContextCompactor
             return false;
 
         var used = ContextTrimmer.EstimateTokens(systemPrompt)
-            + history.Sum(m => ContextTrimmer.EstimateTokens(m.Content) + ContextTrimmer.EstimateTokens(m.Reasoning));
+            + history.Sum(ContextTrimmer.MessageTokens);
 
         return used > budget * Threshold;
     }
@@ -63,8 +63,7 @@ public static class ContextCompactor
         var tokens = 0;
         for (var i = history.Count - 1; i >= 0; i--)
         {
-            var mt = ContextTrimmer.EstimateTokens(history[i].Content)
-                + ContextTrimmer.EstimateTokens(history[i].Reasoning);
+            var mt = ContextTrimmer.MessageTokens(history[i]);
             if (tokens + mt > keepBudget && tokens > 0)
             {
                 splitIndex = i + 1;
