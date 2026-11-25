@@ -400,17 +400,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>工作区的分区 ↔ 树上用的工具种类。</summary>
-    private static SessionTree.ToolKind ToToolKind(VaultSection section) => section switch
-    {
-        VaultSection.Monitor => SessionTree.ToolKind.Monitor,
-        VaultSection.Keys => SessionTree.ToolKind.Keys,
-        VaultSection.Proxies => SessionTree.ToolKind.Proxies,
-        VaultSection.Snippets => SessionTree.ToolKind.Snippets,
-        VaultSection.Notes => SessionTree.ToolKind.Notes,
-        VaultSection.PortForwarding => SessionTree.ToolKind.PortForwarding,
-        VaultSection.KnownHosts => SessionTree.ToolKind.KnownHosts,
-        _ => SessionTree.ToolKind.Logs,
-    };
+    private static SessionTree.ToolKind ToToolKind(VaultSection section) => ToolCatalog.ToToolKind(section);
 
     /// <summary>
     /// 树上选中了什么。
@@ -465,17 +455,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>树上用的工具种类 ↔ 工作区的分区。</summary>
-    private static VaultSection ToVaultSection(SessionTree.ToolKind kind) => kind switch
-    {
-        SessionTree.ToolKind.Monitor => VaultSection.Monitor,
-        SessionTree.ToolKind.Keys => VaultSection.Keys,
-        SessionTree.ToolKind.Proxies => VaultSection.Proxies,
-        SessionTree.ToolKind.Snippets => VaultSection.Snippets,
-        SessionTree.ToolKind.Notes => VaultSection.Notes,
-        SessionTree.ToolKind.PortForwarding => VaultSection.PortForwarding,
-        SessionTree.ToolKind.KnownHosts => VaultSection.KnownHosts,
-        _ => VaultSection.Logs,
-    };
+    private static VaultSection ToVaultSection(SessionTree.ToolKind kind) => ToolCatalog.ToVaultSection(kind);
 
     /// <summary>重建左树。树的规模不大,全量重建最省心。</summary>
     private void RebuildTree()
@@ -801,24 +781,10 @@ public partial class MainWindow : Window
     /// <summary>
     /// 工作区页面的清单:工具种类 ↔ 页面。
     ///
-    /// 【一处定义,到处用】
-    /// 菜单栏的「工具」菜单、左栏的「工具」页、状态栏显示当前页名,都要这张表。
-    /// 以前工具图标在顶栏上,现在撤了,表的用处反而更多了 ——
-    /// 散成三份映射的话,加一个工具页面就得改三个地方,漏一个就出现
-    /// 「菜单里有这一项但点了没反应」。
+    /// 菜单栏的「工具」菜单、左栏的「工具」页、状态栏页名共用同一份。
+    /// 注册表已收敛到 <see cref="ToolCatalog"/>,这里只是引用它。
     /// </summary>
-    private static readonly (SessionTree.ToolKind Kind, string Label, string IconKey)[] TopTools =
-    {
-        (SessionTree.ToolKind.Monitor, "监控", "IconMonitor"),
-        (SessionTree.ToolKind.Keys, "密钥", "IconKey"),
-        (SessionTree.ToolKind.Proxies, "代理档", "IconProxy"),
-        (SessionTree.ToolKind.Snippets, "代码片段", "IconSnippet"),
-        (SessionTree.ToolKind.Notes, "笔记", "IconNote"),
-        (SessionTree.ToolKind.PortForwarding, "端口转发", "IconPort"),
-        (SessionTree.ToolKind.KnownHosts, "主机指纹", "IconShield"),
-        (SessionTree.ToolKind.Logs, "运行日志", "IconLogs"),
-        (SessionTree.ToolKind.Sftp, "文件传输", "IconSftp"),
-    };
+    private static readonly IReadOnlyList<ToolEntry> TopTools = ToolCatalog.All;
 
     // ---- 菜单栏 ----
 
@@ -2907,19 +2873,7 @@ public partial class MainWindow : Window
     /// 单壳之后内容区里有好几页,状态栏得告诉用户「我现在看的是哪一页」——
     /// 顶栏没有视图切换按钮了,这个位置就是那个信息。
     /// </summary>
-    private string CurrentPageName() => _tool switch
-    {
-        SessionTree.ToolKind.Monitor => "监控",
-        SessionTree.ToolKind.Keys => "密钥",
-        SessionTree.ToolKind.Proxies => "代理档",
-        SessionTree.ToolKind.Snippets => "代码片段",
-        SessionTree.ToolKind.Notes => "笔记",
-        SessionTree.ToolKind.PortForwarding => "端口转发",
-        SessionTree.ToolKind.KnownHosts => "主机指纹",
-        SessionTree.ToolKind.Logs => "运行日志",
-        SessionTree.ToolKind.Sftp => "文件传输",
-        _ => "工作区",
-    };
+    private string CurrentPageName() => ToolCatalog.PageName(_tool);
 
     private void UpdateStatus()
     {

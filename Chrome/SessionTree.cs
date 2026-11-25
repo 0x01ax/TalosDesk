@@ -101,8 +101,6 @@ public partial class SessionTree : UserControl
         Monitor,
         Keys,
         Proxies,
-        Snippets,
-        Notes,
         PortForwarding,
         KnownHosts,
         Logs,

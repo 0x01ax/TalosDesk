@@ -23,8 +23,6 @@ public enum VaultSection
     Monitor,
     Keys,
     Proxies,
-    Snippets,
-    Notes,
     PortForwarding,
     KnownHosts,
     Logs,
@@ -84,14 +82,6 @@ public partial class VaultView : UserControl
                 break;
             case VaultSection.Proxies:
                 RenderProxiesPage();
-                break;
-            case VaultSection.Snippets:
-                RenderPlaceholder("代码片段",
-                    "常用命令片段库还没做。", pending: true);
-                break;
-            case VaultSection.Notes:
-                RenderPlaceholder("笔记",
-                    "设备笔记现在放在设备详情的“备注”里;独立的笔记面板还没做。", pending: true);
                 break;
             case VaultSection.PortForwarding:
                 RenderForwardsPage();
@@ -166,18 +156,7 @@ public partial class VaultView : UserControl
         left.Children.Add(pill);
     }
 
-    private static string SectionTitle(VaultSection section) => section switch
-    {
-        VaultSection.Monitor => "监控",
-        VaultSection.Keys => "密钥",
-        VaultSection.Proxies => "代理档",
-        VaultSection.Snippets => "代码片段",
-        VaultSection.Notes => "笔记",
-        VaultSection.PortForwarding => "端口转发",
-        VaultSection.KnownHosts => "主机指纹",
-        VaultSection.Logs => "运行日志",
-        _ => "",
-    };
+    private static string SectionTitle(VaultSection section) => ToolCatalog.SectionTitle(section);
 
     /// <summary>设备显示名:没起名字就用地址。</summary>
     private static string DisplayName(DeviceRecord device) =>
@@ -261,7 +240,7 @@ public partial class VaultView : UserControl
 
     // ---- 通用页面件 ----
 
-    private void RenderPlaceholder(string title, string detail, bool pending = false)
+    private void RenderPlaceholder(string title, string detail)
     {
         var card = new Border
         {
@@ -277,19 +256,10 @@ public partial class VaultView : UserControl
         var head = new TextBlock { Text = title, FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
         head.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
 
-        var header = new StackPanel { Orientation = Orientation.Horizontal };
-        header.Children.Add(head);
-        if (pending)
-        {
-            var chip = new Border { Style = (Style)FindResource("ChipBorder"), Margin = new Thickness(8, 0, 0, 0) };
-            chip.Child = new TextBlock { Text = "未实现", Style = (Style)FindResource("ChipText") };
-            header.Children.Add(chip);
-        }
-
         var body = new TextBlock { Text = detail, FontSize = 12, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap };
         body.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
 
-        stack.Children.Add(header);
+        stack.Children.Add(head);
         stack.Children.Add(body);
         card.Child = stack;
         PageHost.Children.Add(card);

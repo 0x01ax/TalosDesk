@@ -51,6 +51,11 @@ public partial class AgentPanel : UserControl
         - 屏幕上已经有的信息,不要重复执行命令去取。
         - 只做用户明确要求的事。删除、改配置、重启服务、装软件这类操作,先说明后果。
         - 回答用中文,简洁,把关键结果和下一步讲清楚。
+
+        你具备自我升级能力,可以把对话里验证过的东西沉淀下来:
+        - save_knowledge:把已验证的排障结论/经验写进知识库,之后能被 search_knowledge 检索。
+        - save_lesson:把「以后该怎么做」的工作守则记下来(用户纠正的做法、验证有效的策略),之后会一直遵守。
+        仅在有明确依据时才沉淀(结论经用户认可、或步骤确实奏效);拿不准就不存,不要乱记。
         """;
 
     private const string VisionPromptSection = """
@@ -1014,6 +1019,9 @@ public partial class AgentPanel : UserControl
             tools.AddRange(RemoteTools.Specs);
         if (KnowledgeStore.HasDocuments())
             tools.Add(KnowledgeTool.Spec);
+        // 自我升级的写入端始终可用:哪怕库还是空的,也能存下第一条经验。
+        tools.Add(KnowledgeWriter.SaveKnowledgeSpec);
+        tools.Add(KnowledgeWriter.SaveLessonSpec);
         return tools;
     }
 
@@ -1022,6 +1030,10 @@ public partial class AgentPanel : UserControl
         var name = call.Function.Name;
         if (name == "search_knowledge")
             return await KnowledgeTool.ExecuteAsync(call, context.Settings, ct);
+        if (name == "save_knowledge")
+            return await KnowledgeWriter.SaveKnowledgeAsync(call, context.Settings, ct);
+        if (name == "save_lesson")
+            return KnowledgeWriter.SaveLesson(call);
         if (name is "list_hosts" or "get_host" or "save_host" or "delete_host")
             return await HostTools.ExecuteAsync(call, context, ct);
         if (name is "list_forwards" or "add_forward" or "start_forward" or "stop_forward" or "remove_forward")
@@ -1049,6 +1061,8 @@ public partial class AgentPanel : UserControl
             prompt += VisionPromptSection;
         if (KnowledgeStore.HasDocuments())
             prompt += KnowledgePromptSection;
+        // 自我升级的行为层:有启用的习得守则就注入,直接改变后续行为。
+        prompt += LessonStore.Load().BuildPromptSection();
 
         var list = new List<ChatMessage>(_history.Count + 1)
         {

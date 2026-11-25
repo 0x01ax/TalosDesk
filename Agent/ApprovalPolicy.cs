@@ -40,7 +40,10 @@ public static class ApprovalPolicy
         "read_terminal" or "list_sessions" or "sftp_list" or "sftp_read"
         or "remote_screenshot" or "search_knowledge"
         or "list_hosts" or "get_host" or "list_forwards"
-        or "get_clipboard" or "read_app_log" or "app_info";
+        or "get_clipboard" or "read_app_log" or "app_info"
+        // 自我升级的沉淀只写本地知识库/守则库,不碰任何远端状态,
+        // 风险等同写日志 —— 放行才能让助手在自动档下自主沉淀经验。
+        or "save_knowledge" or "save_lesson";
 
     /// <summary>
     /// 同一步里可以并行跑的工具:只读且不共享可变状态。

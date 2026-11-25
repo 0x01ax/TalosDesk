@@ -111,7 +111,38 @@ public class DocumentParserTests : IDisposable
     public void SupportedExtensionsCoverThePlan()
     {
         Assert.Equal(
-            new[] { ".txt", ".md", ".log", ".csv", ".json", ".pdf", ".docx" },
+            new[] { ".txt", ".md", ".log", ".csv", ".json", ".xml", ".yaml", ".yml",
+                ".ini", ".conf", ".config", ".html", ".htm", ".pdf", ".docx" },
             DocumentParser.SupportedExtensions);
+    }
+
+    [Fact]
+    public void GbkFileWithoutBomReadsAsChinese()
+    {
+        // 中文 Windows 导出的 ANSI(GBK)文件:无 BOM,硬按 UTF-8 读会整篇乱码。
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var path = Path.Combine(_dir, "gbk.log");
+        File.WriteAllBytes(path, Encoding.GetEncoding("GB18030").GetBytes("端口转发失败"));
+        Assert.Equal("端口转发失败", DocumentParser.ExtractText(path));
+    }
+
+    [Fact]
+    public void CsvQuotedFieldKeepsInnerCommaAndQuote()
+    {
+        // 带引号字段里的逗号不是列分隔,"" 是一个字面引号。
+        var path = Write("q.csv", "名称,备注\nweb-01,\"内网,主用\"\nweb-02,\"他说\"\"好\"\"\"");
+        var text = DocumentParser.ExtractText(path);
+        Assert.Contains("web-01 | 内网,主用", text);
+        Assert.Contains("web-02 | 他说\"好\"", text);
+    }
+
+    [Fact]
+    public void HtmlStripsTagsAndDecodesEntities()
+    {
+        var path = Write("p.html", "<html><head><style>x{}</style></head><body><p>甲&nbsp;乙</p><script>bad()</script></body></html>");
+        var text = DocumentParser.ExtractText(path);
+        Assert.Contains("甲", text);
+        Assert.DoesNotContain("bad()", text);
+        Assert.DoesNotContain("<p>", text);
     }
 }

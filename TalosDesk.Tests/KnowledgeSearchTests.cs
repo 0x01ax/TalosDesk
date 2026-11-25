@@ -181,6 +181,29 @@ public class KnowledgeSearchTests
     }
 
     [Fact]
+    public void DuplicateContentIsImportedOnce()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "talos-dedup-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new KnowledgeStore();
+            var first = store.AddDocument("手册", "nginx 反向代理配置", root);
+            var again = store.AddDocument("手册-副本", "nginx 反向代理配置", root);
+            // 同内容:幂等返回第一份,不堆第二份。
+            Assert.Single(store.Docs);
+            Assert.Equal(first.Id, again.Id);
+
+            var other = store.AddDocument("手册", "磁盘扩容步骤", root);
+            Assert.Equal(2, store.Docs.Count);
+            Assert.NotEqual(first.Id, other.Id);
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    [Fact]
     public void HasDocumentsReadsOnlyTheHead()
     {
         var path = Path.Combine(Path.GetTempPath(), "talos-docs-" + Guid.NewGuid().ToString("N") + ".json");
