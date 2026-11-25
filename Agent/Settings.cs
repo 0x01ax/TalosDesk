@@ -236,16 +236,25 @@ public sealed class Settings
         }
     }
 
-    public void Save()
+    public void Save() => Save(FilePath);
+
+    /// <summary>写到指定路径(测试用临时路径);同样的原子替换语义。</summary>
+    internal void Save(string path)
     {
+        var tmp = path + ".tmp";
         try
         {
-            System.IO.Directory.CreateDirectory(Directory);
-            File.WriteAllText(FilePath, ToJson());
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                System.IO.Directory.CreateDirectory(dir);
+            // 先写临时文件再原子替换:写一半崩溃/断电不会损坏已有配置与密钥密文。
+            File.WriteAllText(tmp, ToJson());
+            File.Move(tmp, path, overwrite: true);
         }
         catch (Exception ex)
         {
             AppLog.Write($"保存模型配置失败: {ex.Message}");
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* 清不掉就算了 */ }
         }
     }
 

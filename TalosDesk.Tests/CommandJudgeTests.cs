@@ -92,4 +92,58 @@ public class CommandJudgeTests
     [InlineData("sudo iptables -L -n")]
     public void QueryShapedCommandsHaveNoHardWriteSignal(string command) =>
         Assert.False(ApprovalPolicy.HasHardWriteSignal(command));
+
+    // ---- 会话级缓存 ----
+
+    [Fact]
+    public void CacheHitReturnsSameVerdict()
+    {
+        var cache = new JudgeCache();
+        var verdict = new CommandVerdict("read", "查询");
+        cache.Add("uptime", verdict);
+
+        Assert.True(cache.TryGet("uptime", out var got));
+        Assert.Same(verdict, got);
+        Assert.False(cache.TryGet("whoami", out _));
+    }
+
+    [Fact]
+    public void CacheEvictsOldestHalfNotAll()
+    {
+        var cache = new JudgeCache();
+        var verdict = new CommandVerdict("read", "");
+        for (var i = 0; i < JudgeCache.Capacity; i++)
+            cache.Add("cmd-" + i, verdict);
+
+        // 满后再来一条:淘汰最旧的一半,而不是全清。
+        cache.Add("cmd-new", verdict);
+        Assert.Equal(JudgeCache.Capacity / 2 + 1, cache.Count);
+        Assert.False(cache.TryGet("cmd-0", out _));
+        Assert.False(cache.TryGet("cmd-255", out _));
+        Assert.True(cache.TryGet("cmd-256", out _));
+        Assert.True(cache.TryGet("cmd-511", out _));
+        Assert.True(cache.TryGet("cmd-new", out _));
+    }
+
+    [Fact]
+    public void CacheDuplicateAddKeepsCountAndOrder()
+    {
+        var cache = new JudgeCache();
+        var verdict = new CommandVerdict("read", "");
+        cache.Add("a", verdict);
+        for (var i = 0; i < 255; i++)
+            cache.Add("fill-" + i, verdict);
+        cache.Add("b", verdict);
+        cache.Add("a", verdict);
+
+        // 重复入缓存不计数也不重排队:a 仍在队首。
+        Assert.Equal(257, cache.Count);
+        for (var i = 255; i < 510; i++)
+            cache.Add("fill-" + i, verdict);
+        cache.Add("trigger", verdict);
+
+        // 淘汰最旧 256 条恰好切在 a 与 b 之间:若重复 Add 重排了队,a 会活下来。
+        Assert.False(cache.TryGet("a", out _));
+        Assert.True(cache.TryGet("b", out _));
+    }
 }

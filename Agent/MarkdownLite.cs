@@ -56,6 +56,7 @@ internal static class MarkdownLite
         var border = new Border
         {
             Child = block,
+            CornerRadius = new CornerRadius(6),
             BorderThickness = new Thickness(1),
             Padding = new Thickness(8, 6, 8, 6),
             Margin = new Thickness(0, 2, 0, 6),
