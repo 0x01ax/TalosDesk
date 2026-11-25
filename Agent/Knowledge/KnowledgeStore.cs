@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -33,6 +34,14 @@ public sealed class KnowledgeStore
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
+    // 向量文件不缩进:上千维 float 逐个换行缩进能把文件撑大几倍,
+    // 读写都慢。正文 docs.json 保留缩进方便人看。
+    private static readonly JsonSerializerOptions VectorJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+    };
+
     // internal set:单测直接注入内存数据,不碰用户目录里的那份库。
     public List<KnowledgeDoc> Docs { get; internal set; } = new();
 
@@ -64,11 +73,22 @@ public sealed class KnowledgeStore
     }
 
     /// <summary>有没有资料(工具注册用,不加载全文)。</summary>
-    public static bool HasDocuments()
+    public static bool HasDocuments() => HasDocuments(DocsPath);
+
+    /// <summary>路径重载:单测落临时文件,不碰用户真实知识库。</summary>
+    internal static bool HasDocuments(string docsPath)
     {
         try
         {
-            return File.Exists(DocsPath) && File.ReadAllText(DocsPath).Contains("\"id\"", StringComparison.Ordinal);
+            if (!File.Exists(docsPath))
+                return false;
+
+            // 每轮对话都会问一次,不能整文件读:docs.json 可能几 MB。
+            // 首份资料的 id 就在文件开头,读前 8KB 足够判定。
+            using var stream = File.OpenRead(docsPath);
+            var buffer = new byte[8192];
+            var read = stream.Read(buffer, 0, buffer.Length);
+            return Encoding.UTF8.GetString(buffer, 0, read).Contains("\"id\"", StringComparison.Ordinal);
         }
         catch
         {
@@ -76,17 +96,36 @@ public sealed class KnowledgeStore
         }
     }
 
-    public void Save()
+    public void Save() => Save(Root);
+
+    /// <summary>路径重载:单测落临时目录,不碰用户真实知识库。</summary>
+    internal void Save(string root)
     {
         try
         {
-            Directory.CreateDirectory(Root);
-            File.WriteAllText(DocsPath, JsonSerializer.Serialize(Docs, JsonOptions));
-            File.WriteAllText(VectorsPath, JsonSerializer.Serialize(Vectors, JsonOptions));
+            Directory.CreateDirectory(root);
+            AtomicWrite(Path.Combine(root, "docs.json"), JsonSerializer.Serialize(Docs, JsonOptions));
+            AtomicWrite(Path.Combine(root, "vectors.json"), JsonSerializer.Serialize(Vectors, VectorJsonOptions));
         }
         catch (Exception ex)
         {
             AppLog.Write($"保存知识库失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>先落临时文件再改名:崩溃不会留半截 JSON 毁掉整库。</summary>
+    private static void AtomicWrite(string path, string text)
+    {
+        var tmp = path + ".tmp";
+        try
+        {
+            File.WriteAllText(tmp, text);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
         }
     }
 
@@ -169,9 +208,14 @@ public sealed class KnowledgeStore
         }
 
         var maxBm25 = local.Max(h => h.Score);
+        // 名字→id 一次建表:原来每个命中都 FirstOrDefault 扫全库,
+        // 命中数×资料数白扫。重名取第一份,和旧行为一致。
+        var byName = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var d in Docs)
+            byName.TryAdd(d.Name, d.Id);
         var fused = local.Select(h =>
         {
-            var key = KeyOf(h);
+            var key = KeyOf(h, byName);
             var bm25Norm = maxBm25 > 0 ? h.Score / maxBm25 : 0;
             if (!Vectors.TryGetValue(key, out var vector))
                 return h with { Score = bm25Norm * 0.5 };
@@ -195,11 +239,8 @@ public sealed class KnowledgeStore
         Save();
     }
 
-    private string KeyOf(KnowledgeHit hit)
-    {
-        var doc = Docs.FirstOrDefault(d => d.Name == hit.DocName);
-        return $"{doc?.Id}:{hit.ChunkIndex}";
-    }
+    internal static string KeyOf(KnowledgeHit hit, Dictionary<string, string> byName)
+        => byName.TryGetValue(hit.DocName, out var id) ? $"{id}:{hit.ChunkIndex}" : $":{hit.ChunkIndex}";
 
     internal static double Cosine(float[] a, float[] b)
     {
@@ -259,11 +300,14 @@ internal sealed class Bm25Index
     {
         const double k1 = 1.5, b = 0.75;
         var n = _entries.Count;
+        // 去重提到循环外:原来每个块都 Distinct 一遍查询词,
+        // 块数×词数白分配。
+        var tokens = queryTokens.Distinct().ToList();
 
         foreach (var entry in _entries)
         {
             var score = 0.0;
-            foreach (var token in queryTokens.Distinct())
+            foreach (var token in tokens)
             {
                 if (!entry.Tf.TryGetValue(token, out var tf))
                     continue;

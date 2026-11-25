@@ -155,15 +155,30 @@ public sealed class AppPreferences
 
     public void Save()
     {
+        // 原子写:先落临时文件再改名。半截 JSON 会让下次启动读偏好失败,
+        // 主题/宽度/键位全部回默认 —— 和 Settings/ChatStore 同一套防御。
+        if (SaveCore(FilePath))
+            Instance = this;
+    }
+
+    /// <summary>路径重载:单测落临时目录,不碰用户真实偏好。</summary>
+    internal bool SaveCore(string path)
+    {
+        var tmp = path + ".tmp";
         try
         {
-            System.IO.Directory.CreateDirectory(Directory);
-            File.WriteAllText(FilePath, ToJson());
-            Instance = this;
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                System.IO.Directory.CreateDirectory(dir);
+            File.WriteAllText(tmp, ToJson());
+            File.Move(tmp, path, overwrite: true);
+            return true;
         }
         catch (Exception ex)
         {
             AppLog.Write($"保存界面偏好失败: {ex.Message}");
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            return false;
         }
     }
 

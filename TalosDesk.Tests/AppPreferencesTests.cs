@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows.Input;
 using TalosDesk;
 using TalosDesk.Terminal;
@@ -31,6 +32,28 @@ public class AppPreferencesTests
         Assert.Equal(16, loaded.TerminalFontSize);
         Assert.Equal("light", loaded.Theme);
         Assert.Equal("Ctrl+Shift+N", loaded.Shortcuts["tab.new"]);
+    }
+
+    [Fact]
+    public void SaveCoreIsAtomicAndLeavesNoTempFile()
+    {
+        // 原子写:tmp+Move,写完不留临时文件;读回偏好不丢。
+        var path = Path.Combine(Path.GetTempPath(), "talos-prefs-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            var prefs = new AppPreferences { Theme = "light", TerminalFontSize = 16 };
+            Assert.True(prefs.SaveCore(path));
+            Assert.True(File.Exists(path));
+            Assert.False(File.Exists(path + ".tmp"));
+
+            var loaded = AppPreferences.FromJson(File.ReadAllText(path));
+            Assert.Equal("light", loaded.Theme);
+            Assert.Equal(16, loaded.TerminalFontSize);
+        }
+        finally
+        {
+            try { File.Delete(path); } catch { }
+        }
     }
 
     [Fact]
