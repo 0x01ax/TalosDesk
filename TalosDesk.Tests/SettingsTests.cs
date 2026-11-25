@@ -1,3 +1,4 @@
+using System.IO;
 using TalosDesk.Agent;
 using Xunit;
 
@@ -265,5 +266,31 @@ public class SettingsTests
         // EffectiveVisionEndpoint 回落到 ActiveEndpoint
         var ep = settings.EffectiveVisionEndpoint();
         Assert.Equal("sensenova-6.8-flash", ep.Model);
+    }
+
+    [Fact]
+    public void SaveIsAtomicAndLeavesNoTempFile()
+    {
+        // 走临时路径,不碰用户目录里的那份真配置。
+        var dir = Path.Combine(Path.GetTempPath(), "talos-settings-" + Guid.NewGuid().ToString("N")[..8]);
+        var path = Path.Combine(dir, "settings.json");
+        try
+        {
+            var settings = WithProvider("openai", "sk-atomic", "gpt-x");
+            settings.Save(path);
+
+            Assert.True(File.Exists(path));
+            Assert.False(File.Exists(path + ".tmp"));
+
+            // 再存一次:Move 覆盖已有文件不抛,读回来还是同一份。
+            settings.Save(path);
+            var loaded = Settings.FromJson(File.ReadAllText(path));
+            Assert.Equal("sk-atomic", loaded.Providers["openai"].ApiKey);
+            Assert.False(File.Exists(path + ".tmp"));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* 清不掉就算了 */ }
+        }
     }
 }

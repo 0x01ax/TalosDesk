@@ -1622,7 +1622,7 @@ public partial class AgentPanel : UserControl
         var bubble = new Border
         {
             Child = child,
-            CornerRadius = new CornerRadius(2),
+            CornerRadius = new CornerRadius(8),
             Padding = new Thickness(8, 6, 8, 6),
             Margin = mine ? new Thickness(24, 0, 0, 6) : new Thickness(0, 0, 6, 6),
             HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
@@ -1640,20 +1640,15 @@ public partial class AgentPanel : UserControl
     private int _activeTurn = -1;
 
     /// <summary>会话级裁判缓存:同一条命令不重复问;失败不缓存,网络恢复后还能再判。</summary>
-    private readonly Dictionary<string, CommandVerdict> _judgeCache = new();
+    private readonly JudgeCache _judgeCache = new();
 
     private async Task<CommandVerdict?> JudgeCachedAsync(string command, IChatClient client, CancellationToken ct)
     {
-        if (_judgeCache.TryGetValue(command, out var cached))
+        if (_judgeCache.TryGet(command, out var cached))
             return cached;
         var verdict = await CommandJudge.JudgeAsync(client, command, ct);
         if (verdict is not null)
-        {
-            // 会话级缓存也加上限:长会话命令千变万化,只增不减会慢慢吃内存。
-            if (_judgeCache.Count >= 512)
-                _judgeCache.Clear();
-            _judgeCache[command] = verdict;
-        }
+            _judgeCache.Add(command, verdict);
         return verdict;
     }
 
@@ -1824,7 +1819,7 @@ public partial class AgentPanel : UserControl
         var card = new Border
         {
             Child = stack,
-            CornerRadius = new CornerRadius(2),
+            CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
             Padding = new Thickness(10),
             Margin = new Thickness(0, 0, 8, 8),
@@ -1981,7 +1976,7 @@ public partial class AgentPanel : UserControl
             if (_pendingText.Length > 0)
             {
                 // Inlines 增量追加:只布局新增的 Run,不再全量重赋 Text 重排整段。
-                _block!.Inlines.Add(new Run(_pendingText.ToString()));
+                AppendRun(_block!, _pendingText.ToString());
                 _pendingText.Clear();
             }
             _panel.ScrollToEnd();
@@ -2052,6 +2047,7 @@ public partial class AgentPanel : UserControl
             Root = new Border
             {
                 Child = stack,
+                CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(10, 6, 10, 6),
                 Margin = new Thickness(0, 0, 8, 8),
@@ -2067,7 +2063,7 @@ public partial class AgentPanel : UserControl
             }
         }
 
-        public void Append(string piece) => _body.Inlines.Add(new Run(piece));
+        public void Append(string piece) => AppendRun(_body, piece);
 
         public void Collapse()
         {
@@ -2086,6 +2082,20 @@ public partial class AgentPanel : UserControl
         }
 
         private string RenderHeader() => (_expanded ? "▾ " : "▸ ") + _label;
+    }
+
+    /// <summary>
+    /// 流式追加一颗 Run;攒到 128 颗合并成一颗 —— 增量优势不变,
+    /// 长回答的排版树不会随字数一直膨胀。
+    /// </summary>
+    internal static void AppendRun(TextBlock block, string piece)
+    {
+        block.Inlines.Add(new Run(piece));
+        if (block.Inlines.Count < 128)
+            return;
+        var merged = block.Text;
+        block.Inlines.Clear();
+        block.Inlines.Add(new Run(merged));
     }
 
     // ---- 左缘拖拽调整宽度 ----

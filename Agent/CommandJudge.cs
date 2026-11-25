@@ -117,3 +117,35 @@ public static class CommandJudge
         _ => null,
     };
 }
+
+/// <summary>
+/// 会话级裁判缓存:同一条命令不重复问。带上限,长会话命令千变万化
+/// 只增不减会慢慢吃内存;满了淘汰最旧的一半而不是全清 ——
+/// 常用的那批命令留在缓存里,命中率不至于周期性归零。
+/// 失败判定不入缓存(调用方只存非 null),网络恢复后还能再判。
+/// </summary>
+public sealed class JudgeCache
+{
+    public const int Capacity = 512;
+
+    private readonly Dictionary<string, CommandVerdict> _map = new();
+    private readonly Queue<string> _order = new();
+
+    public int Count => _map.Count;
+
+    public bool TryGet(string command, out CommandVerdict verdict) =>
+        _map.TryGetValue(command, out verdict!);
+
+    public void Add(string command, CommandVerdict verdict)
+    {
+        if (_map.ContainsKey(command))
+            return;
+        if (_map.Count >= Capacity)
+        {
+            for (var i = 0; i < Capacity / 2 && _order.Count > 0; i++)
+                _map.Remove(_order.Dequeue());
+        }
+        _map[command] = verdict;
+        _order.Enqueue(command);
+    }
+}
