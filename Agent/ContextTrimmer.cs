@@ -3,9 +3,11 @@ namespace TalosDesk.Agent;
 /// <summary>
 /// 上下文窗口裁剪。把历史压进模型能吃的 token 预算里,免得长对话直接超限被接口拒。
 ///
-/// 安全边界:只从最前面丢「纯文本」消息(user、或不带工具调用的 assistant),
-/// 一旦碰到工具相关消息(带 ToolCalls 或 ToolCallId)就停手 —— 否则会拆散
+/// 安全边界:只丢「纯文本」消息(user、或不带工具调用的 assistant);
+/// 工具相关消息(带 ToolCalls 或 ToolCallId)整块保留 —— 否则会拆散
 /// tool_call 与它的 tool 结果,OpenAI/Anthropic 都会因孤儿 tool_call_id 报错。
+/// 碰到工具块不是停手,而是整块跳过继续往后找可丢的(运维对话开头就是工具链很常见);
+/// 最后一条永远不丢 —— 那是当前问题/最新进展,丢了模型就不知道在答什么。
 ///
 /// 纯函数,不碰网络,钉测试。
 /// </summary>
@@ -36,8 +38,28 @@ public static class ContextTrimmer
         return wide + (narrow + 3) / 4;
     }
 
-    private static int MessageTokens(ChatMessage m) =>
-        EstimateTokens(m.Content) + EstimateTokens(m.Reasoning);
+    /// <summary>
+    /// 一条消息实际会发出去的 token。口径与 Wire 一致:
+    /// Content 与 tool_calls 的参数都算(写文件类参数可能很大);
+    /// ThinkingRaw 算(Claude 多轮必须原样回传);Reasoning 不算(只展示不回传,
+    /// 算进去会虚高用量、提前触发压缩)。
+    /// 按消息缓存:历史消息入列后不再改,每步 WireHistory/裁剪/压缩都重算同一段文本是浪费。
+    /// </summary>
+    public static int MessageTokens(ChatMessage m) =>
+        TokenCache.GetValue(m, key => new System.Runtime.CompilerServices.StrongBox<int>(ComputeTokens(key))).Value;
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ChatMessage, System.Runtime.CompilerServices.StrongBox<int>> TokenCache = new();
+
+    private static int ComputeTokens(ChatMessage m)
+    {
+        var tokens = EstimateTokens(m.Content) + EstimateTokens(m.ThinkingRaw);
+        if (m.ToolCalls is { } calls)
+        {
+            foreach (var call in calls)
+                tokens += EstimateTokens(call.Function.Name) + EstimateTokens(call.Function.Arguments) + 8;
+        }
+        return tokens;
+    }
 
     /// <summary>这条能不能安全丢掉:纯 user,或不带任何工具关联的 assistant。</summary>
     private static bool Trimmable(ChatMessage m) =>
@@ -46,9 +68,28 @@ public static class ContextTrimmer
         && (m.Role == "user" || (m.Role == "assistant" && m.ToolCalls is null));
 
     /// <summary>
+    /// 工具块的结束下标(不含):带 ToolCalls 的 assistant + 紧随的 tool 结果算一块,
+    /// 孤立的 tool 结果连着也算一块。不是工具块返回原下标。
+    /// </summary>
+    private static int ToolBlockEnd(IReadOnlyList<ChatMessage> list, int start)
+    {
+        var m = list[start];
+        var isBlock = m.Role == "tool" || m.ToolCallId is not null
+            || (m.Role == "assistant" && m.ToolCalls is { Count: > 0 });
+        if (!isBlock)
+            return start;
+
+        var i = start + 1;
+        while (i < list.Count && (list[i].Role == "tool" || list[i].ToolCallId is not null))
+            i++;
+        return i;
+    }
+
+    /// <summary>
     /// 按上下文窗口裁剪历史,返回要发出去的消息(不含 system)。
     /// contextWindow 为空或 ≤0 时原样返回(不裁)。裁的时候从最前面丢可丢的纯文本消息,
-    /// 直到 system + 剩余历史落进「窗口 − 输出预留」的预算,或撞到不能丢的工具消息为止。
+    /// 碰到工具块整块跳过继续往后裁,直到落进「窗口 − 输出预留」的预算;
+    /// 最后一条永远保留。
     /// </summary>
     public static List<ChatMessage> Apply(
         IReadOnlyList<ChatMessage> history, string systemPrompt, int? contextWindow, int? maxOutputTokens)
@@ -64,14 +105,31 @@ public static class ContextTrimmer
 
         var systemTokens = EstimateTokens(systemPrompt);
         var total = systemTokens + list.Sum(MessageTokens);
+        if (total <= budget)
+            return list;
 
+        var drop = new bool[list.Count];
+        var any = false;
         var head = 0;
-        while (total > budget && head < list.Count && Trimmable(list[head]))
+        while (total > budget && head < list.Count - 1)
         {
-            total -= MessageTokens(list[head]);
-            head++;
+            if (Trimmable(list[head]))
+            {
+                total -= MessageTokens(list[head]);
+                drop[head] = true;
+                any = true;
+                head++;
+                continue;
+            }
+
+            var next = ToolBlockEnd(list, head);
+            if (next <= head)
+                break; // 既不可丢又不是工具块,没什么能做的了
+            head = next;
         }
 
-        return head == 0 ? list : list.Skip(head).ToList();
+        if (!any)
+            return list;
+        return list.Where((_, i) => !drop[i]).ToList();
     }
 }

@@ -11,6 +11,48 @@ public sealed record ChatDelta(string? Text, string? Thinking);
 public sealed record ChatUsage(int PromptTokens, int CompletionTokens);
 
 /// <summary>
+/// 模型接口回了非成功状态码。带状态码才能让上层分清:
+/// 429/5xx 是瞬时错误可退避重试,401/400 是配置/请求问题重试也没用。
+/// </summary>
+public sealed class ChatHttpException : Exception
+{
+    public int StatusCode { get; }
+
+    /// <summary>服务端 Retry-After 头(秒),给了就优先听它的。</summary>
+    public int? RetryAfterSeconds { get; }
+
+    public ChatHttpException(int statusCode, string body, int? retryAfterSeconds = null)
+        : base($"模型返回 {statusCode}: {body}")
+    {
+        StatusCode = statusCode;
+        RetryAfterSeconds = retryAfterSeconds;
+    }
+
+    public bool IsTransient => StatusCode == 429 || StatusCode >= 500;
+}
+
+/// <summary>
+/// 瞬时错误重试的判定与延时,纯函数钉测试。
+/// 只在还没收到任何流式增量时才能重 —— 半截回答已经上屏,重发会接出两份。
+/// </summary>
+public static class ChatRetry
+{
+    public const int MaxAttempts = 3;
+
+    /// <summary>限流/服务端错误/网络层异常算瞬时;超时不算(已经白等了一轮,再等代价太大)。</summary>
+    public static bool IsTransient(Exception ex) =>
+        ex is ChatHttpException { IsTransient: true }
+        || ex is HttpRequestException
+        || ex is System.IO.IOException;
+
+    /// <summary>退避延时:服务端 Retry-After 优先(夹在 1~30 秒),否则 1s/3s 递增。</summary>
+    public static TimeSpan DelayFor(int attempt, int? retryAfterSeconds) =>
+        retryAfterSeconds is int ra and > 0
+            ? TimeSpan.FromSeconds(Math.Clamp(ra, 1, 30))
+            : TimeSpan.FromSeconds(attempt <= 1 ? 1 : 3);
+}
+
+/// <summary>
 /// 对话客户端的统一形状。OpenAI 兼容与 Anthropic 协议各一个实现,
 /// 面板只认这个接口 —— 换厂商换协议都不用动对话循环。
 /// </summary>

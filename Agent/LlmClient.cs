@@ -196,10 +196,17 @@ public sealed class LlmClient : IChatClient
         {
             var body = await response.Content.ReadAsStringAsync(ct);
             if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"模型返回 {(int)response.StatusCode}: {Shorten(body)}");
+                throw new ChatHttpException((int)response.StatusCode, Shorten(body), RetryAfter(response));
             return body;
         }
     }
+
+    /// <summary>Retry-After 头(秒)。非数字/日期格式就不认,交给退避默认值。</summary>
+    internal static int? RetryAfter(HttpResponseMessage response) =>
+        response.Headers.TryGetValues("Retry-After", out var values)
+        && int.TryParse(values.FirstOrDefault(), out var seconds)
+            ? seconds
+            : null;
 
     // ---- 流式 ----
 
@@ -224,7 +231,7 @@ public sealed class LlmClient : IChatClient
             if (!response.IsSuccessStatusCode)
             {
                 var body = await response.Content.ReadAsStringAsync(deadline.Token);
-                throw new InvalidOperationException($"模型返回 {(int)response.StatusCode}: {Shorten(body)}");
+                throw new ChatHttpException((int)response.StatusCode, Shorten(body), RetryAfter(response));
             }
 
             var result = new ChatMessage { Role = "assistant" };
