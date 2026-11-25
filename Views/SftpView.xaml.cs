@@ -51,6 +51,15 @@ public partial class SftpView : UserControl
     private readonly HashSet<Border> _remoteSelection = new();
     private int _remoteAnchor = -1;
 
+    // 分块渲染:万文件目录一次性建几万颗视觉树会把 UI 冻住几秒。
+    // 首块同步上屏,其余用 15ms 定时器续块:两块之间调度队列空,
+    // 消息泵(输入/UIA 都走泵)必然能插进来 —— 连排 BeginInvoke
+    // 不管挂 Background 还是 ApplicationIdle 都会饿死泵消息。
+    // 世代号:切目录后旧块不能再往新清单里追加行。
+    private const int RowChunk = 200;
+    private int _localGen;
+    private int _remoteGen;
+
     public SftpView()
     {
         InitializeComponent();
@@ -246,6 +255,7 @@ public partial class SftpView : UserControl
         _localItems.Clear();
         _localSelection.Clear();
         _localAnchor = -1;
+        var gen = ++_localGen;
 
         DirectoryInfo info;
         try
@@ -266,26 +276,49 @@ public partial class SftpView : UserControl
         if (info.Parent is not null)
             LocalList.Children.Add(BuildLocalRow("..", true, "", info.Parent.FullName));
 
+        var specs = new List<(string Name, bool Dir, string Detail, string Path)>();
         try
         {
             foreach (var directory in info.GetDirectories().OrderBy(d => d.Name, StringComparer.CurrentCultureIgnoreCase))
-            {
-                var row = BuildLocalRow(directory.Name, true, "", directory.FullName);
-                LocalList.Children.Add(row);
-                _localItems.Add((row, directory.FullName, true));
-            }
+                specs.Add((directory.Name, true, "", directory.FullName));
 
             foreach (var file in info.GetFiles().OrderBy(f => f.Name, StringComparer.CurrentCultureIgnoreCase))
-            {
-                var row = BuildLocalRow(file.Name, false, HumanSize(file.Length), file.FullName);
-                LocalList.Children.Add(row);
-                _localItems.Add((row, file.FullName, false));
-            }
+                specs.Add((file.Name, false, HumanSize(file.Length), file.FullName));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             AddEmptyRow(LocalList, $"读不下去: {ex.Message}");
         }
+
+        AddLocalChunk(specs, 0, gen, System.Diagnostics.Stopwatch.StartNew());
+    }
+
+    private void AddLocalChunk(List<(string Name, bool Dir, string Detail, string Path)> specs, int start, int gen,
+        System.Diagnostics.Stopwatch sw)
+    {
+        if (gen != _localGen)
+            return;
+
+        var end = Math.Min(start + RowChunk, specs.Count);
+        for (var i = start; i < end; i++)
+        {
+            var s = specs[i];
+            var row = BuildLocalRow(s.Name, s.Dir, s.Detail, s.Path);
+            LocalList.Children.Add(row);
+            _localItems.Add((row, s.Path, s.Dir));
+        }
+
+        if (end < specs.Count)
+        {
+            var timer = new DispatcherTimer(DispatcherPriority.Background)
+            { Interval = TimeSpan.FromMilliseconds(15) };
+            timer.Tick += (_, _) => { timer.Stop(); AddLocalChunk(specs, end, gen, sw); };
+            timer.Start();
+            return;
+        }
+
+        if (specs.Count > RowChunk)
+            AppLog.Write($"SFTP 本机列表 {specs.Count} 行分块渲染完成 {sw.ElapsedMilliseconds}ms");
     }
 
     private Border BuildLocalRow(string name, bool isDirectory, string detail, string fullPath)
@@ -533,6 +566,7 @@ public partial class SftpView : UserControl
         _remoteItems.Clear();
         _remoteSelection.Clear();
         _remoteAnchor = -1;
+        var gen = ++_remoteGen;
 
         IReadOnlyList<SftpEntry> entries;
         try
@@ -553,14 +587,37 @@ public partial class SftpView : UserControl
             RemoteList.Children.Add(BuildRemoteRow("..", true, "", parent, isParent: true));
         }
 
-        foreach (var entry in entries)
+        AddRemoteChunk(entries, 0, gen, System.Diagnostics.Stopwatch.StartNew());
+
+        SetStatus($"{_remotePath} · {entries.Count} 项");
+    }
+
+    private void AddRemoteChunk(IReadOnlyList<SftpEntry> entries, int start, int gen,
+        System.Diagnostics.Stopwatch sw)
+    {
+        if (gen != _remoteGen)
+            return;
+
+        var end = Math.Min(start + RowChunk, entries.Count);
+        for (var i = start; i < end; i++)
         {
+            var entry = entries[i];
             var row = BuildRemoteRow(entry.Name, entry.IsDirectory, entry.SizeText, entry.FullPath, entry);
             RemoteList.Children.Add(row);
             _remoteItems.Add((row, entry));
         }
 
-        SetStatus($"{_remotePath} · {entries.Count} 项");
+        if (end < entries.Count)
+        {
+            var timer = new DispatcherTimer(DispatcherPriority.Background)
+            { Interval = TimeSpan.FromMilliseconds(15) };
+            timer.Tick += (_, _) => { timer.Stop(); AddRemoteChunk(entries, end, gen, sw); };
+            timer.Start();
+            return;
+        }
+
+        if (entries.Count > RowChunk)
+            AppLog.Write($"SFTP 远端列表 {entries.Count} 行分块渲染完成 {sw.ElapsedMilliseconds}ms");
     }
 
     private Border BuildRemoteRow(string name, bool isDirectory, string detail, string fullPath, SftpEntry? entry = null,
