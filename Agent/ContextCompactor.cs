@@ -37,7 +37,7 @@ public static class ContextCompactor
         if (budget <= 0)
             return false;
 
-        var used = ContextTrimmer.EstimateTokens(systemPrompt)
+        var used = ContextTrimmer.PromptTokens(systemPrompt)
             + history.Sum(ContextTrimmer.MessageTokens);
 
         return used > budget * Threshold;

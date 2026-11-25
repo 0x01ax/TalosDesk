@@ -137,4 +137,61 @@ public class ChatStoreTests
         var ids = Enumerable.Range(0, 50).Select(_ => ChatStore.NewId()).ToList();
         Assert.Equal(ids.Count, ids.Distinct().Count());
     }
+
+    [Fact]
+    public void ListReflectsResavedTitleNotStaleCache()
+    {
+        // 摘要缓存必须被 Save 主动失效:同 id 改标题后再 List 不能拿旧的。
+        var id = "test-" + Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            ChatStore.Save(new ChatSession
+            {
+                Id = id,
+                Title = "旧标题",
+                Messages = new List<ChatMessage> { new() { Role = "user", Content = "问" } },
+            });
+            Assert.Contains(ChatStore.List(), s => s.Id == id && s.Title == "旧标题");
+
+            ChatStore.Save(new ChatSession
+            {
+                Id = id,
+                Title = "新标题",
+                Messages = new List<ChatMessage>
+                {
+                    new() { Role = "user", Content = "问" },
+                    new() { Role = "assistant", Content = "答" },
+                },
+            });
+            Assert.Contains(ChatStore.List(), s => s.Id == id && s.Title == "新标题" && s.MessageCount == 2);
+            Assert.DoesNotContain(ChatStore.List(), s => s.Id == id && s.Title == "旧标题");
+        }
+        finally
+        {
+            ChatStore.Delete(id);
+        }
+    }
+
+    [Fact]
+    public void SaveIsAtomicAndLeavesNoTempFile()
+    {
+        var id = "test-" + Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            ChatStore.Save(new ChatSession
+            {
+                Id = id,
+                Title = "原子写",
+                Messages = new List<ChatMessage> { new() { Role = "user", Content = "问" } },
+            });
+
+            // 临时文件必须已被 Move 掉,不留尾巴。
+            Assert.True(File.Exists(Path.Combine(ChatStore.Directory, id + ".json")));
+            Assert.False(File.Exists(Path.Combine(ChatStore.Directory, id + ".json.tmp")));
+        }
+        finally
+        {
+            ChatStore.Delete(id);
+        }
+    }
 }
