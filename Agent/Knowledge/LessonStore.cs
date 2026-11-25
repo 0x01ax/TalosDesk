@@ -1,0 +1,188 @@
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace TalosDesk.Agent.Knowledge;
+
+/// <summary>一条习得守则:助手在使用中沉淀的「以后该怎么做」。</summary>
+public sealed class Lesson
+{
+    public string Id { get; set; } = "";
+    public string Text { get; set; } = "";
+    public DateTime AddedUtc { get; set; }
+
+    /// <summary>停用而不删除:某条守则不合适时先关掉,就是最轻的回滚。</summary>
+    public bool Enabled { get; set; } = true;
+}
+
+/// <summary>
+/// 习得守则库:Agent 自我升级的行为层。
+///
+/// 与知识库的分工 —— 知识库存「事实与文档」(排障结论、配置手册),
+/// 守则库存「策略与偏好」(用户纠正过的做法、验证有效的步骤顺序)。
+/// 守则会在拼装系统提示词时注入,直接改变助手后续的行为。
+///
+/// 落盘 %APPDATA%\TalosDesk\knowledge\lessons.json;每条可停用/删除 = 可回滚。
+/// </summary>
+public sealed class LessonStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    public List<Lesson> Lessons { get; internal set; } = new();
+
+    /// <summary>启用守则上限:守则全量注入系统提示,无限增长会挤占上下文窗口。</summary>
+    public const int MaxActive = 50;
+
+    public int ActiveCount => Lessons.Count(l => l.Enabled);
+
+    private static string FilePath => System.IO.Path.GetFullPath(
+        System.IO.Path.Combine(KnowledgeStore.Root, "..", "lessons.json"));
+
+    public static LessonStore Load()
+    {
+        var store = new LessonStore();
+        try
+        {
+            if (File.Exists(FilePath))
+                store.Lessons = JsonSerializer.Deserialize<List<Lesson>>(File.ReadAllText(FilePath), JsonOptions) ?? new();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"读取习得守则失败: {ex.Message}");
+        }
+        return store;
+    }
+
+    /// <summary>启用中的守则条数(提示词是否注入用,不加载全文)。</summary>
+    public static bool HasActive()
+    {
+        try
+        {
+            // 文件存在且含有启用的守则就算有;此处只读头不够(要判 enabled),文件很小,整读。
+            return File.Exists(FilePath) && Load().Lessons.Any(l => l.Enabled && l.Text.Trim().Length > 0);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public void Save() => Save(FilePath);
+
+    internal void Save(string path)
+    {
+        try
+        {
+            var dir = System.IO.Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+            var tmp = path + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(Lessons, JsonOptions));
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"保存习得守则失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>新增一条守则;同文本(去空白、忽略大小写)幂等返回 false。</summary>
+    public bool Add(string text) => Add(text, FilePath);
+
+    internal bool Add(string text, string path)
+    {
+        var clean = Normalize(text);
+        if (clean.Length == 0)
+            return false;
+        // 完全相同(规范化后)或近乎重复(二元组 Jaccard ≥ 0.8)都视为已有,不重复记。
+        // 只抓近乎重复;真正的语义合并不做 —— 没 embedding 时不可靠,误并两条不同守则更糟。
+        if (Lessons.Any(l => l.Enabled && IsDuplicate(l.Text, clean)))
+            return false;
+
+        Lessons.Add(new Lesson
+        {
+            Id = Guid.NewGuid().ToString("N")[..12],
+            // 存原文(保留标点),规范化只用于比较。
+            Text = text.Trim(),
+            AddedUtc = DateTime.UtcNow,
+            Enabled = true,
+        });
+        Save(path);
+        return true;
+    }
+
+    private static bool IsDuplicate(string existing, string normalizedNew)
+    {
+        var old = Normalize(existing);
+        return old.Equals(normalizedNew, StringComparison.OrdinalIgnoreCase)
+            || Similarity(old, normalizedNew) >= 0.8;
+    }
+
+    /// <summary>规范化:去空白与标点、转小写,让「同义不同写法」能比到一起。</summary>
+    private static string Normalize(string text)
+    {
+        var builder = new StringBuilder();
+        foreach (var c in text.Trim())
+            if (!char.IsWhiteSpace(c) && !char.IsPunctuation(c))
+                builder.Append(char.ToLowerInvariant(c));
+        return builder.ToString();
+    }
+
+    /// <summary>字符二元组 Jaccard 相似度(0~1)。近似去重用,不引入 embedding 依赖。</summary>
+    internal static double Similarity(string a, string b)
+    {
+        var x = Bigrams(a);
+        var y = Bigrams(b);
+        if (x.Count == 0 || y.Count == 0)
+            return 0;
+        var inter = x.Intersect(y).Count();
+        var union = x.Count + y.Count - inter;
+        return union == 0 ? 0 : (double)inter / union;
+    }
+
+    private static HashSet<string> Bigrams(string text)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i + 1 < text.Length; i++)
+            set.Add(text.Substring(i, 2));
+        return set;
+    }
+
+    public void Remove(string id)
+    {
+        Lessons.RemoveAll(l => l.Id == id);
+        Save();
+    }
+
+    public void SetEnabled(string id, bool enabled)
+    {
+        if (Lessons.FirstOrDefault(l => l.Id == id) is { } lesson)
+        {
+            lesson.Enabled = enabled;
+            Save();
+        }
+    }
+
+    /// <summary>注入系统提示词的那一段;没有启用守则时返回空串。</summary>
+    public string BuildPromptSection()
+    {
+        var active = Lessons.Where(l => l.Enabled && l.Text.Trim().Length > 0).ToList();
+        if (active.Count == 0)
+            return string.Empty;
+
+        var builder = new StringBuilder();
+        builder.AppendLine();
+        builder.AppendLine("你在以往使用中沉淀了以下守则(来自用户的纠正与验证有效的经验),后续一律遵守:");
+        foreach (var lesson in active)
+            builder.AppendLine($"- {lesson.Text}");
+        return builder.ToString();
+    }
+}
+

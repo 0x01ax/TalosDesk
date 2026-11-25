@@ -18,8 +18,26 @@ public static class EmbeddingClient
     public static async Task<float[][]> EmbedAsync(Settings settings, IReadOnlyList<string> texts, CancellationToken ct)
     {
         var result = new float[texts.Count][];
+        if (texts.Count == 0)
+            return result;
 
-        for (var offset = 0; offset < texts.Count; offset += 16)
+        // 分批(16 条/批)并行送,限流 3 路 —— 部分服务对单请求条数与并发都有限。
+        // 大文档入库不再一批一批干等。
+        var offsets = Enumerable.Range(0, (texts.Count + 15) / 16).Select(i => i * 16);
+        using var gate = new SemaphoreSlim(3);
+        await Task.WhenAll(offsets.Select(offset => EmbedBatchAsync(settings, texts, offset, result, gate, ct)));
+
+        // 缺的块补零向量,调用方按下标取不会越界。
+        for (var i = 0; i < result.Length; i++)
+            result[i] ??= Array.Empty<float>();
+        return result;
+    }
+
+    private static async Task EmbedBatchAsync(
+        Settings settings, IReadOnlyList<string> texts, int offset, float[][] result, SemaphoreSlim gate, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
         {
             var batch = texts.Skip(offset).Take(16).ToList();
             var payload = new JsonObject
@@ -62,11 +80,10 @@ public static class EmbeddingClient
                     result[offset + index] = vector;
             }
         }
-
-        // 缺的块补零向量,调用方按下标取不会越界。
-        for (var i = 0; i < result.Length; i++)
-            result[i] ??= Array.Empty<float>();
-        return result;
+        finally
+        {
+            gate.Release();
+        }
     }
 
     private static string Shorten(string text) =>
@@ -109,7 +126,7 @@ public static class KnowledgeTool
             if (args.TryGetProperty("top_k", out var k) && k.TryGetInt32(out var kv))
                 topK = Math.Clamp(kv, 1, 10);
 
-            var store = KnowledgeStore.Load();
+            var store = KnowledgeStore.LoadShared();
             var hits = await store.SearchAsync(query!, settings, topK, ct);
             if (hits.Count == 0)
                 return "(知识库里没有相关内容)";

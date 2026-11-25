@@ -12,6 +12,9 @@ public sealed class KnowledgeDoc
     public string Name { get; set; } = "";
     public DateTime AddedUtc { get; set; }
     public List<string> Chunks { get; set; } = new();
+
+    /// <summary>原文内容指纹(SHA256)。重复导入同内容时靠它幂等去重。</summary>
+    public string ContentHash { get; set; } = "";
 }
 
 /// <summary>一条命中:出处 + 块文本 + 分数。</summary>
@@ -49,6 +52,7 @@ public sealed class KnowledgeStore
     public Dictionary<string, float[]> Vectors { get; internal set; } = new();
 
     private Bm25Index? _index;
+    private readonly object _indexGate = new();
 
     public static string Root => Path.Combine(Settings.Directory, "knowledge", "default");
 
@@ -70,6 +74,40 @@ public sealed class KnowledgeStore
             AppLog.Write($"读取知识库失败: {ex.Message}");
         }
         return store;
+    }
+
+    // ---- 进程级共享缓存(检索是高频路径) ----
+    private static KnowledgeStore? _shared;
+    private static DateTime _sharedStamp;
+    private static readonly object SharedGate = new();
+
+    /// <summary>
+    /// 检索用的共享实例:按文件最后写入时间失效,BM25 索引随实例复用 ——
+    /// 每轮 search_knowledge 不再全量读盘 + 重建索引。
+    /// 只读检索走这里;写入请用 <see cref="Load"/> 独立实例(写盘会失效缓存)。
+    /// </summary>
+    public static KnowledgeStore LoadShared()
+    {
+        var docs = StampOf(DocsPath);
+        var vectors = StampOf(VectorsPath);
+        var latest = docs > vectors ? docs : vectors;
+        lock (SharedGate)
+        {
+            if (_shared is not null && _sharedStamp == latest)
+                return _shared;
+            var store = Load();
+            _shared = store;
+            _sharedStamp = latest;
+            return store;
+        }
+    }
+
+    private static DateTime StampOf(string path) =>
+        File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.MinValue;
+
+    private static void InvalidateShared()
+    {
+        lock (SharedGate) { _shared = null; _sharedStamp = DateTime.MinValue; }
     }
 
     /// <summary>有没有资料(工具注册用,不加载全文)。</summary>
@@ -106,6 +144,9 @@ public sealed class KnowledgeStore
             Directory.CreateDirectory(root);
             AtomicWrite(Path.Combine(root, "docs.json"), JsonSerializer.Serialize(Docs, JsonOptions));
             AtomicWrite(Path.Combine(root, "vectors.json"), JsonSerializer.Serialize(Vectors, VectorJsonOptions));
+            // 写到了真实库 → 共享缓存下次重读,新资料才能被后续检索命中。
+            if (string.Equals(Path.GetFullPath(root), Path.GetFullPath(Root), StringComparison.OrdinalIgnoreCase))
+                InvalidateShared();
         }
         catch (Exception ex)
         {
@@ -129,18 +170,28 @@ public sealed class KnowledgeStore
         }
     }
 
-    public KnowledgeDoc AddDocument(string name, string text)
+    public KnowledgeDoc AddDocument(string name, string text) => AddDocument(name, text, Root);
+
+    /// <summary>路径重载:单测落临时目录,不碰用户真实知识库。</summary>
+    internal KnowledgeDoc AddDocument(string name, string text, string root)
     {
+        // 同内容重复导入:幂等返回已有那份,不堆第二份、不重算向量。
+        var hash = DocumentParser.ContentHash(text);
+        var existing = Docs.FirstOrDefault(d => d.ContentHash.Length > 0 && d.ContentHash == hash);
+        if (existing is not null)
+            return existing;
+
         var doc = new KnowledgeDoc
         {
             Id = Guid.NewGuid().ToString("N")[..12],
             Name = name,
             AddedUtc = DateTime.UtcNow,
             Chunks = Chunker.Split(text).ToList(),
+            ContentHash = hash,
         };
         Docs.Add(doc);
         _index = null;
-        Save();
+        Save(root);
         return doc;
     }
 
@@ -171,12 +222,20 @@ public sealed class KnowledgeStore
         if (Docs.Count == 0)
             return Array.Empty<KnowledgeHit>();
 
-        _index ??= Bm25Index.Build(Docs);
-        var tokens = Chunker.Tokenize(query);
+        // 共享实例会被多个检索线程并发用:索引构建加锁,建好后 _entries 只读可并行打分。
+        if (_index is null)
+        {
+            lock (_indexGate) { _index ??= Bm25Index.Build(Docs); }
+        }
+        var index = _index;
+        var tokens = Chunker.Tokenize(query).ToList();
+        // 同义说法扩展:跨语言/跨叫法召回(「重启」也命中 reboot)。只增不改,原查询词照常打分。
+        foreach (var extra in Synonyms.Expand(query))
+            tokens.AddRange(Chunker.Tokenize(extra));
         if (tokens.Count == 0)
             return Array.Empty<KnowledgeHit>();
 
-        return _index.Score(tokens)
+        return index.Score(tokens)
             .Where(h => h.Score > 0)
             .OrderByDescending(h => h.Score)
             .Take(topK)
