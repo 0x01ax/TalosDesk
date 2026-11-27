@@ -67,24 +67,37 @@ public sealed class SessionTab
     /// </summary>
     public event Action<SessionTab>? SshConnected;
 
-    /// <summary>「SSH 连上了」这件事已经报过没有。</summary>
-    private bool _sshConnectedRaised;
+    /// <summary>SSH 已认证连接断开;文件面板必须在此时释放。</summary>
+    public event Action<SessionTab>? SshDisconnected;
 
-    /// <summary>
-    /// 报一次「SSH 连上了」。
-    ///
-    /// 【为什么要有这个护栏】
-    /// 订阅之后还要补查一次状态,而补查和事件本身可能撞上 ——
-    /// 同一件事报两遍,文件面板就会连两次 SFTP。
-    /// 所以用一个标志保证只报一次。
-    /// </summary>
-    private void RaiseSshConnected()
+    /// <summary>每次 SSH 认证成功递增,重连后会重新自动挂载文件面板。</summary>
+    public int ConnectionGeneration => Volatile.Read(ref _connectionGeneration);
+
+    private int _connectionGeneration;
+    private int _lastConnectedPaneGeneration = -1;
+    private int _lastDisconnectedPaneGeneration = -1;
+
+    private void RaiseSshConnected(TerminalPane pane)
     {
-        if (_sshConnectedRaised)
+        var generation = pane.ConnectionGeneration;
+        if (generation <= _lastConnectedPaneGeneration)
             return;
 
-        _sshConnectedRaised = true;
+        _lastConnectedPaneGeneration = generation;
+        _lastDisconnectedPaneGeneration = -1;
+        Interlocked.Increment(ref _connectionGeneration);
         SshConnected?.Invoke(this);
+    }
+
+    private void RaiseSshDisconnected(TerminalPane pane)
+    {
+        var generation = pane.ConnectionGeneration;
+        if (generation <= _lastDisconnectedPaneGeneration)
+            return;
+
+        _lastDisconnectedPaneGeneration = generation;
+        DetachFilePane();
+        SshDisconnected?.Invoke(this);
     }
 
     public string Title { get; set; }
@@ -154,14 +167,15 @@ public sealed class SessionTab
         {
             Ssh = options;
 
-            _terminal.Connected += _ => RaiseSshConnected();
+            _terminal.Connected += RaiseSshConnected;
+            _terminal.Disconnected += RaiseSshDisconnected;
 
             // 【补查一次】
             //
             // 连接是在后台线程上建的,可能比这里订阅还快(比如连的是本机)。
             // 那时事件已经发出去,订阅再也收不到 —— 所以订阅之后补查一下状态。
             if (_terminal.IsConnected)
-                RaiseSshConnected();
+                RaiseSshConnected(_terminal);
         }
 
         InitRoot();
@@ -173,6 +187,8 @@ public sealed class SessionTab
             // 本机 shell 退出是正常收工,不标。重连成功后由 Revived 撤掉。
             if (!p.IsLocal)
             {
+                if (Ssh is not null)
+                    RaiseSshDisconnected(p);
                 IsDisconnected = true;
                 DisconnectReason = "连接已断开,可回车或 Ctrl+Shift+R 原地重连";
             }
@@ -331,7 +347,10 @@ public sealed class SessionTab
         if (_filePane is null)
             return;
 
-        _root.Children.Remove(_filePane);
+        var pane = _filePane;
+        _filePane = null;
+        (pane as IDisposable)?.Dispose();
+        _root.Children.Remove(pane);
 
         // 撤掉分隔条。
         for (var i = _root.Children.Count - 1; i >= 0; i--)
@@ -375,10 +394,9 @@ public sealed class SessionTab
 
     public void Close()
     {
-        // 文件面板自己开了一条 SFTP 连接,得把它断掉 ——
+        // 文件面板自己开了一条 SFTP 连接,得连 lifetime 一起释放 ——
         // 不然会话关了,那条连接还挂着,服务端的会话表里一直留着。
-        if (_filePane is Views.SessionFilePane filePane)
-            filePane.Disconnect();
+        DetachFilePane();
 
         _remote?.Dispose();
         foreach (var pane in _panes)

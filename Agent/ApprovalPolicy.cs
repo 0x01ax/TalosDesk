@@ -60,6 +60,10 @@ public static class ApprovalPolicy
         if (IsReadOnlyTool(toolName))
             return false;
 
+        // SFTP 是结构化文件操作,不套 shell 危险正则;除列目录/读文本外,三档一律人工确认。
+        if (toolName.StartsWith("sftp_", StringComparison.Ordinal))
+            return true;
+
         return mode switch
         {
             ApprovalMode.Manual => true,
@@ -88,7 +92,7 @@ public static class ApprovalPolicy
         "run_command" => !IsReadOnlyCommand(payload ?? ""),
         "disconnect_session" => true,
         // 删主机/删规则/停隧道都不可撤销或影响在用的链路,智能档也拦一道。
-        "delete_host" or "remove_forward" or "stop_forward" or "sftp_delete" => true,
+        "delete_host" or "remove_forward" or "stop_forward" => true,
         _ => !IsLightTouchTool(toolName),
     };
 

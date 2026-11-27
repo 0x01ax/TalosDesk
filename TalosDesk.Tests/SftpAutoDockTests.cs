@@ -18,16 +18,15 @@ namespace TalosDesk.Tests;
 ///
 /// 没装 python 或 paramiko 时整组空转,和实机测试一个路子。
 /// </summary>
+[Collection("KnownHosts")]
 public class SftpAutoDockTests
 {
     private const string Password = "talos-stub";
 
-    [Fact]
+    [ParamikoFact]
     public void ProbeFindsSupportedServer()
     {
         using var stub = StubSftp.Start();
-        if (stub is null)
-            return;
 
         var options = new SshOptions
         {
@@ -35,18 +34,16 @@ public class SftpAutoDockTests
             Port = stub.Port,
             User = "root",
             Password = Password,
-            VerifyHostKey = false,
+            KnownFingerprint = TestHostKey.Fingerprint,
         };
 
         Assert.Equal(SftpSupport.Supported, SftpCapability.Probe(options));
     }
 
-    [Fact]
+    [ParamikoFact]
     public void ProbeFindsServerWithoutSftp()
     {
         using var stub = StubSftp.Start(noSftp: true);
-        if (stub is null)
-            return;
 
         var options = new SshOptions
         {
@@ -54,7 +51,7 @@ public class SftpAutoDockTests
             Port = stub.Port,
             User = "root",
             Password = Password,
-            VerifyHostKey = false,
+            KnownFingerprint = TestHostKey.Fingerprint,
         };
 
         // 关键:不能是 Failed —— Failed 表示连不上,Unsupported 才表示"这台设备不提供文件服务"。
@@ -77,51 +74,76 @@ public class SftpAutoDockTests
             Port = port,
             User = "root",
             Password = Password,
-            VerifyHostKey = false,
+            KnownFingerprint = TestHostKey.Fingerprint,
         };
 
         Assert.Equal(SftpSupport.Failed, SftpCapability.Probe(options));
     }
 
-    [Fact]
+    [ParamikoFact]
     public void UnsupportedHostIsRememberedSoWeDoNotProbeAgain()
     {
         using var stub = StubSftp.Start(noSftp: true);
-        if (stub is null)
-            return;
 
         var prefs = AppPreferences.Instance;
-        var before = prefs.IsSftpUnsupported("127.0.0.1", stub.Port);
-        Assert.False(before);
-
         var options = new SshOptions
         {
             Host = "127.0.0.1",
             Port = stub.Port,
             User = "root",
             Password = Password,
-            VerifyHostKey = false,
+            KnownFingerprint = TestHostKey.Fingerprint,
         };
+        var endpoint = EndpointIdentity.Create(options.ToConnectOptions(), TestHostKey.Fingerprint);
+        Assert.False(prefs.IsSftpUnsupported(endpoint));
 
         Assert.Equal(SftpSupport.Unsupported, SftpCapability.Probe(options));
+        Assert.True(prefs.IsSftpUnsupported(endpoint));
+        Assert.False(prefs.IsSftpUnsupported(endpoint with { User = "other" }));
+        Assert.False(prefs.IsSftpUnsupported(endpoint with { HostKeyFingerprint = "SHA256:different" }));
 
-        prefs.MarkSftpUnsupported(options.Host, options.Port);
-        Assert.True(prefs.IsSftpUnsupported(options.Host, options.Port));
-
-        // 缓存生效之后,再探一次应该直接给结论,不再去连服务端。
+        // 缓存生效之后,再探一次直接给结论,不再去连服务端。
         Assert.Equal(SftpSupport.Unsupported, SftpCapability.Probe(options));
+        var cached = Assert.Single(prefs.SftpUnsupportedEndpoints, entry => entry.CacheKey == endpoint.CacheKey);
+        Assert.Equal(endpoint.User, cached.User);
+        Assert.Equal(endpoint.HostKeyFingerprint, cached.HostKeyFingerprint);
+        Assert.NotEmpty(cached.ServerVersion);
+        Assert.InRange(cached.ExpiresUtc, DateTime.UtcNow.AddDays(29), DateTime.UtcNow.AddDays(31));
 
-        prefs.ClearSftpUnsupported(options.Host, options.Port);
-        Assert.False(prefs.IsSftpUnsupported(options.Host, options.Port));
+        Assert.True(prefs.ClearSftpUnsupported(options.Host, options.Port));
+        Assert.False(prefs.IsSftpUnsupported(endpoint));
     }
 
     [Fact]
+    public async Task ProbeCancellationDoesNotCreateCacheEntry()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var options = new SshOptions
+        {
+            Host = "127.0.0.1",
+            Port = port,
+            User = "root",
+            Password = Password,
+            KnownFingerprint = TestHostKey.Fingerprint,
+        };
+        var endpoint = EndpointIdentity.Create(options.ToConnectOptions(), TestHostKey.Fingerprint);
+        using var cancellation = new CancellationTokenSource();
+        var probe = SftpCapability.ProbeAsync(options, null, cancellation.Token);
+        using var accepted = await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probe);
+        Assert.False(AppPreferences.Instance.IsSftpUnsupported(endpoint));
+        listener.Stop();
+    }
+
+    [ParamikoFact]
     public void SftpClientCanListAndTransferFiles()
     {
         using var stub = StubSftp.Start();
-        if (stub is null)
-            return;
-
         stub.WriteFile("hello.txt", "talos-sftp-ok");
         stub.MakeDirectory("subdir");
 
@@ -131,10 +153,11 @@ public class SftpAutoDockTests
             Port = stub.Port,
             User = "root",
             Password = Password,
-            VerifyHostKey = false,
+            KnownFingerprint = TestHostKey.Fingerprint,
         };
 
-        using var client = SftpClient.Open(options.ToConnectOptions());
+        using var client = SftpClient.Open(options.ToConnectOptions(), null, CancellationToken.None,
+            TransferTicketStore.CreateInMemory());
 
         var entries = client.ListDirectory("/");
         Assert.Contains(entries, e => e.Name == "hello.txt" && !e.IsDirectory);
@@ -154,12 +177,10 @@ public class SftpAutoDockTests
         }
     }
 
-    [Fact]
+    [ParamikoFact]
     public void SftpClientCanUploadAndCreateDirectories()
     {
         using var stub = StubSftp.Start();
-        if (stub is null)
-            return;
 
         var options = new SshOptions
         {
@@ -167,10 +188,11 @@ public class SftpAutoDockTests
             Port = stub.Port,
             User = "root",
             Password = Password,
-            VerifyHostKey = false,
+            KnownFingerprint = TestHostKey.Fingerprint,
         };
 
-        using var client = SftpClient.Open(options.ToConnectOptions());
+        using var client = SftpClient.Open(options.ToConnectOptions(), null, CancellationToken.None,
+            TransferTicketStore.CreateInMemory());
 
         // 建远端目录 —— 拖一个本机目录上去时要用。
         client.CreateDirectory("/dragged");
@@ -219,14 +241,21 @@ internal sealed class StubSftp : IDisposable
     /// <summary>假服务端的密码,两边必须一致。</summary>
     public const string Password = "talos-stub";
 
-    public static StubSftp? Start(bool noSftp = false, [CallerFilePath] string sourceFile = "")
+    public static StubSftp Start(bool noSftp = false, bool extendedData = false, bool readdirFailure = false,
+        bool renameFailure = false, bool noLstat = false, bool noPosixRename = false,
+        bool noLink = false, int? readFailureAfter = null, bool maliciousNames = false,
+        bool fakeSymlink = false, bool noHash = false, int? writeFailureAfter = null,
+        bool hashUnsupported = false, [CallerFilePath] string sourceFile = "")
     {
+        ParamikoIntegration.EnsureAvailable();
         var script = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(sourceFile)!, "..", "tools", "stub_sftp_server.py"));
         if (!File.Exists(script))
-            return null;
+            throw new InvalidOperationException($"找不到假 SFTP 服务端脚本: {script}");
 
         var root = Path.Combine(Path.GetTempPath(), "talos-sftp-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
+        var hostKey = Path.Combine(root, "host-key.pem");
+        File.WriteAllText(hostKey, TestHostKey.PrivateKeyPem);
 
         Process process;
         try
@@ -248,16 +277,47 @@ internal sealed class StubSftp : IDisposable
             startInfo.ArgumentList.Add(Path.Combine(root, "port.txt"));
             startInfo.ArgumentList.Add("--password");
             startInfo.ArgumentList.Add(Password);
+            startInfo.ArgumentList.Add("--host-key");
+            startInfo.ArgumentList.Add(hostKey);
             if (noSftp)
                 startInfo.ArgumentList.Add("--no-sftp");
+            if (extendedData)
+                startInfo.ArgumentList.Add("--extended-data");
+            if (readdirFailure)
+                startInfo.ArgumentList.Add("--readdir-failure");
+            if (renameFailure)
+                startInfo.ArgumentList.Add("--rename-failure");
+            if (noLstat)
+                startInfo.ArgumentList.Add("--no-lstat");
+            if (noPosixRename)
+                startInfo.ArgumentList.Add("--no-posix-rename");
+            if (noLink)
+                startInfo.ArgumentList.Add("--no-link");
+            if (readFailureAfter is int failures)
+            {
+                startInfo.ArgumentList.Add("--read-failure-after");
+                startInfo.ArgumentList.Add(failures.ToString());
+            }
+            if (maliciousNames)
+                startInfo.ArgumentList.Add("--malicious-names");
+            if (fakeSymlink)
+                startInfo.ArgumentList.Add("--fake-symlink");
+            if (noHash)
+                startInfo.ArgumentList.Add("--no-hash");
+            if (writeFailureAfter is int writeFailures)
+            {
+                startInfo.ArgumentList.Add("--write-failure-after");
+                startInfo.ArgumentList.Add(writeFailures.ToString());
+            }
+            if (hashUnsupported)
+                startInfo.ArgumentList.Add("--hash-unsupported");
 
             process = Process.Start(startInfo)!;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            // 机器上没有 python:和实机测试一样空转,不当失败。
             try { Directory.Delete(root, true); } catch (Exception) { }
-            return null;
+            throw new InvalidOperationException("无法启动本机 Python 假 SFTP 服务端", ex);
         }
 
         // 端口 0 让系统挑一个,服务端把实际端口写回来。
@@ -266,6 +326,11 @@ internal sealed class StubSftp : IDisposable
         {
             if (File.Exists(portFile) && int.TryParse(File.ReadAllText(portFile).Trim(), out var port) && port > 0)
                 return new StubSftp(process, port, root);
+            if (process.HasExited)
+            {
+                var error = process.StandardError.ReadToEnd();
+                throw new InvalidOperationException($"假 SFTP 服务端提前退出:{error.Trim()}");
+            }
 
             Thread.Sleep(100);
         }

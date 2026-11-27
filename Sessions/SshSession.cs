@@ -29,16 +29,13 @@ public sealed class SshSession : ITerminalSession
     // 从窗格发起连接到服务端第一个字节落到屏幕的总耗时:用户感知的「缓几秒」就是它。
     private readonly Stopwatch _sinceStart = Stopwatch.StartNew();
     private bool _firstOutputLogged;
-
-    /// <summary>连接建立之后回调,给外面记主机指纹用。</summary>
-    public event Action<string>? HostKeyLearned;
+    private int _connectionGeneration;
+    private volatile bool _isAuthenticated;
 
     /// <summary>
     /// 连接**认证通过**之后触发一次。
     ///
-    /// 【它跟 HostKeyLearned 的区别】
-    /// HostKeyLearned 在拿到主机密钥时就触发 —— 那时用户还没通过认证。
-    /// 这个是在认证完成、通道已经建好之后才触发。
+    /// 主机指纹在认证前已由 HostKeyVerifier 验证并显式 Pin,不再有“连上后自动记录”的路径。
     ///
     /// 【谁在等它】
     /// SFTP 文件面板:它要自己再开一条连接去拉远端目录。
@@ -46,6 +43,12 @@ public sealed class SshSession : ITerminalSession
     /// 去试 SFTP,失败的原因会被认证问题盖住,用户会看到一句误导性的报错。
     /// </summary>
     public event Action? Connected;
+
+    /// <summary>已认证的连接断开时触发;主动关闭也遵循同一状态契约。</summary>
+    public event Action? Disconnected;
+
+    /// <summary>每次认证成功递增,用于拒绝旧连接迟到的结果。</summary>
+    public int ConnectionGeneration => Volatile.Read(ref _connectionGeneration);
 
     /// <summary>
     /// 已经认证通过了吗。
@@ -58,7 +61,7 @@ public sealed class SshSession : ITerminalSession
     /// 有这个标志,订阅方订阅之后能补查一次:「已经连上了吗?」
     /// 连上了就直接干活,不用等一个永远不会来的事件。
     /// </summary>
-    public bool IsAuthenticated { get; private set; }
+    public bool IsAuthenticated => _isAuthenticated;
 
     public event Action<byte[]>? Output
     {
@@ -119,16 +122,14 @@ public sealed class SshSession : ITerminalSession
         {
             _log($"连接 {_options.User}@{_options.Host}:{_options.Port}");
 
-            var connection = SshConnection.Open(_options, Emit, _log);
+            var connection = SshConnection.OpenDeferred(_options, Emit, _log);
             _log($"已连接 {_options.Host}:{_options.Port} {connection.Negotiated} {connection.HostKey?.FingerprintSha256}");
-
-            var fingerprint = connection.HostKeyFingerprint;
-            if (!string.IsNullOrEmpty(fingerprint))
-                HostKeyLearned?.Invoke(fingerprint);
 
             connection.Closed += code =>
             {
                 Emit(Encoding.UTF8.GetBytes($"\r\n[连接已断开,退出码 {code}]\r\n"));
+                if (MarkDisconnected())
+                    Disconnected?.Invoke();
                 Exited?.Invoke(code);
                 lock (_sync)
                 {
@@ -163,17 +164,23 @@ public sealed class SshSession : ITerminalSession
             // 这一下之后远端确实认我们了,通道也建好了。
             // SFTP 面板在等这个信号 —— 它要自己再开一条连接去探 SFTP 子系统,
             // 前提是这台机器至少是登得上去的。
-            IsAuthenticated = true;
-            Connected?.Invoke();
+            lock (_sync)
+            {
+                if (_disposed || !ReferenceEquals(_connection, connection))
+                    return;
+                _isAuthenticated = true;
+                Interlocked.Increment(ref _connectionGeneration);
+                // 先发布 Connected 再启动读循环:极快断开也只能排在其后,不能丢失或乱序。
+                Connected?.Invoke();
+                connection.Start();
+            }
         }
         catch (Exception ex)
         {
             _log($"SSH 连接失败 {_options.Host}: {ex}");
             Emit(Encoding.UTF8.GetBytes($"连接失败: {ex.Message}\r\n"));
-            lock (_sync)
-            {
-                _connection = null;
-            }
+            if (MarkDisconnected())
+                Disconnected?.Invoke();
             Exited?.Invoke(1);
         }
     }
@@ -244,6 +251,17 @@ public sealed class SshSession : ITerminalSession
         connection?.Resize(cols, rows);
     }
 
+    private bool MarkDisconnected()
+    {
+        lock (_sync)
+        {
+            if (!_isAuthenticated)
+                return false;
+            _isAuthenticated = false;
+            return true;
+        }
+    }
+
     public void Dispose()
     {
         SshConnection? connection;
@@ -257,6 +275,8 @@ public sealed class SshSession : ITerminalSession
             _output = null;
         }
 
+        if (MarkDisconnected())
+            Disconnected?.Invoke();
         connection?.Dispose();
     }
 }

@@ -13,8 +13,8 @@ public sealed record KnownHostEntry(string Host, int Port, string Fingerprint)
 /// <summary>
 /// 记住见过的主机密钥指纹,按 host:port 存。
 ///
-/// 网络设备重装固件后密钥会变,所以"变了就连不上"这件事必须能关 ——
-/// 关掉之后这里只记录不阻断,免得维护窗口里寸步难行。
+/// 未知指纹必须显式确认后 Pin;变化指纹只能由显式 Replace 覆盖。
+/// 所有写入都先 Flush(true) 再原子替换,避免断电留下半份 JSON。
 /// </summary>
 public static class KnownHosts
 {
@@ -22,8 +22,21 @@ public static class KnownHosts
     private static readonly Dictionary<string, string> Map = new(StringComparer.OrdinalIgnoreCase);
     private static bool _loaded;
 
-    private static string FilePath => Path.Combine(
+    private static string? _testFilePath;
+
+    private static string FilePath => _testFilePath ?? Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TalosDesk", "known_hosts.json");
+
+    /// <summary>单测隔离到临时目录;生产代码没有调用方。</summary>
+    internal static void ResetForTests(string? filePath)
+    {
+        lock (Sync)
+        {
+            _testFilePath = filePath;
+            Map.Clear();
+            _loaded = false;
+        }
+    }
 
     public static string? Get(string host, int port)
     {
@@ -34,19 +47,60 @@ public static class KnownHosts
         }
     }
 
-    public static void Set(string host, int port, string fingerprint)
+    /// <summary>首次确认时写入;已有不同指纹时拒绝覆盖。</summary>
+    public static bool Pin(string host, int port, string fingerprint)
     {
         lock (Sync)
         {
             EnsureLoaded();
             var key = Key(host, port);
-            if (Map.TryGetValue(key, out var existing) && string.Equals(existing, fingerprint, StringComparison.Ordinal))
-                return;
+            if (Map.TryGetValue(key, out var existing))
+            {
+                if (string.Equals(existing, fingerprint, StringComparison.Ordinal))
+                    return false;
+                throw new InvalidOperationException($"{host}:{port} 已 Pin 其它主机密钥,不能自动覆盖");
+            }
 
             Map[key] = fingerprint;
-            Persist();
+            try
+            {
+                Persist();
+            }
+            catch
+            {
+                Map.Remove(key);
+                throw;
+            }
+            return true;
         }
     }
+
+    /// <summary>用户明确核对变化指纹后的受控替换。</summary>
+    public static void Replace(string host, int port, string fingerprint)
+    {
+        lock (Sync)
+        {
+            EnsureLoaded();
+            var key = Key(host, port);
+            var existed = Map.TryGetValue(key, out var previous);
+            Map[key] = fingerprint;
+            try
+            {
+                Persist();
+            }
+            catch
+            {
+                if (existed)
+                    Map[key] = previous!;
+                else
+                    Map.Remove(key);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>兼容旧调用方;语义收紧为 Pin,不再覆盖不同指纹。</summary>
+    public static void Set(string host, int port, string fingerprint) => Pin(host, port, fingerprint);
 
     /// <summary>全部记录,按主机名排序。Known Hosts 页面直接用。</summary>
     public static IReadOnlyList<KnownHostEntry> List()
@@ -76,24 +130,50 @@ public static class KnownHosts
         lock (Sync)
         {
             EnsureLoaded();
-            if (!Map.Remove(Key(host, port)))
+            var key = Key(host, port);
+            if (!Map.Remove(key, out var previous))
                 return;
-            Persist();
+            try
+            {
+                Persist();
+            }
+            catch
+            {
+                Map[key] = previous;
+                throw;
+            }
         }
     }
 
     private static void Persist()
     {
+        var path = FilePath;
+        var directory = Path.GetDirectoryName(path)!;
+        Directory.CreateDirectory(directory);
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            var directory = Path.GetDirectoryName(FilePath)!;
-            Directory.CreateDirectory(directory);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(Map, new JsonSerializerOptions { WriteIndented = true }),
-                new UTF8Encoding(false));
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                var bytes = new UTF8Encoding(false).GetBytes(
+                    JsonSerializer.Serialize(Map, new JsonSerializerOptions { WriteIndented = true }));
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(true);
+            }
+            File.Move(temp, path, overwrite: true);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch
         {
-            AppLog.Write($"保存主机指纹失败: {ex.Message}");
+            try
+            {
+                if (File.Exists(temp))
+                    File.Delete(temp);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                AppLog.Write($"清理主机指纹临时文件失败: {ex.Message}");
+            }
+            throw;
         }
     }
 
@@ -121,5 +201,6 @@ public static class KnownHosts
         }
     }
 
-    private static string Key(string host, int port) => $"{host}:{port}";
+    private static string Key(string host, int port) =>
+        $"{host.Trim().TrimEnd('.').ToLowerInvariant()}:{port}";
 }

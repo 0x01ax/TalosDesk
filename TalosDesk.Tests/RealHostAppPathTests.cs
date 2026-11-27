@@ -14,25 +14,20 @@ namespace TalosDesk.Tests;
 /// 前两步会读 known_hosts、代理档这些全局状态,
 /// 单元测试里那条「裸 options」的路径覆盖不到 —— 真机上出问题的正是这一段。
 ///
-/// 密码从环境变量读,没设就整组空转。
+/// 默认跳过;启用后必须提供完整环境配置和预期主机指纹。
 /// </summary>
+[Collection("KnownHosts")]
 public class RealHostAppPathTests
 {
     private readonly ITestOutputHelper _out;
 
     public RealHostAppPathTests(ITestOutputHelper output) => _out = output;
 
-    private static string? Password => Environment.GetEnvironmentVariable("TALOS_SFTP_PASSWORD");
-
-    [Fact]
+    [RealHostFact]
     public void AppPathOpensSftpAgainstRealHost()
     {
-        var password = Password;
-        if (string.IsNullOrEmpty(password))
-            return;
-
-        // 跟应用里「快捷连接条」建出来的那份一模一样。
-        var options = SshOptions.FromQuick("203.0.113.27", 22, "root", password);
+        // 跟应用里「快捷连接条」建出来的那份一模一样,但强制使用预期指纹。
+        var options = RealHostIntegration.CreateQuickSshOptions();
 
         // 这一步会碰 known_hosts / 代理档 —— 应用里也是在这条路上出的事。
         var connect = options.ToConnectOptions();

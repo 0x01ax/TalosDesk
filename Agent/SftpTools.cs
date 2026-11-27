@@ -5,6 +5,123 @@ using TalosDesk.Ssh;
 
 namespace TalosDesk.Agent;
 
+/// <summary>模型发起的 SFTP 操作在审批和执行前必须变成同一种结构化意图。</summary>
+public sealed record SftpToolIntent(
+    string ToolName,
+    string Session,
+    string? Path,
+    string? LocalPath,
+    string? RemotePath,
+    string? OldPath,
+    string? NewPath,
+    string? Content,
+    int ContentByteLength,
+    bool Directory,
+    bool Overwrite)
+{
+    public bool IsWrite => ToolName is not ("sftp_list" or "sftp_read");
+
+    /// <summary>审批卡只展示结构化摘要,不把完整文件内容塞进卡片。</summary>
+    public string Summary => ToolName switch
+    {
+        "sftp_list" => $"SFTP 列目录\n会话: {Session}\n路径: {Path}",
+        "sftp_read" => $"SFTP 读取文本\n会话: {Session}\n路径: {Path}",
+        "sftp_write" => $"SFTP {(Overwrite ? "覆盖写入" : "新建文件")}\n会话: {Session}\n路径: {Path}\n内容: {ContentByteLength} 字节",
+        "sftp_upload" => $"SFTP 上传\n会话: {Session}\n本机: {LocalPath}\n远端: {RemotePath}\n覆盖: {(Overwrite ? "是" : "否")}",
+        "sftp_download" => $"SFTP 下载\n会话: {Session}\n远端: {RemotePath}\n本机: {LocalPath}\n覆盖: {(Overwrite ? "是" : "否")}",
+        "sftp_mkdir" => $"SFTP 新建目录\n会话: {Session}\n路径: {Path}",
+        "sftp_delete" => $"SFTP 删除{(Directory ? "目录" : "文件")}\n会话: {Session}\n路径: {Path}",
+        "sftp_rename" => $"SFTP 重命名/移动\n会话: {Session}\n原路径: {OldPath}\n新路径: {NewPath}\n覆盖: {(Overwrite ? "是" : "否")}",
+        _ => $"未知 SFTP 工具: {ToolName}",
+    };
+
+    public static SftpToolIntent Parse(string toolName, string? arguments)
+    {
+        if (toolName is not ("sftp_list" or "sftp_read" or "sftp_write" or "sftp_upload"
+            or "sftp_download" or "sftp_mkdir" or "sftp_delete" or "sftp_rename"))
+            throw new InvalidOperationException($"未知 SFTP 工具: {toolName}");
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(arguments ?? "", new JsonDocumentOptions { MaxDepth = 16 });
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException("SFTP 参数不是有效 JSON", ex);
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw new InvalidOperationException("SFTP 参数必须是 JSON 对象");
+
+            var allowed = AllowedProperties(toolName);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in root.EnumerateObject())
+            {
+                if (!allowed.Contains(property.Name))
+                    throw new InvalidOperationException($"SFTP 参数包含未知字段: {property.Name}");
+                if (!seen.Add(property.Name))
+                    throw new InvalidOperationException($"SFTP 参数包含重复字段: {property.Name}");
+            }
+
+            string RequiredString(string name)
+            {
+                if (!root.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.String)
+                    throw new InvalidOperationException($"SFTP 参数 {name} 必须是字符串");
+                var text = value.GetString()!;
+                if (string.IsNullOrWhiteSpace(text) || text.Any(char.IsControl))
+                    throw new InvalidOperationException($"SFTP 参数 {name} 不能为空或包含控制字符");
+                return name == "session" ? text.Trim() : text;
+            }
+
+            bool OptionalBool(string name, bool fallback)
+            {
+                if (!root.TryGetProperty(name, out var value))
+                    return fallback;
+                if (value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    throw new InvalidOperationException($"SFTP 参数 {name} 必须是布尔值");
+                return value.GetBoolean();
+            }
+
+            var session = RequiredString("session");
+            var path = toolName is "sftp_list" or "sftp_read" or "sftp_write" or "sftp_mkdir" or "sftp_delete"
+                ? RequiredString("path") : null;
+            var local = toolName is "sftp_upload" or "sftp_download" ? RequiredString("local_path") : null;
+            var remote = toolName is "sftp_upload" or "sftp_download" ? RequiredString("remote_path") : null;
+            var oldPath = toolName == "sftp_rename" ? RequiredString("old_path") : null;
+            var newPath = toolName == "sftp_rename" ? RequiredString("new_path") : null;
+            string? content = null;
+            if (toolName == "sftp_write")
+            {
+                if (!root.TryGetProperty("content", out var value) || value.ValueKind != JsonValueKind.String)
+                    throw new InvalidOperationException("SFTP 参数 content 必须是字符串");
+                content = value.GetString()!;
+            }
+
+            return new SftpToolIntent(
+                toolName, session, path, local, remote, oldPath, newPath, content,
+                content is null ? 0 : Encoding.UTF8.GetByteCount(content),
+                toolName == "sftp_delete" && OptionalBool("directory", false),
+                toolName is "sftp_write" or "sftp_upload" or "sftp_download" or "sftp_rename"
+                    ? OptionalBool("overwrite", true) : true);
+        }
+    }
+
+    private static HashSet<string> AllowedProperties(string toolName) => toolName switch
+    {
+        "sftp_list" or "sftp_read" or "sftp_mkdir" => new(StringComparer.Ordinal) { "session", "path" },
+        "sftp_write" => new(StringComparer.Ordinal) { "session", "path", "content", "overwrite" },
+        "sftp_upload" or "sftp_download" => new(StringComparer.Ordinal)
+            { "session", "local_path", "remote_path", "overwrite" },
+        "sftp_delete" => new(StringComparer.Ordinal) { "session", "path", "directory" },
+        "sftp_rename" => new(StringComparer.Ordinal) { "session", "old_path", "new_path", "overwrite" },
+        _ => new(StringComparer.Ordinal),
+    };
+}
+
 /// <summary>
 /// SFTP 文件工具。只对 SSH 会话开放,复用应用自己的 SftpClient。
 ///
@@ -40,8 +157,9 @@ public static class SftpTools
           "type": "object",
           "properties": {
             "session": { "type": "string", "description": "SSH 会话的 id 或标题" },
-            "path": { "type": "string", "description": "远端文件绝对路径(整文件覆盖)" },
-            "content": { "type": "string", "description": "要写入的完整文本内容" }
+            "path": { "type": "string", "description": "远端文件绝对路径" },
+            "content": { "type": "string", "description": "要写入的完整文本内容" },
+            "overwrite": { "type": "boolean", "description": "目标已存在时是否覆盖,默认 true" }
           },
           "required": ["session", "path", "content"]
         }
@@ -53,7 +171,8 @@ public static class SftpTools
           "properties": {
             "session": { "type": "string", "description": "SSH 会话的 id 或标题" },
             "local_path": { "type": "string", "description": "本机文件绝对路径" },
-            "remote_path": { "type": "string", "description": "远端目标绝对路径" }
+            "remote_path": { "type": "string", "description": "远端目标绝对路径" },
+            "overwrite": { "type": "boolean", "description": "目标已存在时是否覆盖,默认 true" }
           },
           "required": ["session", "local_path", "remote_path"]
         }
@@ -65,7 +184,8 @@ public static class SftpTools
           "properties": {
             "session": { "type": "string", "description": "SSH 会话的 id 或标题" },
             "remote_path": { "type": "string", "description": "远端文件绝对路径" },
-            "local_path": { "type": "string", "description": "本机保存绝对路径" }
+            "local_path": { "type": "string", "description": "本机保存绝对路径" },
+            "overwrite": { "type": "boolean", "description": "目标已存在时是否覆盖,默认 true" }
           },
           "required": ["session", "remote_path", "local_path"]
         }
@@ -100,7 +220,8 @@ public static class SftpTools
           "properties": {
             "session": { "type": "string", "description": "SSH 会话的 id 或标题" },
             "old_path": { "type": "string", "description": "远端原绝对路径" },
-            "new_path": { "type": "string", "description": "远端新绝对路径" }
+            "new_path": { "type": "string", "description": "远端新绝对路径" },
+            "overwrite": { "type": "boolean", "description": "目标已存在时是否覆盖,默认 true" }
           },
           "required": ["session", "old_path", "new_path"]
         }
@@ -118,28 +239,36 @@ public static class SftpTools
         new ToolSpec("sftp_rename", "重命名/移动 SSH 主机上的文件或目录。", RenameSchema),
     };
 
+    public static bool IsSftpTool(string? name) =>
+        name?.StartsWith("sftp_", StringComparison.Ordinal) == true;
+
     public static async Task<string> ExecuteAsync(ToolCall call, ToolContext context, CancellationToken ct)
     {
+        SftpToolIntent intent;
         try
         {
-            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(call.Function.Arguments)
-                ? "{}"
-                : call.Function.Arguments);
-            var args = doc.RootElement;
+            intent = SftpToolIntent.Parse(call.Function.Name, call.Function.Arguments);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or JsonException)
+        {
+            return $"SFTP 参数无效,操作未执行: {ex.Message}";
+        }
 
-            var selector = args.TryGetProperty("session", out var s) ? s.GetString() : null;
-            var session = HostSessions.Resolve(context.Sessions(), selector);
+        try
+        {
+            var session = HostSessions.Resolve(context.Sessions(), intent.Session);
             if (session is null)
-                return $"没有这个会话: {selector ?? "(未指定)"}";
+                return $"没有这个会话: {intent.Session}";
             if (session.Ssh is null)
                 return "该会话不是 SSH 连接,没有文件服务";
             if (!session.Alive)
                 return "该会话已断开";
 
-            var options = session.Ssh.ToConnectOptions();
+            // Agent 的文件操作不提供交互式指纹确认;未知或变化指纹一律失败关闭。
+            var options = session.Ssh.ToConnectOptions(interactive: false);
 
             // SftpClient 是同步阻塞的,放到线程池,别卡住 UI。
-            return await Task.Run(() => Run(call.Function.Name, args, options, ct), ct);
+            return await Task.Run(() => Run(intent, options, ct), ct);
         }
         catch (OperationCanceledException)
         {
@@ -151,16 +280,15 @@ public static class SftpTools
         }
     }
 
-    private static string Run(string tool, JsonElement args, SshConnectOptions options, CancellationToken ct)
+    private static string Run(SftpToolIntent intent, SshConnectOptions options, CancellationToken ct)
     {
-        using var client = SftpClient.Open(options);
+        using var client = SftpClient.Open(options, null, ct);
 
-        switch (tool)
+        switch (intent.ToolName)
         {
             case "sftp_list":
             {
-                var path = Require(args, "path");
-                var entries = client.ListDirectory(path);
+                var entries = client.ListDirectory(intent.Path!, ct);
                 if (entries.Count == 0)
                     return "(空目录)";
                 var lines = entries.Select(e =>
@@ -170,32 +298,20 @@ public static class SftpTools
 
             case "sftp_read":
             {
-                var path = Require(args, "path");
-                var temp = Path.GetTempFileName();
-                try
-                {
-                    client.Download(path, temp, null, ct);
-                    var text = File.ReadAllText(temp, Encoding.UTF8);
-                    return text.Length <= 65536
-                        ? text
-                        : text[..65536] + "\n…(文件过大,已截断到 64KB)";
-                }
-                finally
-                {
-                    File.Delete(temp);
-                }
+                var read = client.ReadText(intent.Path!, ct);
+                return read.Truncated
+                    ? read.Text + $"\n…(文件过大,已截断到前 {read.BytesRead} 字节)"
+                    : read.Text;
             }
 
             case "sftp_write":
             {
-                var path = Require(args, "path");
-                var content = args.TryGetProperty("content", out var c) ? c.GetString() ?? "" : "";
                 var temp = Path.GetTempFileName();
                 try
                 {
-                    File.WriteAllText(temp, content, Encoding.UTF8);
-                    client.Upload(temp, path, null, ct);
-                    return $"已写入 {path}({Encoding.UTF8.GetByteCount(content)} 字节)";
+                    File.WriteAllText(temp, intent.Content ?? "", new UTF8Encoding(false));
+                    client.Upload(temp, intent.Path!, null, ct, resume: false, overwrite: intent.Overwrite);
+                    return $"已写入 {intent.Path}({intent.ContentByteLength} 字节)";
                 }
                 finally
                 {
@@ -205,58 +321,37 @@ public static class SftpTools
 
             case "sftp_upload":
             {
-                var local = Require(args, "local_path");
-                var remote = Require(args, "remote_path");
-                if (!File.Exists(local))
-                    return $"本机文件不存在: {local}";
-                client.Upload(local, remote, null, ct);
-                return $"已上传 {local} → {remote}";
+                if (!File.Exists(intent.LocalPath))
+                    return $"本机文件不存在: {intent.LocalPath}";
+                client.Upload(intent.LocalPath!, intent.RemotePath!, null, ct,
+                    resume: false, overwrite: intent.Overwrite);
+                return $"已上传 {intent.LocalPath} → {intent.RemotePath}";
             }
 
             case "sftp_download":
             {
-                var remote = Require(args, "remote_path");
-                var local = Require(args, "local_path");
-                client.Download(remote, local, null, ct);
-                return $"已下载 {remote} → {local}";
+                client.Download(intent.RemotePath!, intent.LocalPath!, null, ct,
+                    resume: false, overwrite: intent.Overwrite);
+                return $"已下载 {intent.RemotePath} → {intent.LocalPath}";
             }
 
             case "sftp_mkdir":
-            {
-                var path = Require(args, "path");
-                client.CreateDirectory(path);
-                return $"已新建目录 {path}";
-            }
+                client.CreateDirectory(intent.Path!, ct);
+                return $"已新建目录 {intent.Path}";
 
             case "sftp_delete":
-            {
-                var path = Require(args, "path");
-                var isDir = args.TryGetProperty("directory", out var dv) && dv.ValueKind == JsonValueKind.True;
-                if (isDir)
-                    client.DeleteDirectory(path);
+                if (intent.Directory)
+                    client.DeleteDirectory(intent.Path!, ct);
                 else
-                    client.DeleteFile(path);
-                return $"已删除 {(isDir ? "目录" : "文件")} {path}";
-            }
+                    client.DeleteFile(intent.Path!, ct);
+                return $"已删除 {(intent.Directory ? "目录" : "文件")} {intent.Path}";
 
             case "sftp_rename":
-            {
-                var old = Require(args, "old_path");
-                var @new = Require(args, "new_path");
-                client.Rename(old, @new);
-                return $"已重命名 {old} → {@new}";
-            }
+                client.Rename(intent.OldPath!, intent.NewPath!, ct, overwrite: intent.Overwrite);
+                return $"已重命名 {intent.OldPath} → {intent.NewPath}";
 
             default:
-                return $"没有这个工具: {tool}";
+                return $"没有这个工具: {intent.ToolName}";
         }
-    }
-
-    private static string Require(JsonElement args, string name)
-    {
-        var value = args.TryGetProperty(name, out var v) ? v.GetString() : null;
-        if (string.IsNullOrWhiteSpace(value))
-            throw new InvalidOperationException($"{name} 不能为空");
-        return value!;
     }
 }

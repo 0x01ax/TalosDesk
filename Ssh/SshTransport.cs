@@ -143,7 +143,8 @@ public sealed class SshTransport : IDisposable
     private bool _inEtm;
     private bool _outEtm;
     private byte[] _sessionId = Array.Empty<byte>();
-    private bool _disposed;
+    private volatile bool _disposed;
+    private int _resourcesReleased;
     // zlib 压缩:一条连续流跨包保留窗口(RFC 4253 §6.2),重协商不重置。
     private SshDeflater? _outDeflater;
     private SshInflater? _inInflater;
@@ -177,13 +178,20 @@ public sealed class SshTransport : IDisposable
 
     public SshHostKey? HostKey { get; private set; }
 
+    /// <summary>KEX 签名验证后由统一验证器写入,认证成功前必须非空。</summary>
+    internal EndpointIdentity? Endpoint { get; set; }
+
     public SshTransport(Stream stream) => _stream = stream;
 
     /// <summary>版本交换 + 第一次密钥交换。</summary>
-    public void Handshake()
+    public void Handshake() => Handshake(CancellationToken.None);
+
+    public void Handshake(CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
+        using var registration = token.Register(() => Abort(TimeSpan.Zero));
         var sw = Stopwatch.StartNew();
-        SendVersion();
+        SendVersion(token);
         // RFC 4253 §4.2 允许版本行后立刻发 KEXINIT(OpenSSH 的做法),理论上省一个 RTT。
         // 但真机 A/B(artifacts/ssh-ab.log,交替各 3 次)显示目标服务端反而慢约 40ms:
         // 它要等收齐客户端版本行才发自己的 KEXINIT,提前发只多占一次服务端处理。
@@ -192,24 +200,28 @@ public sealed class SshTransport : IDisposable
         if (Environment.GetEnvironmentVariable("TALOS_SSH_EARLY_KEXINIT") == "1")
         {
             earlyInit = BuildClientInit();
-            WritePacket(earlyInit);
+            WritePacket(earlyInit, token);
         }
-        ReadServerVersion();
+        ReadServerVersion(token);
         var bannerMs = sw.ElapsedMilliseconds;
         lock (_gate)
         {
-            KeyExchange(null, earlyInit);
+            KeyExchange(null, earlyInit, token);
         }
         // 阶段计时常设:登录慢的时候不用猜,日志里直接看是版本行、KEX 还是后面的认证。
         Log?.Invoke($"[ssh-timing] banner={bannerMs}ms kex={sw.ElapsedMilliseconds - bannerMs}ms");
     }
 
     /// <summary>读一条消息。遇到服务端发起的重协商会在内部处理掉,不会漏给上层。</summary>
-    public byte[] ReadMessage()
+    public byte[] ReadMessage() => ReadMessage(CancellationToken.None);
+
+    public byte[] ReadMessage(CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
+        using var registration = token.Register(() => Abort(TimeSpan.Zero));
         while (true)
         {
-            var packet = ReadPacket();
+            var packet = ReadPacket(token);
             if (packet.Length == 0)
                 continue;
 
@@ -218,7 +230,7 @@ public sealed class SshTransport : IDisposable
                 case 20: // KEXINIT:服务端要求重协商
                     lock (_gate)
                     {
-                        KeyExchange(packet);
+                        KeyExchange(packet, null, token);
                     }
                     continue;
                 case 2: // IGNORE
@@ -247,30 +259,34 @@ public sealed class SshTransport : IDisposable
         }
     }
 
-    public void WriteMessage(byte[] payload)
+    public void WriteMessage(byte[] payload) => WriteMessage(payload, CancellationToken.None);
+
+    public void WriteMessage(byte[] payload, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
+        using var registration = token.Register(() => Abort(TimeSpan.Zero));
         lock (_gate)
         {
             ThrowIfDisposed();
-            WritePacket(payload);
+            WritePacket(payload, token);
         }
     }
 
     // ---- 版本交换 ----
 
-    private void SendVersion()
+    private void SendVersion(CancellationToken token)
     {
         var banner = Encoding.ASCII.GetBytes(ClientVersion + "\r\n");
-        _stream.Write(banner, 0, banner.Length);
-        _stream.Flush();
+        WriteStream(banner, 0, banner.Length, token);
+        FlushStream(token);
     }
 
-    private void ReadServerVersion()
+    private void ReadServerVersion(CancellationToken token)
     {
         // 服务端可能在版本行之前先发几行说明文字,最多容忍 30 行。
         for (var i = 0; i < 30; i++)
         {
-            var line = ReadLine();
+            var line = ReadLine(token);
             if (!line.StartsWith("SSH-", StringComparison.Ordinal))
             {
                 Log?.Invoke($"服务端提示: {line}");
@@ -286,12 +302,13 @@ public sealed class SshTransport : IDisposable
         throw new SshException("服务端没有发来 SSH 版本号");
     }
 
-    private string ReadLine()
+    private string ReadLine(CancellationToken token)
     {
         var buffer = new List<byte>(128);
+        var one = new byte[1];
         while (true)
         {
-            var value = _stream.ReadByte();
+            var value = ReadStream(one, 0, 1, token) <= 0 ? -1 : one[0];
             if (value < 0)
                 throw new SshException("连接在版本交换阶段被关闭");
             if (value == '\n')
@@ -308,7 +325,8 @@ public sealed class SshTransport : IDisposable
 
     /// <param name="serverInit">服务端已发来的 KEXINIT;首次握手传 null。</param>
     /// <param name="clientInitSent">首次握手若已提前发过 KEXINIT(对照开关开启时),传进来复用;否则传 null 当场发。</param>
-    private void KeyExchange(byte[]? serverInit, byte[]? clientInitSent = null)
+    private void KeyExchange(byte[]? serverInit, byte[]? clientInitSent = null,
+        CancellationToken token = default)
     {
         ThrowIfDisposed();
 
@@ -322,9 +340,9 @@ public sealed class SshTransport : IDisposable
         var compPrefs = PreferFirst(CompressionAlgorithms, Environment.GetEnvironmentVariable("TALOS_SSH_FORCE_COMPRESSION"));
         var clientInit = clientInitSent ?? BuildClientInit();
         if (clientInitSent is null)
-            WritePacket(clientInit);
+            WritePacket(clientInit, token);
 
-        serverInit ??= ReadPacket();
+        serverInit ??= ReadPacket(token);
         if (serverInit.Length < 17 || serverInit[0] != 20)
             throw new SshException($"密钥交换阶段期望 KEXINIT,收到消息类型 {serverInit[0]}");
 
@@ -346,7 +364,7 @@ public sealed class SshTransport : IDisposable
             (offer.Kex.Length == 0 || !string.Equals(offer.Kex[0], kexName, StringComparison.Ordinal) ||
              offer.HostKey.Length == 0 || !string.Equals(offer.HostKey[0], hostKeyName, StringComparison.Ordinal)))
         {
-            ReadPacket();
+            ReadPacket(token);
         }
 
         var kex = SshKex.Create(kexName);
@@ -354,13 +372,13 @@ public sealed class SshTransport : IDisposable
         // group-exchange 先向服务端要一组 p/g;其余算法直接发交换初消息。
         if (kex.NeedsGroupRequest)
         {
-            WritePacket(kex.BuildGroupRequest());
-            kex.ProvideGroup(Expect(ReadPacket(), 31, "GEX_GROUP"));
+            WritePacket(kex.BuildGroupRequest(), token);
+            kex.ProvideGroup(Expect(ReadPacket(token), 31, "GEX_GROUP"));
         }
 
-        WritePacket(kex.BuildClientInit());
+        WritePacket(kex.BuildClientInit(), token);
         var replyType = kex.NeedsGroupRequest ? 33 : 31;
-        kex.ParseReply(Expect(ReadPacket(), replyType, kex.NeedsGroupRequest ? "GEX_REPLY" : "KEX_REPLY"));
+        kex.ParseReply(Expect(ReadPacket(token), replyType, kex.NeedsGroupRequest ? "GEX_REPLY" : "KEX_REPLY"));
 
         var hostKeyBlob = kex.HostKeyBlob;
         var signature = kex.Signature;
@@ -425,7 +443,7 @@ public sealed class SshTransport : IDisposable
         var outbound = BuildDirection(kex.Hash, kEncoded, exchangeHash, cipherC2S, macC2S, encrypt: true);
 
         // 我方 NEWKEYS 用旧密钥发,发完立刻切出向密钥;收到对端 NEWKEYS 之后切入向密钥。
-        WritePacket(new[] { (byte)21 });
+        WritePacket(new[] { (byte)21 }, token);
         _outCipher?.Dispose();
         _outAead?.Dispose();
         _outCipher = outbound.Cipher;
@@ -434,7 +452,7 @@ public sealed class SshTransport : IDisposable
         _outEtm = outbound.Etm;
         ActivateCompressionOut(compC2S);
 
-        Expect(ReadPacket(), 21, "NEWKEYS");
+        Expect(ReadPacket(token), 21, "NEWKEYS");
         _inCipher?.Dispose();
         _inAead?.Dispose();
         _inCipher = inbound.Cipher;
@@ -680,13 +698,16 @@ public sealed class SshTransport : IDisposable
 
     // ---- 包层 ----
 
-    private byte[] ReadPacket()
+    private byte[] ReadPacket() => ReadPacket(CancellationToken.None);
+
+    private byte[] ReadPacket(CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         ThrowIfDisposed();
         _ioLock.EnterReadLock();
         try
         {
-            return ReadPacketCore();
+            return ReadPacketCore(token);
         }
         finally
         {
@@ -694,17 +715,17 @@ public sealed class SshTransport : IDisposable
         }
     }
 
-    private byte[] ReadPacketCore()
+    private byte[] ReadPacketCore(CancellationToken token)
     {
         if (_inAead is not null)
-            return ReadPacketAead();
+            return ReadPacketAead(token);
         if (_inEtm)
-            return ReadPacketEtm();
+            return ReadPacketEtm(token);
 
         // --- 经典:整包(含长度字段)加密,MAC 覆盖明文 ---
         var blockSize = _inCipher?.BlockSize ?? 8;
         var headSize = _inCipher is null ? 4 : blockSize;
-        var head = ReadBytes(headSize);
+        var head = ReadBytes(headSize, token);
         _inCipher?.Decrypt(head, 0, head.Length);
 
         var packetLength = BinaryPrimitives.ReadUInt32BigEndian(head);
@@ -721,7 +742,7 @@ public sealed class SshTransport : IDisposable
         var rest = total - head.Length;
         if (rest > 0)
         {
-            var body = ReadBytes(rest);
+            var body = ReadBytes(rest, token);
             _inCipher?.Decrypt(body, 0, body.Length);
             Buffer.BlockCopy(body, 0, plain, head.Length, body.Length);
         }
@@ -732,7 +753,7 @@ public sealed class SshTransport : IDisposable
 
         if (_inMac is not null)
         {
-            var mac = ReadBytes(_inMac.Size);
+            var mac = ReadBytes(_inMac.Size, token);
             var expected = _inMac.Compute(_inSequence, plain, 0, plain.Length);
             if (!CryptographicOperations.FixedTimeEquals(mac, expected))
                 throw new SshException("报文校验码不匹配(MAC 错误)");
@@ -748,18 +769,18 @@ public sealed class SshTransport : IDisposable
     }
 
     /// <summary>AEAD(gcm/chacha):4 字节长度(gcm 明文)+ 密文 + 16 字节标签,无独立 MAC。</summary>
-    private byte[] ReadPacketAead()
+    private byte[] ReadPacketAead(CancellationToken token)
     {
         var aead = _inAead!;
         var seq = _inSequence;   // gcm 的 nonce 由密码器内部计数器决定,此值仅为 trace/接口保留
 
-        var wireLength = ReadBytes(4);
+        var wireLength = ReadBytes(4, token);
         var packetLength = aead.OpenLength(seq, wireLength);
         if (packetLength < 1 || packetLength > MaxPacket)
             throw new SshException($"非法 AEAD 包长度 {packetLength},连接可能已损坏");
 
-        var ciphertext = ReadBytes(packetLength);
-        var tag = ReadBytes(aead.TagSize);
+        var ciphertext = ReadBytes(packetLength, token);
+        var tag = ReadBytes(aead.TagSize, token);
         var body = aead.OpenBody(seq, wireLength, ciphertext, tag);
 
         var padding = body[0];
@@ -777,18 +798,18 @@ public sealed class SshTransport : IDisposable
     }
 
     /// <summary>ETM:长度字段明文,密文区为分组整数倍,MAC 覆盖 序号||明文长度||密文。</summary>
-    private byte[] ReadPacketEtm()
+    private byte[] ReadPacketEtm(CancellationToken token)
     {
         var cipher = _inCipher!;
         var mac = _inMac!;
 
-        var wireLength = ReadBytes(4);                 // 明文长度,不加密
+        var wireLength = ReadBytes(4, token);            // 明文长度,不加密
         var packetLength = (int)BinaryPrimitives.ReadUInt32BigEndian(wireLength);
         if (packetLength < 16 || packetLength % cipher.BlockSize != 0)
             throw new SshException($"非法 ETM 包长度 {packetLength},连接可能已损坏");
 
-        var ciphertext = ReadBytes(packetLength);      // 加密区:padding_length||payload||padding
-        var macValue = ReadBytes(mac.Size);
+        var ciphertext = ReadBytes(packetLength, token); // 加密区:padding_length||payload||padding
+        var macValue = ReadBytes(mac.Size, token);
 
         // MAC 覆盖的是密文(线上原样),要在解密之前算。
         var macInput = new byte[4 + ciphertext.Length];
@@ -814,8 +835,11 @@ public sealed class SshTransport : IDisposable
         return _inInflater is null ? payload : InflatePayload(payload);
     }
 
-    private void WritePacket(byte[] payload)
+    private void WritePacket(byte[] payload) => WritePacket(payload, CancellationToken.None);
+
+    private void WritePacket(byte[] payload, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         if (Environment.GetEnvironmentVariable("TALOS_SSH_TRACE") == "1")
             Log?.Invoke($"[trace] out seq={_outSequence} type={payload[0]} len={payload.Length} plain={Convert.ToHexString(payload.AsSpan(0, Math.Min(24, payload.Length)))}");
 
@@ -825,12 +849,12 @@ public sealed class SshTransport : IDisposable
 
         if (_outAead is not null)
         {
-            WritePacketAead(payload);
+            WritePacketAead(payload, token);
             return;
         }
         if (_outEtm)
         {
-            WritePacketEtm(payload);
+            WritePacketEtm(payload, token);
             return;
         }
 
@@ -850,14 +874,14 @@ public sealed class SshTransport : IDisposable
         var mac = _outMac?.Compute(_outSequence, packet, 0, packet.Length);
         _outCipher?.Encrypt(packet, 0, packet.Length);
 
-        _stream.Write(packet, 0, packet.Length);
+        WriteStream(packet, 0, packet.Length, token);
         if (mac is not null)
-            _stream.Write(mac, 0, mac.Length);
-        _stream.Flush();
+            WriteStream(mac, 0, mac.Length, token);
+        FlushStream(token);
         _outSequence++;
     }
 
-    private void WritePacketAead(byte[] payload)
+    private void WritePacketAead(byte[] payload, CancellationToken token)
     {
         var aead = _outAead!;
         // 加密区 = padding_length||payload||padding,为分组整数倍(不含 4 字节长度字段)。
@@ -875,15 +899,15 @@ public sealed class SshTransport : IDisposable
         var wireLength = aead.SealLength(seq, packetLength);
         var (ciphertext, tag) = aead.SealBody(seq, wireLength, body);
 
-        _stream.Write(wireLength, 0, wireLength.Length);
-        _stream.Write(ciphertext, 0, ciphertext.Length);
-        _stream.Write(tag, 0, tag.Length);
-        _stream.Flush();
+        WriteStream(wireLength, 0, wireLength.Length, token);
+        WriteStream(ciphertext, 0, ciphertext.Length, token);
+        WriteStream(tag, 0, tag.Length, token);
+        FlushStream(token);
 
         _outSequence++;
     }
 
-    private void WritePacketEtm(byte[] payload)
+    private void WritePacketEtm(byte[] payload, CancellationToken token)
     {
         var cipher = _outCipher!;
         var mac = _outMac!;
@@ -908,25 +932,70 @@ public sealed class SshTransport : IDisposable
         Buffer.BlockCopy(encrypted, 0, macInput, 4, encrypted.Length);
         var macValue = mac.Compute(_outSequence, macInput, 0, macInput.Length);
 
-        _stream.Write(wireLength, 0, 4);
-        _stream.Write(encrypted, 0, encrypted.Length);
-        _stream.Write(macValue, 0, macValue.Length);
-        _stream.Flush();
+        WriteStream(wireLength, 0, 4, token);
+        WriteStream(encrypted, 0, encrypted.Length, token);
+        WriteStream(macValue, 0, macValue.Length, token);
+        FlushStream(token);
         _outSequence++;
     }
 
-    private byte[] ReadBytes(int count)
+    private byte[] ReadBytes(int count, CancellationToken token)
     {
         var buffer = new byte[count];
         var offset = 0;
         while (offset < count)
         {
-            var read = _stream.Read(buffer, offset, count - offset);
+            var read = ReadStream(buffer, offset, count - offset, token);
             if (read <= 0)
                 throw new SshException("连接已被对端关闭");
             offset += read;
         }
         return buffer;
+    }
+
+    private int ReadStream(byte[] buffer, int offset, int count, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            // SSH 包头必须精确读入调用方缓冲区。NetworkStream 的 Memory 重载在部分运行时/链路上
+            // 会同步完成却返回零写入,包层随后会把全零缓冲误判成报文;同步 Read 保留取消注册的
+            // Abort 关流语义,不会把阻塞读取变成不可取消。
+            var read = _stream.Read(buffer, offset, count);
+            if (read <= 0)
+                token.ThrowIfCancellationRequested();
+            return read;
+        }
+        catch (Exception) when (token.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(token);
+        }
+    }
+
+    private void WriteStream(byte[] buffer, int offset, int count, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            _stream.WriteAsync(buffer.AsMemory(offset, count), token).GetAwaiter().GetResult();
+        }
+        catch (Exception) when (token.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(token);
+        }
+    }
+
+    private void FlushStream(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            _stream.FlushAsync(token).GetAwaiter().GetResult();
+        }
+        catch (Exception) when (token.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(token);
+        }
     }
 
     private void ThrowIfDisposed()
@@ -935,29 +1004,37 @@ public sealed class SshTransport : IDisposable
             throw new ObjectDisposedException(nameof(SshTransport));
     }
 
-    public void Dispose()
+    /// <summary>立即作废传输层并关闭底层流;清理密码器最多等待给定时间。</summary>
+    public void Abort(TimeSpan cleanupTimeout)
     {
-        if (_disposed)
-            return;
         _disposed = true;
 
-        // 先关流:卡在 ReadBytes/Write 的线程据此抛异常退出,锁才能到手。
+        // 先关流:卡在 ReadBytes/Write 的线程据此退出。这里绝不等待 _gate。
         try
         {
             _stream.Dispose();
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
             // 断开时对端往往已经走了,这里不需要上报
         }
 
-        // 再等读/写线程离开包层,才释放密码器与压缩流 —— 顺序倒过来就是
-        // "边解密边拆密码器"的竞态。锁顺序统一为 _gate → _ioLock,与 KeyExchange 一致。
-        lock (_gate)
+        if (Volatile.Read(ref _resourcesReleased) != 0)
+            return;
+
+        var budget = Stopwatch.StartNew();
+        if (!Monitor.TryEnter(_gate, Remaining(budget, cleanupTimeout)))
+            return;
+        try
         {
-            _ioLock.EnterWriteLock();
+            if (!_ioLock.TryEnterWriteLock(Remaining(budget, cleanupTimeout)))
+                return;
             try
             {
+                if (Interlocked.Exchange(ref _resourcesReleased, 1) != 0)
+                    return;
+
+                // 只有所有读线程都离开包层后才释放密码器,避免边解密边拆句柄。
                 _inCipher?.Dispose();
                 _outCipher?.Dispose();
                 _inAead?.Dispose();
@@ -976,6 +1053,17 @@ public sealed class SshTransport : IDisposable
                 _ioLock.ExitWriteLock();
             }
         }
-        _ioLock.Dispose();
+        finally
+        {
+            Monitor.Exit(_gate);
+        }
     }
+
+    private static TimeSpan Remaining(Stopwatch budget, TimeSpan timeout)
+    {
+        var left = timeout - budget.Elapsed;
+        return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+    }
+
+    public void Dispose() => Abort(TimeSpan.FromSeconds(2));
 }

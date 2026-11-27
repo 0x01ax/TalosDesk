@@ -26,26 +26,28 @@ public sealed record SshOptions
     /// <summary>登录用户名。</summary>
     public required string User { get; init; }
 
-    /// <summary>账户密码。私有密钥没密码时它也是私钥密码。</summary>
+    /// <summary>账户密码,只用于账户认证。</summary>
     public string Password { get; init; } = "";
 
-    /// <summary>私钥文件路径。给了就先试公钥认证,失败再退回密码。</summary>
+    /// <summary>私钥文件路径。解析或口令失败不会回退账户密码。</summary>
     public string? KeyPath { get; init; }
 
-    /// <summary>为 false 时只记录指纹,不跟上次比对(设备重装后免得连不上)。</summary>
+    /// <summary>私钥口令。与账户密码分离,默认不持久化。</summary>
+    public string? KeyPassphrase { get; init; }
+
+    /// <summary>兼容旧配置;未知指纹始终需要显式确认,变化指纹不会自动覆盖。</summary>
     public bool VerifyHostKey { get; init; } = true;
+
+    /// <summary>UI 连接提供指纹确认;Agent 等无 UI 路径保持 null。</summary>
+    public Func<HostKeyVerification, bool>? HostKeyAcceptor { get; init; }
 
     /// <summary>连路要经过的代理档。空就是直连。</summary>
     public ProxyRecord? Proxy { get; init; }
 
     /// <summary>
-    /// 这个目标上次记下的指纹。首次连接为空。
-    ///
-    /// 【为什么每次现查而不是存在 SshOptions 里】
-    /// 指纹是「上次连上时」记的,可能比这份 options 新。
-    /// 现查 KnownHosts 才能拿到最新的那份。
+    /// 显式预期指纹。真机测试和非交互调用方可提前固定身份;为空时现查 KnownHosts。
     /// </summary>
-    public string? KnownFingerprint => KnownHosts.Get(Host, Port);
+    public string? KnownFingerprint { get; init; }
 
     /// <summary>
     /// 拿一份主机清单里的记录,凑成连接参数。
@@ -54,14 +56,16 @@ public sealed record SshOptions
     /// 密码不存明文在清单里 —— 清单里只有 KeyPath,密码是 DPAPI 加密后存在
     /// 密码库里的。所以这里要调用方把密码传进来(可能是当场问的,可能是解密出来的)。
     /// </summary>
-    public static SshOptions FromDevice(DeviceRecord device, string password) => new()
+    public static SshOptions FromDevice(DeviceRecord device, string password, string? keyPassphrase = null) => new()
     {
         Host = device.Host,
         Port = device.Port,
         User = device.User,
         Password = password,
         KeyPath = string.IsNullOrWhiteSpace(device.KeyPath) ? null : device.KeyPath,
+        KeyPassphrase = keyPassphrase ?? DeviceStore.ReadKeyPassphrase(device),
         VerifyHostKey = device.VerifyHostKey,
+        HostKeyAcceptor = HostKeyPrompt.Confirm,
         Proxy = ProxyStore.Instance.Find(device.ProxyId),
     };
 
@@ -74,6 +78,7 @@ public sealed record SshOptions
         Port = port,
         User = user,
         Password = password,
+        HostKeyAcceptor = HostKeyPrompt.Confirm,
     };
 
     /// <summary>
@@ -84,17 +89,17 @@ public sealed record SshOptions
     /// 它跟界面无关。<see cref="SshOptions"/> 是「连哪台」的语义层。
     /// 两边分开,协议层改动就不会波及界面层,反之亦然。
     /// </summary>
-    public SshConnectOptions ToConnectOptions(int cols = 80, int rows = 24) => new()
+    public SshConnectOptions ToConnectOptions(int cols = 80, int rows = 24, bool interactive = true) => new()
     {
         Host = Host,
         Port = Port,
         User = User,
         Password = Password,
         KeyPath = KeyPath,
-        // 同一个密码槽:私钥没密码时它是账户密码,有密码时它也是私钥密码。
-        KeyPassphrase = Password,
+        KeyPassphrase = KeyPassphrase,
         VerifyHostKey = VerifyHostKey,
-        KnownFingerprint = KnownFingerprint,
+        KnownFingerprint = KnownFingerprint ?? KnownHosts.Get(Host, Port),
+        HostKeyAcceptor = interactive ? HostKeyAcceptor : null,
         Proxy = Proxy,
         Cols = cols,
         Rows = rows,

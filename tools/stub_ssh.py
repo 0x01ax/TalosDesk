@@ -147,6 +147,12 @@ class StubServer(paramiko.ServerInterface):
             return paramiko.OPEN_SUCCEEDED
         return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
+    def check_channel_pty_request(self, channel, term, width, height, pixelwidth, pixelheight, modes):
+        return True
+
+    def check_channel_shell_request(self, channel):
+        return True
+
     def check_channel_direct_tcpip_request(self, chanid, origin, destination):
         self.destinations[chanid] = destination
         return paramiko.OPEN_SUCCEEDED
@@ -214,8 +220,8 @@ def handle(client, password, host_key, quirk, authlog, compress):
                 continue
             destination = server.destinations.pop(channel.get_id(), None)
             if destination is None:
-                # 会话通道这里不处理:验证转发用不到它。
-                channel.close()
+                # 终端会话保持打开,Paramiko 才能在后台完成 pty/shell 请求。
+                # 转发测试只走 direct-tcpip,不会受这条分支影响。
                 continue
             threading.Thread(target=bridge, args=(channel, destination), daemon=True).start()
     except Exception as ex:  # 连接断了是常态,不当作错误
@@ -297,6 +303,7 @@ def main():
     parser.add_argument("--authlog", help="把每次认证尝试(方式+结果)追加到这个文件")
     parser.add_argument("--compress", action="store_true",
                         help="offer zlib@openssh.com/zlib 压缩,验证客户端压缩通道")
+    parser.add_argument("--host-key", default="", help="固定测试主机密钥 PEM 路径")
     args = parser.parse_args()
 
     if args.quirk:
@@ -308,8 +315,9 @@ def main():
     sshd_port = sshd.getsockname()[1]
     sshd.close()
 
-    # 2048 位 RSA 生成要几秒,但只在启动时一次。
-    host_key = paramiko.RSAKey.generate(2048)
+    # 未指定时现场生成;测试通过 --host-key 固定身份。
+    host_key = (paramiko.RSAKey.from_private_key_file(args.host_key)
+                if args.host_key else paramiko.RSAKey.generate(2048))
     stop = threading.Event()
     threading.Thread(target=serve,
                      args=(sshd_port, args.password, host_key, stop, args.quirk, args.authlog, args.compress),

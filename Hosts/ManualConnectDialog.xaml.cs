@@ -18,6 +18,8 @@ public partial class ManualConnectDialog : Window
     public string User => UserBox.Text.Trim();
     public string Password => SecretInput.Password;
     public string KeyPath => KeyBox.Text.Trim();
+    public string KeyPassphrase => KeyPassphraseInput.Password;
+    public bool RememberKeyPassphrase => RememberKeyPassphraseCheck.IsChecked == true;
     public bool SaveToVault => SaveCheck.IsChecked == true;
     public HostProtocol Protocol => _protocol;
 
@@ -81,6 +83,7 @@ public partial class ManualConnectDialog : Window
         UserPanel.Visibility = serial || vnc ? Visibility.Collapsed : Visibility.Visible;
         SecretPanel.Visibility = serial ? Visibility.Collapsed : Visibility.Visible;
         KeyPanel.Visibility = _protocol == HostProtocol.Ssh ? Visibility.Visible : Visibility.Collapsed;
+        KeyPassphrasePanel.Visibility = _protocol == HostProtocol.Ssh ? Visibility.Visible : Visibility.Collapsed;
 
         if (serial)
             RefreshSerialPorts();
@@ -189,9 +192,17 @@ public partial class ManualConnectDialog : Window
             return;
         }
 
-        if (_protocol != HostProtocol.Vnc && Password.Length == 0)
+        if (_protocol == HostProtocol.Ssh)
         {
-            Fail("先填密码 —— 目前的认证只支持密码,网络设备的 AAA 基本都是这种");
+            if (KeyPath.Length == 0 && Password.Length == 0)
+            {
+                Fail("先填账户密码,或选择一把 SSH 私钥");
+                return;
+            }
+        }
+        else if (_protocol != HostProtocol.Vnc && Password.Length == 0)
+        {
+            Fail("先填密码 —— 网络设备的 AAA 基本都是密码认证");
             return;
         }
 
@@ -227,6 +238,7 @@ public partial class ManualConnectDialog : Window
             KeyPath = _protocol == HostProtocol.Ssh ? KeyPath : "",
             Group = "临时添加",
             RememberPassword = _protocol != HostProtocol.Serial,
+            RememberKeyPassphrase = _protocol == HostProtocol.Ssh && RememberKeyPassphrase,
             VerifyHostKey = _protocol == HostProtocol.Ssh,
         };
 
@@ -235,6 +247,8 @@ public partial class ManualConnectDialog : Window
         // 串口没有认证,不必往凭据库里塞一条空密码。
         if (_protocol != HostProtocol.Serial)
             DeviceStore.WritePassword(record, Password);
+        if (_protocol == HostProtocol.Ssh)
+            DeviceStore.WriteKeyPassphrase(record, KeyPassphrase);
 
         DeviceStore.Instance.Upsert(record);
     }

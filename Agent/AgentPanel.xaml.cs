@@ -662,7 +662,28 @@ public partial class AgentPanel : UserControl
 
                 foreach (var call in reply.ToolCalls)
                 {
-                    var payload = ApprovalPayload(call);
+                    SftpToolIntent? sftpIntent = null;
+                    if (SftpTools.IsSftpTool(call.Function.Name))
+                    {
+                        try
+                        {
+                            sftpIntent = SftpToolIntent.Parse(call.Function.Name, call.Function.Arguments);
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            // 损坏 JSON/未知字段在审批前就失败关闭,不能靠用户点允许来绕过。
+                            AddToolLine("› " + call.Function.Name + " · 参数无效");
+                            _history.Add(new ChatMessage
+                            {
+                                Role = "tool",
+                                ToolCallId = call.Id,
+                                Content = $"SFTP 参数无效,操作未执行: {ex.Message}",
+                            });
+                            continue;
+                        }
+                    }
+
+                    var payload = sftpIntent?.Summary ?? ApprovalPayload(call);
                     var approved = true;
                     var cardShown = false;
                     string? judgeNote = null;
@@ -688,7 +709,8 @@ public partial class AgentPanel : UserControl
                         else
                         {
                             cardShown = true;
-                            var title = call.Function.Name == "run_command" ? "命令执行确认" : "操作确认";
+                            var title = call.Function.Name == "run_command" ? "命令执行确认"
+                                : SftpTools.IsSftpTool(call.Function.Name) ? "文件操作确认" : "操作确认";
                             approved = await AskApprovalAsync(title, call.Function.Name, payload ?? "", ct);
                         }
                     }
@@ -1080,9 +1102,18 @@ public partial class AgentPanel : UserControl
         return list;
     }
 
-    /// <summary>审批卡片上展示的内容:命令类给命令原文,其余给参数 JSON。</summary>
-    private static string ApprovalPayload(ToolCall call) =>
-        call.Function.Name == "run_command" ? ReadCommand(call.Function.Arguments) : call.Function.Arguments;
+    /// <summary>审批卡片:命令给原文,SFTP 给结构化摘要,其余工具保留参数 JSON。</summary>
+    private static string ApprovalPayload(ToolCall call)
+    {
+        if (call.Function.Name == "run_command")
+            return ReadCommand(call.Function.Arguments);
+        if (SftpTools.IsSftpTool(call.Function.Name))
+        {
+            try { return SftpToolIntent.Parse(call.Function.Name, call.Function.Arguments).Summary; }
+            catch (InvalidOperationException ex) { return $"参数无效,操作不会执行: {ex.Message}"; }
+        }
+        return call.Function.Arguments;
+    }
 
     // ---- 会话存档 ----
 
@@ -1799,7 +1830,7 @@ public partial class AgentPanel : UserControl
 
         var detailText = new TextBlock
         {
-            Text = toolName == "run_command" ? detail : $"{toolName}\n{detail}",
+            Text = toolName == "run_command" || SftpTools.IsSftpTool(toolName) ? detail : $"{toolName}\n{detail}",
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
             MaxHeight = 160,

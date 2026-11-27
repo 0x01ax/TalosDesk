@@ -16,27 +16,18 @@ namespace TalosDesk.Tests;
 /// 如果前面的包有残留或者序号对不上,下载这一步就会卡住。
 /// 所以这里照着界面上的顺序来:列 → 下载 → 再列一次。
 /// </summary>
+[Collection("KnownHosts")]
 public class RealHostDownloadSequenceTests
 {
     private readonly ITestOutputHelper _out;
 
     public RealHostDownloadSequenceTests(ITestOutputHelper output) => _out = output;
 
-    [Fact]
+    [RealHostFact]
     public async Task ListThenDownloadThenListAgain()
     {
-        var password = Environment.GetEnvironmentVariable("TALOS_SFTP_PASSWORD");
-        if (string.IsNullOrEmpty(password))
-            return;
-
-        using var client = SftpClient.Open(new SshConnectOptions
-        {
-            Host = "203.0.113.27",
-            Port = 22,
-            User = "root",
-            Password = password,
-            VerifyHostKey = false,
-        }, line => _out.WriteLine("[sftp] " + line));
+        var options = RealHostIntegration.CreateSshOptions();
+        using var client = SftpClient.Open(options.ToConnectOptions(), line => _out.WriteLine("[sftp] " + line));
 
         // ---- 1. 列目录(界面上的第一步) ----
         var entries = client.ListDirectory(client.Home);

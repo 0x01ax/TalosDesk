@@ -50,6 +50,9 @@ public partial class MainWindow : Window
     /// <summary>被剥离到独立窗口的会话:标签 → 窗口。</summary>
     private readonly Dictionary<SessionTab, DetachedSessionWindow> _detached = new();
 
+    /// <summary>每个标签正在进行的 SFTP 能力探测;断开或换世代时立即取消。</summary>
+    private readonly Dictionary<SessionTab, CancellationTokenSource> _sftpProbes = new();
+
     /// <summary>所有会话(按屏幕上的布局顺序)。</summary>
     private List<SessionTab> _tabs => _workspace.AllTabs.ToList();
 
@@ -282,7 +285,9 @@ public partial class MainWindow : Window
 
         Closed += (_, _) =>
         {
+            CancelAllSftpProbes();
             CloseAllTabs();
+            SftpViewHost.Dispose();
 
             // 转发连接要显式断:进程直接消失的话,服务端要等 TCP 超时才回收 -R 的监听端口。
             ForwardRunner.Instance.StopAll();
@@ -1173,6 +1178,7 @@ public partial class MainWindow : Window
                 return;
             }
 
+            CancelSftpProbe(tab);
             _ = ReopenFilePane(tab, pane);
             return;
         }
@@ -1183,10 +1189,11 @@ public partial class MainWindow : Window
             return;
         }
 
-        // 手动试之前,先把「不支持」这条旧结论抹掉 ——
-        // 那条结论可能是过期信息(固件升级了)。
-        AppPreferences.Instance.ClearSftpUnsupported(options.Host, options.Port);
+        // 手动试之前,把这个 host:port 下全部用户/主机密钥身份的旧结论抹掉。
+        if (AppPreferences.Instance.ClearSftpUnsupported(options.Host, options.Port))
+            AppPreferences.Instance.Save();
 
+        CancelSftpProbe(tab);
         _ = ReopenFilePane(tab, new Views.SessionFilePane(), options);
     }
 
@@ -1194,14 +1201,49 @@ public partial class MainWindow : Window
     {
         options ??= tab.Ssh;
         if (options is null)
+        {
+            pane.Dispose();
             return;
+        }
+
+        var generation = tab.ConnectionGeneration;
+        if (!IsCurrentSshConnection(tab, generation))
+        {
+            pane.Dispose();
+            return;
+        }
 
         if (pane.Parent is null)
+        {
             tab.AttachFilePane(pane, new GridLength(220));
+            if (!ReferenceEquals(tab.FilePane, pane))
+            {
+                pane.Dispose();
+                return;
+            }
+        }
 
         var ok = await pane.ConnectAsync(options);
+        if (!IsCurrentSshConnection(tab, generation))
+        {
+            if (ReferenceEquals(tab.FilePane, pane))
+                tab.DetachFilePane();
+            else
+                pane.Dispose();
+            return;
+        }
+
+        if (!ReferenceEquals(tab.FilePane, pane))
+        {
+            pane.Dispose();
+            return;
+        }
+
         if (!ok)
         {
+            // 同世代已有更新的连接尝试时,旧尝试失败不能把正在重连的面板撤掉。
+            if (pane.HasActiveConnection)
+                return;
             tab.DetachFilePane();
             Notify("这台设备不提供文件服务", $"{options.Host} 没有 SFTP 子系统", ToastKind.Warn);
             return;
@@ -1659,6 +1701,7 @@ public partial class MainWindow : Window
 
         // 【SSH 连上 → 自动展开文件面板】
         tab.SshConnected += OnSshConnected;
+        tab.SshDisconnected += OnSshDisconnected;
 
         // 放进工作区。
         //
@@ -1713,57 +1756,139 @@ public partial class MainWindow : Window
         if (tab.Ssh is not { } options)
             return;
 
-        // 已知不支持的机器直接跳过,连试都不用试。
-        if (AppPreferences.Instance.IsSftpUnsupported(options.Host, options.Port))
-            return;
+        var generation = tab.ConnectionGeneration;
+        CancelSftpProbe(tab);
 
-        // 探测是网络操作,不能占着 UI 线程。
+        // 探测是网络操作,不能占着 UI 线程。断开或换世代时立即 abort,旧结果一律丢弃。
         Dispatcher.InvokeAsync(async () =>
         {
-            var support = await Task.Run(() => SftpCapability.Probe(options, AppLog.Write));
+            if (!IsCurrentSshConnection(tab, generation))
+                return;
 
-            switch (support)
+            CancelSftpProbe(tab);
+            var cancellation = new CancellationTokenSource();
+            _sftpProbes[tab] = cancellation;
+            try
             {
-                case SftpSupport.Supported:
-                    await AttachFilePane(tab, options);
-                    break;
+                var support = await SftpCapability.ProbeAsync(options, AppLog.Write, cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                if (!IsCurrentSshConnection(tab, generation))
+                    return;
 
-                case SftpSupport.Unsupported:
-                    // 记下来,下次不再试。静默 —— 见上面的说明。
-                    AppPreferences.Instance.MarkSftpUnsupported(options.Host, options.Port);
-                    AppPreferences.Instance.Save();
-                    AppLog.Write($"[{options.Host}:{options.Port}] 不支持 SFTP,已记下,以后不再自动探测");
-                    break;
+                switch (support)
+                {
+                    case SftpSupport.Supported:
+                        await AttachFilePane(tab, options, generation);
+                        break;
 
-                default:
-                    // 别的错(网络抖动之类):不算「不支持」,下次还得再试。
-                    AppLog.Write($"[{options.Host}:{options.Port}] SFTP 探测未成功,下次仍会重试");
-                    break;
+                    case SftpSupport.Unsupported:
+                        // ProbeAsync 已按真实 endpoint 写入缓存;这里只负责持久化与安静记账。
+                        AppPreferences.Instance.Save();
+                        AppLog.Write($"[{options.Host}:{options.Port}] 此用户/主机密钥身份不支持 SFTP,已记下");
+                        break;
+
+                    default:
+                        // 别的错(网络抖动之类):不算「不支持」,下次还得再试。
+                        AppLog.Write($"[{options.Host}:{options.Port}] SFTP 探测未成功,下次仍会重试");
+                        break;
+                }
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                // 标签已断开或换世代:取消是正常收尾,不留下自动挂载结果。
+            }
+            finally
+            {
+                if (_sftpProbes.TryGetValue(tab, out var current) && ReferenceEquals(current, cancellation))
+                    _sftpProbes.Remove(tab);
+                cancellation.Dispose();
             }
         }, DispatcherPriority.ApplicationIdle);
     }
 
-    /// <summary>把文件面板挂到这个会话的下面。</summary>
-    private async Task AttachFilePane(SessionTab tab, SshOptions options)
+    private void OnSshDisconnected(SessionTab tab)
     {
-        // 已经挂过了就复用 —— 同一个会话重连一次,面板应该还在,
-        // 只是重新连一下远端。
+        CancelSftpProbe(tab);
+        tab.DetachFilePane();
+    }
+
+    private void CancelSftpProbe(SessionTab tab)
+    {
+        if (_sftpProbes.Remove(tab, out var probe))
+            probe.Cancel();
+    }
+
+    private void CancelAllSftpProbes()
+    {
+        var probes = _sftpProbes.Values.ToArray();
+        _sftpProbes.Clear();
+        foreach (var probe in probes)
+            probe.Cancel();
+    }
+
+    private static bool IsCurrentSshConnection(SessionTab tab, int generation) =>
+        generation > 0 &&
+        tab.ConnectionGeneration == generation &&
+        tab.ActivePane is { IsConnected: true, ConnectionGeneration: var paneGeneration } &&
+        paneGeneration == generation;
+
+    /// <summary>把文件面板挂到这个会话的下面。</summary>
+    private async Task AttachFilePane(SessionTab tab, SshOptions options, int generation)
+    {
+        if (!IsCurrentSshConnection(tab, generation))
+            return;
+
+        // 同一世代已有面板就复用;断开时旧面板已经释放,重连会走新建分支。
         if (tab.FilePane is Views.SessionFilePane existing)
         {
             var reopened = await existing.ConnectAsync(options);
+            if (!IsCurrentSshConnection(tab, generation))
+            {
+                if (ReferenceEquals(tab.FilePane, existing))
+                    tab.DetachFilePane();
+                else
+                    existing.Dispose();
+                return;
+            }
+            if (!ReferenceEquals(tab.FilePane, existing))
+            {
+                existing.Dispose();
+                return;
+            }
             if (reopened)
                 tab.ExpandFilePane();
-            else
+            else if (!existing.HasActiveConnection)
                 tab.DetachFilePane();
             return;
         }
 
         var pane = new Views.SessionFilePane();
         tab.AttachFilePane(pane, new GridLength(220));
+        if (!ReferenceEquals(tab.FilePane, pane))
+        {
+            pane.Dispose();
+            return;
+        }
 
         var ok = await pane.ConnectAsync(options);
+        if (!IsCurrentSshConnection(tab, generation))
+        {
+            if (ReferenceEquals(tab.FilePane, pane))
+                tab.DetachFilePane();
+            else
+                pane.Dispose();
+            return;
+        }
+        if (!ReferenceEquals(tab.FilePane, pane))
+        {
+            pane.Dispose();
+            return;
+        }
         if (!ok)
         {
+            // 同世代已有更新的连接尝试时,旧尝试失败不能把正在重连的面板撤掉。
+            if (pane.HasActiveConnection)
+                return;
             // 连不上就把面板撤掉,不留一条空白的窄条在屏幕下面。
             tab.DetachFilePane();
             return;
@@ -1778,7 +1903,7 @@ public partial class MainWindow : Window
     /// 连接中枢。返回 true = 标签已开(连接在窗格里异步进行);
     /// false = 没发起(密码框被取消),助手那边好知道该收手。
     /// </summary>
-    private bool ConnectDevice(DeviceRecord device, string? passwordOverride = null)
+    private bool ConnectDevice(DeviceRecord device, string? passwordOverride = null, string? keyPassphraseOverride = null)
     {
         var title = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
 
@@ -1829,14 +1954,19 @@ public partial class MainWindow : Window
             return true;
         }
 
+        var hasKey = !string.IsNullOrWhiteSpace(device.KeyPath);
         var password = FirstNonEmpty(passwordOverride, DeviceStore.ReadPassword(device));
-        // 存过密码但没写用户名(ssh 裸主机)也得问一次:空用户名上线只会被拒。
-        if ((string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(device.User))
+        // 纯私钥登录不强制账户密码;但用户名仍然必须明确。
+        if ((string.IsNullOrWhiteSpace(device.User) || (!hasKey && string.IsNullOrEmpty(password)))
             && !AskPassword(device, out password))
             return false;
 
-        var captured = password;
-        AddTab(new SessionTab(title, () => TerminalPane.Ssh(device, title, captured)));
+        var keyPassphrase = keyPassphraseOverride ?? DeviceStore.ReadKeyPassphrase(device);
+        if (hasKey && keyPassphraseOverride is null && string.IsNullOrEmpty(keyPassphrase)
+            && !PasswordPrompt.TryAskKeyPassphrase(this, device, out keyPassphrase))
+            return false;
+
+        AddTab(new SessionTab(title, () => TerminalPane.Ssh(device, title, password ?? "", keyPassphrase)));
 
         DeviceStore.Instance.Touch(device);
         RefreshHosts();
@@ -1904,6 +2034,7 @@ public partial class MainWindow : Window
                     SshOptions.FromQuick(dialog.Host, dialog.Port, dialog.User, dialog.Password) with
                     {
                         KeyPath = string.IsNullOrWhiteSpace(dialog.KeyPath) ? null : dialog.KeyPath,
+                        KeyPassphrase = dialog.KeyPassphrase,
                     },
                     title)),
         };
@@ -1989,7 +2120,7 @@ public partial class MainWindow : Window
         RefreshHosts();
 
         if (dialog.ConnectAfterSave)
-            ConnectDevice(dialog.Record, dialog.EnteredPassword);
+            ConnectDevice(dialog.Record, dialog.EnteredPassword, dialog.EnteredKeyPassphrase);
     }
 
     /// <summary>
@@ -2238,6 +2369,7 @@ public partial class MainWindow : Window
     /// <summary>关会话本身:断开、摘组、落到相邻标签。不碰独立窗口(调用方负责)。</summary>
     private void CloseSession(SessionTab tab)
     {
+        CancelSftpProbe(tab);
         var group = _workspace.GroupOf(tab);
         if (group is null)
             return;
@@ -2286,6 +2418,8 @@ public partial class MainWindow : Window
 
     private void CloseAllTabs()
     {
+        CancelAllSftpProbes();
+
         // 独立窗口也得关 —— 它们属于这个会话,主窗口退出时不能留在后台。
         //
         // 先把登记清掉再关窗:关窗回调看到没登记,就不会走「关窗=关会话」,

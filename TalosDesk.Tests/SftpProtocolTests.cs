@@ -1,0 +1,505 @@
+using System.Diagnostics;
+using System.IO;
+using TalosDesk.Agent;
+using TalosDesk.Hosts;
+using TalosDesk.Ssh;
+using Xunit;
+
+namespace TalosDesk.Tests;
+
+/// <summary>SFTP v3 协议边界:扩展协商、extended data、READDIR STATUS 与公开操作串行化。</summary>
+[Collection("KnownHosts")]
+public class SftpProtocolTests
+{
+    private static SshOptions Options(StubSftp stub) => new()
+    {
+        Host = "127.0.0.1",
+        Port = stub.Port,
+        User = "root",
+        Password = StubSftp.Password,
+        KnownFingerprint = TestHostKey.Fingerprint,
+    };
+
+    [ParamikoFact]
+    public void VersionExtensionsAreParsed()
+    {
+        using var stub = StubSftp.Start();
+        using var client = Open(stub);
+
+        Assert.Contains("check-file", client.Extensions);
+    }
+
+    [ParamikoFact]
+    public void ExtendedDataDoesNotCorruptSftpStream()
+    {
+        using var stub = StubSftp.Start(extendedData: true);
+        stub.WriteFile("still-readable.txt", "extended-data-is-not-sftp");
+        using var client = Open(stub);
+
+        var entry = Assert.Single(client.ListDirectory("/"), e => e.Name == "still-readable.txt");
+        Assert.Equal("extended-data-is-not-sftp".Length, entry.Size);
+        Assert.NotNull(client.Stat(entry.FullPath));
+    }
+
+    [ParamikoFact]
+    public void ReaddirNonEofStatusIsAnError()
+    {
+        using var stub = StubSftp.Start(readdirFailure: true);
+        using var client = Open(stub);
+
+        var error = Assert.Throws<SftpException>(() => client.ListDirectory("/"));
+        Assert.Equal(4, error.Code);
+        Assert.Contains("injected-readdir-failure", error.Message, StringComparison.Ordinal);
+    }
+
+    [ParamikoFact]
+    public void MissingSubsystemHasTypedException()
+    {
+        using var stub = StubSftp.Start(noSftp: true);
+
+        var error = Assert.Throws<SftpSubsystemUnavailableException>(
+            () => Open(stub));
+        Assert.Contains("sftp 子系统", error.Message, StringComparison.Ordinal);
+        Assert.NotNull(error.Endpoint);
+        Assert.Equal("root", error.Endpoint.User);
+        Assert.Equal(TestHostKey.Fingerprint, error.Endpoint.HostKeyFingerprint);
+        Assert.NotEmpty(error.ServerVersion);
+    }
+
+    [ParamikoFact]
+    public void ReadTextIsBoundedAndDecodesUtf8AcrossChunks()
+    {
+        using var stub = StubSftp.Start();
+        var unicode = new string('汉', 5000);
+        stub.WriteFile("unicode.txt", unicode);
+        stub.WriteFile("large.txt", new string('x', 70000));
+        stub.WriteFile("exact.txt", new string('y', 65536));
+        stub.MakeDirectory("folder");
+        using var client = Open(stub);
+
+        var decoded = client.ReadText("/unicode.txt");
+        Assert.Equal(unicode, decoded.Text);
+        Assert.Equal(15000, decoded.BytesRead);
+        Assert.False(decoded.Truncated);
+
+        var bounded = client.ReadText("/large.txt");
+        Assert.Equal(65536, bounded.BytesRead);
+        Assert.Equal(65536, bounded.Text.Length);
+        Assert.True(bounded.Truncated);
+
+        var exact = client.ReadText("/exact.txt");
+        Assert.Equal(65536, exact.BytesRead);
+        Assert.False(exact.Truncated);
+        Assert.Throws<InvalidOperationException>(() => client.ReadText("/folder"));
+    }
+
+    [ParamikoFact]
+    public void ConcurrentPublicOperationsRemainSerialized()
+    {
+        using var stub = StubSftp.Start();
+        stub.WriteFile("parallel.txt", "parallel-ok");
+        using var client = Open(stub);
+
+        Parallel.For(0, 80, new ParallelOptions { MaxDegreeOfParallelism = 12 }, i =>
+        {
+            if (i % 2 == 0)
+                Assert.Equal("parallel-ok".Length, client.Stat("/parallel.txt")!.Size);
+            else
+                Assert.Equal("/", client.RealPath("/"));
+        });
+    }
+
+    [ParamikoFact]
+    public void MaliciousRemoteEntryNamesAreRejected()
+    {
+        using var stub = StubSftp.Start(maliciousNames: true);
+        using var client = Open(stub);
+
+        Assert.Throws<ArgumentException>(() => client.ListDirectory("/"));
+    }
+
+    [ParamikoFact]
+    public void MissingLstatExtensionFailsClosed()
+    {
+        using var stub = StubSftp.Start(noLstat: true);
+        stub.WriteFile("file.txt", "content");
+        using var client = Open(stub);
+        var local = Path.Combine(Path.GetTempPath(), "talos-no-lstat-" + Guid.NewGuid().ToString("N") + ".txt");
+
+        Assert.False(client.Extensions.Contains("lstat@openssh.com"));
+        Assert.Throws<NotSupportedException>(() => client.LStat("/file.txt"));
+        Assert.Throws<NotSupportedException>(() => client.Download("/file.txt", local, null));
+        Assert.False(File.Exists(local));
+    }
+
+    [ParamikoFact]
+    public void RemoteSymlinkIsRejectedForDownloadAndUpload()
+    {
+        using var stub = StubSftp.Start(fakeSymlink: true);
+        stub.WriteFile("linked.txt", "target-content");
+        using var client = Open(stub);
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "local.txt");
+
+        try
+        {
+            File.WriteAllText(local, "replacement");
+            Assert.True(client.LStat("/linked.txt")!.IsSymbolicLink);
+            Assert.Throws<IOException>(() => client.Download("/linked.txt", local, null));
+            Assert.Throws<IOException>(() => client.Upload(local, "/linked.txt", null));
+            Assert.Equal("target-content", File.ReadAllText(stub.RootPath("linked.txt")));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [ParamikoFact]
+    public void AtomicUploadReplacesExistingTargetAndCleansTemp()
+    {
+        using var stub = StubSftp.Start();
+        stub.WriteFile("target.txt", "old");
+        using var client = Open(stub);
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "source.txt");
+
+        try
+        {
+            File.WriteAllText(local, "new");
+            client.Upload(local, "/target.txt", null, CancellationToken.None, resume: false, overwrite: true);
+
+            Assert.Equal("new", File.ReadAllText(stub.RootPath("target.txt")));
+            AssertNoRemoteTemp(stub);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [ParamikoFact]
+    public void UploadWithoutPosixRenameDoesNotReplaceTarget()
+    {
+        using var stub = StubSftp.Start(noPosixRename: true);
+        stub.WriteFile("target.txt", "old");
+        using var client = Open(stub);
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "source.txt");
+
+        try
+        {
+            File.WriteAllText(local, "new");
+            Assert.Throws<NotSupportedException>(() =>
+                client.Upload(local, "/target.txt", null, CancellationToken.None, resume: false, overwrite: true));
+
+            Assert.Equal("old", File.ReadAllText(stub.RootPath("target.txt")));
+            AssertNoRemoteTemp(stub);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [ParamikoFact]
+    public void FailedAtomicRenamePreservesRemoteTargetAndCheckpoint()
+    {
+        using var stub = StubSftp.Start(renameFailure: true);
+        stub.WriteFile("target.txt", "old");
+        var store = TransferTicketStore.CreateInMemory();
+        using var client = Open(stub, store);
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "source.txt");
+
+        try
+        {
+            File.WriteAllText(local, "new");
+            var error = Assert.Throws<SftpException>(() =>
+                client.Upload(local, "/target.txt", null, CancellationToken.None, resume: false, overwrite: true));
+
+            Assert.Equal(4, error.Code);
+            Assert.Equal("old", File.ReadAllText(stub.RootPath("target.txt")));
+            Assert.Single(Directory.EnumerateFiles(stub.RootPath("."), ".talos-resume-*.part"));
+            Assert.NotNull(store.Find(TransferTicket.Upload, client.Endpoint, "/target.txt", Path.GetFullPath(local)));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [ParamikoFact]
+    public void NoClobberUploadRequiresLinkExtension()
+    {
+        using var stub = StubSftp.Start(noLink: true);
+        using var client = Open(stub);
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "source.txt");
+
+        try
+        {
+            File.WriteAllText(local, "new");
+            Assert.Throws<NotSupportedException>(() =>
+                client.Upload(local, "/target.txt", null, CancellationToken.None, resume: false, overwrite: false));
+
+            Assert.False(File.Exists(stub.RootPath("target.txt")));
+            AssertNoRemoteTemp(stub);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [ParamikoFact]
+    public void NoClobberUploadPublishesWithoutOverwriteAndCleansTemp()
+    {
+        using var stub = StubSftp.Start();
+        using var client = Open(stub);
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "source.txt");
+
+        try
+        {
+            File.WriteAllText(local, "new");
+            client.Upload(local, "/target.txt", null, CancellationToken.None, resume: false, overwrite: false);
+
+            Assert.Equal("new", File.ReadAllText(stub.RootPath("target.txt")));
+            AssertNoRemoteTemp(stub);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [ParamikoFact]
+    public void ReadFailurePreservesLocalTargetAndCheckpoint()
+    {
+        using var stub = StubSftp.Start(readFailureAfter: 0);
+        stub.WriteFile("remote.txt", "remote-new");
+        var store = TransferTicketStore.CreateInMemory();
+        using var client = Open(stub, store);
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "target.txt");
+
+        try
+        {
+            File.WriteAllText(local, "local-old");
+            var error = Assert.Throws<SftpException>(() => client.Download("/remote.txt", local, null));
+
+            Assert.Equal(4, error.Code);
+            Assert.Equal("local-old", File.ReadAllText(local));
+            Assert.True(File.Exists(local + ".talos-part"));
+            Assert.NotNull(store.Find(TransferTicket.Download, client.Endpoint, "/remote.txt", Path.GetFullPath(local)));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [ParamikoFact]
+    public void PublishFailurePreservesLocalTargetAndCheckpoint()
+    {
+        using var stub = StubSftp.Start();
+        stub.WriteFile("remote.txt", "remote-new");
+        var store = TransferTicketStore.CreateInMemory();
+        using var client = Open(stub, store);
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "target.txt");
+        File.WriteAllText(local, "local-old");
+        using var locked = new FileStream(local, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+        try
+        {
+            Assert.Throws<UnauthorizedAccessException>(() => client.Download("/remote.txt", local, null));
+            Assert.True(File.Exists(local + ".talos-part"));
+            Assert.NotNull(store.Find(TransferTicket.Download, client.Endpoint, "/remote.txt", Path.GetFullPath(local)));
+        }
+        finally
+        {
+            locked.Dispose();
+            Assert.Equal("local-old", File.ReadAllText(local));
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(".")]
+    [InlineData("..")]
+    [InlineData("../escape")]
+    [InlineData("a/b")]
+    [InlineData("a\\b")]
+    [InlineData("C:\\rooted")]
+    [InlineData("file:stream")]
+    [InlineData("CON.txt")]
+    [InlineData("trail.")]
+    [InlineData("trail ")]
+    [InlineData("a\0b")]
+    public void UnsafeEntryNamesFailClosed(string name) =>
+        Assert.Throws<ArgumentException>(() => SafePath.ValidateEntryName(name));
+
+    [Theory]
+    [InlineData("relative")]
+    [InlineData("/../escape")]
+    [InlineData("/a\\b")]
+    [InlineData("/a\0b")]
+    public void UnsafeRemotePathsFailClosed(string path) =>
+        Assert.Throws<ArgumentException>(() => SafePath.ValidateRemotePath(path));
+
+    [Fact]
+    public void RootCannotBeUsedAsFileTarget() =>
+        Assert.Throws<ArgumentException>(() => SafePath.ValidateRemotePath("/"));
+
+    [Fact]
+    public void LocalTargetCannotEscapeDownloadRoot()
+    {
+        var root = TempDirectory();
+        var outside = Path.Combine(root, "..", "talos-outside-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Assert.Throws<IOException>(() => SafePath.EnsureLocalTarget(root, outside));
+            Assert.Throws<IOException>(() => SafePath.EnsureLocalDirectoryTarget(outside, root));
+            Assert.False(Directory.Exists(outside));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void LocalJunctionIsRejectedInSourceAndTargetChains()
+    {
+        var temporary = TempDirectory();
+        var root = Path.Combine(temporary, "root");
+        var outside = Path.Combine(temporary, "outside");
+        var junction = Path.Combine(root, "junction");
+        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(outside);
+        CreateJunction(junction, outside);
+
+        try
+        {
+            Assert.Throws<IOException>(() => SafePath.EnsureLocalSourceDirectory(junction));
+            Assert.Throws<IOException>(() => SafePath.EnumerateDirectories(root).ToArray());
+            Assert.Throws<IOException>(() => SafePath.EnsureLocalTarget(root, Path.Combine(junction, "victim.txt")));
+            Assert.False(File.Exists(Path.Combine(outside, "victim.txt")));
+        }
+        finally
+        {
+            if (Directory.Exists(junction))
+                Directory.Delete(junction);
+            Directory.Delete(temporary, true);
+        }
+    }
+
+    private static SftpClient Open(StubSftp stub, TransferTicketStore? store = null) =>
+        SftpClient.Open(Options(stub).ToConnectOptions(), null, CancellationToken.None,
+            store ?? TransferTicketStore.CreateInMemory());
+
+    private static string TempDirectory()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "talos-sftp-safety-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(path);
+        return path;
+    }
+
+    private static void AssertNoRemoteTemp(StubSftp stub)
+    {
+        Assert.Empty(Directory.EnumerateFiles(stub.RootPath("."), ".talos-upload-*.part"));
+        Assert.Empty(Directory.EnumerateFiles(stub.RootPath("."), ".talos-resume-*.part"));
+    }
+
+    private static void AssertNoLocalPart(string directory) =>
+        Assert.Empty(Directory.EnumerateFiles(directory, "*.part"));
+
+    private static void CreateJunction(string junction, string target)
+    {
+        var startInfo = new ProcessStartInfo("cmd.exe")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        startInfo.Arguments = $"/c mklink /J \"{junction}\" \"{target}\"";
+        using var process = Process.Start(startInfo)!;
+        var output = process.StandardOutput.ReadToEnd();
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, $"创建测试 junction 失败:{output}{error}");
+    }
+}
+
+public class SftpToolIntentTests
+{
+    [Fact]
+    public void WriteIntentComputesUtf8LengthAndSafeSummary()
+    {
+        var intent = SftpToolIntent.Parse("sftp_write", """
+            {"session":" prod ","path":"/tmp/配置.txt","content":"中🙂","overwrite":false}
+            """);
+
+        Assert.Equal("prod", intent.Session);
+        Assert.Equal(7, intent.ContentByteLength);
+        Assert.False(intent.Overwrite);
+        Assert.True(intent.IsWrite);
+        Assert.Contains("/tmp/配置.txt", intent.Summary, StringComparison.Ordinal);
+        Assert.Contains("7 字节", intent.Summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("中🙂", intent.Summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TransferAndDeleteIntentPreserveSourceTargetAndFlags()
+    {
+        var upload = SftpToolIntent.Parse("sftp_upload", """
+            {"session":"s","local_path":"C:\\a.bin","remote_path":"/a.bin","overwrite":false}
+            """);
+        var download = SftpToolIntent.Parse("sftp_download", """
+            {"session":"s","local_path":"C:\\b.bin","remote_path":"/b.bin"}
+            """);
+        var delete = SftpToolIntent.Parse("sftp_delete", """
+            {"session":"s","path":"/empty","directory":true}
+            """);
+
+        Assert.Equal("C:\\a.bin", upload.LocalPath);
+        Assert.Equal("/a.bin", upload.RemotePath);
+        Assert.False(upload.Overwrite);
+        Assert.True(download.Overwrite);
+        Assert.True(delete.Directory);
+        Assert.Contains("删除目录", delete.Summary, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("[]")]
+    [InlineData("""{"session":"s"}""")]
+    [InlineData("""{"session":"s","path":"/x","content":3}""")]
+    [InlineData("""{"session":"s","path":"/x","content":"x","extra":1}""")]
+    [InlineData("""{"session":"s","session":"t","path":"/x","content":"x"}""")]
+    [InlineData("""{"session":"s","path":"/x","directory":"true"}""")]
+    [InlineData("""{"session":"s","path":"/x","content":"x","overwrite":1}""")]
+    [InlineData("""{"session":"s","path":"/x\u0000"}""")]
+    public void MalformedOrAmbiguousIntentFailsClosed(string arguments)
+    {
+        var tool = arguments.Contains("content", StringComparison.Ordinal) ? "sftp_write" : "sftp_list";
+        Assert.Throws<InvalidOperationException>(() => SftpToolIntent.Parse(tool, arguments));
+    }
+
+    [Fact]
+    public async Task ExecuteRejectsMalformedJsonBeforeTouchingSessionContext()
+    {
+        var call = new ToolCall
+        {
+            Function = new FunctionCall { Name = "sftp_write", Arguments = "{" },
+        };
+
+        var result = await SftpTools.ExecuteAsync(call, null!, CancellationToken.None);
+
+        Assert.Contains("操作未执行", result, StringComparison.Ordinal);
+    }
+}

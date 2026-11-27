@@ -208,7 +208,8 @@ public sealed class ForwardRunner
     }
 
     /// <summary>已经在跑就别重复建连;失败态、重连态的允许重新开始。</summary>
-    public void Start(ForwardRule rule, DeviceRecord device, string password)
+    public void Start(ForwardRule rule, DeviceRecord device, string password, string? keyPassphrase = null,
+        Func<HostKeyVerification, bool>? hostKeyAcceptor = null)
     {
         lock (_sync)
         {
@@ -223,7 +224,7 @@ public sealed class ForwardRunner
         Running running;
         try
         {
-            running = Open(rule, device, password, rule.ListenPort, null);
+            running = Open(rule, device, password, keyPassphrase, hostKeyAcceptor, rule.ListenPort, null);
         }
         catch (Exception ex)
         {
@@ -235,7 +236,7 @@ public sealed class ForwardRunner
         }
 
         // 先订阅再接进表里:万一连接在这一瞬间就断了,也得有人接住这条死讯。
-        running.Forwarder!.Disconnected += reason => OnDisconnected(rule, device, password, running.Forwarder, reason);
+        running.Forwarder!.Disconnected += reason => OnDisconnected(rule, device, password, keyPassphrase, hostKeyAcceptor, running.Forwarder, reason);
 
         if (!Replace(rule.Id, running))
         {
@@ -255,8 +256,8 @@ public sealed class ForwardRunner
     /// 要监听的端口。重连时传实际用过的那个(而不是规则里的 0),否则每断一次端口就换一个,
     /// 外面配好客户端的地方就全找不到入口了。
     /// </param>
-    private static Running Open(ForwardRule rule, DeviceRecord device, string password, int port,
-        CancellationTokenSource? cancel)
+    private static Running Open(ForwardRule rule, DeviceRecord device, string password, string? keyPassphrase,
+        Func<HostKeyVerification, bool>? hostKeyAcceptor, int port, CancellationTokenSource? cancel)
     {
         var options = new SshConnectOptions
         {
@@ -264,15 +265,15 @@ public sealed class ForwardRunner
             Port = device.Port,
             User = device.User,
             Password = password,
-            // 和终端会话同一个密码槽:私钥没密码时它当账户密码,有密码时也是私钥密码。
             KeyPath = string.IsNullOrWhiteSpace(device.KeyPath) ? null : device.KeyPath,
-            KeyPassphrase = password,
+            KeyPassphrase = keyPassphrase,
             VerifyHostKey = device.VerifyHostKey,
             KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
+            HostKeyAcceptor = hostKeyAcceptor,
             Proxy = ProxyStore.Instance.Find(device.ProxyId),
         };
 
-        var forwarder = SshPortForwarder.Open(options, AppLog.Write);
+        var forwarder = SshPortForwarder.Open(options, AppLog.Write, token: cancel?.Token ?? default);
         try
         {
             IDisposable handle;
@@ -293,10 +294,6 @@ public sealed class ForwardRunner
                 detail = $"服务端 {forward.ListenHost}:{forward.ListenPort} → {forward.TargetHost}:{forward.TargetPort}";
                 bound = forward.ListenPort;
             }
-
-            // 连上时把指纹记下来,和终端会话共用一份 known_hosts。
-            if (forwarder.HostKeyFingerprint is { } fingerprint)
-                KnownHosts.Set(device.Host, device.Port, fingerprint);
 
             return new Running
             {
@@ -339,8 +336,8 @@ public sealed class ForwardRunner
     /// 链路意外断了:心跳超时、被中间设备清掉、服务端重启都走这里。
     /// 卡片立刻改成"重连中",而不是继续显示运行中 —— 用户得知道现在连不通。
     /// </summary>
-    private void OnDisconnected(ForwardRule rule, DeviceRecord device, string password,
-        SshPortForwarder source, string reason)
+    private void OnDisconnected(ForwardRule rule, DeviceRecord device, string password, string? keyPassphrase,
+        Func<HostKeyVerification, bool>? hostKeyAcceptor, SshPortForwarder source, string reason)
     {
         var cancel = new CancellationTokenSource();
         int bound;
@@ -367,11 +364,11 @@ public sealed class ForwardRunner
 
         AppLog.Write($"转发规则「{rule.Name}」断开:{reason}");
         Notify();
-        _ = Task.Run(() => ReconnectLoop(rule, device, password, bound, cancel.Token));
+        _ = Task.Run(() => ReconnectLoop(rule, device, password, keyPassphrase, hostKeyAcceptor, bound, cancel.Token));
     }
 
-    private async Task ReconnectLoop(ForwardRule rule, DeviceRecord device, string password, int bound,
-        CancellationToken token)
+    private async Task ReconnectLoop(ForwardRule rule, DeviceRecord device, string password, string? keyPassphrase,
+        Func<HostKeyVerification, bool>? hostKeyAcceptor, int bound, CancellationToken token)
     {
         for (var attempt = 1; attempt <= ForwardBackoff.MaxAttempts; attempt++)
         {
@@ -397,7 +394,7 @@ public sealed class ForwardRunner
                 if (current is null)
                     throw new InvalidOperationException("设备已从主机清单删除");
 
-                running = Open(rule, current, password, bound > 0 ? bound : rule.ListenPort, null);
+                running = Open(rule, current, password, keyPassphrase, hostKeyAcceptor, bound > 0 ? bound : rule.ListenPort, null);
             }
             catch (Exception ex)
             {
@@ -413,7 +410,7 @@ public sealed class ForwardRunner
             }
 
             running.Forwarder!.Disconnected +=
-                reason => OnDisconnected(rule, device, password, running.Forwarder, reason);
+                reason => OnDisconnected(rule, device, password, keyPassphrase, hostKeyAcceptor, running.Forwarder, reason);
 
             // 连上了,但要确认用户没在这期间点停止 / 删规则。
             if (!Replace(rule.Id, running))

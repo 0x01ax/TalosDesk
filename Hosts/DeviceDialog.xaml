@@ -101,8 +101,15 @@
                         Margin="6,0,0,0" Click="OnPickFromKeyStore" ToolTip="从已登记的私钥里选" />
             </Grid>
 
-            <CheckBox x:Name="VerifyBox" Content="校验主机指纹" Style="{StaticResource CheckBoxItem}"
-                      Margin="0,12,0,0" />
+            <TextBlock Text="私钥口令(可选,与账户密码分开)" Foreground="{DynamicResource TextDimBrush}"
+                       FontSize="11.5" Margin="0,12,0,6" />
+            <PasswordBox x:Name="KeyPassphraseBox" Style="{StaticResource SecretBox}" />
+            <CheckBox x:Name="RememberKeyPassphraseBox" Content="记住私钥口令(默认不保存)"
+                      Style="{StaticResource CheckBoxItem}" Margin="0,10,0,0" />
+
+            <TextBlock Text="主机指纹始终校验:未知指纹需确认,变化指纹不会自动覆盖。"
+                       Foreground="{DynamicResource TextFaintBrush}" FontSize="11"
+                       TextWrapping="Wrap" Margin="0,12,0,0" />
 
             <TextBlock Text="经由代理(可选)" Foreground="{DynamicResource TextDimBrush}"
                        FontSize="11.5" Margin="0,14,0,6" />

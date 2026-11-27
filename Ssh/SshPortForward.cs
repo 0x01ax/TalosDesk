@@ -97,9 +97,9 @@ public sealed class SshPortForwarder : IDisposable
     /// 探活间隔。不给就用默认 30 秒;传 <see cref="Timeout.InfiniteTimeSpan"/> 关掉探活(测试用)。
     /// </param>
     public static SshPortForwarder Open(SshConnectOptions options, Action<string>? log = null,
-        TimeSpan? keepAlive = null)
+        TimeSpan? keepAlive = null, CancellationToken token = default)
     {
-        var (link, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, log);
+        var (link, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, log, token);
         try
         {
             var forwarder = new SshPortForwarder(link, transport, log);
@@ -203,10 +203,10 @@ public sealed class SshPortForwarder : IDisposable
     /// 跳板机用这个:上层 SSH 以为自己在对一条 TCP 连接说话,实际上每个字节都被塞进了另一条 SSH 的通道。
     /// origin 只进服务端日志,写 127.0.0.1:0 就够。
     /// </summary>
-    public Stream OpenTunnel(string targetHost, int targetPort)
+    public Stream OpenTunnel(string targetHost, int targetPort, CancellationToken token = default)
     {
         var tunnel = new TunnelStream(this);
-        ForwardChannel channel = OpenDirectTcpip(targetHost, targetPort, "127.0.0.1", 0, null, tunnel);
+        ForwardChannel channel = OpenDirectTcpip(targetHost, targetPort, "127.0.0.1", 0, null, tunnel, token);
 
         // 通道确认之后才能挂:确认前失败由 OpenDirectTcpip 自己清理。
         tunnel.Attach(channel);
@@ -220,7 +220,7 @@ public sealed class SshPortForwarder : IDisposable
 
     /// <summary>direct-tcpip:目标地址是"服务端视角"的地址,源地址只用于服务端日志。</summary>
     private ForwardChannel OpenDirectTcpip(string targetHost, int targetPort, string originHost, int originPort,
-        TcpClient? socket, Stream stream)
+        TcpClient? socket, Stream stream, CancellationToken token = default)
     {
         var channelId = NextChannelId();
         var channel = new ForwardChannel
@@ -250,9 +250,9 @@ public sealed class SshPortForwarder : IDisposable
                 .UInt32((uint)targetPort)
                 .String(originHost)
                 .UInt32((uint)originPort)
-                .ToArray());
+                .ToArray(), token);
 
-            if (!pending.Wait(TimeSpan.FromSeconds(20)))
+            if (!pending.Wait(TimeSpan.FromSeconds(20), token))
                 throw new SshException("等待 direct-tcpip 通道确认超时");
 
             if (!pending.Ok)
@@ -1330,7 +1330,9 @@ public sealed class SshPortForwarder : IDisposable
         public uint Reason { get; private set; }
         public string Description { get; private set; } = "";
 
-        public bool Wait(TimeSpan timeout) => _done.Wait(timeout);
+        public bool Wait(TimeSpan timeout) => Wait(timeout, CancellationToken.None);
+
+        public bool Wait(TimeSpan timeout, CancellationToken token) => _done.Wait(timeout, token);
 
         public void Complete(bool ok, uint remoteId, uint remoteWindow, uint remoteMaxPacket, uint reason, string description)
         {

@@ -18,17 +18,22 @@ public sealed class SshConnectOptions
     /// <summary>连路要经过的代理档。空就是直连。</summary>
     public ProxyRecord? Proxy { get; init; }
 
-    /// <summary>私钥文件路径。给了就先试公钥认证,失败再退回密码。</summary>
+    /// <summary>私钥文件路径。给了就先试公钥认证;解析或口令失败不会回退账户密码。</summary>
     public string? KeyPath { get; init; }
 
-    /// <summary>私钥本身带密码时用(PEM 加密格式)。</summary>
+    /// <summary>私钥本身带密码时用(PEM 加密格式),与账户密码分离。</summary>
     public string? KeyPassphrase { get; init; }
 
-    /// <summary>为 false 时只记录指纹,不跟上次比对(设备重装后免得连不上)。</summary>
+    /// <summary>
+    /// 兼容旧配置字段。未知指纹始终需要显式 acceptor;变化指纹也绝不自动覆盖。
+    /// </summary>
     public bool VerifyHostKey { get; init; } = true;
 
     /// <summary>上次连上时记下的指纹,首次连接为空。</summary>
     public string? KnownFingerprint { get; init; }
+
+    /// <summary>有界面的连接用来确认未知/变化指纹;无 UI 的调用方默认不提供。</summary>
+    public Func<HostKeyVerification, bool>? HostKeyAcceptor { get; init; }
 
     public int Cols { get; init; } = 80;
     public int Rows { get; init; } = 24;
@@ -55,6 +60,8 @@ public sealed class SshConnection : IDisposable
     private readonly Queue<byte[]> _outQueue = new();
     private readonly Thread _reader;
     private readonly Thread _writer;
+    private int _started;
+    private int _finishStarted;
 
     private long _remoteWindow;
     private uint _remoteMaxPacket = 32768;
@@ -72,6 +79,10 @@ public sealed class SshConnection : IDisposable
     public SshHostKey? HostKey => _transport.HostKey;
 
     public string? HostKeyFingerprint => _transport.HostKey?.FingerprintSha256;
+
+    /// <summary>本次握手已验证并绑定的端点身份。</summary>
+    public EndpointIdentity Endpoint => _transport.Endpoint
+        ?? throw new InvalidOperationException("SSH 端点尚未完成主机密钥验证");
 
     public string Negotiated =>
         $"kex={_transport.KexAlgorithm} hostkey={_transport.HostKeyAlgorithm} " +
@@ -91,20 +102,34 @@ public sealed class SshConnection : IDisposable
     }
 
     /// <summary>连接 → 握手 → 认证 → 开通道起 shell。全部同步,调用方自己在后台线程跑。</summary>
-    public static SshConnection Open(SshConnectOptions options, Action<byte[]> output, Action<string>? log = null)
+    public static SshConnection Open(SshConnectOptions options, Action<byte[]> output, Action<string>? log = null,
+        CancellationToken token = default)
     {
-        var (link, transport) = ConnectAuthenticated(options, output, log);
+        var connection = OpenCore(options, output, log, token);
+        connection.Start();
+        return connection;
+    }
+
+    /// <summary>握手完成后先不启动读循环,让会话层先发布认证状态并订阅关闭事件。</summary>
+    internal static SshConnection OpenDeferred(SshConnectOptions options, Action<byte[]> output, Action<string>? log,
+        CancellationToken token = default) => OpenCore(options, output, log, token);
+
+    private static SshConnection OpenCore(SshConnectOptions options, Action<byte[]> output, Action<string>? log,
+        CancellationToken token)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(15));
+        token = budget.Token;
+
+        var (link, transport) = ConnectAuthenticated(options, output, log, token);
         SshConnection? connection = null;
 
         try
         {
             connection = new SshConnection(transport, output, log);
             var sw = Stopwatch.StartNew();
-            connection.OpenShell(options.Cols, options.Rows);
+            connection.OpenShell(options.Cols, options.Rows, token);
             log?.Invoke($"[ssh-timing] channel+pty+shell={sw.ElapsedMilliseconds}ms");
-
-            connection._reader.Start();
-            connection._writer.Start();
             return connection;
         }
         catch
@@ -119,26 +144,43 @@ public sealed class SshConnection : IDisposable
         }
     }
 
+    internal void Start()
+    {
+        if (Interlocked.Exchange(ref _started, 1) != 0 || _closed)
+            return;
+        _reader.Start();
+        _writer.Start();
+    }
+
     /// <summary>
     /// 建 TCP、握手、认主机密钥、认证 —— 到“可以开通道”为止。
     /// SFTP 用的是另一条独立连接(一个传输层只能有一个读循环),所以这段抽出来共用。
     /// </summary>
     internal static (HostLink Link, SshTransport Transport) ConnectAuthenticated(
-        SshConnectOptions options, Action<byte[]> output, Action<string>? log)
+        SshConnectOptions options, Action<byte[]> output, Action<string>? log, CancellationToken token = default)
     {
         var attempts = KexAttempts();
+        var callerToken = token;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(15));
+        token = budget.Token;
 
         // 重连不能把建连延迟变成无界量:整个"建立到可认证"的过程(含全部重试)
         // 共用一份时间预算,超了就直接把问题交回调用方。否则链路持续异常时,
         // 用户看到的是"点了连接要等很久才报错",这比直接报错更难用。
-        var deadline = DateTime.UtcNow + options.Timeout;
+        var deadline = Stopwatch.StartNew();
         SshKexIntegrityException? previous = null;
 
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                return ConnectOnce(options, output, log);
+                return ConnectOnce(options, output, log, token);
+            }
+            catch (OperationCanceledException) when (budget.IsCancellationRequested && !callerToken.IsCancellationRequested)
+            {
+                var limit = options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(15);
+                throw new SshException($"连接 {options.Host}:{options.Port} 超时({limit.TotalSeconds:0} 秒)");
             }
             catch (SshKexIntegrityException ex)
             {
@@ -155,7 +197,7 @@ public sealed class SshConnection : IDisposable
                 }
 
                 var outOfAttempts = attempt >= attempts;
-                var outOfTime = DateTime.UtcNow >= deadline;
+                var outOfTime = deadline.Elapsed >= (options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(15));
                 if (outOfAttempts || outOfTime)
                     throw ExplainKexFailure(ex, attempt, attempts, outOfTime, options.Host);
 
@@ -232,11 +274,11 @@ public sealed class SshConnection : IDisposable
             : 2;
 
     private static (HostLink Link, SshTransport Transport) ConnectOnce(
-        SshConnectOptions options, Action<byte[]> output, Action<string>? log)
+        SshConnectOptions options, Action<byte[]> output, Action<string>? log, CancellationToken token)
     {
         // 建连本身交给 ProxyConnector:直连、SOCKS5、HTTP CONNECT、跳板机都是从这里拿到一条流。
         var sw = Stopwatch.StartNew();
-        var link = ProxyConnector.Connect(options, log);
+        var link = ProxyConnector.Connect(options, log, token);
         var tcpMs = sw.ElapsedMilliseconds;
         if (link.Route != "直连")
             log?.Invoke($"[proxy] {link.Route}");
@@ -244,20 +286,13 @@ public sealed class SshConnection : IDisposable
         var transport = new SshTransport(link.Stream) { Log = log };
         try
         {
-            transport.Handshake();
+            transport.Handshake(token);
             var handshakeMs = sw.ElapsedMilliseconds;
 
             var hostKey = transport.HostKey ?? throw new SshException("服务端没有提供主机密钥");
-            if (options.VerifyHostKey &&
-                !string.IsNullOrEmpty(options.KnownFingerprint) &&
-                !string.Equals(hostKey.FingerprintSha256, options.KnownFingerprint, StringComparison.Ordinal))
-            {
-                throw new SshException(
-                    $"主机密钥与上次连接不同(当前 {hostKey.FingerprintSha256},记录中 {options.KnownFingerprint})。\n" +
-                    "如果设备刚重装过系统,把设备配置里的“校验主机密钥”关掉再连一次。");
-            }
+            transport.Endpoint = HostKeyVerifier.Verify(options, hostKey);
 
-            Authenticate(transport, options, output, log);
+            Authenticate(transport, options, output, log, token);
             log?.Invoke($"[ssh-timing] tcp={tcpMs}ms auth={sw.ElapsedMilliseconds - handshakeMs}ms");
             return (link, transport);
         }
@@ -271,13 +306,14 @@ public sealed class SshConnection : IDisposable
 
     // ---- 认证 ----
 
-    internal static void Authenticate(SshTransport transport, SshConnectOptions options, Action<byte[]> output, Action<string>? log)
+    internal static void Authenticate(SshTransport transport, SshConnectOptions options, Action<byte[]> output,
+        Action<string>? log, CancellationToken token = default)
     {
         var user = options.User;
         var password = options.Password;
 
-        transport.WriteMessage(new SshWriter().Byte(5).String("ssh-userauth").ToArray());
-        var reply = transport.ReadMessage();
+        transport.WriteMessage(new SshWriter().Byte(5).String("ssh-userauth").ToArray(), token);
+        var reply = transport.ReadMessage(token);
         if (reply.Length == 0 || reply[0] != 6)
             throw new SshException($"服务端拒绝用户认证服务(消息 {reply[0]})");
 
@@ -285,7 +321,7 @@ public sealed class SshConnection : IDisposable
         // 老设备(Comware 等)的认证状态机可以被它不支持的 publickey 探测卡住:
         // 探测被拒之后,同一连接上再发正确密码也一律拒 —— 真机上踩过。
         // 只试服务端真正提供的方式,不支持 publickey 就碰都不碰。
-        var methods = AskMethods(transport, user, output);
+        var methods = AskMethods(transport, user, output, token);
         if (methods is null)
             return; // none 直接过了(免认证设备)
 
@@ -293,7 +329,7 @@ public sealed class SshConnection : IDisposable
         if (Array.IndexOf(methods, "publickey") >= 0)
         {
             var key = LoadKey(options, log);
-            if (key is not null && TryPublicKey(transport, user, key, output, log))
+            if (key is not null && TryPublicKey(transport, user, key, output, log, token))
                 return;
 
             // 有密码就不顺带试 ssh-agent:WAN 链路上每把密钥的探测都是一个 RTT
@@ -301,7 +337,7 @@ public sealed class SshConnection : IDisposable
             // 没密码时才回落到 agent(标准客户端行为)。
             if (string.IsNullOrEmpty(password))
             {
-                if (TryAgentKeys(transport, user, output, log))
+                if (TryAgentKeys(transport, user, output, log, token))
                     return;
             }
             else
@@ -320,7 +356,7 @@ public sealed class SshConnection : IDisposable
                 .String("password")
                 .Bool(false)
                 .String(password)
-                .ToArray());
+                .ToArray(), token);
         }
         else if (Array.IndexOf(methods, "keyboard-interactive") >= 0)
         {
@@ -332,7 +368,7 @@ public sealed class SshConnection : IDisposable
                 .String("keyboard-interactive")
                 .String("")
                 .String("")
-                .ToArray());
+                .ToArray(), token);
         }
         else
         {
@@ -344,7 +380,7 @@ public sealed class SshConnection : IDisposable
 
         while (true)
         {
-            var message = transport.ReadMessage();
+            var message = transport.ReadMessage(token);
             if (message.Length == 0)
                 continue;
 
@@ -363,7 +399,7 @@ public sealed class SshConnection : IDisposable
                 }
 
                 case 60: // USERAUTH_INFO_REQUEST:keyboard-interactive 的追问
-                    AnswerPrompts(transport, message, password, output);
+                    AnswerPrompts(transport, message, password, output, token);
                     break;
 
                 case 51: // USERAUTH_FAILURE
@@ -380,7 +416,7 @@ public sealed class SshConnection : IDisposable
                             .String("keyboard-interactive")
                             .String("")
                             .String("")
-                            .ToArray());
+                            .ToArray(), token);
                         break;
                     }
 
@@ -401,18 +437,19 @@ public sealed class SshConnection : IDisposable
     /// none 探测:拿服务端可继续的认证方式清单。回 52 表示免认证直接过(返回 null)。
     /// 路上的横幅先打出来,别吞了设备的登录公告。
     /// </summary>
-    private static string[]? AskMethods(SshTransport transport, string user, Action<byte[]> output)
+    private static string[]? AskMethods(SshTransport transport, string user, Action<byte[]> output,
+        CancellationToken token)
     {
         transport.WriteMessage(new SshWriter()
             .Byte(50)
             .String(user)
             .String("ssh-connection")
             .String("none")
-            .ToArray());
+            .ToArray(), token);
 
         while (true)
         {
-            var message = transport.ReadMessage();
+            var message = transport.ReadMessage(token);
             if (message.Length == 0)
                 continue;
 
@@ -435,10 +472,7 @@ public sealed class SshConnection : IDisposable
         }
     }
 
-    /// <summary>
-    /// 读私钥。读不出来不算致命错误 —— 只要还有密码可以试;
-    /// 但如果既能用私钥又没密码,那就直接报私钥的真实原因,别让人去猜“认证失败”。
-    /// </summary>
+    /// <summary>读私钥。解析、格式或口令失败必须显式报错,不能偷偷改用账户密码。</summary>
     private static ISshSigningKey? LoadKey(SshConnectOptions options, Action<string>? log)
     {
         if (string.IsNullOrWhiteSpace(options.KeyPath))
@@ -452,20 +486,16 @@ public sealed class SshConnection : IDisposable
         }
         catch (SshException ex)
         {
-            if (string.IsNullOrEmpty(options.Password))
-                throw new SshException($"私钥没有用上: {ex.Message}", ex);
-
-            log?.Invoke($"私钥没有用上({ex.Message}),改试密码");
-            return null;
+            throw new SshException($"私钥解析失败或口令不正确: {ex.Message}", ex);
         }
     }
 
     /// <summary>
     /// 公钥认证:先发不带签名的探测包(RFC 4252 允许),服务端回 PK_OK 再补签名。
-    /// 返回 false 表示这种方式走不通,调用方接着试密码。
+    /// 返回 false 表示服务端拒绝这把已正确解析的密钥,调用方可按明确凭据策略接着试密码。
     /// </summary>
     private static bool TryPublicKey(SshTransport transport, string user, ISshSigningKey key,
-        Action<byte[]> output, Action<string>? log)
+        Action<byte[]> output, Action<string>? log, CancellationToken token)
     {
         transport.WriteMessage(new SshWriter()
             .Byte(50)
@@ -475,9 +505,9 @@ public sealed class SshConnection : IDisposable
             .Bool(false)
             .String(key.Algorithm)
             .String(key.PublicBlob)
-            .ToArray());
+            .ToArray(), token);
 
-        var answer = WaitForAuthReply(transport, output);
+        var answer = WaitForAuthReply(transport, output, token);
         if (answer[0] == 52)
             return true;
 
@@ -509,9 +539,9 @@ public sealed class SshConnection : IDisposable
             .String(key.Algorithm)
             .String(key.PublicBlob)
             .String(key.Sign(signed))
-            .ToArray());
+            .ToArray(), token);
 
-        var final = WaitForAuthReply(transport, output);
+        var final = WaitForAuthReply(transport, output, token);
         if (final[0] == 52)
             return true;
 
@@ -523,7 +553,8 @@ public sealed class SshConnection : IDisposable
     /// 遍历 ssh-agent 里已加载的公钥逐个尝试 publickey 认证,命中(服务端已授权该公钥)即返回 true。
     /// agent 不可用、没有密钥或全部被拒则返回 false,调用方继续走密码(标准客户端行为)。
     /// </summary>
-    private static bool TryAgentKeys(SshTransport transport, string user, Action<byte[]> output, Action<string>? log)
+    private static bool TryAgentKeys(SshTransport transport, string user, Action<byte[]> output,
+        Action<string>? log, CancellationToken token)
     {
         using var agent = SshAgentClient.TryOpen(log);
         if (agent is null)
@@ -557,7 +588,7 @@ public sealed class SshConnection : IDisposable
             var key = new SshAgentKey(agent, blob, comment);
             try
             {
-                if (TryPublicKey(transport, user, key, output, log))
+                if (TryPublicKey(transport, user, key, output, log, token))
                 {
                     log?.Invoke($"通过 ssh-agent 公钥认证:{key.Summary}");
                     return true;
@@ -573,11 +604,11 @@ public sealed class SshConnection : IDisposable
     }
 
     /// <summary>等一条认证结论,路上遇到的服务器横幅先打出来。</summary>
-    private static byte[] WaitForAuthReply(SshTransport transport, Action<byte[]> output)
+    private static byte[] WaitForAuthReply(SshTransport transport, Action<byte[]> output, CancellationToken token)
     {
         while (true)
         {
-            var message = transport.ReadMessage();
+            var message = transport.ReadMessage(token);
             if (message.Length == 0)
                 continue;
 
@@ -590,7 +621,8 @@ public sealed class SshConnection : IDisposable
         }
     }
 
-    private static void AnswerPrompts(SshTransport transport, byte[] message, string password, Action<byte[]> output)
+    private static void AnswerPrompts(SshTransport transport, byte[] message, string password,
+        Action<byte[]> output, CancellationToken token)
     {
         var reader = new SshReader(message, 1);
         reader.Text();                     // 名称
@@ -610,12 +642,12 @@ public sealed class SshConnection : IDisposable
             reader.Bool();   // 是否回显
             writer.String(password);
         }
-        transport.WriteMessage(writer.ToArray());
+        transport.WriteMessage(writer.ToArray(), token);
     }
 
     // ---- 通道 ----
 
-    private void OpenShell(int cols, int rows)
+    private void OpenShell(int cols, int rows, CancellationToken token)
     {
         _transport.WriteMessage(new SshWriter()
             .Byte(90)
@@ -623,11 +655,11 @@ public sealed class SshConnection : IDisposable
             .UInt32(ChannelId)
             .UInt32(LocalWindowSize)
             .UInt32(LocalMaxPacket)
-            .ToArray());
+            .ToArray(), token);
 
         while (true)
         {
-            var message = _transport.ReadMessage();
+            var message = _transport.ReadMessage(token);
             switch (message[0])
             {
                 case 91: // OPEN_CONFIRMATION
@@ -640,12 +672,12 @@ public sealed class SshConnection : IDisposable
                     _remoteMaxPacket = maxPacket is > 0 and <= 1024 * 1024 ? maxPacket : 32768;
                     _localWindowLeft = LocalWindowSize;
                     _channelOpen = true;
-                    RequestPty(cols, rows);
-                    RequestShell();
+                    RequestPty(cols, rows, token);
+                    RequestShell(token);
                     // pty-req 与 shell 连着发、再一起等两条回复:服务端按序处理通道请求,
                     // 回复也按序回来。比"等 pty 成功再发 shell"省一个 RTT(OpenSSH 同样做法)。
-                    WaitRequestReply("pty-req");
-                    WaitRequestReply("shell");
+                    WaitRequestReply("pty-req", token);
+                    WaitRequestReply("shell", token);
                     return;
                 }
 
@@ -665,7 +697,7 @@ public sealed class SshConnection : IDisposable
         }
     }
 
-    private void RequestPty(int cols, int rows)
+    private void RequestPty(int cols, int rows, CancellationToken token)
     {
         // modes 只放一个 TTY_OP_END —— 老设备对多余的 opcode 并不宽容。
         _transport.WriteMessage(new SshWriter()
@@ -679,24 +711,24 @@ public sealed class SshConnection : IDisposable
             .UInt32(0)
             .UInt32(0)
             .String(new byte[] { 0 })
-            .ToArray());
+            .ToArray(), token);
     }
 
-    private void RequestShell()
+    private void RequestShell(CancellationToken token)
     {
         _transport.WriteMessage(new SshWriter()
             .Byte(98)
             .UInt32(_remoteChannel)
             .String("shell")
             .Bool(true)
-            .ToArray());
+            .ToArray(), token);
     }
 
-    private void WaitRequestReply(string what)
+    private void WaitRequestReply(string what, CancellationToken token)
     {
         while (true)
         {
-            var message = _transport.ReadMessage();
+            var message = _transport.ReadMessage(token);
             switch (message[0])
             {
                 case 99: // CHANNEL_SUCCESS
@@ -971,7 +1003,7 @@ public sealed class SshConnection : IDisposable
 
     private void Finish()
     {
-        if (_closed)
+        if (Interlocked.Exchange(ref _finishStarted, 1) != 0)
             return;
         _closed = true;
         lock (_windowLock)
