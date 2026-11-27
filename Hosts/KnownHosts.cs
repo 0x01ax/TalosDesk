@@ -13,7 +13,7 @@ public sealed record KnownHostEntry(string Host, int Port, string Fingerprint)
 /// <summary>
 /// 记住见过的主机密钥指纹,按 host:port 存。
 ///
-/// 未知指纹必须显式确认后 Pin;变化指纹只能由显式 Replace 覆盖。
+/// Pin 用于首次写入;Replace 用于严格模式人工确认或自动更新策略下的替换。
 /// 所有写入都先 Flush(true) 再原子替换,避免断电留下半份 JSON。
 /// </summary>
 public static class KnownHosts
@@ -47,7 +47,7 @@ public static class KnownHosts
         }
     }
 
-    /// <summary>首次确认时写入;已有不同指纹时拒绝覆盖。</summary>
+    /// <summary>首次写入;已有不同指纹时拒绝覆盖。</summary>
     public static bool Pin(string host, int port, string fingerprint)
     {
         lock (Sync)
@@ -75,7 +75,7 @@ public static class KnownHosts
         }
     }
 
-    /// <summary>用户明确核对变化指纹后的受控替换。</summary>
+    /// <summary>严格模式人工确认或自动更新策略下的受控替换。</summary>
     public static void Replace(string host, int port, string fingerprint)
     {
         lock (Sync)

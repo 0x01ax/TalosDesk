@@ -123,7 +123,7 @@ internal static class RealHostIntegration
         var keyPassphrase = Environment.GetEnvironmentVariable("TALOS_SFTP_KEY_PASSPHRASE");
         return SshOptions.FromQuick(host, port, user, password) with
         {
-            // 真机测试也必须走统一校验;预期指纹不匹配时直接失败,不能弹 UI 或跳过校验。
+            // 真机测试沿用统一自动信任/更新策略;KnownFingerprint 用于审计,严格模式可关闭 AutoAcceptHostKey。
             KnownFingerprint = fingerprint,
             HostKeyAcceptor = null,
             KeyPath = string.IsNullOrWhiteSpace(keyPath) ? null : keyPath,
