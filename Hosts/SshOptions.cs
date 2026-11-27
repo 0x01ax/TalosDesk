@@ -35,10 +35,13 @@ public sealed record SshOptions
     /// <summary>私钥口令。与账户密码分离,默认不持久化。</summary>
     public string? KeyPassphrase { get; init; }
 
-    /// <summary>兼容旧配置;未知指纹始终需要显式确认,变化指纹不会自动覆盖。</summary>
+    /// <summary>兼容旧配置;主机密钥策略由 AutoAcceptHostKey 控制。</summary>
     public bool VerifyHostKey { get; init; } = true;
 
-    /// <summary>UI 连接提供指纹确认;Agent 等无 UI 路径保持 null。</summary>
+    /// <summary>默认自动接受首次密钥并自动替换变化密钥;关闭后走严格确认。</summary>
+    public bool AutoAcceptHostKey { get; init; } = true;
+
+    /// <summary>严格模式下 UI 连接提供指纹确认;Agent 等无 UI 路径保持 null。</summary>
     public Func<HostKeyVerification, bool>? HostKeyAcceptor { get; init; }
 
     /// <summary>连路要经过的代理档。空就是直连。</summary>
@@ -98,6 +101,7 @@ public sealed record SshOptions
         KeyPath = KeyPath,
         KeyPassphrase = KeyPassphrase,
         VerifyHostKey = VerifyHostKey,
+        AutoAcceptHostKey = AutoAcceptHostKey,
         KnownFingerprint = KnownFingerprint ?? KnownHosts.Get(Host, Port),
         HostKeyAcceptor = interactive ? HostKeyAcceptor : null,
         Proxy = Proxy,

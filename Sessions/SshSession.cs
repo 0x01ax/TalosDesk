@@ -35,7 +35,7 @@ public sealed class SshSession : ITerminalSession
     /// <summary>
     /// 连接**认证通过**之后触发一次。
     ///
-    /// 主机指纹在认证前已由 HostKeyVerifier 验证并显式 Pin,不再有“连上后自动记录”的路径。
+    /// 主机指纹在认证前已由 HostKeyVerifier 验证并自动保存,不再有“连上后自动记录”的路径。
     ///
     /// 【谁在等它】
     /// SFTP 文件面板:它要自己再开一条连接去拉远端目录。

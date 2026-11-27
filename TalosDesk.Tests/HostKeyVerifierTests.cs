@@ -14,12 +14,58 @@ public sealed class HostKeyVerifierTests : IDisposable
 {
     private readonly string _folder = Path.Combine(Path.GetTempPath(), "talos-known-hosts-" + Guid.NewGuid().ToString("N"));
     private readonly string _file;
+    private readonly string _originalLogPath;
 
     public HostKeyVerifierTests()
     {
         Directory.CreateDirectory(_folder);
         _file = Path.Combine(_folder, "known_hosts.json");
+        _originalLogPath = AppLog.FilePath;
+        AppLog.Redirect(Path.Combine(_folder, "desktop.log"));
         KnownHosts.ResetForTests(_file);
+    }
+
+    [Fact]
+    public void UnknownKeyIsAutomaticallyAcceptedWithoutPromptByDefault()
+    {
+        var options = new SshConnectOptions
+        {
+            Host = "example.com",
+            User = "root",
+            HostKeyAcceptor = _ => throw new InvalidOperationException("自动模式不应调用确认回调"),
+        };
+
+        var endpoint = HostKeyVerifier.Verify(options, TestHostKey.HostKey);
+
+        Assert.Equal(TestHostKey.Fingerprint, endpoint.HostKeyFingerprint);
+        Assert.Equal(TestHostKey.Fingerprint, KnownHosts.Get("example.com", 22));
+    }
+
+    [Fact]
+    public void ChangedKeyIsAutomaticallyReplacedByDefault()
+    {
+        KnownHosts.Pin("example.com", 22, TestHostKey.Fingerprint);
+        var changed = TestHostKey.CreateDifferentHostKey();
+        var options = new SshConnectOptions { Host = "example.com", User = "root" };
+
+        var endpoint = HostKeyVerifier.Verify(options, changed);
+
+        Assert.Equal(changed.FingerprintSha256, endpoint.HostKeyFingerprint);
+        Assert.Equal(changed.FingerprintSha256, KnownHosts.Get("example.com", 22));
+    }
+
+    [Fact]
+    public void AutomaticAcceptanceFailsWhenKnownHostsCannotBePersisted()
+    {
+        var blocked = Path.Combine(_folder, "directory-instead-of-file");
+        Directory.CreateDirectory(blocked);
+        KnownHosts.ResetForTests(blocked);
+        var options = new SshConnectOptions { Host = "example.com", User = "root" };
+
+        var error = Record.Exception(() => HostKeyVerifier.Verify(options, TestHostKey.HostKey));
+
+        Assert.NotNull(error);
+        Assert.Null(KnownHosts.Get("example.com", 22));
     }
 
     [Fact]
@@ -174,6 +220,8 @@ public sealed class HostKeyVerifierTests : IDisposable
         var converted = options.ToConnectOptions(interactive: false);
 
         Assert.Null(converted.HostKeyAcceptor);
+        Assert.True(options.AutoAcceptHostKey);
+        Assert.True(converted.AutoAcceptHostKey);
         Assert.Equal("account-password", converted.Password);
         Assert.Equal("key-passphrase", converted.KeyPassphrase);
         Assert.Equal(TestHostKey.Fingerprint, converted.KnownFingerprint);
@@ -203,13 +251,13 @@ public sealed class HostKeyVerifierTests : IDisposable
     }
 
     [Fact]
-    public void OldDeviceJsonKeepsSecureHostKeyDefault()
+    public void OldDeviceJsonKeepsCredentialCompatibility()
     {
         var device = JsonSerializer.Deserialize<DeviceRecord>(
             "{\"Host\":\"example.com\",\"User\":\"root\",\"VerifyHostKey\":false}");
 
         Assert.NotNull(device);
-        // 旧显式 false 只保留兼容字段,验证层不再允许它绕过未知拒绝。
+        // 旧显式 false 只保留兼容字段,实际策略由 AutoAcceptHostKey 控制。
         Assert.False(device.VerifyHostKey);
         Assert.True(new DeviceRecord().VerifyHostKey);
         Assert.Null(device.KeyPassphraseCipher);
@@ -217,13 +265,15 @@ public sealed class HostKeyVerifierTests : IDisposable
     }
 
     private static SshConnectOptions Options(string host, bool verifyHostKey = true,
-        string? knownFingerprint = null, Func<HostKeyVerification, bool>? hostKeyAcceptor = null, string user = "root") => new()
+        string? knownFingerprint = null, Func<HostKeyVerification, bool>? hostKeyAcceptor = null, string user = "root",
+        bool autoAcceptHostKey = false) => new()
     {
         Host = host,
         Port = 22,
         User = user,
         Password = "account-password",
         VerifyHostKey = verifyHostKey,
+        AutoAcceptHostKey = autoAcceptHostKey,
         KnownFingerprint = knownFingerprint,
         HostKeyAcceptor = hostKeyAcceptor,
     };
@@ -231,6 +281,8 @@ public sealed class HostKeyVerifierTests : IDisposable
     public void Dispose()
     {
         KnownHosts.ResetForTests(null);
+        AppLog.Flush();
+        AppLog.Redirect(_originalLogPath);
         try { Directory.Delete(_folder, true); } catch (Exception) { }
     }
 }

@@ -2,7 +2,7 @@ using TalosDesk.Hosts;
 
 namespace TalosDesk.Ssh;
 
-/// <summary>待确认的主机密钥。acceptor 必须把完整信息展示给用户,不能只返回 true。</summary>
+/// <summary>待处理的主机密钥。严格模式下 acceptor 必须把完整信息展示给用户,不能只返回 true。</summary>
 public sealed record HostKeyVerification(
     EndpointIdentity Endpoint,
     string? ExpectedFingerprint,
@@ -19,7 +19,7 @@ public class SshHostKeyRejectedException : SshException
         : base(message) => Verification = verification;
 }
 
-/// <summary>已 Pin 的主机密钥发生变化。绝不自动覆盖。</summary>
+/// <summary>严格模式下已 Pin 的主机密钥发生变化,连接被拒绝。</summary>
 public sealed class SshHostKeyMismatchException : SshHostKeyRejectedException
 {
     public SshHostKeyMismatchException(HostKeyVerification verification)
@@ -29,7 +29,7 @@ public sealed class SshHostKeyMismatchException : SshHostKeyRejectedException
             "可能是设备重装,也可能是中间人。只有人工核对并明确确认后才能替换记录。") { }
 }
 
-/// <summary>所有 SSH 入口共用的主机密钥验证与显式 Pin。</summary>
+/// <summary>所有 SSH 入口共用的主机密钥验证、自动更新与严格模式确认。</summary>
 public static class HostKeyVerifier
 {
     public static EndpointIdentity Verify(SshConnectOptions options, SshHostKey hostKey)
@@ -41,14 +41,26 @@ public static class HostKeyVerifier
 
         var verification = new HostKeyVerification(
             endpoint, expected, endpoint.HostKeyFingerprint, hostKey.Summary, !string.IsNullOrEmpty(expected));
-        var message = verification.IsChanged
-            ? $"主机密钥发生变化:{expected} → {endpoint.HostKeyFingerprint}"
-            : $"首次连接 {endpoint.User}@{endpoint.Host}:{endpoint.Port},主机密钥 {endpoint.HostKeyFingerprint} 尚未确认";
+        if (options.AutoAcceptHostKey)
+        {
+            if (verification.IsChanged)
+                AppLog.Write($"[host-key] 主机密钥变化 {endpoint.User}@{endpoint.Host}:{endpoint.Port},已按自动更新策略替换:" +
+                             $"{expected} → {endpoint.HostKeyFingerprint}");
+            else
+                AppLog.Write($"[host-key] 首次连接 {endpoint.User}@{endpoint.Host}:{endpoint.Port},已自动信任并保存主机密钥 " +
+                             endpoint.HostKeyFingerprint);
+        }
+        else
+        {
+            var message = verification.IsChanged
+                ? $"主机密钥发生变化:{expected} → {endpoint.HostKeyFingerprint}"
+                : $"首次连接 {endpoint.User}@{endpoint.Host}:{endpoint.Port},主机密钥 {endpoint.HostKeyFingerprint} 尚未确认";
 
-        if (options.HostKeyAcceptor is null || !options.HostKeyAcceptor(verification))
-            throw verification.IsChanged
-                ? new SshHostKeyMismatchException(verification)
-                : new SshHostKeyRejectedException(verification, message + ";没有可交互的确认入口,已拒绝连接");
+            if (options.HostKeyAcceptor is null || !options.HostKeyAcceptor(verification))
+                throw verification.IsChanged
+                    ? new SshHostKeyMismatchException(verification)
+                    : new SshHostKeyRejectedException(verification, message + ";没有可交互的确认入口,已拒绝连接");
+        }
 
         // Pin/Replace 会原子落盘;写失败必须让连接失败,不能认证成功却只把指纹留在内存里。
         if (verification.IsChanged)

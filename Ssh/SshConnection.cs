@@ -24,15 +24,18 @@ public sealed class SshConnectOptions
     /// <summary>私钥本身带密码时用(PEM 加密格式),与账户密码分离。</summary>
     public string? KeyPassphrase { get; init; }
 
-    /// <summary>
-    /// 兼容旧配置字段。未知指纹始终需要显式 acceptor;变化指纹也绝不自动覆盖。
-    /// </summary>
+    /// <summary>兼容旧配置字段;主机密钥策略由 AutoAcceptHostKey 控制。</summary>
     public bool VerifyHostKey { get; init; } = true;
+
+    /// <summary>
+    /// 默认自动接受首次密钥并自动替换变化密钥;关闭后 KnownFingerprint/HostKeyAcceptor 走严格确认。
+    /// </summary>
+    public bool AutoAcceptHostKey { get; init; } = true;
 
     /// <summary>上次连上时记下的指纹,首次连接为空。</summary>
     public string? KnownFingerprint { get; init; }
 
-    /// <summary>有界面的连接用来确认未知/变化指纹;无 UI 的调用方默认不提供。</summary>
+    /// <summary>严格模式下有界面的连接用来确认未知/变化指纹;无 UI 的调用方默认不提供。</summary>
     public Func<HostKeyVerification, bool>? HostKeyAcceptor { get; init; }
 
     public int Cols { get; init; } = 80;

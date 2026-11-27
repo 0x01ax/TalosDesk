@@ -3,7 +3,7 @@ using TalosDesk.Ssh;
 
 namespace TalosDesk.Hosts;
 
-/// <summary>有界面的连接共用的指纹确认;后台线程调用时会切回 UI Dispatcher。</summary>
+/// <summary>严格模式下有界面连接共用的指纹确认;后台线程调用时会切回 UI Dispatcher。</summary>
 public static class HostKeyPrompt
 {
     public static bool Confirm(HostKeyVerification verification)
