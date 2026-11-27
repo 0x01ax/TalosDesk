@@ -2,6 +2,8 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows.Input;
+using TalosDesk.Sessions;
+using TalosDesk.Ssh;
 
 namespace TalosDesk;
 
@@ -39,17 +41,15 @@ public sealed class AppPreferences
     public Dictionary<string, string> Shortcuts { get; set; } = new();
 
     /// <summary>
-    /// 已知**不支持 SFTP** 的主机。
-    ///
-    /// 【为什么要记】
-    /// 网络交换机这类设备往往能开 SSH 终端,但没有 SFTP 子系统 ——
-    /// 服务端对 subsystem 请求回一个 CHANNEL_FAILURE。
-    /// 如果每次连上都去试一遍,用户每次都会看到「文件面板打不开」这件事被反复重试,
-    /// 还会拖慢连接。记下来之后就只试一次。
-    ///
-    /// 键是 "host:port",因为同一台机器的不同端口可能是不同的服务。
+    /// 旧版 "host:port" 清单。读入时迁移为身份不完整的遗留项,之后清空;
+    /// 不再直接参与缓存命中,因为同一地址的不同用户或主机密钥可能有不同能力。
     /// </summary>
     public List<string> SftpUnsupported { get; set; } = new();
+
+    /// <summary>按 host/port/user/host-key 绑定的不支持结论,最多 64 条、最长 30 天。</summary>
+    public List<SftpCapabilityCacheEntry> SftpUnsupportedEndpoints { get; set; } = new();
+
+    private readonly object _sftpCacheSync = new();
 
     /// <summary>
     /// 用户建过但还没有主机的空分组。
@@ -89,34 +89,125 @@ public sealed class AppPreferences
             QuickConnectHistory.RemoveAt(QuickConnectHistory.Count - 1);
     }
 
-    /// <summary>这台机器是不是已经确认过不支持 SFTP。</summary>
-    public bool IsSftpUnsupported(string host, int port) =>
-        SftpUnsupported.Contains($"{host}:{port}");
+    /// <summary>这个已验证端点是不是已经确认过不支持 SFTP。</summary>
+    public bool IsSftpUnsupported(EndpointIdentity endpoint) => IsSftpUnsupported(endpoint, DateTime.UtcNow);
 
-    /// <summary>记下「这台机器不支持 SFTP」。</summary>
-    public void MarkSftpUnsupported(string host, int port)
+    internal bool IsSftpUnsupported(EndpointIdentity endpoint, DateTime utcNow)
     {
-        var key = $"{host}:{port}";
-        if (SftpUnsupported.Contains(key))
-            return;
+        lock (_sftpCacheSync)
+        {
+            NormalizeSftpCache(utcNow);
+            return SftpUnsupportedEndpoints.Any(entry =>
+                !entry.IsLegacy && string.Equals(entry.CacheKey, endpoint.CacheKey, StringComparison.Ordinal));
+        }
+    }
 
-        SftpUnsupported.Add(key);
+    /// <summary>记下这个已验证端点不支持 SFTP,并刷新其 30 天有效期。</summary>
+    public void MarkSftpUnsupported(EndpointIdentity endpoint, string serverVersion) =>
+        MarkSftpUnsupported(endpoint, serverVersion, DateTime.UtcNow);
 
-        // 清单别无限长 —— 记的是「最近遇到的几台不支持的」,
-        // 攒成一份永久黑名单没意义,还把配置文件越撑越大。
-        const int max = 64;
-        while (SftpUnsupported.Count > max)
-            SftpUnsupported.RemoveAt(0);
+    internal void MarkSftpUnsupported(EndpointIdentity endpoint, string serverVersion, DateTime utcNow)
+    {
+        lock (_sftpCacheSync)
+        {
+            NormalizeSftpCache(utcNow);
+            SftpUnsupportedEndpoints.RemoveAll(entry =>
+                string.Equals(entry.CacheKey, endpoint.CacheKey, StringComparison.Ordinal));
+            SftpUnsupportedEndpoints.Add(new SftpCapabilityCacheEntry(
+                endpoint.Host, endpoint.Port, endpoint.User, endpoint.HostKeyFingerprint,
+                CleanServerVersion(serverVersion), utcNow.AddDays(30)));
+            TrimSftpCache();
+        }
     }
 
     /// <summary>
-    /// 忘掉「这台机器不支持 SFTP」这条结论。
-    ///
-    /// 有些设备升级固件之后就支持 SFTP 了(交换机刷了新版本就是这种),
-    /// 用户不该被一条永久的黑名单条目困住。
+    /// 手动重试时忘掉这个 host:port 下全部用户和主机密钥身份的结论。
+    /// 有些设备升级固件之后就支持 SFTP 了,用户不该被旧结论困住。
     /// </summary>
-    public bool ClearSftpUnsupported(string host, int port) =>
-        SftpUnsupported.Remove($"{host}:{port}");
+    public bool ClearSftpUnsupported(string host, int port)
+    {
+        lock (_sftpCacheSync)
+        {
+            SftpUnsupported ??= new List<string>();
+            SftpUnsupportedEndpoints ??= new List<SftpCapabilityCacheEntry>();
+            var normalizedHost = NormalizeHost(host);
+            var removed = SftpUnsupported.RemoveAll(raw =>
+                TryParseLegacyTarget(raw, out var legacyHost, out var legacyPort) &&
+                string.Equals(legacyHost, normalizedHost, StringComparison.Ordinal) && legacyPort == port);
+            removed += SftpUnsupportedEndpoints.RemoveAll(entry =>
+                string.Equals(NormalizeHost(entry.Host), normalizedHost, StringComparison.Ordinal) && entry.Port == port);
+            return removed > 0;
+        }
+    }
+
+    private void NormalizeSftpCache(DateTime utcNow)
+    {
+        SftpUnsupported ??= new List<string>();
+        SftpUnsupportedEndpoints ??= new List<SftpCapabilityCacheEntry>();
+        var latestFirst = new List<SftpCapabilityCacheEntry>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var maxExpiry = utcNow.AddDays(30);
+        for (var i = SftpUnsupportedEndpoints.Count - 1; i >= 0; i--)
+        {
+            var entry = SftpUnsupportedEndpoints[i];
+            if (entry is null || string.IsNullOrWhiteSpace(entry.Host) || entry.Port is < 1 or > 65535 ||
+                entry.ExpiresUtc <= utcNow || entry.ExpiresUtc > maxExpiry || !seen.Add(entry.CacheKey))
+                continue;
+            latestFirst.Add(entry);
+        }
+
+        SftpUnsupportedEndpoints = latestFirst.Take(64).Reverse().ToList();
+    }
+
+    private void TrimSftpCache()
+    {
+        while (SftpUnsupportedEndpoints.Count > 64)
+            SftpUnsupportedEndpoints.RemoveAt(0);
+    }
+
+    private void MigrateLegacySftpUnsupported(DateTime utcNow)
+    {
+        lock (_sftpCacheSync)
+        {
+            SftpUnsupported ??= new List<string>();
+            SftpUnsupportedEndpoints ??= new List<SftpCapabilityCacheEntry>();
+            foreach (var raw in SftpUnsupported)
+            {
+                if (TryParseLegacyTarget(raw, out var host, out var port))
+                    SftpUnsupportedEndpoints.Add(new SftpCapabilityCacheEntry(host, port, "", "", "", utcNow.AddDays(30)));
+            }
+
+            SftpUnsupported.Clear();
+            NormalizeSftpCache(utcNow);
+        }
+    }
+
+    private static bool TryParseLegacyTarget(string? raw, out string host, out int port)
+    {
+        host = "";
+        port = 0;
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+        var split = raw.LastIndexOf(':');
+        if (split <= 0 || !int.TryParse(raw[(split + 1)..], out port) || port is < 1 or > 65535)
+            return false;
+        host = NormalizeHost(raw[..split]);
+        return host.Length > 0;
+    }
+
+    private static string NormalizeHost(string host)
+    {
+        var normalized = host.Trim().TrimEnd('.').ToLowerInvariant();
+        if (normalized.Length >= 2 && normalized[0] == '[' && normalized[^1] == ']')
+            normalized = normalized[1..^1];
+        return normalized;
+    }
+
+    private static string CleanServerVersion(string? serverVersion)
+    {
+        var clean = (serverVersion ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return clean.Length <= 256 ? clean : clean[..256];
+    }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -193,6 +284,8 @@ public sealed class AppPreferences
             prefs.Theme = "dark";
         prefs.Shortcuts ??= new Dictionary<string, string>();
         prefs.SftpUnsupported ??= new List<string>();
+        prefs.SftpUnsupportedEndpoints ??= new List<SftpCapabilityCacheEntry>();
+        prefs.MigrateLegacySftpUnsupported(DateTime.UtcNow);
         prefs.HostGroups ??= new List<string>();
         prefs.CollapsedHostGroups ??= new List<string>();
         prefs.QuickConnectHistory ??= new List<string>();
@@ -204,7 +297,12 @@ public sealed class AppPreferences
         return prefs;
     }
 
-    internal string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
+    internal string ToJson()
+    {
+        lock (_sftpCacheSync)
+            NormalizeSftpCache(DateTime.UtcNow);
+        return JsonSerializer.Serialize(this, JsonOptions);
+    }
 
     /// <summary>取动作当前的键位:用户改过就用用户的,否则用默认。</summary>
     public string GetShortcut(string actionId, string fallback)

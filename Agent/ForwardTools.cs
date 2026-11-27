@@ -145,8 +145,9 @@ public static class ForwardTools
         if (device is null)
             return $"规则绑的设备已从清单删除,起不了隧道。先 save_host 补一台或 add_forward 换绑。";
 
+        var hasKey = !string.IsNullOrWhiteSpace(device.KeyPath);
         var password = DeviceStore.ReadPassword(device) ?? "";
-        if (password.Length == 0 || string.IsNullOrWhiteSpace(device.User))
+        if (string.IsNullOrWhiteSpace(device.User) || (!hasKey && password.Length == 0))
         {
             // 与转发页启动按钮同一条路:弹应用自己的密码框,凭据不过模型。
             // lambda 里的 out 赋值编译器不认,把结果当返回值带出来。
@@ -157,12 +158,28 @@ public static class ForwardTools
                     ? given
                     : null;
             }).Task;
-            if (string.IsNullOrEmpty(asked))
+            if (asked is null)
                 return "密码框被取消,隧道没起。";
             password = asked;
         }
 
-        _ = Task.Run(() => ForwardRunner.Instance.Start(rule, device, password), ct);
+        var keyPassphrase = DeviceStore.ReadKeyPassphrase(device);
+        if (hasKey && string.IsNullOrEmpty(keyPassphrase))
+        {
+            var asked = await Application.Current.Dispatcher.InvokeAsync(() =>
+            {
+                var owner = Application.Current.MainWindow;
+                return owner is not null && PasswordPrompt.TryAskKeyPassphrase(owner, device, out var given)
+                    ? given
+                    : null;
+            }).Task;
+            if (asked is null)
+                return "私钥口令输入被取消,隧道没起。";
+            keyPassphrase = asked;
+        }
+
+        // Agent 可以询问凭据,但绝不提供交互式主机指纹确认。
+        _ = Task.Run(() => ForwardRunner.Instance.Start(rule, device, password, keyPassphrase, hostKeyAcceptor: null), ct);
 
         // 建连+认证几百毫秒到十几秒;等状态落地再回执,别把「正在建立」当结果。
         var deadline = DateTime.UtcNow.AddSeconds(20);

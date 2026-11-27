@@ -18,23 +18,26 @@ namespace TalosDesk.Ssh;
 /// </summary>
 public static class ProxyConnector
 {
-    public static HostLink Connect(SshConnectOptions options, Action<string>? log = null) =>
+    public static HostLink Connect(SshConnectOptions options, Action<string>? log = null,
+        CancellationToken token = default) =>
         // timeout 用 SshConnectOptions.Timeout(TimeSpan.Zero 表示"用默认值");
         // 非 SSH 协议按自己的超时习惯显式给。
-        Connect(options.Host, options.Port, options.Timeout, options.Proxy, log);
+        Connect(options.Host, options.Port, options.Timeout, options.Proxy, log, token, options.HostKeyAcceptor);
 
     /// <summary>
     /// 协议无关的入口:RDP / VNC / Telnet 都从这里拿连路。
     /// proxy 为空就是直连,给了就按代理档铺(SOCKS5 / HTTP CONNECT / 跳板机,可多跳)。
     /// </summary>
     public static HostLink Connect(string host, int port, TimeSpan timeout, ProxyRecord? proxy,
-        Action<string>? log = null)
+        Action<string>? log = null, CancellationToken token = default,
+        Func<HostKeyVerification, bool>? hostKeyAcceptor = null)
     {
+        token.ThrowIfCancellationRequested();
         // 成环、跳板设备被删,这些光看引用关系就知道,没必要先连上第一跳再报 ——
         // A→B→A 要是等连上才发现,用户已经白等了两轮超时。
         CheckChain(proxy);
 
-        return Open(proxy, host, port, timeout, log, new HashSet<string>(StringComparer.Ordinal));
+        return Open(proxy, host, port, timeout, log, new HashSet<string>(StringComparer.Ordinal), token, hostKeyAcceptor);
     }
 
     /// <summary>
@@ -57,28 +60,29 @@ public static class ProxyConnector
     }
 
     private static HostLink Open(ProxyRecord? proxy, string host, int port, TimeSpan timeout, Action<string>? log,
-        HashSet<string> chain)
+        HashSet<string> chain, CancellationToken token, Func<HostKeyVerification, bool>? hostKeyAcceptor)
     {
         if (proxy is null)
-            return Direct(host, port, timeout);
+            return Direct(host, port, timeout, token);
 
         return proxy.Kind switch
         {
-            ProxyKind.Jump => ViaJump(proxy, host, port, timeout, log, chain),
-            ProxyKind.Socks5 => ViaSocks5(proxy, host, port, timeout),
-            ProxyKind.Http => ViaHttpProxy(proxy, host, port, timeout),
+            ProxyKind.Jump => ViaJump(proxy, host, port, timeout, log, chain, token, hostKeyAcceptor),
+            ProxyKind.Socks5 => ViaSocks5(proxy, host, port, timeout, token),
+            ProxyKind.Http => ViaHttpProxy(proxy, host, port, timeout, token),
             _ => throw new SshException($"不认识的代理类型 {proxy.Kind}"),
         };
     }
 
     // ---- 直连 ----
 
-    private static HostLink Direct(string host, int port, TimeSpan timeout)
+    private static HostLink Direct(string host, int port, TimeSpan timeout, CancellationToken token)
     {
         var client = new TcpClient { NoDelay = true };
+        using var registration = token.Register(client.Dispose);
         try
         {
-            ConnectOrThrow(client, host, port, timeout, $"{host}:{port}");
+            ConnectOrThrow(client, host, port, timeout, $"{host}:{port}", token);
             return new HostLink(client.GetStream(), "直连", client);
         }
         catch
@@ -90,13 +94,14 @@ public static class ProxyConnector
 
     // ---- SOCKS5 ----
 
-    private static HostLink ViaSocks5(ProxyRecord proxy, string host, int port, TimeSpan timeout)
+    private static HostLink ViaSocks5(ProxyRecord proxy, string host, int port, TimeSpan timeout, CancellationToken token)
     {
         var where = $"{proxy.Host}:{proxy.Port}";
         var client = new TcpClient { NoDelay = true };
+        using var registration = token.Register(client.Dispose);
         try
         {
-            ConnectOrThrow(client, proxy.Host, proxy.Port, timeout, $"SOCKS5 代理 {where}");
+            ConnectOrThrow(client, proxy.Host, proxy.Port, timeout, $"SOCKS5 代理 {where}", token);
 
             var stream = client.GetStream();
             stream.ReadTimeout = TimeoutMs(timeout);
@@ -107,8 +112,8 @@ public static class ProxyConnector
             var password = hasUser ? proxy.ReadPassword() ?? "" : "";
 
             // 方法协商:只提供「无认证」和「用户名密码」两种,其它方法(SOCKS4/GSSAPI)不支持。
-            stream.Write(hasUser ? new byte[] { 5, 2, 0, 2 } : new byte[] { 5, 1, 0 });
-            var greeting = ReadExactly(stream, 2);
+            WriteExactly(stream, hasUser ? new byte[] { 5, 2, 0, 2 } : new byte[] { 5, 1, 0 }, token);
+            var greeting = ReadExactly(stream, 2, token);
             if (greeting[0] != 5)
                 throw new SshException($"SOCKS5 代理 {where} 回的版本是 {greeting[0]},不是 5");
 
@@ -118,7 +123,7 @@ public static class ProxyConnector
                     break;
 
                 case 0x02 when hasUser:
-                    SocksAuth(stream, where, user, password);
+                    SocksAuth(stream, where, user, password, token);
                     break;
 
                 case 0xFF:
@@ -139,9 +144,9 @@ public static class ProxyConnector
             Buffer.BlockCopy(address, 0, request, 3, address.Length);
             request[^2] = (byte)(port >> 8);
             request[^1] = (byte)port;
-            stream.Write(request);
+            WriteExactly(stream, request, token);
 
-            var head = ReadExactly(stream, 4);
+            var head = ReadExactly(stream, 4, token);
             if (head[0] != 5)
                 throw new SshException($"SOCKS5 代理 {where} 的 CONNECT 应答版本异常({head[0]})");
             if (head[1] != 0)
@@ -151,11 +156,11 @@ public static class ProxyConnector
             var skip = head[3] switch
             {
                 1 => 4 + 2,
-                3 => 1 + ReadExactly(stream, 1)[0] + 2,
+                3 => 1 + ReadExactly(stream, 1, token)[0] + 2,
                 4 => 16 + 2,
                 _ => throw new SshException($"SOCKS5 代理 {where} 回了不认识的地址类型 {head[3]}"),
             };
-            ReadExactly(stream, skip);
+            ReadExactly(stream, skip, token);
 
             // 握手结束就把超时撤掉:之后这条流跑的是 SSH 的长连接,不能带着握手的那点时限。
             // 复位是 Timeout.Infinite(-1),写 0 会被 NetworkStream 直接拒掉。
@@ -170,7 +175,7 @@ public static class ProxyConnector
         }
     }
 
-    private static void SocksAuth(Stream stream, string where, string user, string password)
+    private static void SocksAuth(Stream stream, string where, string user, string password, CancellationToken token)
     {
         var userBytes = Encoding.UTF8.GetBytes(user);
         var passBytes = Encoding.UTF8.GetBytes(password);
@@ -183,9 +188,9 @@ public static class ProxyConnector
         Buffer.BlockCopy(userBytes, 0, auth, 2, userBytes.Length);
         auth[2 + userBytes.Length] = (byte)passBytes.Length;
         Buffer.BlockCopy(passBytes, 0, auth, 3 + userBytes.Length, passBytes.Length);
-        stream.Write(auth);
+        WriteExactly(stream, auth, token);
 
-        var reply = ReadExactly(stream, 2);
+        var reply = ReadExactly(stream, 2, token);
         if (reply[1] != 0)
             throw new SshException($"SOCKS5 代理 {where} 不接受这组用户名密码");
     }
@@ -227,13 +232,14 @@ public static class ProxyConnector
 
     // ---- HTTP CONNECT ----
 
-    private static HostLink ViaHttpProxy(ProxyRecord proxy, string host, int port, TimeSpan timeout)
+    private static HostLink ViaHttpProxy(ProxyRecord proxy, string host, int port, TimeSpan timeout, CancellationToken token)
     {
         var where = $"{proxy.Host}:{proxy.Port}";
         var client = new TcpClient { NoDelay = true };
+        using var registration = token.Register(client.Dispose);
         try
         {
-            ConnectOrThrow(client, proxy.Host, proxy.Port, timeout, $"HTTP 代理 {where}");
+            ConnectOrThrow(client, proxy.Host, proxy.Port, timeout, $"HTTP 代理 {where}", token);
 
             var stream = client.GetStream();
             stream.ReadTimeout = TimeoutMs(timeout);
@@ -244,19 +250,19 @@ public static class ProxyConnector
             request.Append($"Host: {host}:{port}\r\n");
             if (!string.IsNullOrEmpty(proxy.User))
             {
-                var token = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{proxy.User}:{proxy.ReadPassword() ?? ""}"));
-                request.Append($"Proxy-Authorization: Basic {token}\r\n");
+                var authToken = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{proxy.User}:{proxy.ReadPassword() ?? ""}"));
+                request.Append($"Proxy-Authorization: Basic {authToken}\r\n");
             }
             request.Append("\r\n");
 
             var bytes = Encoding.ASCII.GetBytes(request.ToString());
-            stream.Write(bytes, 0, bytes.Length);
+            WriteExactly(stream, bytes, token);
 
             // 逐字节读到空行为止:代理可能回 407 带一堆头,也可能直接回 200。
             var header = new StringBuilder();
             while (header.Length < 8192)
             {
-                var one = stream.ReadByte();
+                var one = ReadExactly(stream, 1, token)[0];
                 if (one < 0)
                     throw new SshException($"HTTP 代理 {where} 在应答中途断开");
                 header.Append((char)one);
@@ -299,7 +305,7 @@ public static class ProxyConnector
         ?? throw new SshException($"代理档「{proxy.DisplayName}」的跳板设备已经不在主机清单里了,请重新选一台");
 
     private static HostLink ViaJump(ProxyRecord proxy, string host, int port, TimeSpan timeout, Action<string>? log,
-        HashSet<string> chain)
+        HashSet<string> chain, CancellationToken token, Func<HostKeyVerification, bool>? hostKeyAcceptor)
     {
         var device = FindJumpDevice(proxy);
 
@@ -319,21 +325,19 @@ public static class ProxyConnector
                 User = device.User,
                 Password = DeviceStore.ReadPassword(device) ?? "",
                 KeyPath = string.IsNullOrWhiteSpace(device.KeyPath) ? null : device.KeyPath,
+                KeyPassphrase = DeviceStore.ReadKeyPassphrase(device),
                 VerifyHostKey = device.VerifyHostKey,
                 KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
+                HostKeyAcceptor = hostKeyAcceptor,
                 // 跳板机自己也能挂代理档 —— 多跳就是这里递归出来的
                 Proxy = ProxyStore.Instance.Find(device.ProxyId),
                 Timeout = timeout,
             };
 
-            var forwarder = SshPortForwarder.Open(options, log);
+            var forwarder = SshPortForwarder.Open(options, log, token: token);
             try
             {
-                // 跳板机这条连接没经过主流程,指纹在这里自己记,否则下次连跳板仍然没有记录可比。
-                if (!string.IsNullOrEmpty(forwarder.HostKeyFingerprint))
-                    KnownHosts.Set(device.Host, device.Port, forwarder.HostKeyFingerprint);
-
-                var tunnel = forwarder.OpenTunnel(host, port);
+                var tunnel = forwarder.OpenTunnel(host, port, token);
                 return new HostLink(tunnel, $"经跳板机 {device.Name}", tunnel, forwarder);
             }
             catch
@@ -358,29 +362,39 @@ public static class ProxyConnector
         ? Timeout.Infinite
         : (int)Math.Min(timeout.TotalMilliseconds, int.MaxValue);
 
-    private static void ConnectOrThrow(TcpClient client, string host, int port, TimeSpan timeout, string what)
+    private static void ConnectOrThrow(TcpClient client, string host, int port, TimeSpan timeout, string what,
+        CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         // 没设超时的调用方(TimeSpan.Zero)不能变成"立刻算超时",给一份够用的默认值。
         if (timeout <= TimeSpan.Zero)
             timeout = TimeSpan.FromSeconds(15);
 
-        var task = client.ConnectAsync(host, port);
-        bool finished;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(timeout);
         try
         {
-            finished = task.Wait(timeout);
+            client.ConnectAsync(host, port, budget.Token).AsTask().GetAwaiter().GetResult();
         }
-        catch (AggregateException ex)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            client.Dispose();
+            throw;
+        }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested)
+        {
+            client.Dispose();
+            throw new SshException($"连接 {what} 超时({timeout.TotalSeconds:0} 秒)");
+        }
+        catch (Exception) when (token.IsCancellationRequested)
+        {
+            client.Dispose();
+            throw new OperationCanceledException(token);
+        }
+        catch (Exception ex) when (ex is SocketException or AggregateException or OperationCanceledException)
         {
             throw new SshException($"连不上 {what} —— {Describe(ex)}", ex);
         }
-
-        if (finished)
-            return;
-
-        // 超时后连接任务还在后台跑,不关掉客户端它会一直挂着
-        client.Dispose();
-        throw new SshException($"连接 {what} 超时({timeout.TotalSeconds:0} 秒)");
     }
 
     private static string Describe(Exception ex)
@@ -391,18 +405,42 @@ public static class ProxyConnector
         return inner is SocketException socket ? socket.Message : inner.Message;
     }
 
-    private static byte[] ReadExactly(Stream stream, int count)
+    private static byte[] ReadExactly(Stream stream, int count, CancellationToken token)
     {
         var buffer = new byte[count];
         var read = 0;
         while (read < count)
         {
-            var n = stream.Read(buffer, read, count - read);
+            token.ThrowIfCancellationRequested();
+            int n;
+            try
+            {
+                // NetworkStream 的同步握手读在 Windows 上更稳定;取消由外层注册的
+                // client.Dispose 解除阻塞,不需要把 CancellationToken 传进 Stream 重载。
+                n = stream.Read(buffer, read, count - read);
+            }
+            catch (Exception) when (token.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(token);
+            }
             if (n <= 0)
                 throw new SshException("代理在握手应答中途断开");
             read += n;
         }
 
         return buffer;
+    }
+
+    private static void WriteExactly(Stream stream, byte[] buffer, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            stream.Write(buffer, 0, buffer.Length);
+        }
+        catch (Exception) when (token.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(token);
+        }
     }
 }

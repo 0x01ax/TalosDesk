@@ -1,7 +1,27 @@
 using TalosDesk.Hosts;
+using System.Text.Json.Serialization;
 using TalosDesk.Ssh;
 
 namespace TalosDesk.Sessions;
+
+/// <summary>
+/// 一条绑定端点身份的 SFTP 不支持结论。只缓存明确的子系统不可用,最长保留 30 天。
+/// </summary>
+public sealed record SftpCapabilityCacheEntry(
+    string Host,
+    int Port,
+    string User,
+    string HostKeyFingerprint,
+    string ServerVersion,
+    DateTime ExpiresUtc)
+{
+    /// <summary>旧版 host:port 记录没有用户和主机密钥,只用于迁移与手动清除,不能命中安全缓存。</summary>
+    [JsonIgnore]
+    public bool IsLegacy => string.IsNullOrWhiteSpace(User) || string.IsNullOrWhiteSpace(HostKeyFingerprint);
+
+    [JsonIgnore]
+    public string CacheKey => new EndpointIdentity(Host ?? "", Port, User ?? "", HostKeyFingerprint ?? "").CacheKey;
+}
 
 /// <summary>
 /// SFTP 能力探测的结果。
@@ -52,24 +72,49 @@ public static class SftpCapability
     /// 探测一次。连不上或者认证失败都不算「不支持」——
     /// 那说明是别的问题,别记进黑名单。
     /// </summary>
-    public static SftpSupport Probe(SshOptions options, Action<string>? log = null)
+    public static SftpSupport Probe(SshOptions options, Action<string>? log = null) =>
+        ProbeAsync(options, log).GetAwaiter().GetResult();
+
+    /// <summary>可取消探测。取消会关闭当前 transport,且不会写入能力缓存。</summary>
+    public static Task<SftpSupport> ProbeAsync(SshOptions options, Action<string>? log = null,
+        CancellationToken token = default) =>
+        Task.Run(() => ProbeCore(options, log, token), token);
+
+    private static SftpSupport ProbeCore(SshOptions options, Action<string>? log, CancellationToken token)
     {
-        // 已知不支持的机器就别再试了 —— 每连一次都去试一遍,慢且吵。
-        if (AppPreferences.Instance.IsSftpUnsupported(options.Host, options.Port))
-            return SftpSupport.Unsupported;
+        token.ThrowIfCancellationRequested();
+        var connect = options.ToConnectOptions();
+        var prefs = AppPreferences.Instance;
+
+        // 只有事先已有可信指纹时才能在不建连的情况下命中缓存;首次确认必须真连一次。
+        if (!string.IsNullOrWhiteSpace(connect.KnownFingerprint))
+        {
+            var expected = EndpointIdentity.Create(connect, connect.KnownFingerprint);
+            if (prefs.IsSftpUnsupported(expected))
+                return SftpSupport.Unsupported;
+        }
 
         SftpClient? client = null;
         try
         {
-            client = SftpClient.Open(options.ToConnectOptions(), log);
+            client = SftpClient.Open(connect, log, token);
             return SftpSupport.Supported;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (SftpSubsystemUnavailableException ex)
+        {
+            // 取消与 CHANNEL_FAILURE 同时到达时,仍按取消处理,不能把旧世代结论写进缓存。
+            token.ThrowIfCancellationRequested();
+            // 只有明确的 CHANNEL_FAILURE 才代表设备没有文件服务;其它 SSH 失败不能误记为不支持。
+            if (ex.Endpoint is { } endpoint)
+                prefs.MarkSftpUnsupported(endpoint, ex.ServerVersion);
+            return SftpSupport.Unsupported;
         }
         catch (SshException ex)
         {
-            // 「服务端没有开启 sftp 子系统」—— 这台机器就是没有文件服务。
-            if (ex.Message.Contains("sftp 子系统", StringComparison.Ordinal))
-                return SftpSupport.Unsupported;
-
             log?.Invoke($"SFTP 探测失败 {options.Host}: {ex.Message}");
             return SftpSupport.Failed;
         }

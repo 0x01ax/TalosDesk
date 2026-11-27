@@ -1,5 +1,6 @@
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using TalosDesk.Hosts;
 using TalosDesk.Sessions;
 using TalosDesk.Ssh;
@@ -17,42 +18,18 @@ namespace TalosDesk.Tests;
 ///   · REALPATH "." 返回的起始目录是什么(有些设备返回 "/",有些返回用户家目录)
 /// 这两点假服务端给不出真相,只能上真机验。
 ///
-/// 密码从环境变量 TALOS_SFTP_PASSWORD 读 —— 不写进代码,也不进仓库。
-/// 没设这个变量就整组空转,和实机测试一个路子。
+/// 默认跳过;TALOS_REAL_HOST=1 时必须提供完整的主机、账号和 SHA256 指纹,
+/// 缺配置直接失败,避免真机门禁静默空转。
 /// </summary>
+[Collection("KnownHosts")]
 public class RealHostSftpTests
 {
-    private static string? Password =>
-        Environment.GetEnvironmentVariable("TALOS_SFTP_PASSWORD");
+    private static SshOptions Options() => RealHostIntegration.CreateSshOptions();
 
-    private static string Host => Environment.GetEnvironmentVariable("TALOS_SFTP_HOST") ?? "203.0.113.27";
-
-    private static int Port =>
-        int.TryParse(Environment.GetEnvironmentVariable("TALOS_SFTP_PORT"), out var p) ? p : 22;
-
-    private static SshOptions? Options()
-    {
-        var password = Password;
-        if (string.IsNullOrEmpty(password))
-            return null;
-
-        return new SshOptions
-        {
-            Host = Host,
-            Port = Port,
-            User = Environment.GetEnvironmentVariable("TALOS_SFTP_USER") ?? "root",
-            Password = password,
-            VerifyHostKey = false,
-        };
-    }
-
-    [Fact]
+    [RealHostFact]
     public void RealHostSupportsSftp()
     {
         var options = Options();
-        if (options is null)
-            return;
-
         var support = SftpCapability.Probe(options);
 
         // 关键:不能是 Failed。Failed 表示连不上(网络/认证问题),
@@ -61,13 +38,10 @@ public class RealHostSftpTests
         Assert.NotEqual(SftpSupport.Failed, support);
     }
 
-    [Fact]
+    [RealHostFact]
     public void RealHostCanListTransferAndUpload()
     {
         var options = Options();
-        if (options is null)
-            return;
-
         using var client = SftpClient.Open(options.ToConnectOptions());
 
         // 起始目录:REALPATH "." 拿到的。设备不同结果不同,但不能是空的。
@@ -92,6 +66,12 @@ public class RealHostSftpTests
             {
                 client.Download(remote, back, null, CancellationToken.None);
                 Assert.Equal("talos-real-sftp-ok", File.ReadAllText(back));
+
+                // 同一路径再次上传必须原子替换,不能先删目标再 rename。
+                File.WriteAllText(local, "talos-real-sftp-overwritten");
+                client.Upload(local, remote, null, CancellationToken.None);
+                client.Download(remote, back, null, CancellationToken.None);
+                Assert.Equal("talos-real-sftp-overwritten", File.ReadAllText(back));
             }
             finally
             {
@@ -107,5 +87,79 @@ public class RealHostSftpTests
             if (File.Exists(local))
                 File.Delete(local);
         }
+    }
+
+    [RealHostFact]
+    public void LargeUploadCancellationAndReconnectResume()
+    {
+        var options = Options();
+        var connect = options.ToConnectOptions();
+        var tickets = TransferTicketStore.CreateInMemory();
+        var name = $"talos-resume-{Guid.NewGuid():N}.bin";
+        var local = Path.Combine(Path.GetTempPath(), name);
+        var back = Path.Combine(Path.GetTempPath(), "back-" + name);
+        var payload = new byte[4 * 1024 * 1024];
+        Random.Shared.NextBytes(payload);
+        File.WriteAllBytes(local, payload);
+
+        string? remote = null;
+        string? partial = null;
+        var cleanupNeeded = false;
+        try
+        {
+            using (var client = SftpClient.Open(connect, null, CancellationToken.None, tickets))
+            {
+                cleanupNeeded = true;
+                remote = (client.Home.EndsWith('/') ? client.Home : client.Home + "/") + name;
+                using var cancellation = new CancellationTokenSource();
+                Assert.Throws<OperationCanceledException>(() =>
+                    client.Upload(local, remote, _ => cancellation.Cancel(), cancellation.Token));
+            }
+
+            // 取消会 abort 当前 transport,旧 client 必须丢弃;checkpoint 则保留供强校验续传。
+            var ticket = Assert.Single(tickets.Tickets);
+            Assert.Equal(TransferTicket.Upload, ticket.Direction);
+            Assert.InRange(ticket.Offset, 1, payload.Length - 1);
+            partial = ticket.PartialPath;
+
+            using (var client = SftpClient.Open(connect, null, CancellationToken.None, tickets))
+            {
+                client.Upload(local, remote, null, CancellationToken.None, resume: true);
+                Assert.Empty(tickets.Tickets);
+                client.Download(remote, back, null, CancellationToken.None);
+                Assert.Equal(SHA256.HashData(payload), SHA256.HashData(File.ReadAllBytes(back)));
+            }
+        }
+        finally
+        {
+            if (cleanupNeeded)
+            {
+                using var cleanup = SftpClient.Open(connect);
+                if (remote is not null && cleanup.Stat(remote) is not null)
+                    cleanup.DeleteFile(remote);
+                if (partial is not null && cleanup.Stat(partial) is not null)
+                    cleanup.DeleteFile(partial);
+            }
+
+            if (File.Exists(local))
+                File.Delete(local);
+            if (File.Exists(back))
+                File.Delete(back);
+        }
+    }
+
+    [RealHostFact]
+    public void EncryptedPrivateKeyUsesSeparatePassphraseWithoutPasswordFallback()
+    {
+        var options = Options();
+        if (string.IsNullOrEmpty(options.KeyPath))
+            throw new InvalidOperationException("真机加密私钥测试要求 TALOS_SFTP_KEY_PATH");
+        if (string.IsNullOrEmpty(options.KeyPassphrase))
+            throw new InvalidOperationException("真机加密私钥测试要求 TALOS_SFTP_KEY_PASSPHRASE");
+
+        // 账户密码故意错误:能连上只可能走了私钥;私钥解析/口令失败也不能回退到它。
+        var connect = (options with { Password = "intentionally-wrong-account-password" }).ToConnectOptions();
+        using var client = SftpClient.Open(connect);
+        Assert.False(string.IsNullOrEmpty(client.Home));
     }
 }

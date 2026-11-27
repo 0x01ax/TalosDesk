@@ -42,6 +42,9 @@
                             Click="OnConnect" Content="连接" />
                     <Button x:Name="DisconnectButton" Style="{StaticResource OutlineButton}" Margin="4,0,0,0"
                             Click="OnDisconnect" IsEnabled="False" Content="断开" />
+                    <Button x:Name="CancelButton" Style="{StaticResource OutlineButton}" Margin="4,0,0,0"
+                            Click="OnCancel" IsEnabled="False" Content="取消"
+                            ToolTip="取消当前连接或传输,并作废该客户端" />
 
                     <TextBlock x:Name="StatusText" Text="未连接" FontSize="11.5" Margin="12,0,0,0"
                                Foreground="{DynamicResource TextFaintBrush}" VerticalAlignment="Center" />

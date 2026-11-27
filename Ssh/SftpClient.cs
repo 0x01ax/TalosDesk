@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.IO;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using TalosDesk.Net;
 
@@ -9,7 +10,8 @@ namespace TalosDesk.Ssh;
 /// <summary>
 /// 目录里的一条。大小和修改时间在部分服务端上可能是空的,所以给默认值。
 /// </summary>
-public sealed record SftpEntry(string Name, string FullPath, bool IsDirectory, long Size, DateTime Modified)
+public sealed record SftpEntry(string Name, string FullPath, bool IsDirectory, long Size, DateTime Modified,
+    bool IsSymbolicLink = false)
 {
     public string SizeText => IsDirectory ? "" : HumanSize(Size);
 
@@ -21,6 +23,12 @@ public sealed record SftpEntry(string Name, string FullPath, bool IsDirectory, l
         _ => $"{bytes / (1024.0 * 1024 * 1024):0.##} GB",
     };
 }
+
+/// <summary>有界文本读取结果。BytesRead 是实际从远端读取的 UTF-8 字节数。</summary>
+public sealed record SftpTextContent(string Text, long BytesRead, long Length, bool Truncated);
+
+/// <summary>视图持有的客户端上下文;generation 或 token 失效后必须丢弃 client。</summary>
+internal sealed record SftpClientContext(SftpClient Client, int Generation, CancellationToken Token);
 
 /// <summary>SFTP 应答里的错误码,带服务端原文。</summary>
 public sealed class SftpException : Exception
@@ -42,6 +50,24 @@ public sealed class SftpException : Exception
     };
 }
 
+/// <summary>服务端没有提供 SFTP 子系统。能力探测只把这一种失败视为 Unsupported。</summary>
+public sealed class SftpSubsystemUnavailableException : SshException
+{
+    public SftpSubsystemUnavailableException(string message) : base(message) { }
+
+    public SftpSubsystemUnavailableException(string message, EndpointIdentity endpoint, string serverVersion)
+        : base(message)
+    {
+        Endpoint = endpoint;
+        ServerVersion = serverVersion;
+    }
+
+    /// <summary>本次连接实际验证过的端点;能力缓存不得用连接参数猜一个身份。</summary>
+    public EndpointIdentity? Endpoint { get; }
+
+    public string ServerVersion { get; } = "";
+}
+
 /// <summary>
 /// SFTP v3 客户端:自己开一条 SSH 连接,在上面开 session 通道并请求 sftp 子系统。
 ///
@@ -58,6 +84,13 @@ public sealed class SftpClient : IDisposable
     private const uint LocalWindowSize = 2 * 1024 * 1024;
     private const uint LocalMaxPacket = 32 * 1024;
     private const int BlockSize = 32 * 1024;
+    private const int MaxTextReadBytes = 64 * 1024;
+    private const string LstatExtension = "lstat@openssh.com";
+    private const string PosixRenameExtension = "posix-rename@openssh.com";
+    private const string LinkExtension = "link@openssh.com";
+    private const string CheckFileExtension = "check-file";
+    private const string EmptySha256 = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
+    private static readonly TimeSpan RequestIdleTimeout = TimeSpan.FromSeconds(30);
 
     // SFTP v3 包类型
     private const byte FxpInit = 1;
@@ -78,6 +111,8 @@ public sealed class SftpClient : IDisposable
     private const byte FxpData = 103;
     private const byte FxpName = 104;
     private const byte FxpAttrs = 105;
+    private const byte FxpExtended = 200;
+    private const byte FxpExtendedReply = 201;
 
     private const uint OpenRead = 0x01;
     private const uint OpenWrite = 0x02;
@@ -88,37 +123,62 @@ public sealed class SftpClient : IDisposable
     private readonly SshTransport _transport;
     private readonly Action<string>? _log;
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _operationGate = new(1, 1);
     private readonly MemoryStream _inbox = new();
+    private readonly HashSet<string> _extensions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _extensionData = new(StringComparer.Ordinal);
+    private readonly TransferTicketStore _ticketStore;
 
     private long _remoteWindow;
     private uint _remoteMaxPacket = 32768;
     private uint _localWindowLeft = LocalWindowSize;
     private uint _remoteChannel;
     private uint _id;
-    private bool _closed;
+    private volatile bool _closed;
+    private int _disposeStarted;
 
     /// <summary>登录后的起始目录,由 REALPATH "." 得到。</summary>
     public string Home { get; private set; } = "/";
 
+    /// <summary>本次连接已验证并绑定的端点身份,用于能力缓存和续传票据。</summary>
+    public EndpointIdentity Endpoint => _transport.Endpoint
+        ?? throw new InvalidOperationException("SFTP 端点尚未完成主机密钥验证");
+
     public string Negotiated => _transport.ServerVersion;
 
-    private SftpClient(HostLink link, SshTransport transport, Action<string>? log)
+    /// <summary>服务端在 VERSION 应答里声明的 SFTP 扩展名。</summary>
+    public IReadOnlySet<string> Extensions => _extensions;
+
+    private SftpClient(HostLink link, SshTransport transport, Action<string>? log,
+        TransferTicketStore ticketStore)
     {
         _link = link;
         _transport = transport;
         _log = log;
+        _ticketStore = ticketStore;
     }
 
     /// <summary>连接 → 认证 → 开通道 → sftp 子系统 → 版本协商。同步,调用方放后台线程。</summary>
-    public static SftpClient Open(SshConnectOptions options, Action<string>? log = null)
+    public static SftpClient Open(SshConnectOptions options, Action<string>? log = null) =>
+        Open(options, log, CancellationToken.None);
+
+    public static SftpClient Open(SshConnectOptions options, Action<string>? log,
+        CancellationToken token) => Open(options, log, token, TransferTicketStore.Shared);
+
+    public static SftpClient Open(SshConnectOptions options, Action<string>? log,
+        CancellationToken token, TransferTicketStore? ticketStore)
     {
-        var (link, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, log);
-        var client = new SftpClient(link, transport, log);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(15));
+        token = budget.Token;
+
+        var (link, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, log, token);
+        var client = new SftpClient(link, transport, log, ticketStore ?? TransferTicketStore.Shared);
         try
         {
-            client.OpenSubsystem();
-            client.Negotiate();
-            client.Home = client.RealPath(".");
+            client.OpenSubsystem(token);
+            client.Negotiate(token);
+            client.Home = client.RealPathCore(".", token);
             return client;
         }
         catch
@@ -130,7 +190,7 @@ public sealed class SftpClient : IDisposable
 
     // ---- 通道 ----
 
-    private void OpenSubsystem()
+    private void OpenSubsystem(CancellationToken token)
     {
         _transport.WriteMessage(new SshWriter()
             .Byte(90)
@@ -138,11 +198,11 @@ public sealed class SftpClient : IDisposable
             .UInt32(ChannelId)
             .UInt32(LocalWindowSize)
             .UInt32(LocalMaxPacket)
-            .ToArray());
+            .ToArray(), token);
 
         while (true)
         {
-            var message = _transport.ReadMessage();
+            var message = _transport.ReadMessage(token);
             if (message.Length == 0)
                 continue;
 
@@ -156,7 +216,7 @@ public sealed class SftpClient : IDisposable
                     _remoteWindow = reader.UInt32();
                     var maxPacket = reader.UInt32();
                     _remoteMaxPacket = maxPacket is > 0 and <= 1024 * 1024 ? maxPacket : 32768;
-                    RequestSubsystem();
+                    RequestSubsystem(token);
                     return;
                 }
 
@@ -170,13 +230,13 @@ public sealed class SftpClient : IDisposable
                 }
 
                 default:
-                    Pump(message);
+                    Pump(message, token);
                     break;
             }
         }
     }
 
-    private void RequestSubsystem()
+    private void RequestSubsystem(CancellationToken token)
     {
         _transport.WriteMessage(new SshWriter()
             .Byte(98)
@@ -184,11 +244,11 @@ public sealed class SftpClient : IDisposable
             .String("subsystem")
             .Bool(true)
             .String("sftp")
-            .ToArray());
+            .ToArray(), token);
 
         while (true)
         {
-            var message = _transport.ReadMessage();
+            var message = _transport.ReadMessage(token);
             if (message.Length == 0)
                 continue;
 
@@ -197,23 +257,25 @@ public sealed class SftpClient : IDisposable
                 case 99: // CHANNEL_SUCCESS
                     return;
                 case 100: // CHANNEL_FAILURE
-                    throw new SshException("服务端没有开启 sftp 子系统 —— 这台设备可能只是网络设备,不提供文件服务");
+                    throw new SftpSubsystemUnavailableException(
+                        "服务端没有开启 sftp 子系统 —— 这台设备可能只是网络设备,不提供文件服务",
+                        Endpoint, _transport.ServerVersion);
                 default:
-                    Pump(message);
+                    Pump(message, token);
                     break;
             }
         }
     }
 
-    private void Negotiate()
+    private void Negotiate(CancellationToken token)
     {
         lock (_gate)
         {
-            SendSftp(new SshWriter().Byte(FxpInit).UInt32(3).ToArray());
+            SendSftp(new SshWriter().Byte(FxpInit).UInt32(3).ToArray(), token);
 
             while (true)
             {
-                var packet = ReadSftpPacket();
+                var packet = ReadSftpPacket(token);
                 if (packet[0] != FxpVersion)
                     throw new SshException($"SFTP 协商期望 VERSION,收到类型 {packet[0]}");
 
@@ -221,7 +283,21 @@ public sealed class SftpClient : IDisposable
                 if (version < 3)
                     throw new SshException($"服务端 SFTP 版本过低: {version}");
 
-                _log?.Invoke($"SFTP 就绪 版本={version} 通道={_remoteChannel}");
+                _extensions.Clear();
+                _extensionData.Clear();
+                var reader = new SshReader(packet, 5);
+                while (reader.Remaining > 0)
+                {
+                    var name = reader.Text();
+                    var value = reader.Text();
+                    if (name.Length > 0)
+                    {
+                        _extensions.Add(name);
+                        _extensionData[name] = value;
+                    }
+                }
+
+                _log?.Invoke($"SFTP 就绪 版本={version} 通道={_remoteChannel} 扩展={_extensions.Count}");
                 return;
             }
         }
@@ -230,7 +306,7 @@ public sealed class SftpClient : IDisposable
     // ---- 收 ----
 
     /// <summary>读一条 SSH 消息并处理通道层的杂项。只处理,不返回业务数据。</summary>
-    private void Pump(byte[] message)
+    private void Pump(byte[] message, CancellationToken token)
     {
         switch (message[0])
         {
@@ -243,17 +319,25 @@ public sealed class SftpClient : IDisposable
             }
 
             case 94: // CHANNEL_DATA
-            case 95: // CHANNEL_EXTENDED_DATA
             {
                 var reader = new SshReader(message, 1);
                 reader.UInt32();
-                if (message[0] == 95)
-                    reader.UInt32();
                 var data = reader.String();
 
                 _inbox.Position = _inbox.Length;
                 _inbox.Write(data, 0, data.Length);
-                ReplenishWindow(data.Length);
+                ReplenishWindow(data.Length, token);
+                break;
+            }
+
+            case 95: // CHANNEL_EXTENDED_DATA:通常是 stderr,绝不能混进 SFTP 二进制流
+            {
+                var reader = new SshReader(message, 1);
+                reader.UInt32();
+                var dataType = reader.UInt32();
+                var data = reader.String();
+                ReplenishWindow(data.Length, token);
+                _log?.Invoke($"SFTP 扩展通道数据 type={dataType} bytes={data.Length}(已忽略)");
                 break;
             }
 
@@ -271,7 +355,7 @@ public sealed class SftpClient : IDisposable
                 reader.UInt32();
                 reader.Text();
                 if (reader.Bool())
-                    _transport.WriteMessage(new SshWriter().Byte(99).UInt32(_remoteChannel).ToArray());
+                    _transport.WriteMessage(new SshWriter().Byte(99).UInt32(_remoteChannel).ToArray(), token);
                 break;
             }
 
@@ -280,7 +364,7 @@ public sealed class SftpClient : IDisposable
         }
     }
 
-    private void ReplenishWindow(int consumed)
+    private void ReplenishWindow(int consumed, CancellationToken token)
     {
         uint adjust;
         _localWindowLeft -= (uint)consumed;
@@ -291,7 +375,7 @@ public sealed class SftpClient : IDisposable
 
         try
         {
-            _transport.WriteMessage(new SshWriter().Byte(93).UInt32(_remoteChannel).UInt32(adjust).ToArray());
+            _transport.WriteMessage(new SshWriter().Byte(93).UInt32(_remoteChannel).UInt32(adjust).ToArray(), token);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or SshException)
         {
@@ -324,23 +408,23 @@ public sealed class SftpClient : IDisposable
         return true;
     }
 
-    private byte[] ReadSftpPacket()
+    private byte[] ReadSftpPacket(CancellationToken token)
     {
         while (true)
         {
             if (TryTakePacket(out var packet))
                 return packet;
 
-            var message = _transport.ReadMessage();
+            var message = _transport.ReadMessage(token);
             if (message.Length > 0)
-                Pump(message);
+                Pump(message, token);
         }
     }
 
     // ---- 发 ----
 
     /// <summary>把一条 SFTP 包按对端窗口切片送出去。窗口不够就先读消息等它补。</summary>
-    private void SendSftp(byte[] payload)
+    private void SendSftp(byte[] payload, CancellationToken token)
     {
         var frame = new byte[4 + payload.Length];
         BinaryPrimitives.WriteUInt32BigEndian(frame, (uint)payload.Length);
@@ -351,16 +435,16 @@ public sealed class SftpClient : IDisposable
         {
             if (_remoteWindow <= 0)
             {
-                var message = _transport.ReadMessage();
+                var message = _transport.ReadMessage(token);
                 if (message.Length > 0)
-                    Pump(message);
+                    Pump(message, token);
                 continue;
             }
 
             var budget = (int)Math.Min(Math.Min(frame.Length - offset, _remoteMaxPacket), _remoteWindow);
             var chunk = new byte[budget];
             Buffer.BlockCopy(frame, offset, chunk, 0, budget);
-            _transport.WriteMessage(new SshWriter().Byte(94).UInt32(_remoteChannel).String(chunk).ToArray());
+            _transport.WriteMessage(new SshWriter().Byte(94).UInt32(_remoteChannel).String(chunk).ToArray(), token);
             _remoteWindow -= budget;
             offset += budget;
         }
@@ -373,44 +457,56 @@ public sealed class SftpClient : IDisposable
     /// 读到 STATUS 就原样返回、不按错误处理。READDIR 读到头时正是用 STATUS(EOF) 收尾,
     /// 那是正常结束而不是失败。
     /// </param>
-    private byte[] Call(uint id, byte[] request, bool allowStatus = false)
+    private byte[] Call(uint id, byte[] request, CancellationToken token, bool allowStatus = false)
     {
-        lock (_gate)
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
+        idle.CancelAfter(RequestIdleTimeout);
+        var requestToken = idle.Token;
+
+        try
         {
-            SendSftp(request);
-
-            while (true)
+            lock (_gate)
             {
-                var packet = ReadSftpPacket();
-                var type = packet[0];
-                if (type == FxpVersion)
-                    continue;   // VERSION 不带 id,协商完才可能出现的重复包,丢掉
-                if (packet.Length < 5)
-                    throw new SshException($"SFTP 应答过短: 类型 {type}");
+                SendSftp(request, requestToken);
 
-                var replyId = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(1, 4));
-                if (replyId != id)
-                    continue;
+                while (true)
+                {
+                    var packet = ReadSftpPacket(requestToken);
+                    var type = packet[0];
+                    if (type == FxpVersion)
+                        continue;   // VERSION 不带 id,协商完才可能出现的重复包,丢掉
+                    if (packet.Length < 5)
+                        throw new SshException($"SFTP 应答过短: 类型 {type}");
 
-                if (type != FxpStatus || allowStatus)
-                    return packet;
+                    var replyId = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(1, 4));
+                    if (replyId != id)
+                        continue;
 
-                if (packet.Length < 9)
-                    throw new SshException("SFTP STATUS 应答过短");
+                    if (type != FxpStatus || allowStatus)
+                        return packet;
 
-                var code = (int)BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(5, 4));
-                if (code == 0)
-                    return packet;
+                    if (packet.Length < 9)
+                        throw new SshException("SFTP STATUS 应答过短");
 
-                var description = packet.Length > 9 ? new SshReader(packet, 9).Text() : "";
-                throw new SftpException(code, description);
+                    var code = (int)BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(5, 4));
+                    if (code == 0)
+                        return packet;
+
+                    var description = packet.Length > 9 ? new SshReader(packet, 9).Text() : "";
+                    throw new SftpException(code, description);
+                }
             }
+        }
+        catch (OperationCanceledException)
+        {
+            Abort();
+            throw;
         }
     }
 
-    private byte[] Expect(uint id, byte[] request, byte type, string what)
+    private byte[] Expect(uint id, byte[] request, byte type, string what, CancellationToken token)
     {
-        var packet = Call(id, request);
+        var packet = Call(id, request, token);
         if (packet[0] != type)
             throw new SshException($"{what} 的应答类型不符: 期望 {type},收到 {packet[0]}");
         return packet;
@@ -418,24 +514,35 @@ public sealed class SftpClient : IDisposable
 
     // ---- 文件操作 ----
 
-    public string RealPath(string path)
+    public string RealPath(string path) => RealPath(path, CancellationToken.None);
+
+    public string RealPath(string path, CancellationToken token) =>
+        RunSerialized(() => RealPathCore(path, token), token);
+
+    private string RealPathCore(string path, CancellationToken token)
     {
         var id = ++_id;
-        var packet = Expect(id, new SshWriter().Byte(FxpRealpath).UInt32(id).String(path).ToArray(), FxpName, "REALPATH");
+        var packet = Expect(id, new SshWriter().Byte(FxpRealpath).UInt32(id).String(path).ToArray(), FxpName, "REALPATH", token);
 
         var reader = new SshReader(packet, 5);
         var count = reader.UInt32();
         if (count == 0)
             throw new SshException("REALPATH 没有返回路径");
         // REALPATH 回来的是完整路径,不能再和入参 "." 拼一遍,否则起始目录成了 ".//root"。
-        return ReadEntry(reader, "").FullPath;
+        return ReadEntry(reader, "", allowRootName: true).FullPath;
     }
 
     /// <summary>列目录。顺序按名字排,目录在前。</summary>
-    public IReadOnlyList<SftpEntry> ListDirectory(string path)
+    public IReadOnlyList<SftpEntry> ListDirectory(string path) => ListDirectory(path, CancellationToken.None);
+
+    public IReadOnlyList<SftpEntry> ListDirectory(string path, CancellationToken token) =>
+        RunSerialized(() => ListDirectoryCore(path, token), token);
+
+    private IReadOnlyList<SftpEntry> ListDirectoryCore(string path, CancellationToken token)
     {
+        SafePath.ValidateRemotePath(path, allowRoot: true);
         var id = ++_id;
-        var handle = Expect(id, new SshWriter().Byte(FxpOpendir).UInt32(id).String(path).ToArray(), FxpHandle, "OPENDIR");
+        var handle = Expect(id, new SshWriter().Byte(FxpOpendir).UInt32(id).String(path).ToArray(), FxpHandle, "OPENDIR", token);
 
         var handleReader = new SshReader(handle, 5);
         var handleBlob = handleReader.String();
@@ -448,9 +555,17 @@ public sealed class SftpClient : IDisposable
             {
                 var readId = ++_id;
                 var packet = Call(readId, new SshWriter().Byte(FxpReaddir).UInt32(readId).String(handleBlob).ToArray(),
-                    allowStatus: true);
+                    token, allowStatus: true);
                 if (packet[0] == FxpStatus)
-                    break;   // 读到头:服务端用 EOF 收尾
+                {
+                    if (packet.Length < 9)
+                        throw new SshException("SFTP STATUS 应答过短");
+                    var code = (int)BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(5, 4));
+                    if (code == 1)
+                        break;   // 只有 SSH_FX_EOF 才是 READDIR 的正常收尾
+                    var description = packet.Length > 9 ? new SshReader(packet, 9).Text() : "";
+                    throw new SftpException(code, description);
+                }
 
                 if (packet[0] != FxpName)
                     throw new SshException($"READDIR 的应答类型不符: {packet[0]}");
@@ -468,7 +583,7 @@ public sealed class SftpClient : IDisposable
         }
         finally
         {
-            CloseHandle(handleBlob);
+            CloseHandle(handleBlob, token);
         }
 
         return entries
@@ -481,13 +596,19 @@ public sealed class SftpClient : IDisposable
     /// STAT:查一个路径的属性。不存在时返回 null(服务端回「文件不存在」),
     /// 续传前靠它判断对面已经有多少字节。
     /// </summary>
-    public SftpEntry? Stat(string path)
+    public SftpEntry? Stat(string path) => Stat(path, CancellationToken.None);
+
+    public SftpEntry? Stat(string path, CancellationToken token) =>
+        RunSerialized(() => StatCore(path, token), token);
+
+    private SftpEntry? StatCore(string path, CancellationToken token)
     {
+        SafePath.ValidateRemotePath(path, allowRoot: true);
         var id = ++_id;
         byte[] packet;
         try
         {
-            packet = Expect(id, new SshWriter().Byte(FxpStat).UInt32(id).String(path).ToArray(), FxpAttrs, "STAT");
+            packet = Expect(id, new SshWriter().Byte(FxpStat).UInt32(id).String(path).ToArray(), FxpAttrs, "STAT", token);
         }
         catch (SftpException ex) when (ex.Code == 2)
         {
@@ -501,186 +622,945 @@ public sealed class SftpClient : IDisposable
         return new SftpEntry(name, path, directory, attributes.Size ?? 0, attributes.Modified ?? DateTime.MinValue);
     }
 
-    public void CreateDirectory(string path)
+    /// <summary>LSTAT:不跟随远端 symlink。服务端未声明扩展时失败关闭。</summary>
+    public SftpEntry? LStat(string path) => LStat(path, CancellationToken.None);
+
+    public SftpEntry? LStat(string path, CancellationToken token) =>
+        RunSerialized(() => LStatCore(path, token), token);
+
+    private SftpEntry? LStatCore(string path, CancellationToken token)
     {
+        SafePath.ValidateRemotePath(path, allowRoot: true);
+        RequireExtension(LstatExtension);
         var id = ++_id;
-        Call(id, new SshWriter().Byte(FxpMkdir).UInt32(id).String(path).UInt32(0).ToArray());
+        byte[] packet;
+        try
+        {
+            packet = Expect(id, new SshWriter()
+                .Byte(FxpExtended).UInt32(id).String(LstatExtension).String(path).ToArray(),
+                FxpAttrs, "LSTAT", token);
+        }
+        catch (SftpException ex) when (ex.Code == 2)
+        {
+            return null;
+        }
+
+        var attributes = ReadAttributes(new SshReader(packet, 5));
+        var trimmed = path.TrimEnd('/');
+        var name = trimmed[(trimmed.LastIndexOf('/') + 1)..];
+        var mode = attributes.Permissions ?? 0;
+        var directory = (mode & 0xF000) == 0x4000;
+        var symlink = (mode & 0xF000) == 0xA000;
+        return new SftpEntry(name, path, directory, attributes.Size ?? 0,
+            attributes.Modified ?? DateTime.MinValue, symlink);
     }
 
-    public void DeleteFile(string path)
+    private SftpEntry? RequireRemoteRegularFile(string path, CancellationToken token)
     {
-        var id = ++_id;
-        Call(id, new SshWriter().Byte(FxpRemove).UInt32(id).String(path).ToArray());
+        var info = LStatCore(path, token);
+        if (info is null)
+            return null;
+        if (info.IsSymbolicLink)
+            throw new IOException($"拒绝远端符号链接: {path}");
+        if (info.IsDirectory)
+            throw new IOException($"远端目标是目录,不能作为文件传输: {path}");
+        return info;
     }
 
-    public void DeleteDirectory(string path)
+    private void RequireExtension(string extension)
     {
-        var id = ++_id;
-        Call(id, new SshWriter().Byte(FxpRmdir).UInt32(id).String(path).ToArray());
-    }
-
-    public void Rename(string oldPath, string newPath)
-    {
-        var id = ++_id;
-        Call(id, new SshWriter().Byte(18).UInt32(id).String(oldPath).String(newPath).ToArray());
+        if (!_extensions.Contains(extension))
+            throw new NotSupportedException($"服务端未声明 {extension},无法安全执行该文件操作");
     }
 
     /// <summary>
-    /// 下载。每块一次往返,所以分块大小就是带宽和时延的折中。
-    /// <paramref name="resume"/> 为 true 时从本机已有文件的末尾接着下:
-    /// 本机长度 ≥ 远端长度视为已完成/已过期,前者直接收尾,后者从头重下。
+    /// 先 STAT 再流式读取文本,最多从远端取 64KiB。增量 Decoder 保证跨块 UTF-8 字符不被截坏。
     /// </summary>
-    public void Download(string remotePath, string localPath, Action<long>? progress, CancellationToken token, bool resume = false)
-    {
-        lock (_gate)
-        {
-            var handle = OpenFile(remotePath, OpenRead, "OPEN(读)");
-            try
-            {
-                var directory = Path.GetDirectoryName(localPath);
-                if (!string.IsNullOrEmpty(directory))
-                    Directory.CreateDirectory(directory);
+    public SftpTextContent ReadText(string path) => ReadText(path, CancellationToken.None);
 
-                long offset = 0;
-                if (resume && File.Exists(localPath))
+    public SftpTextContent ReadText(string path, CancellationToken token) =>
+        RunSerialized(() => ReadTextCore(path, token), token);
+
+    private SftpTextContent ReadTextCore(string path, CancellationToken token)
+    {
+        var info = LStatCore(path, token) ?? throw new SftpException(2, $"文件不存在: {path}");
+        if (info.IsSymbolicLink)
+            throw new IOException($"拒绝读取远端符号链接: {path}");
+        if (info.IsDirectory)
+            throw new InvalidOperationException($"不能把目录当文本读取: {path}");
+
+        var handle = OpenFile(path, OpenRead, "OPEN(读文本)", token);
+        var decoder = Encoding.UTF8.GetDecoder();
+        var text = new StringBuilder();
+        var buffer = new byte[8192];
+        var chars = new char[8192];
+        long total = 0;
+        try
+        {
+            while (total < MaxTextReadBytes)
+            {
+                token.ThrowIfCancellationRequested();
+                var count = (int)Math.Min(buffer.Length, MaxTextReadBytes - total);
+                byte[] chunk;
+                try
                 {
-                    var localLength = new FileInfo(localPath).Length;
-                    var remote = Stat(remotePath);
-                    if (remote is { IsDirectory: false } && localLength > 0 && remote.Size >= localLength)
-                    {
-                        if (remote.Size == localLength)
-                        {
-                            progress?.Invoke(localLength);
-                            return;   // 已经下完了,一个字节都不用再拉
-                        }
-                        offset = localLength;
-                    }
+                    chunk = ReadChunk(handle, total, count, token);
+                }
+                catch (SftpException ex) when (ex.Code == 1)
+                {
+                    break;
+                }
+                if (chunk.Length == 0)
+                    break;
+                if (chunk.Length > count)
+                    throw new SshException("服务端 READ 返回字节数超过请求上限");
+
+                total += chunk.Length;
+                var written = decoder.GetChars(chunk, 0, chunk.Length, chars, 0, flush: false);
+                text.Append(chars, 0, written);
+            }
+        }
+        finally
+        {
+            CloseHandle(handle, token);
+        }
+
+        // 截断点可能落在多字节字符中间;flush 只处理 Decoder 自己保留的不足字节。
+        var pending = decoder.GetCharCount(Array.Empty<byte>(), 0, 0, flush: true);
+        if (pending > 0)
+        {
+            var tail = new char[pending];
+            decoder.GetChars(Array.Empty<byte>(), 0, 0, tail, 0, flush: true);
+            text.Append(tail);
+        }
+
+        var length = Math.Max(0, info.Size);
+        var truncated = total >= MaxTextReadBytes && length != total;
+        return new SftpTextContent(text.ToString(), total, length, truncated);
+    }
+
+    public void CreateDirectory(string path) => CreateDirectory(path, CancellationToken.None);
+
+    public void CreateDirectory(string path, CancellationToken token) =>
+        RunSerialized(() => CreateDirectoryCore(path, token), token);
+
+    private void CreateDirectoryCore(string path, CancellationToken token)
+    {
+        SafePath.ValidateRemotePath(path);
+        var existing = LStatCore(path, token);
+        if (existing is { IsSymbolicLink: true })
+            throw new IOException($"拒绝在远端符号链接上创建目录: {path}");
+        if (existing is { IsDirectory: true })
+            throw new SftpException(4, $"目录已存在: {path}");
+
+        var id = ++_id;
+        Call(id, new SshWriter().Byte(FxpMkdir).UInt32(id).String(path).UInt32(0).ToArray(), token);
+    }
+
+    public void DeleteFile(string path) => DeleteFile(path, CancellationToken.None);
+
+    public void DeleteFile(string path, CancellationToken token) =>
+        RunSerialized(() => DeleteFileCore(path, token), token);
+
+    private void DeleteFileCore(string path, CancellationToken token)
+    {
+        SafePath.ValidateRemotePath(path);
+        var info = LStatCore(path, token) ?? throw new SftpException(2, $"文件不存在: {path}");
+        if (info.IsSymbolicLink)
+            throw new IOException($"拒绝删除远端符号链接: {path}");
+        if (info.IsDirectory)
+            throw new IOException($"这是目录,请使用删除目录: {path}");
+
+        var id = ++_id;
+        Call(id, new SshWriter().Byte(FxpRemove).UInt32(id).String(path).ToArray(), token);
+    }
+
+    public void DeleteDirectory(string path) => DeleteDirectory(path, CancellationToken.None);
+
+    public void DeleteDirectory(string path, CancellationToken token) =>
+        RunSerialized(() => DeleteDirectoryCore(path, token), token);
+
+    private void DeleteDirectoryCore(string path, CancellationToken token)
+    {
+        SafePath.ValidateRemotePath(path);
+        var info = LStatCore(path, token) ?? throw new SftpException(2, $"目录不存在: {path}");
+        if (info.IsSymbolicLink)
+            throw new IOException($"拒绝删除远端符号链接: {path}");
+        if (!info.IsDirectory)
+            throw new IOException($"这不是目录: {path}");
+
+        var id = ++_id;
+        Call(id, new SshWriter().Byte(FxpRmdir).UInt32(id).String(path).ToArray(), token);
+    }
+
+    public void Rename(string oldPath, string newPath) => Rename(oldPath, newPath, CancellationToken.None);
+
+    public void Rename(string oldPath, string newPath, CancellationToken token) =>
+        Rename(oldPath, newPath, token, overwrite: true);
+
+    public void Rename(string oldPath, string newPath, CancellationToken token, bool overwrite) =>
+        RunSerialized(() => RenameCore(oldPath, newPath, token, overwrite), token);
+
+    private void RenameCore(string oldPath, string newPath, CancellationToken token, bool overwrite)
+    {
+        SafePath.ValidateRemotePath(oldPath);
+        SafePath.ValidateRemotePath(newPath);
+        var source = LStatCore(oldPath, token) ?? throw new SftpException(2, $"原路径不存在: {oldPath}");
+        if (source.IsSymbolicLink)
+            throw new IOException($"拒绝重命名远端符号链接: {oldPath}");
+
+        var target = LStatCore(newPath, token);
+        if (target is { IsSymbolicLink: true })
+            throw new IOException($"拒绝覆盖远端符号链接: {newPath}");
+        if (!overwrite && target is not null)
+            throw new IOException($"目标已存在,且未允许覆盖: {newPath}");
+
+        if (overwrite)
+        {
+            RequireExtension(PosixRenameExtension);
+            PosixRenameCore(oldPath, newPath, token);
+            return;
+        }
+
+        var id = ++_id;
+        Call(id, new SshWriter().Byte(18).UInt32(id).String(oldPath).String(newPath).ToArray(), token);
+    }
+
+    /// <summary>
+    /// 下载先写同目录 .talos-part,Flush(true) 后才原子发布。resume 只有在校验
+    /// endpoint、规范路径、源 SHA256 和半成品 SHA256 全部匹配后才接续,否则安全全量重传。
+    /// </summary>
+    public void Download(string remotePath, string localPath, Action<long>? progress, bool resume = false) =>
+        Download(remotePath, localPath, progress, CancellationToken.None, resume);
+
+    public void Download(string remotePath, string localPath, Action<long>? progress, CancellationToken token, bool resume = false) =>
+        Download(remotePath, localPath, progress, token, resume, overwrite: true, localRoot: null);
+
+    public void Download(string remotePath, string localPath, Action<long>? progress, CancellationToken token,
+        bool resume, bool overwrite, string? localRoot = null) =>
+        Download(remotePath, localPath, progress, token, resume, overwrite, localRoot, checkpointChanged: null);
+
+    public void Download(string remotePath, string localPath, Action<long>? progress, CancellationToken token,
+        bool resume, bool overwrite, string? localRoot, Action<TransferTicket>? checkpointChanged) =>
+        RunSerialized(() => DownloadCore(remotePath, localPath, progress, token, resume, overwrite, localRoot,
+            checkpointChanged), token);
+
+    private void DownloadCore(string remotePath, string localPath, Action<long>? progress,
+        CancellationToken token, bool resume, bool overwrite, string? localRoot,
+        Action<TransferTicket>? checkpointChanged)
+    {
+        remotePath = SafePath.CanonicalRemotePath(remotePath);
+        var remote = RequireRemoteRegularFile(remotePath, token)
+            ?? throw new SftpException(2, $"文件不存在: {remotePath}");
+        if (remote.IsDirectory)
+            throw new IOException($"不能下载目录: {remotePath}");
+        if (remote.Size < 0)
+            throw new IOException($"远端文件大小不合法: {remote.Size}");
+
+        var target = SafePath.EnsureLocalTarget(localRoot, localPath);
+        var temp = target + ".talos-part";
+        SafePath.EnsureLocalTarget(localRoot, temp);
+        var candidate = _ticketStore.Find(TransferTicket.Download, Endpoint, remotePath, target);
+        byte[]? handle = null;
+        TransferTicket? ticket = null;
+        IncrementalHash? partialHash = null;
+        string? sourceSha256 = null;
+        long offset = 0;
+        var published = false;
+        var checkpointActive = false;
+
+        try
+        {
+            handle = OpenFile(remotePath, OpenRead, "OPEN(读)", token);
+            if (resume && candidate is not null)
+            {
+                var prepared = TryPrepareDownloadResume(candidate, handle, remote.Size, temp, token,
+                    out var preparedOffset, out var preparedSourceHash, out var preparedPartialHash);
+                if (prepared is not null)
+                {
+                    ticket = candidate with { UpdatedUtc = DateTime.UtcNow };
+                    offset = preparedOffset;
+                    sourceSha256 = preparedSourceHash;
+                    partialHash = preparedPartialHash;
+                    StoreCheckpoint(ticket, checkpointChanged);
+                }
+            }
+
+            if (ticket is null)
+            {
+                if (candidate is not null)
+                {
+                    _ticketStore.Remove(candidate);
+                    TryDeleteLocal(candidate.PartialPath);
                 }
 
-                using var file = offset > 0
-                    ? new FileStream(localPath, FileMode.Open, FileAccess.Write, FileShare.None)
-                    : File.Create(localPath);
-                file.Seek(offset, SeekOrigin.Begin);
+                offset = 0;
+                sourceSha256 = null;
+                partialHash = CreateSha256();
+                ticket = CreateTransferTicket(TransferTicket.Download, remotePath, target, temp,
+                    remote.Size, null, 0, EmptySha256);
+                StoreCheckpoint(ticket, checkpointChanged);
+            }
 
-                while (true)
+            var startedAt = offset;
+            using (var file = new FileStream(temp, offset > 0 ? FileMode.Open : FileMode.Create,
+                       FileAccess.Write, FileShare.None))
+            {
+                checkpointActive = true;
+                if (offset > 0)
+                    file.Position = offset;
+
+                while (offset < remote.Size)
                 {
                     token.ThrowIfCancellationRequested();
-
+                    var count = (int)Math.Min(BlockSize, remote.Size - offset);
                     byte[] chunk;
                     try
                     {
-                        chunk = ReadChunk(handle, offset, BlockSize);
+                        chunk = ReadChunk(handle, offset, count, token);
                     }
                     catch (SftpException ex) when (ex.Code == 1)
                     {
-                        break;   // EOF
+                        throw new EndOfStreamException($"远端文件在 {offset} 字节处提前结束");
                     }
 
                     if (chunk.Length == 0)
-                        break;
+                        throw new EndOfStreamException($"远端文件在 {offset} 字节处提前结束");
+                    if (chunk.Length > count)
+                        throw new SshException("服务端 READ 返回字节数超过请求上限");
 
                     file.Write(chunk, 0, chunk.Length);
+                    partialHash!.AppendData(chunk, 0, chunk.Length);
                     offset += chunk.Length;
                     progress?.Invoke(offset);
                 }
+
+                // 期望长度之后多出一个字节也说明源在传输期间变化,不能发布。
+                byte[] extra;
+                try
+                {
+                    extra = ReadChunk(handle, offset, 1, token);
+                }
+                catch (SftpException ex) when (ex.Code == 1)
+                {
+                    extra = Array.Empty<byte>();
+                }
+                if (extra.Length > 0)
+                    throw new IOException("远端文件在下载期间大小发生变化");
+
+                if (sourceSha256 is not null &&
+                    !HashesEqual(Sha256Hex(partialHash!.GetCurrentHash()), sourceSha256))
+                    throw new IOException("远端文件在下载期间内容发生变化");
+                file.Flush(true);
             }
-            finally
+
+            // 发布前再检查一次:传输期间目录可能被换成 junction,目标也可能被改成链接。
+            token.ThrowIfCancellationRequested();
+            SafePath.EnsureLocalTarget(localRoot, target);
+            if (!overwrite && File.Exists(target))
+                throw new IOException($"目标已存在,且未允许覆盖: {target}");
+            File.Move(temp, target, overwrite);
+            published = true;
+            _ticketStore.Remove(ticket);
+            if (offset == startedAt)
+                progress?.Invoke(offset);
+        }
+        catch (Exception) when (!published && checkpointActive && ticket is not null && partialHash is not null)
+        {
+            StoreCheckpoint(ticket with
             {
-                CloseHandle(handle);
-            }
+                SourceSha256 = sourceSha256,
+                Offset = offset,
+                PartialSha256 = Sha256Hex(partialHash.GetHashAndReset()),
+                UpdatedUtc = DateTime.UtcNow,
+            }, checkpointChanged);
+            throw;
+        }
+        finally
+        {
+            if (handle is not null)
+                CloseHandle(handle, token);
         }
     }
 
-    /// <summary>
-    /// 上传。<paramref name="resume"/> 为 true 时从远端已有文件的末尾接着传:
-    /// 远端长度等于本机长度视为已完成;远端比本机还长说明对面是旧文件,从头重传。
-    /// </summary>
-    public void Upload(string localPath, string remotePath, Action<long>? progress, CancellationToken token, bool resume = false)
-    {
-        lock (_gate)
-        {
-            using var file = File.OpenRead(localPath);
+    /// <summary>上传先写远端 ticket 绑定的临时文件,关闭后通过扩展原子发布,绝不先删目标。</summary>
+    public void Upload(string localPath, string remotePath, Action<long>? progress, bool resume = false) =>
+        Upload(localPath, remotePath, progress, CancellationToken.None, resume);
 
-            long offset = 0;
-            var flags = OpenWrite | OpenCreate | OpenTruncate;
-            if (resume)
+    public void Upload(string localPath, string remotePath, Action<long>? progress, CancellationToken token, bool resume = false) =>
+        Upload(localPath, remotePath, progress, token, resume, overwrite: true);
+
+    public void Upload(string localPath, string remotePath, Action<long>? progress, CancellationToken token,
+        bool resume, bool overwrite) => Upload(localPath, remotePath, progress, token, resume, overwrite,
+            checkpointChanged: null);
+
+    public void Upload(string localPath, string remotePath, Action<long>? progress, CancellationToken token,
+        bool resume, bool overwrite, Action<TransferTicket>? checkpointChanged) =>
+        RunSerialized(() => UploadCore(localPath, remotePath, progress, token, resume, overwrite,
+            checkpointChanged), token);
+
+    private void UploadCore(string localPath, string remotePath, Action<long>? progress,
+        CancellationToken token, bool resume, bool overwrite, Action<TransferTicket>? checkpointChanged)
+    {
+        SafePath.EnsureLocalSourceFile(localPath);
+        localPath = Path.GetFullPath(localPath);
+        remotePath = SafePath.CanonicalRemotePath(remotePath);
+        var existing = RequireRemoteRegularFile(remotePath, token);
+        if (!overwrite && existing is not null)
+            throw new IOException($"目标已存在,且未允许覆盖: {remotePath}");
+        if (overwrite)
+            RequireExtension(PosixRenameExtension);
+        else
+            RequireExtension(LinkExtension);
+
+        using var source = File.OpenRead(localPath);
+        var sourceLength = source.Length;
+        var sourceSha256 = ComputeLocalSha256(source, sourceLength, token);
+        source.Position = 0;
+
+        var candidate = _ticketStore.Find(TransferTicket.Upload, Endpoint, remotePath, localPath);
+        var parent = RemoteParent(remotePath);
+        byte[]? handle = null;
+        TransferTicket? ticket = null;
+        IncrementalHash? partialHash = null;
+        string? temp = null;
+        long offset = 0;
+        var published = false;
+        var linked = false;
+        var checkpointActive = false;
+
+        try
+        {
+            if (resume && candidate is not null &&
+                TryPrepareUploadResume(candidate, source, sourceLength, sourceSha256, token,
+                    out var preparedOffset, out var preparedPartialHash))
             {
-                var remote = Stat(remotePath);
-                if (remote is { IsDirectory: false } && remote.Size > 0 && remote.Size <= file.Length)
-                {
-                    if (remote.Size == file.Length)
-                    {
-                        progress?.Invoke(file.Length);
-                        return;   // 对面已经是完整的了
-                    }
-                    offset = remote.Size;
-                    flags = OpenWrite;   // 不截断,接着写
-                }
+                ticket = candidate with { UpdatedUtc = DateTime.UtcNow };
+                temp = candidate.PartialPath;
+                offset = preparedOffset;
+                partialHash = preparedPartialHash;
+                StoreCheckpoint(ticket, checkpointChanged);
             }
 
-            var handle = OpenFile(remotePath, flags, "OPEN(写)");
+            if (ticket is null)
+            {
+                if (candidate is not null)
+                {
+                    _ticketStore.Remove(candidate);
+                    TryDeleteRemote(candidate.PartialPath, token);
+                }
+
+                var id = Guid.NewGuid().ToString("N");
+                temp = SafePath.CombineRemote(parent, $".talos-resume-{id}.part");
+                ticket = new TransferTicket(id, TransferTicket.Upload, Endpoint, remotePath, localPath, temp,
+                    sourceLength, sourceSha256, 0, EmptySha256, DateTime.UtcNow);
+                offset = 0;
+                partialHash = CreateSha256();
+                StoreCheckpoint(ticket, checkpointChanged);
+            }
+
+            if (temp is null)
+                throw new InvalidOperationException("上传 ticket 缺少半成品路径");
+            var startedAt = offset;
+            source.Position = offset;
+            handle = OpenFile(temp, OpenWrite | (offset > 0 ? 0 : OpenCreate | OpenTruncate),
+                "OPEN(上传临时文件)", token);
+            checkpointActive = true;
+            var buffer = new byte[BlockSize];
+
+            while (offset < sourceLength)
+            {
+                token.ThrowIfCancellationRequested();
+                var read = source.Read(buffer, 0, buffer.Length);
+                if (read <= 0)
+                    throw new EndOfStreamException($"本机源文件在 {offset} 字节处提前结束");
+
+                var id = ++_id;
+                var writer = new SshWriter().Byte(FxpWrite).UInt32(id).String(handle);
+                WriteUInt64(writer, (ulong)offset);
+                writer.String(buffer.AsSpan(0, read));
+                Expect(id, writer.ToArray(), FxpStatus, "WRITE", token);
+
+                partialHash!.AppendData(buffer, 0, read);
+                offset += read;
+                progress?.Invoke(offset);
+            }
+
+            CloseHandle(handle, token);
+            handle = null;
+
+            var uploaded = RequireRemoteRegularFile(temp, token)
+                ?? throw new IOException($"上传半成品不存在: {temp}");
+            if (uploaded.Size != sourceLength)
+                throw new IOException("上传半成品大小与本机源文件不一致");
+            if (!HashesEqual(Sha256Hex(partialHash!.GetCurrentHash()), sourceSha256))
+                throw new IOException("本机源文件在上传期间内容发生变化");
+
+            var current = RequireRemoteRegularFile(remotePath, token);
+            if (!overwrite && current is not null)
+                throw new IOException($"目标已存在,且未允许覆盖: {remotePath}");
+
+            token.ThrowIfCancellationRequested();
+            if (overwrite)
+            {
+                PosixRenameCore(temp, remotePath, token);
+            }
+            else
+            {
+                // link 是原子 no-clobber 发布;标准 rename 在部分服务端会静默覆盖。
+                LinkCore(temp, remotePath, token);
+                linked = true;
+            }
+            published = true;
+            _ticketStore.Remove(ticket);
+            if (offset == startedAt)
+                progress?.Invoke(offset);
+        }
+        catch (Exception) when (!published && checkpointActive && ticket is not null &&
+                                   partialHash is not null && temp is not null)
+        {
+            StoreCheckpoint(ticket with
+            {
+                Offset = offset,
+                PartialSha256 = Sha256Hex(partialHash.GetHashAndReset()),
+                UpdatedUtc = DateTime.UtcNow,
+            }, checkpointChanged);
+            throw;
+        }
+        finally
+        {
+            if (handle is not null)
+                CloseHandle(handle, token);
+            // 失败时保留半成品供强校验续传;只有 no-clobber 发布成功后才清理链接源。
+            if (published && linked && temp is not null)
+                TryDeleteRemote(temp, token);
+        }
+    }
+
+    private (long Offset, string SourceSha256, IncrementalHash PartialHash)? TryPrepareDownloadResume(
+        TransferTicket ticket, byte[] handle, long sourceLength, string partialPath, CancellationToken token,
+        out long offset, out string sourceSha256, out IncrementalHash partialHash)
+    {
+        offset = 0;
+        sourceSha256 = "";
+        partialHash = null!;
+        if (ticket.SourceLength != sourceLength ||
+            !string.Equals(ticket.PartialPath, partialPath, StringComparison.Ordinal))
+            return null;
+
+        var currentSourceHash = ComputeRemoteSha256(handle, 0, sourceLength, verifyEnd: true, token);
+        if (ticket.SourceSha256 is not null && !HashesEqual(ticket.SourceSha256, currentSourceHash))
+            return null;
+
+        SafePath.RejectReparsePoint(partialPath);
+        if (ticket.Offset == 0)
+        {
+            if (File.Exists(partialPath) && new FileInfo(partialPath).Length != 0)
+                return null;
+            if (!HashesEqual(ticket.PartialSha256, EmptySha256))
+                return null;
+            offset = 0;
+            sourceSha256 = currentSourceHash;
+            partialHash = CreateSha256();
+            return (0, currentSourceHash, partialHash);
+        }
+
+        if (!File.Exists(partialPath) || new FileInfo(partialPath).Length != ticket.Offset)
+            return null;
+
+        using var file = File.OpenRead(partialPath);
+        var local = CreateLocalPrefixHash(file, ticket.Offset, token);
+        try
+        {
+            var sourcePrefix = ComputeRemoteSha256(handle, 0, ticket.Offset, verifyEnd: false, token);
+            if (!HashesEqual(ticket.PartialSha256, local.Hash) ||
+                !HashesEqual(ticket.PartialSha256, sourcePrefix))
+                return null;
+
+            offset = ticket.Offset;
+            sourceSha256 = currentSourceHash;
+            partialHash = local.State;
+            return (offset, sourceSha256, partialHash);
+        }
+        catch
+        {
+            local.State.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (!ReferenceEquals(partialHash, local.State))
+                local.State.Dispose();
+        }
+    }
+
+    private bool TryPrepareUploadResume(TransferTicket ticket, FileStream source, long sourceLength,
+        string sourceSha256, CancellationToken token, out long offset, out IncrementalHash partialHash)
+    {
+        offset = 0;
+        partialHash = CreateSha256();
+        var keepHash = false;
+        try
+        {
+            if (ticket.SourceLength != sourceLength || ticket.SourceSha256 is null ||
+                !HashesEqual(ticket.SourceSha256, sourceSha256))
+                return false;
+
+            var partial = RequireRemoteRegularFile(ticket.PartialPath, token);
+            if (partial is null)
+            {
+                if (ticket.Offset != 0 || !HashesEqual(ticket.PartialSha256, EmptySha256))
+                    return false;
+                keepHash = true;
+                return true;
+            }
+            if (partial.Size != ticket.Offset)
+                return false;
+
+            byte[]? handle = null;
             try
             {
-                var buffer = new byte[BlockSize];
-                file.Seek(offset, SeekOrigin.Begin);
+                handle = OpenFile(ticket.PartialPath, OpenRead, "OPEN(校验上传半成品)", token);
+                var remoteHash = ComputeRemoteSha256(handle, 0, ticket.Offset, verifyEnd: true, token);
+                var local = CreateLocalPrefixHash(source, ticket.Offset, token);
+                partialHash.Dispose();
+                partialHash = local.State;
+                if (!HashesEqual(ticket.PartialSha256, remoteHash) ||
+                    !HashesEqual(ticket.PartialSha256, local.Hash))
+                    return false;
 
-                while (true)
-                {
-                    token.ThrowIfCancellationRequested();
-
-                    var read = file.Read(buffer, 0, buffer.Length);
-                    if (read <= 0)
-                        break;
-
-                    var payload = new byte[read];
-                    Buffer.BlockCopy(buffer, 0, payload, 0, read);
-
-                    var id = ++_id;
-                    var writer = new SshWriter().Byte(FxpWrite).UInt32(id).String(handle);
-                    WriteUInt64(writer, (ulong)offset);
-                    writer.String(payload);
-                    Expect(id, writer.ToArray(), FxpStatus, "WRITE");
-
-                    offset += read;
-                    progress?.Invoke(offset);
-                }
+                offset = ticket.Offset;
+                keepHash = true;
+                return true;
             }
             finally
             {
-                CloseHandle(handle);
+                if (handle is not null)
+                    CloseHandle(handle, token);
             }
+        }
+        finally
+        {
+            if (!keepHash)
+                partialHash.Dispose();
         }
     }
 
-    private byte[] OpenFile(string path, uint flags, string what)
+    private string ComputeRemoteSha256(byte[] handle, long offset, long length, bool verifyEnd,
+        CancellationToken token)
+    {
+        if (offset < 0 || length < 0)
+            throw new ArgumentOutOfRangeException(nameof(length));
+        if (length == 0)
+        {
+            if (verifyEnd)
+                EnsureRemoteEnd(handle, offset, token);
+            return EmptySha256;
+        }
+
+        var hash = TryCheckFileSha256(handle, offset, length, token) ?? HashRemoteRange(handle, offset, length, token);
+        if (verifyEnd)
+            EnsureRemoteEnd(handle, offset + length, token);
+        return hash;
+    }
+
+    private string? TryCheckFileSha256(byte[] handle, long offset, long length, CancellationToken token)
+    {
+        if (length > uint.MaxValue ||
+            !_extensionData.TryGetValue(CheckFileExtension, out var advertised) ||
+            !advertised.Split(',').Any(value => string.Equals(value.Trim(), "sha256", StringComparison.OrdinalIgnoreCase)))
+            return null;
+
+        var id = ++_id;
+        var writer = new SshWriter().Byte(FxpExtended).UInt32(id).String(CheckFileExtension).String(handle);
+        writer.UInt32(1).String("sha256");
+        WriteUInt64(writer, (ulong)offset);
+        WriteUInt64(writer, (ulong)length);
+        writer.UInt32((uint)Math.Max(256, length));   // 一个 block 一个摘要,避免把分块摘要误当整文件摘要
+        byte[] packet;
+        try
+        {
+            packet = Expect(id, writer.ToArray(), FxpExtendedReply, "CHECK-FILE", token);
+        }
+        catch (SftpException ex) when (ex.Code == 8)
+        {
+            _log?.Invoke("服务端未实际支持 CHECK-FILE/SHA256,续传校验改用流式读取");
+            return null;
+        }
+
+        var reader = new SshReader(packet, 5);
+        if (reader.Text() != CheckFileExtension ||
+            !string.Equals(reader.Text(), "sha256", StringComparison.OrdinalIgnoreCase))
+            throw new SshException("CHECK-FILE 应答的扩展名或算法不符");
+        var digest = reader.String();
+        if (digest.Length != 32)
+            throw new SshException("CHECK-FILE 没有返回单个 SHA256 摘要");
+        return Sha256Hex(digest);
+    }
+
+    private string HashRemoteRange(byte[] handle, long offset, long length, CancellationToken token)
+    {
+        using var hash = CreateSha256();
+        var position = offset;
+        var remaining = length;
+        var buffer = new byte[BlockSize];
+        while (remaining > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            var count = (int)Math.Min(buffer.Length, remaining);
+            byte[] chunk;
+            try
+            {
+                chunk = ReadChunk(handle, position, count, token);
+            }
+            catch (SftpException ex) when (ex.Code == 1)
+            {
+                throw new EndOfStreamException($"远端文件在 {position} 字节处提前结束");
+            }
+            if (chunk.Length == 0)
+                throw new EndOfStreamException($"远端文件在 {position} 字节处提前结束");
+            if (chunk.Length > count)
+                throw new SshException("服务端 READ 返回字节数超过请求上限");
+
+            hash.AppendData(chunk, 0, chunk.Length);
+            position += chunk.Length;
+            remaining -= chunk.Length;
+        }
+        return Sha256Hex(hash.GetHashAndReset());
+    }
+
+    private void EnsureRemoteEnd(byte[] handle, long offset, CancellationToken token)
+    {
+        byte[] extra;
+        try
+        {
+            extra = ReadChunk(handle, offset, 1, token);
+        }
+        catch (SftpException ex) when (ex.Code == 1)
+        {
+            return;
+        }
+        if (extra.Length != 0)
+            throw new IOException("远端文件在校验期间大小发生变化");
+    }
+
+    private static string ComputeLocalSha256(Stream stream, long length, CancellationToken token)
+    {
+        var local = CreateLocalPrefixHash(stream, length, token);
+        try
+        {
+            return local.Hash;
+        }
+        finally
+        {
+            local.State.Dispose();
+        }
+    }
+
+    private static (string Hash, IncrementalHash State) CreateLocalPrefixHash(Stream stream, long length,
+        CancellationToken token)
+    {
+        if (length < 0)
+            throw new ArgumentOutOfRangeException(nameof(length));
+        stream.Position = 0;
+        using var digest = CreateSha256();
+        var state = CreateSha256();
+        try
+        {
+            var remaining = length;
+            var buffer = new byte[BlockSize];
+            while (remaining > 0)
+            {
+                token.ThrowIfCancellationRequested();
+                var count = (int)Math.Min(buffer.Length, remaining);
+                var read = stream.Read(buffer, 0, count);
+                if (read <= 0)
+                    throw new EndOfStreamException($"本机文件在 {length - remaining} 字节处提前结束");
+                digest.AppendData(buffer, 0, read);
+                state.AppendData(buffer, 0, read);
+                remaining -= read;
+            }
+            return (Sha256Hex(digest.GetHashAndReset()), state);
+        }
+        catch
+        {
+            state.Dispose();
+            throw;
+        }
+    }
+
+    private static IncrementalHash CreateSha256() =>
+        IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+    private static string Sha256Hex(byte[] hash) => Convert.ToHexString(hash);
+
+    private static bool HashesEqual(string? left, string? right) =>
+        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+
+    private TransferTicket CreateTransferTicket(string direction, string remotePath, string localPath,
+        string partialPath, long sourceLength, string? sourceSha256, long offset, string partialSha256) =>
+        new(Guid.NewGuid().ToString("N"), direction, Endpoint, remotePath, localPath, partialPath,
+            sourceLength, sourceSha256, offset, partialSha256, DateTime.UtcNow);
+
+    private void StoreCheckpoint(TransferTicket ticket, Action<TransferTicket>? changed)
+    {
+        try
+        {
+            _ticketStore.Put(ticket);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"保存 SFTP 续传 ticket 失败(忽略): {ex.Message}");
+        }
+
+        if (changed is null)
+            return;
+        try
+        {
+            changed(ticket);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"更新 SFTP 续传 ticket 界面失败(忽略): {ex.Message}");
+        }
+    }
+
+    private static string RemoteParent(string path)
+    {
+        var trimmed = path.TrimEnd('/');
+        var slash = trimmed.LastIndexOf('/');
+        return slash <= 0 ? "/" : trimmed[..slash];
+    }
+
+    private void PosixRenameCore(string oldPath, string newPath, CancellationToken token)
+    {
+        var id = ++_id;
+        Call(id, new SshWriter().Byte(FxpExtended).UInt32(id).String(PosixRenameExtension)
+            .String(oldPath).String(newPath).ToArray(), token);
+    }
+
+    private void LinkCore(string oldPath, string newPath, CancellationToken token)
+    {
+        var id = ++_id;
+        Call(id, new SshWriter().Byte(FxpExtended).UInt32(id).String(LinkExtension)
+            .String(oldPath).String(newPath).ToArray(), token);
+    }
+
+    private void TryDeleteRemote(string path, CancellationToken token)
+    {
+        try
+        {
+            DeleteFileCore(path, token);
+        }
+        catch (Exception ex) when (ex is SftpException or SshException or IOException or ObjectDisposedException or OperationCanceledException)
+        {
+            _log?.Invoke($"清理远端临时文件失败(忽略): {path} {ex.Message}");
+        }
+    }
+
+    private static void TryDeleteLocal(string path)
+    {
+        try
+        {
+            SafePath.RejectReparsePoint(path);
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+        }
+    }
+
+    private byte[] OpenFile(string path, uint flags, string what, CancellationToken token)
     {
         var id = ++_id;
         var packet = Expect(id, new SshWriter().Byte(FxpOpen).UInt32(id).String(path).UInt32(flags).UInt32(0).ToArray(),
-            FxpHandle, what);
+            FxpHandle, what, token);
         return new SshReader(packet, 5).String();
     }
 
-    private byte[] ReadChunk(byte[] handle, long offset, int length)
+    private byte[] ReadChunk(byte[] handle, long offset, int length, CancellationToken token)
     {
         var id = ++_id;
         var writer = new SshWriter().Byte(FxpRead).UInt32(id).String(handle);
         WriteUInt64(writer, (ulong)offset);
         writer.UInt32((uint)length);
 
-        var packet = Expect(id, writer.ToArray(), FxpData, "READ");
+        var packet = Expect(id, writer.ToArray(), FxpData, "READ", token);
         return new SshReader(packet, 5).String();
     }
 
-    private void CloseHandle(byte[] handle)
+    private void CloseHandle(byte[] handle, CancellationToken token)
     {
         try
         {
             var id = ++_id;
-            Call(id, new SshWriter().Byte(FxpClose).UInt32(id).String(handle).ToArray());
+            Call(id, new SshWriter().Byte(FxpClose).UInt32(id).String(handle).ToArray(), token);
         }
-        catch (Exception ex) when (ex is SshException or SftpException or IOException or ObjectDisposedException)
+        catch (Exception ex) when (ex is SshException or SftpException or IOException or ObjectDisposedException or OperationCanceledException)
         {
             // 关句柄失败不影响已经拿到的数据
+        }
+    }
+
+    private void RunSerialized(Action action, CancellationToken token)
+    {
+        if (_closed)
+            throw new ObjectDisposedException(nameof(SftpClient));
+
+        try
+        {
+            _operationGate.Wait(token);
+        }
+        catch (OperationCanceledException)
+        {
+            Abort();
+            throw;
+        }
+
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            action();
+        }
+        catch (OperationCanceledException)
+        {
+            Abort();
+            throw;
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+    }
+
+    private T RunSerialized<T>(Func<T> action, CancellationToken token)
+    {
+        if (_closed)
+            throw new ObjectDisposedException(nameof(SftpClient));
+
+        try
+        {
+            _operationGate.Wait(token);
+        }
+        catch (OperationCanceledException)
+        {
+            Abort();
+            throw;
+        }
+
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            return action();
+        }
+        catch (OperationCanceledException)
+        {
+            Abort();
+            throw;
+        }
+        finally
+        {
+            _operationGate.Release();
         }
     }
 
@@ -692,18 +1572,27 @@ public sealed class SftpClient : IDisposable
     }
 
     /// <summary>NAME 包里的一条:文件名、长格式、属性。</summary>
-    private static SftpEntry ReadEntry(SshReader reader, string basePath)
+    private static SftpEntry ReadEntry(SshReader reader, string basePath, bool allowRootName = false)
     {
         var name = reader.Text();
+        if (!allowRootName || name != "/")
+            SafePath.ValidateEntryName(name);
         reader.Text();   // longname(像 ls -l 那一行),界面自己拼,不用它
         var attributes = ReadAttributes(reader);
 
-        var directory = attributes.Permissions is { } mode && (mode & 0xF000) == 0x4000;
-        var fullPath = basePath.Length == 0 || basePath.EndsWith('/')
-            ? basePath + name
-            : basePath + "/" + name;
+        var mode = attributes.Permissions ?? 0;
+        var directory = (mode & 0xF000) == 0x4000;
+        var symlink = (mode & 0xF000) == 0xA000;
+        var fullPath = allowRootName && name == "/"
+            ? name
+            : basePath.Length == 0 || basePath.EndsWith('/')
+                ? basePath + name
+                : basePath + "/" + name;
+        if (basePath.Length == 0 && fullPath[0] != '/')
+            fullPath = "/" + fullPath;
 
-        return new SftpEntry(name, fullPath, directory, attributes.Size ?? 0, attributes.Modified ?? DateTime.MinValue);
+        return new SftpEntry(name, fullPath, directory, attributes.Size ?? 0,
+            attributes.Modified ?? DateTime.MinValue, symlink);
     }
 
     private static (long? Size, uint? Permissions, DateTime? Modified) ReadAttributes(SshReader reader)
@@ -733,35 +1622,253 @@ public sealed class SftpClient : IDisposable
         return (size, permissions, modified);
     }
 
-    public void Dispose()
+    private void Abort()
     {
-        lock (_gate)
-        {
-            if (_closed)
-            {
-                _transport.Dispose();
-                return;
-            }
+        _closed = true;
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+            return;
 
-            _closed = true;
-            try
-            {
-                _transport.WriteMessage(new SshWriter().Byte(97).UInt32(_remoteChannel).ToArray());
-            }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException or SshException)
-            {
-                // 拆通道本来就是尽力而为
-            }
-
-            _transport.Dispose();
-        }
-
+        _transport.Abort(TimeSpan.FromSeconds(2));
         try
         {
             _link.Dispose();
         }
         catch (ObjectDisposedException)
         {
+        }
+    }
+
+    public void Dispose() => Abort();
+}
+
+/// <summary>
+/// 文件传输共用的路径边界。名字按 Windows 与远端都要安全的交集校验,
+/// 目录链上的 reparse point 一律拒绝,避免 symlink/junction 把写入引到根目录外。
+/// </summary>
+internal static class SafePath
+{
+    private static readonly HashSet<string> ReservedNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+    };
+
+    /// <summary>校验一个单独名称;不接受分隔符、根路径、ADS、控制字符和 Windows 保留名。</summary>
+    public static void ValidateEntryName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("文件或目录名不能为空", nameof(name));
+        if (name is "." or "..")
+            throw new ArgumentException($"不安全的文件或目录名: {name}", nameof(name));
+        if (Path.IsPathRooted(name) || name.Contains('/') || name.Contains('\\'))
+            throw new ArgumentException($"文件或目录名不能包含路径分隔符: {name}", nameof(name));
+        if (name.Any(char.IsControl))
+            throw new ArgumentException("文件或目录名不能包含控制字符", nameof(name));
+        if (name.IndexOfAny(['<', '>', ':', '"', '|', '?', '*']) >= 0)
+            throw new ArgumentException($"文件或目录名包含非法字符: {name}", nameof(name));
+        if (name.EndsWith(' ') || name.EndsWith('.'))
+            throw new ArgumentException($"文件或目录名不能以空格或点结尾: {name}", nameof(name));
+        if (name.Length > 255)
+            throw new ArgumentException("文件或目录名超过 255 个字符", nameof(name));
+
+        var baseName = name.Split('.')[0];
+        if (ReservedNames.Contains(baseName))
+            throw new ArgumentException($"文件或目录名是 Windows 保留名: {name}", nameof(name));
+    }
+
+    /// <summary>校验远端绝对路径,并逐段拒绝可被本机误解释的名称。</summary>
+    public static string ValidateRemotePath(string path, bool allowRoot = false)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ArgumentException("远端路径不能为空", nameof(path));
+        if (path[0] != '/' || path.Contains('\\') || path.Any(char.IsControl))
+            throw new ArgumentException($"远端路径必须是不含控制字符和反斜杠的绝对路径: {path}", nameof(path));
+
+        var segments = path.Split('/');
+        foreach (var segment in segments)
+        {
+            if (segment.Length > 0)
+                ValidateEntryName(segment);
+        }
+
+        if (!allowRoot && segments.All(string.IsNullOrEmpty))
+            throw new ArgumentException("不能把根路径当作文件目标", nameof(path));
+        return path;
+    }
+
+    /// <summary>折叠重复分隔符,让 ticket 绑定到同一个规范远端路径。</summary>
+    public static string CanonicalRemotePath(string path, bool allowRoot = false)
+    {
+        ValidateRemotePath(path, allowRoot);
+        var segments = path.Split('/').Where(segment => segment.Length > 0);
+        var canonical = "/" + string.Join('/', segments);
+        if (!allowRoot && canonical == "/")
+            throw new ArgumentException("不能把根路径当作文件目标", nameof(path));
+        return canonical;
+    }
+
+    public static string CombineRemote(string directory, string name)
+    {
+        ValidateRemotePath(directory, allowRoot: true);
+        ValidateEntryName(name);
+        return directory.EndsWith('/') ? directory + name : directory + "/" + name;
+    }
+
+    public static string CombineLocal(string directory, string name)
+    {
+        ValidateEntryName(name);
+        return Path.Combine(directory, name);
+    }
+
+    /// <summary>拒绝文件、目录或悬空链接上的 reparse point。</summary>
+    public static void RejectReparsePoint(string path)
+    {
+        var file = new FileInfo(path);
+        if (file.LinkTarget is not null)
+            throw new IOException($"拒绝链接或 junction 路径: {path}");
+
+        var directory = new DirectoryInfo(path);
+        if (directory.LinkTarget is not null)
+            throw new IOException($"拒绝链接或 junction 路径: {path}");
+
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"拒绝链接或 junction 路径: {path}");
+        }
+        catch (FileNotFoundException)
+        {
+        }
+        catch (DirectoryNotFoundException)
+        {
+        }
+    }
+
+    public static void EnsureLocalSourceFile(string path)
+    {
+        ValidateEntryName(Path.GetFileName(path));
+        RejectReparsePoint(path);
+        if (!File.Exists(path))
+            throw new FileNotFoundException("本机源文件不存在", path);
+    }
+
+    public static void EnsureLocalSourceDirectory(string path)
+    {
+        RejectReparsePoint(path);
+        if (!Directory.Exists(path))
+            throw new DirectoryNotFoundException($"本机源目录不存在: {path}");
+    }
+
+    /// <summary>
+    /// 规范化本机目标并确认它仍在下载根内。父目录不存在时可创建,
+    /// 但创建前后都会检查目录链,发布前还应再次调用本方法。
+    /// </summary>
+    public static string EnsureLocalTarget(string? root, string target, bool createParent = true)
+    {
+        ValidateEntryName(Path.GetFileName(target));
+        var full = Path.GetFullPath(target);
+        var parent = Path.GetDirectoryName(full) ?? throw new ArgumentException("本机目标没有父目录", nameof(target));
+
+        string scanRoot;
+        if (root is null)
+        {
+            scanRoot = Path.GetPathRoot(full) ?? throw new ArgumentException("无法确定本机路径根", nameof(target));
+        }
+        else
+        {
+            scanRoot = Path.GetFullPath(root);
+            RejectReparsePoint(scanRoot);
+            if (!Directory.Exists(scanRoot))
+                throw new DirectoryNotFoundException($"下载根目录不存在: {scanRoot}");
+
+            var relative = Path.GetRelativePath(scanRoot, full);
+            if (Path.IsPathRooted(relative) || relative == "." ||
+                relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Contains(".."))
+                throw new IOException($"本机目标越出下载根目录: {target}");
+        }
+
+        EnsureDirectoryChain(scanRoot, parent);
+        if (createParent)
+            Directory.CreateDirectory(parent);
+        EnsureDirectoryChain(scanRoot, parent);
+
+        RejectReparsePoint(full);
+        if (Directory.Exists(full))
+            throw new IOException($"本机目标是目录,不能作为文件发布: {full}");
+        return full;
+    }
+
+    public static void EnsureLocalDirectoryTarget(string path, string? root = null)
+    {
+        var trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var full = Path.GetFullPath(trimmed);
+        var name = Path.GetFileName(full);
+        if (name.Length > 0)
+            ValidateEntryName(name);
+
+        var scanRoot = root is null
+            ? Path.GetPathRoot(full) ?? throw new ArgumentException("无法确定本机路径根", nameof(path))
+            : Path.GetFullPath(root);
+        if (root is not null)
+        {
+            RejectReparsePoint(scanRoot);
+            if (!Directory.Exists(scanRoot))
+                throw new DirectoryNotFoundException($"下载根目录不存在: {scanRoot}");
+            var relative = Path.GetRelativePath(scanRoot, full);
+            if (Path.IsPathRooted(relative) || relative == "." ||
+                relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Contains(".."))
+                throw new IOException($"本机目录目标越出下载根目录: {path}");
+        }
+
+        var parent = Path.GetDirectoryName(full) ?? throw new ArgumentException("本机目录目标没有父目录", nameof(path));
+        EnsureDirectoryChain(scanRoot, parent);
+        RejectReparsePoint(full);
+        if (File.Exists(full))
+            throw new IOException($"本机目录目标是文件: {full}");
+        Directory.CreateDirectory(full);
+        RejectReparsePoint(full);
+    }
+
+    public static IEnumerable<string> EnumerateDirectories(string directory)
+    {
+        EnsureLocalSourceDirectory(directory);
+        foreach (var path in Directory.EnumerateDirectories(directory))
+        {
+            ValidateEntryName(Path.GetFileName(path));
+            RejectReparsePoint(path);
+            yield return path;
+        }
+    }
+
+    public static IEnumerable<string> EnumerateFiles(string directory)
+    {
+        EnsureLocalSourceDirectory(directory);
+        foreach (var path in Directory.EnumerateFiles(directory))
+        {
+            ValidateEntryName(Path.GetFileName(path));
+            RejectReparsePoint(path);
+            yield return path;
+        }
+    }
+
+    private static void EnsureDirectoryChain(string root, string directory)
+    {
+        var current = root;
+        var relative = Path.GetRelativePath(root, directory);
+        if (Path.IsPathRooted(relative))
+            throw new IOException($"目录链越出根目录: {directory}");
+
+        foreach (var segment in relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+        {
+            if (segment.Length == 0 || segment == ".")
+                continue;
+            if (segment == "..")
+                throw new IOException($"目录链越出根目录: {directory}");
+            current = Path.Combine(current, segment);
+            RejectReparsePoint(current);
         }
     }
 }

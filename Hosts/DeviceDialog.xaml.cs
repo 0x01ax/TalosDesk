@@ -18,6 +18,9 @@ public partial class DeviceDialog : Window
     /// <summary>对话框里刚填的密码。只用于本次连接,落盘与否仍由 RememberBox 决定。</summary>
     public string EnteredPassword => PasswordBox.Password;
 
+    /// <summary>本次连接用的私钥口令;是否落盘由独立选项决定。</summary>
+    public string EnteredKeyPassphrase => KeyPassphraseBox.Password;
+
     /// <param name="existing">要编辑的设备;null 表示全新建。</param>
     /// <param name="asNew">预填了一台新设备(快速连接栏「存为主机」/ 按分组新建): Record 非空但仍算新建。</param>
     public DeviceDialog(DeviceRecord? existing, bool asNew = false)
@@ -38,11 +41,14 @@ public partial class DeviceDialog : Window
         KeyBox.Text = Record.KeyPath;
         UserBox.Text = Record.User;
         RememberBox.IsChecked = Record.RememberPassword;
-        VerifyBox.IsChecked = Record.VerifyHostKey;
+        RememberKeyPassphraseBox.IsChecked = Record.RememberKeyPassphrase;
 
         var password = DeviceStore.ReadPassword(Record);
         if (!string.IsNullOrEmpty(password))
             PasswordBox.Password = password;
+        var keyPassphrase = DeviceStore.ReadKeyPassphrase(Record);
+        if (!string.IsNullOrEmpty(keyPassphrase))
+            KeyPassphraseBox.Password = keyPassphrase;
 
         _proxy = ProxyStore.Instance.Find(Record.ProxyId);
         RefreshProxyButton();
@@ -267,7 +273,8 @@ public partial class DeviceDialog : Window
         // 分组/备注不在对话框里填 —— 归组靠树上的拖拽。这里不碰 Record.Group/Note:
         // 新建时它们是空(归默认分组),编辑/按组新建时保留预填的那份。
         Record.RememberPassword = _protocol != HostProtocol.Serial && RememberBox.IsChecked == true;
-        Record.VerifyHostKey = _protocol == HostProtocol.Ssh && VerifyBox.IsChecked == true;
+        Record.RememberKeyPassphrase = _protocol == HostProtocol.Ssh && RememberKeyPassphraseBox.IsChecked == true;
+        Record.VerifyHostKey = _protocol == HostProtocol.Ssh;
         // 代理目前只接在 SSH 的建连路径上;换成别的协议就把这条引用清掉,免得以后接回来时指向一条旧规则。
         Record.ProxyId = _protocol == HostProtocol.Ssh ? _proxy?.Id ?? "" : "";
 
@@ -279,6 +286,13 @@ public partial class DeviceDialog : Window
             DeviceStore.WritePassword(Record, PasswordBox.Password);
         else if (!Record.RememberPassword)
             Record.PasswordCipher = null;
+
+        if (_protocol != HostProtocol.Ssh)
+            Record.KeyPassphraseCipher = null;
+        else if (KeyPassphraseBox.Password.Length > 0)
+            DeviceStore.WriteKeyPassphrase(Record, KeyPassphraseBox.Password);
+        else if (!Record.RememberKeyPassphrase)
+            Record.KeyPassphraseCipher = null;
 
         return true;
     }

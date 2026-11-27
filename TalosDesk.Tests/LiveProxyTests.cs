@@ -12,46 +12,41 @@ namespace TalosDesk.Tests;
 /// <summary>
 /// 实机验证:真的连一台跳板机,真的让一整条 SSH 跑在 direct-tcpip 通道里。
 ///
-/// 默认一项都不跑 —— 没设 TALOS_LIVE=1 就直接返回,所以日常 <c>dotnet test</c> 不碰外网。
-/// 要跑:
-///   <code>
-///   $env:TALOS_LIVE='1'; $env:TALOS_PW='密码'
-///   dotnet test TalosDesk.Tests\TalosDesk.Tests.csproj --filter FullyQualifiedName~LiveProxyTests
-///   </code>
-/// 密码只走环境变量,不进代码也不进日志;没设就回落到主机清单里这台机器已存的那份(DPAPI
-/// 解开,只读不改),省得每跑一次都要在命令行里带密码。
+/// 默认由 RealHostFact 显式跳过。TALOS_REAL_HOST=1 时必须提供完整主机、账号、
+/// 密码和 SHA256 指纹;测试把指纹 Pin 到隔离的临时 KnownHosts,不碰用户真实记录。
 /// </summary>
-public class LiveProxyTests
+[Collection("KnownHosts")]
+public class LiveProxyTests : IDisposable
 {
+    private static SshOptions LiveOptions() => RealHostIntegration.CreateSshOptions();
+
     /// <summary>目标也是跳板机自己:两段都落在同一台机器上,失败时不用猜是哪一段断的。</summary>
-    private const string TargetHost = "203.0.113.27";
-    private const int TargetPort = 22;
-    private const string TargetUser = "root";
+    private static string TargetHost => LiveOptions().Host;
+    private static int TargetPort => LiveOptions().Port;
+    private static string TargetUser => LiveOptions().User;
 
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(25);
     private static readonly string JumpDeviceId = Guid.NewGuid().ToString("N");
+    private readonly string _knownHostsFolder;
 
-    private static string? Password =>
-        Environment.GetEnvironmentVariable("TALOS_PW") is { Length: > 0 } fromEnv ? fromEnv : SavedPassword();
-
-    /// <summary>清单里存过这台机器的密码就用它。找不到就是 null,整组照旧空转。</summary>
-    private static string? SavedPassword()
+    public LiveProxyTests()
     {
-        DeviceStore.Instance.Load();
-        var device = DeviceStore.Instance.Devices
-            .FirstOrDefault(d => d.Host == TargetHost && d.Port == TargetPort);
-        return device is null ? null : DeviceStore.ReadPassword(device);
+        _knownHostsFolder = Path.Combine(Path.GetTempPath(), "talos-live-known-hosts-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_knownHostsFolder);
+        KnownHosts.ResetForTests(Path.Combine(_knownHostsFolder, "known_hosts.json"));
+        var options = LiveOptions();
+        KnownHosts.Pin(options.Host, options.Port, options.KnownFingerprint!);
     }
 
-    private static bool Enabled =>
-        Environment.GetEnvironmentVariable("TALOS_LIVE") == "1" && !string.IsNullOrEmpty(Password);
+    public void Dispose()
+    {
+        KnownHosts.ResetForTests(null);
+        try { Directory.Delete(_knownHostsFolder, recursive: true); } catch (Exception) { }
+    }
 
-    [Fact]
+    [RealHostFact]
     public void JumpHostCarriesAWholeSshSession()
     {
-        if (!Enabled)
-            return;
-
         using var _ = TemporaryDevice(JumpDevice());
 
         var output = SshCommand.Run(
@@ -61,12 +56,9 @@ public class LiveProxyTests
         Assert.Contains("talos-via-jumpmark", output);
     }
 
-    [Fact]
+    [RealHostFact]
     public void JumpHostCarriesSftp()
     {
-        if (!Enabled)
-            return;
-
         using var _ = TemporaryDevice(JumpDevice());
         using var sftp = SftpClient.Open(Options(new ProxyRecord { Kind = ProxyKind.Jump, DeviceId = JumpDeviceId }));
 
@@ -75,12 +67,9 @@ public class LiveProxyTests
         Assert.NotEmpty(entries);
     }
 
-    [Fact]
+    [RealHostFact]
     public void Socks5CarriesAWholeSshSession()
     {
-        if (!Enabled)
-            return;
-
         // 本机这个 SOCKS5 是按请求真的去连目标的,不是回环 echo ——
         // 这样"SSH 握手确实穿过了代理"才成立。
         using var socks = new ForwardingSocks5();
@@ -93,12 +82,9 @@ public class LiveProxyTests
         Assert.Equal(TargetPort, socks.LastTargetPort);
     }
 
-    [Fact]
+    [RealHostFact]
     public void HttpConnectCarriesAWholeSshSession()
     {
-        if (!Enabled)
-            return;
-
         using var http = new ForwardingHttpProxy();
         var proxy = new ProxyRecord { Kind = ProxyKind.Http, Host = "127.0.0.1", Port = http.Port };
 
@@ -108,12 +94,9 @@ public class LiveProxyTests
         Assert.Equal("CONNECT " + TargetHost + ":" + TargetPort, http.RequestLine);
     }
 
-    [Fact]
+    [RealHostFact]
     public void JumpTunnelSurvivesAnIdleGap()
     {
-        if (!Enabled)
-            return;
-
         using var _ = TemporaryDevice(JumpDevice());
         using var sftp = SftpClient.Open(Options(new ProxyRecord { Kind = ProxyKind.Jump, DeviceId = JumpDeviceId }));
 
@@ -126,12 +109,9 @@ public class LiveProxyTests
         Assert.NotEmpty(sftp.ListDirectory("/"));
     }
 
-    [Fact]
+    [RealHostFact]
     public void LocalForwardCarriesRealBytes()
     {
-        if (!Enabled)
-            return;
-
         using var forwarder = SshPortForwarder.Open(Options(null), null);
 
         // 目标写成服务端自己的 22:从本机监听端口读到回来的必须是服务端 sshd 的横幅。
@@ -147,12 +127,9 @@ public class LiveProxyTests
         Assert.StartsWith("SSH-2.0-", banner);
     }
 
-    [Fact]
+    [RealHostFact]
     public void RemoteForwardReachesLocalTarget()
     {
-        if (!Enabled)
-            return;
-
         using var echo = new EchoServer();
         using var forwarder = SshPortForwarder.Open(Options(null), null);
 
@@ -184,12 +161,9 @@ public class LiveProxyTests
         return Encoding.ASCII.GetString(buffer, 0, length).TrimEnd('\r');
     }
 
-    [Fact]
+    [RealHostFact]
     public async Task SilentLinkIsCaughtByHeartbeat()
     {
-        if (!Enabled)
-            return;
-
         using var socks = new ForwardingSocks5();
 
         // 1 秒一个探活、3 秒判死:真机上默认是 30 秒 / 90 秒,这里只是把等待压缩到测试能接受的程度。
@@ -214,33 +188,42 @@ public class LiveProxyTests
 
     private static DeviceRecord JumpDevice()
     {
+        var options = LiveOptions();
         var device = new DeviceRecord
         {
             Id = JumpDeviceId,
             Name = "实机跳板(临时)",
-            Host = TargetHost,
-            Port = TargetPort,
+            Host = options.Host,
+            Port = options.Port,
             Protocol = HostProtocol.Ssh,
-            User = TargetUser,
-            VerifyHostKey = false,
+            User = options.User,
+            VerifyHostKey = true,
             RememberPassword = true,
         };
 
         // 跳板那一跳的凭据是从设备记录里取的,所以要和真实使用一样写进去。
-        DeviceStore.WritePassword(device, Password!);
+        DeviceStore.WritePassword(device, options.Password);
         return device;
     }
 
-    private static SshConnectOptions Options(ProxyRecord? proxy) => new()
+    private static SshConnectOptions Options(ProxyRecord? proxy)
     {
-        Host = TargetHost,
-        Port = TargetPort,
-        User = TargetUser,
-        Password = Password!,
-        VerifyHostKey = false,
-        Proxy = proxy,
-        Timeout = Timeout,
-    };
+        var options = LiveOptions();
+        return new SshConnectOptions
+        {
+            Host = options.Host,
+            Port = options.Port,
+            User = options.User,
+            Password = options.Password,
+            KeyPath = options.KeyPath,
+            KeyPassphrase = options.KeyPassphrase,
+            VerifyHostKey = true,
+            KnownFingerprint = options.KnownFingerprint,
+            HostKeyAcceptor = null,
+            Proxy = proxy,
+            Timeout = Timeout,
+        };
+    }
 
     /// <summary>
     /// 临时把设备塞进单例清单,用完拿掉。

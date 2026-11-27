@@ -1,7 +1,9 @@
 using System.Text;
 using System.Windows;
 using System.Windows.Threading;
+using TalosDesk.Hosts;
 using TalosDesk.Sessions;
+using TalosDesk.Views;
 using Xunit;
 
 namespace TalosDesk.Tests;
@@ -309,6 +311,45 @@ public class TerminalPaneReconnectTests
 
             pane.Dispose();
         });
+    }
+
+    /// <summary>连续重连只保留最新尝试;旧尝试返回 false,不能撤掉或作废新连接。</summary>
+    [ParamikoFact]
+    public async Task SessionFilePaneKeepsOnlyTheNewestConnectionAttempt()
+    {
+        using var stub = StubSftp.Start();
+        var options = new SshOptions
+        {
+            Host = "127.0.0.1",
+            Port = stub.Port,
+            User = "root",
+            Password = StubSftp.Password,
+            KnownFingerprint = TestHostKey.Fingerprint,
+        };
+
+        await App.Dispatcher.InvokeAsync(async () =>
+        {
+            EnsureTheme();
+            var pane = new SessionFilePane();
+            try
+            {
+                var stale = pane.ConnectAsync(options);
+                var current = pane.ConnectAsync(options);
+
+                Assert.False(await stale.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.True(pane.HasActiveConnection);
+                Assert.True(await current.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.True(pane.HasActiveConnection);
+
+                pane.Dispose();
+                Assert.False(pane.HasActiveConnection);
+                Assert.False(await pane.ConnectAsync(options));
+            }
+            finally
+            {
+                pane.Dispose();
+            }
+        }).Task.Unwrap();
     }
 
     /// <summary>标签层:断开标「已断开」,原地重连成功后撤掉,PaneRevived 报一次。</summary>

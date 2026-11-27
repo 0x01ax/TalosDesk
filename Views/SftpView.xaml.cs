@@ -17,7 +17,7 @@ namespace TalosDesk.Views;
 /// 远端连接是独立的一条 SSH 连接(见 SftpClient),和终端里那条会话互不影响 ——
 /// 关了终端不会把文件传到一半掐掉。
 /// </summary>
-public partial class SftpView : UserControl
+public partial class SftpView : UserControl, IDisposable
 {
     /// <summary>
     /// 远端条目在拖拽时用的自定义格式。
@@ -39,6 +39,11 @@ public partial class SftpView : UserControl
     private SshConnectOptions? _manual;
     private string _manualLabel = "";
     private SftpClient? _client;
+    private SftpClientContext? _clientContext;
+    private CancellationTokenSource? _lifetime;
+    private CancellationTokenSource? _connectionCts;
+    private int _connectionGeneration;
+    private bool _disposed;
     private string _localPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private string _remotePath = "/";
 
@@ -63,6 +68,7 @@ public partial class SftpView : UserControl
     public SftpView()
     {
         InitializeComponent();
+        _lifetime = new CancellationTokenSource();
         LoadLocal();
         RenderRemotePlaceholder("还没有连接。点上面的主机选择器:选一台已保存的,或者手动输入一台。");
     }
@@ -129,12 +135,13 @@ public partial class SftpView : UserControl
             User = dialog.User,
             Password = dialog.Password,
             KeyPath = string.IsNullOrWhiteSpace(dialog.KeyPath) ? null : dialog.KeyPath,
-            KeyPassphrase = dialog.Password,
+            KeyPassphrase = dialog.KeyPassphrase,
+            HostKeyAcceptor = HostKeyPrompt.Confirm,
             VerifyHostKey = true,
             KnownFingerprint = KnownHosts.Get(dialog.Host, dialog.Port),
         };
 
-        if (_client is not null)
+        if (_client is not null || _connectionCts is not null)
             Disconnect();
 
         HostPickerText.Text = _manualLabel;
@@ -149,7 +156,7 @@ public partial class SftpView : UserControl
         _manual = null;
         _manualLabel = "";
         HostPickerText.Text = DisplayName(device);
-        if (_client is not null)
+        if (_client is not null || _connectionCts is not null)
             Disconnect();
         SetStatus("可以连接了");
     }
@@ -161,7 +168,7 @@ public partial class SftpView : UserControl
 
     private async void OnConnect(object sender, RoutedEventArgs e)
     {
-        if (_client is not null)
+        if (_disposed || _client is not null || _connectionCts is not null)
             return;
 
         SshConnectOptions options;
@@ -175,9 +182,15 @@ public partial class SftpView : UserControl
         else if (_device is not null)
         {
             var device = _device;
+            var hasKey = !string.IsNullOrWhiteSpace(device.KeyPath);
             var password = DeviceStore.ReadPassword(device);
-            if ((string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(device.User))
+            if ((string.IsNullOrWhiteSpace(device.User) || (!hasKey && string.IsNullOrEmpty(password)))
                 && !PasswordPrompt.TryAsk(Owner!, device, out password))
+                return;
+
+            var keyPassphrase = DeviceStore.ReadKeyPassphrase(device);
+            if (hasKey && string.IsNullOrEmpty(keyPassphrase)
+                && !PasswordPrompt.TryAskKeyPassphrase(Owner!, device, out keyPassphrase))
                 return;
 
             options = new SshConnectOptions
@@ -185,9 +198,10 @@ public partial class SftpView : UserControl
                 Host = device.Host,
                 Port = device.Port,
                 User = device.User,
-                Password = password,
+                Password = password ?? "",
                 KeyPath = string.IsNullOrWhiteSpace(device.KeyPath) ? null : device.KeyPath,
-                KeyPassphrase = password,
+                KeyPassphrase = keyPassphrase,
+                HostKeyAcceptor = HostKeyPrompt.Confirm,
                 VerifyHostKey = device.VerifyHostKey,
                 KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
                 Proxy = ProxyStore.Instance.Find(device.ProxyId),
@@ -200,50 +214,127 @@ public partial class SftpView : UserControl
             return;
         }
 
+        var token = BeginConnection();
+        var source = _connectionCts;
+        var generation = _connectionGeneration;
+        var contextPublished = false;
         ConnectButton.IsEnabled = false;
+        CancelButton.IsEnabled = true;
         SetStatus("正在连接…");
 
         try
         {
-            var client = await Task.Run(() => SftpClient.Open(options, line => AppLog.Write($"[sftp] {line}")));
+            var client = await Task.Run(() =>
+                SftpClient.Open(options, line => AppLog.Write($"[sftp] {line}"), token), token);
+            if (_disposed || generation != _connectionGeneration || token.IsCancellationRequested)
+            {
+                _ = Task.Run(client.Dispose);
+                return;
+            }
+
+            var context = new SftpClientContext(client, generation, token);
             _client = client;
+            _clientContext = context;
+            contextPublished = true;
             _remotePath = client.Home;
             RemoteTitle.Text = $"远端 · {label}";
             DisconnectButton.IsEnabled = true;
             SetStatus($"已连接 {options.Host}:{options.Port}");
-            await ReloadRemoteAsync();
+            await ReloadRemoteAsync(context);
+        }
+        catch (OperationCanceledException) when (generation != _connectionGeneration || _disposed)
+        {
         }
         catch (Exception ex)
         {
             AppLog.Write($"[sftp] 连接失败: {ex.Message}");
-            SetStatus($"连接失败: {ex.Message}");
+            if (generation == _connectionGeneration && !_disposed)
+            {
+                InvalidateConnection();
+                SetStatus(ex is OperationCanceledException ? "连接已取消" : $"连接失败: {ex.Message}");
+            }
         }
         finally
         {
-            ConnectButton.IsEnabled = true;
+            // 已发布的 client 由 InvalidateConnection 排在 client.Dispose 之后释放 CTS;
+            // 尚在 Open 的旧尝试则在这里收尾,避免令牌源被提前释放。
+            if (!contextPublished && source is not null && !ReferenceEquals(source, _connectionCts))
+                source.Dispose();
+            if (generation == _connectionGeneration && !_disposed)
+                ConnectButton.IsEnabled = _client is null;
         }
+    }
+
+    private CancellationToken BeginConnection()
+    {
+        InvalidateConnection();
+        _connectionGeneration++;
+        _remoteGen++;
+        _connectionCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime!.Token);
+        return _connectionCts.Token;
+    }
+
+    private void InvalidateConnection()
+    {
+        var context = _clientContext;
+        var source = _connectionCts;
+        _client = null;
+        _clientContext = null;
+        _connectionCts = null;
+        _connectionGeneration++;
+        _remoteGen++;
+        source?.Cancel();
+        if (context is not null)
+            _ = Task.Run(() => { context.Client.Dispose(); source?.Dispose(); });
+    }
+
+    private bool IsCurrent(SftpClientContext context) =>
+        !_disposed && ReferenceEquals(_clientContext, context) && ReferenceEquals(_client, context.Client);
+
+    private SftpClientContext? CurrentContext =>
+        _clientContext is { } context && IsCurrent(context) ? context : null;
+
+    private bool DisconnectIfCurrent(SftpClientContext context)
+    {
+        if (!IsCurrent(context))
+            return false;
+        Disconnect();
+        return true;
     }
 
     private void OnDisconnect(object sender, RoutedEventArgs e) => Disconnect();
 
+    private void OnCancel(object sender, RoutedEventArgs e)
+    {
+        Disconnect();
+        SetStatus("已取消,当前连接已作废");
+    }
+
     private void Disconnect()
     {
-        var client = _client;
-        _client = null;
-
+        InvalidateConnection();
         _remoteItems.Clear();
         _remoteSelection.Clear();
         _remoteAnchor = -1;
         DisconnectButton.IsEnabled = false;
-        ConnectButton.IsEnabled = true;
+        ConnectButton.IsEnabled = !_disposed;
+        CancelButton.IsEnabled = false;
         RemoteTitle.Text = "远端";
         _remotePath = "/";
         RemotePathText.Text = "/";
         RenderRemotePlaceholder("已经断开。");
         SetStatus("未连接");
+    }
 
-        if (client is not null)
-            _ = Task.Run(client.Dispose);
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        InvalidateConnection();
+        _lifetime?.Cancel();
+        _lifetime?.Dispose();
+        _lifetime = null;
     }
 
     // ---- 本机 ----
@@ -517,8 +608,9 @@ public partial class SftpView : UserControl
 
         try
         {
-            var target = System.IO.Path.Combine(_localPath, name);
-            Directory.CreateDirectory(target);
+            SafePath.ValidateEntryName(name);
+            var target = SafePath.CombineLocal(_localPath, name);
+            SafePath.EnsureLocalDirectoryTarget(target, _localPath);
             LoadLocal();
             SetStatus($"已创建 {target}");
         }
@@ -537,8 +629,11 @@ public partial class SftpView : UserControl
 
         try
         {
+            SafePath.ValidateEntryName(name);
+            SafePath.RejectReparsePoint(fullPath);
             var directory = System.IO.Path.GetDirectoryName(fullPath)!;
-            var target = System.IO.Path.Combine(directory, name);
+            var target = SafePath.CombineLocal(directory, name);
+            SafePath.RejectReparsePoint(target);
             if (isDirectory)
                 Directory.Move(fullPath, target);
             else
@@ -555,13 +650,14 @@ public partial class SftpView : UserControl
 
     // ---- 远端 ----
 
-    private async Task ReloadRemoteAsync()
+    private async Task ReloadRemoteAsync(SftpClientContext? requested = null)
     {
-        var client = _client;
-        if (client is null)
+        var context = requested ?? CurrentContext;
+        if (context is null || !IsCurrent(context))
             return;
 
-        RemotePathText.Text = _remotePath;
+        var path = _remotePath;
+        RemotePathText.Text = path;
         RemoteList.Children.Clear();
         _remoteItems.Clear();
         _remoteSelection.Clear();
@@ -571,25 +667,34 @@ public partial class SftpView : UserControl
         IReadOnlyList<SftpEntry> entries;
         try
         {
-            var path = _remotePath;
-            entries = await Task.Run(() => client.ListDirectory(path));
+            entries = await Task.Run(() => context.Client.ListDirectory(path, context.Token), context.Token);
         }
         catch (Exception ex)
         {
+            if (!IsCurrent(context) || gen != _remoteGen)
+                return;
+            if (ex is OperationCanceledException)
+            {
+                DisconnectIfCurrent(context);
+                SetStatus("已取消,当前连接已作废");
+                return;
+            }
             AddEmptyRow(RemoteList, $"列目录失败: {ex.Message}");
             SetStatus($"列目录失败: {ex.Message}");
             return;
         }
 
-        if (_remotePath != "/")
+        if (!IsCurrent(context) || gen != _remoteGen)
+            return;
+
+        if (path != "/")
         {
-            var parent = RemoteParent(_remotePath);
+            var parent = RemoteParent(path);
             RemoteList.Children.Add(BuildRemoteRow("..", true, "", parent, isParent: true));
         }
 
         AddRemoteChunk(entries, 0, gen, System.Diagnostics.Stopwatch.StartNew());
-
-        SetStatus($"{_remotePath} · {entries.Count} 项");
+        SetStatus($"{path} · {entries.Count} 项");
     }
 
     private void AddRemoteChunk(IReadOnlyList<SftpEntry> entries, int start, int gen,
@@ -699,7 +804,7 @@ public partial class SftpView : UserControl
 
     private async void OnRemoteUp(object sender, RoutedEventArgs e)
     {
-        if (_client is null)
+        if (CurrentContext is null)
             return;
         await NavigateRemoteAsync(RemoteParent(_remotePath));
     }
@@ -710,8 +815,8 @@ public partial class SftpView : UserControl
 
     private async Task NewRemoteFolderAsync()
     {
-        var client = _client;
-        if (client is null)
+        var context = CurrentContext;
+        if (context is null)
         {
             SetStatus("先连一台主机");
             return;
@@ -721,40 +826,68 @@ public partial class SftpView : UserControl
         if (name is null)
             return;
 
-        var target = RemoteJoin(_remotePath, name);
+        string target;
+        try
+        {
+            target = RemoteJoin(_remotePath, name);
+        }
+        catch (ArgumentException ex)
+        {
+            SetStatus($"目录名不合法: {ex.Message}");
+            return;
+        }
         try
         {
             // SFTP 是一次往返一条请求的同步 API,别在 UI 线程上调,网络一慢窗口就白。
-            await Task.Run(() => client.CreateDirectory(target));
+            await Task.Run(() => context.Client.CreateDirectory(target, context.Token), context.Token);
+            if (!IsCurrent(context))
+                return;
             SetStatus($"已创建目录 {target}");
-            await ReloadRemoteAsync();
+            await ReloadRemoteAsync(context);
         }
         catch (Exception ex)
         {
-            SetStatus($"新建目录失败: {ex.Message}");
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus($"新建目录失败: {ex.Message}");
         }
     }
 
     private async Task RenameRemoteAsync(SftpEntry entry)
     {
-        var client = _client;
-        if (client is null)
+        var context = CurrentContext;
+        if (context is null)
             return;
 
         var name = PromptDialog.Ask(Owner, "重命名", $"重命名「{entry.Name}」为:", entry.Name, "重命名");
         if (name is null || name == entry.Name)
             return;
 
-        var target = RemoteJoin(RemoteParent(entry.FullPath), name);
+        string target;
         try
         {
-            await Task.Run(() => client.Rename(entry.FullPath, target));
+            target = RemoteJoin(RemoteParent(entry.FullPath), name);
+        }
+        catch (ArgumentException ex)
+        {
+            SetStatus($"名称不合法: {ex.Message}");
+            return;
+        }
+        try
+        {
+            await Task.Run(() => context.Client.Rename(entry.FullPath, target, context.Token), context.Token);
+            if (!IsCurrent(context))
+                return;
             SetStatus($"已重命名为 {target}");
-            await ReloadRemoteAsync();
+            await ReloadRemoteAsync(context);
         }
         catch (Exception ex)
         {
-            SetStatus($"重命名失败: {ex.Message}");
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus($"重命名失败: {ex.Message}");
         }
     }
 
@@ -774,7 +907,7 @@ public partial class SftpView : UserControl
     }
 
     private static string RemoteJoin(string directory, string name) =>
-        directory.EndsWith('/') ? directory + name : directory + "/" + name;
+        SafePath.CombineRemote(directory, name);
 
     // ---- 拖放 ----
 
@@ -847,48 +980,101 @@ public partial class SftpView : UserControl
     /// <summary>把本机的一个文件(或整棵目录树)传到当前远端目录。</summary>
     private async Task UploadLocalAsync(string localPath)
     {
-        var client = _client;
-        if (client is null)
+        var context = CurrentContext;
+        if (context is null)
         {
             SetStatus("先连一台主机");
             return;
         }
 
-        if (Directory.Exists(localPath))
+        bool uploaded;
+        try
         {
-            var name = System.IO.Path.GetFileName(localPath.TrimEnd(System.IO.Path.DirectorySeparatorChar));
-            await UploadDirectoryAsync(client, localPath, RemoteJoin(_remotePath, name));
-            await ReloadRemoteAsync();
+            SafePath.RejectReparsePoint(localPath);
+            if (Directory.Exists(localPath))
+            {
+                var name = System.IO.Path.GetFileName(localPath.TrimEnd(System.IO.Path.DirectorySeparatorChar));
+                uploaded = await UploadDirectoryAsync(context, localPath, RemoteJoin(_remotePath, name));
+            }
+            else if (File.Exists(localPath))
+            {
+                var fileName = System.IO.Path.GetFileName(localPath);
+                uploaded = await UploadFileAsync(context, localPath, RemoteJoin(_remotePath, fileName));
+            }
+            else
+            {
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus($"上传失败:{ex.Message}");
             return;
         }
 
-        if (!File.Exists(localPath))
-            return;
-
-        var fileName = System.IO.Path.GetFileName(localPath);
-        await UploadFileAsync(client, localPath, RemoteJoin(_remotePath, fileName));
-        await ReloadRemoteAsync();
+        if (uploaded && IsCurrent(context))
+            await ReloadRemoteAsync(context);
     }
 
-    private async Task UploadDirectoryAsync(SftpClient client, string localDir, string remoteDir)
+    private async Task<bool> UploadDirectoryAsync(SftpClientContext context, string localDir, string remoteDir)
     {
+        if (!IsCurrent(context))
+            return false;
         SetStatus($"正在上传目录 {System.IO.Path.GetFileName(localDir)}…");
 
         try
         {
-            await Task.Run(() => client.CreateDirectory(remoteDir));
+            SafePath.EnsureLocalSourceDirectory(localDir);
+            SafePath.ValidateRemotePath(remoteDir);
+            if (!context.Client.Extensions.Contains("lstat@openssh.com"))
+                throw new NotSupportedException("服务端未声明 lstat@openssh.com,拒绝递归上传");
+
+            var existing = await Task.Run(() => context.Client.LStat(remoteDir, context.Token), context.Token);
+            if (existing is null)
+                await Task.Run(() => context.Client.CreateDirectory(remoteDir, context.Token), context.Token);
+            else if (existing.IsSymbolicLink || !existing.IsDirectory)
+                throw new IOException($"远端目录目标不安全: {remoteDir}");
         }
         catch (Exception ex)
         {
-            // 目录已存在不算失败 —— 继续往里传。
-            AppLog.Write($"建远端目录失败(忽略): {remoteDir} {ex.Message}");
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            else
+                AppLog.Write($"建远端目录失败: {remoteDir} {ex.Message}");
+            if (IsCurrent(context))
+                SetStatus($"上传目录失败:{ex.Message}");
+            return false;
         }
 
-        foreach (var dir in Directory.EnumerateDirectories(localDir))
-            await UploadDirectoryAsync(client, dir, RemoteJoin(remoteDir, System.IO.Path.GetFileName(dir)));
-
-        foreach (var file in Directory.EnumerateFiles(localDir))
-            await UploadFileAsync(client, file, RemoteJoin(remoteDir, System.IO.Path.GetFileName(file)));
+        try
+        {
+            foreach (var dir in SafePath.EnumerateDirectories(localDir))
+            {
+                if (!IsCurrent(context) ||
+                    !await UploadDirectoryAsync(context, dir, RemoteJoin(remoteDir, System.IO.Path.GetFileName(dir))))
+                    return false;
+            }
+            foreach (var file in SafePath.EnumerateFiles(localDir))
+            {
+                if (!IsCurrent(context) ||
+                    !await UploadFileAsync(context, file, RemoteJoin(remoteDir, System.IO.Path.GetFileName(file))))
+                    return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            else
+                AppLog.Write($"递归上传失败: {localDir} {ex.Message}");
+            if (IsCurrent(context))
+                SetStatus($"递归上传失败:{ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>
@@ -912,33 +1098,48 @@ public partial class SftpView : UserControl
         }
     }
 
-    private async Task UploadFileAsync(SftpClient client, string localPath, string remotePath)
+    private async Task<bool> UploadFileAsync(SftpClientContext context, string localPath, string remotePath)
     {
-        var size = new FileInfo(localPath).Length;
-        await RunTransferAsync(client, upload: true, localPath, remotePath, size, resume: false);
+        if (!IsCurrent(context))
+            return false;
+        try
+        {
+            SafePath.EnsureLocalSourceFile(localPath);
+            var size = new FileInfo(localPath).Length;
+            return await RunTransferAsync(context, upload: true, localPath, remotePath, size, resume: false);
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus($"上传失败:{ex.Message}");
+            return false;
+        }
     }
 
-    private async Task DownloadFileAsync(SftpClient client, string remotePath, string localPath, long size)
-        => await RunTransferAsync(client, upload: false, localPath, remotePath, size, resume: false);
+    private async Task<bool> DownloadFileAsync(SftpClientContext context, string remotePath, string localPath, long size)
+        => await RunTransferAsync(context, upload: false, localPath, remotePath, size, resume: false);
 
     /// <summary>
     /// 一次传输的统一入口:上传/下载、首传/续传都走这里。
     /// 失败时传输行上会亮出「续传」按钮 —— 点它就从断点接着来,
     /// 而不是把已经传了一半的文件截掉重传。
     /// </summary>
-    private async Task RunTransferAsync(SftpClient client, bool upload, string localPath, string remotePath, long size, bool resume)
+    private async Task<bool> RunTransferAsync(SftpClientContext context, bool upload, string localPath, string remotePath, long size, bool resume)
     {
+        if (!IsCurrent(context))
+            return false;
         var name = System.IO.Path.GetFileName(upload ? localPath : remotePath);
         var title = upload ? $"↑ {name}  →  {remotePath}" : $"↓ {remotePath}  →  {localPath}";
         var view = AddTransfer(title, () =>
         {
-            var current = _client;
-            if (current is null)
+            if (!IsCurrent(context))
             {
-                SetStatus("先连一台主机");
+                SetStatus("连接已变化,请重新选择文件后续传");
                 return;
             }
-            _ = RunTransferAsync(current, upload, localPath, remotePath, size, resume: true);
+            _ = RunTransferAsync(context, upload, localPath, remotePath, size, resume: true);
         });
         SetStatus($"正在{(upload ? "上传" : "下载")} {name}{(resume ? "(续传)" : "")}");
 
@@ -955,87 +1156,142 @@ public partial class SftpView : UserControl
                     ReportJournalProgress(journal, done, size);
                 }
 
+                void Checkpoint(TransferTicket ticket) =>
+                    TransferJournal.BindTicket(journal, ticket.Id);
+
                 if (upload)
-                    client.Upload(localPath, remotePath, Progress, CancellationToken.None, resume);
+                    context.Client.Upload(localPath, remotePath, Progress, context.Token,
+                        resume, overwrite: true, checkpointChanged: Checkpoint);
                 else
-                    client.Download(remotePath, localPath, Progress, CancellationToken.None, resume);
-            });
+                    context.Client.Download(remotePath, localPath, Progress, context.Token,
+                        resume, overwrite: true, localRoot: _localPath, checkpointChanged: Checkpoint);
+            }, context.Token);
             FinishTransfer(view, "完成", ok: true);
             TransferJournal.Finish(journal, ok: true);
-            SetStatus($"已{(upload ? "上传" : "下载")} {name}");
+            if (IsCurrent(context))
+                SetStatus($"已{(upload ? "上传" : "下载")} {name}");
+            return true;
         }
         catch (Exception ex)
         {
-            FinishTransfer(view, $"失败: {ex.Message}", ok: false);
+            FinishTransfer(view, ex is OperationCanceledException ? "已取消" : $"失败: {ex.Message}", ok: false);
             TransferJournal.Finish(journal, ok: false, ex.Message);
-            SetStatus($"{(upload ? "上传" : "下载")}失败:{ex.Message}");
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus($"{(upload ? "上传" : "下载")}失败:{ex.Message}");
+            return false;
         }
     }
 
     /// <summary>把拖过来的远端条目(文件或目录树)拉到本机当前目录。</summary>
-    private async Task DownloadRemoteAsync(RemoteDragPayload payload)
+    private async Task<bool> DownloadRemoteAsync(RemoteDragPayload payload)
     {
-        var client = _client;
-        if (client is null)
+        var context = CurrentContext;
+        if (context is null)
         {
             SetStatus("先连一台主机");
-            return;
+            return false;
         }
 
-        var target = System.IO.Path.Combine(_localPath, payload.Name);
-
-        if (payload.IsDirectory)
+        try
         {
-            await DownloadDirectoryAsync(client, payload.FullPath, target);
+            var target = SafePath.CombineLocal(_localPath, payload.Name);
+            var downloaded = payload.IsDirectory
+                ? await DownloadDirectoryAsync(context, payload.FullPath, target)
+                : await DownloadFileAsync(context, payload.FullPath, target, payload.Size);
+            if (downloaded && IsCurrent(context))
+                LoadLocal();
+            return downloaded;
         }
-        else
+        catch (Exception ex)
         {
-            await DownloadFileAsync(client, payload.FullPath, target, payload.Size);
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus($"下载失败:{ex.Message}");
+            return false;
         }
-
-        LoadLocal();
     }
 
-    private async Task DownloadDirectoryAsync(SftpClient client, string remoteDir, string localDir)
+    private async Task<bool> DownloadDirectoryAsync(SftpClientContext context, string remoteDir, string localDir)
     {
+        if (!IsCurrent(context))
+            return false;
         SetStatus($"正在下载目录 {System.IO.Path.GetFileName(remoteDir)}…");
 
         try
         {
-            Directory.CreateDirectory(localDir);
+            SafePath.EnsureLocalDirectoryTarget(localDir, _localPath);
+            SafePath.ValidateRemotePath(remoteDir);
+            if (!context.Client.Extensions.Contains("lstat@openssh.com"))
+                throw new NotSupportedException("服务端未声明 lstat@openssh.com,拒绝递归下载");
+            var remoteInfo = await Task.Run(() => context.Client.LStat(remoteDir, context.Token), context.Token);
+            if (remoteInfo is null || remoteInfo.IsSymbolicLink || !remoteInfo.IsDirectory)
+                throw new IOException($"远端目录不安全: {remoteDir}");
         }
         catch (Exception ex)
         {
-            SetStatus($"建本机目录失败:{ex.Message}");
-            return;
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus($"建本机目录失败:{ex.Message}");
+            return false;
         }
 
         IReadOnlyList<SftpEntry> entries;
         try
         {
-            entries = await Task.Run(() => client.ListDirectory(remoteDir));
+            entries = await Task.Run(() => context.Client.ListDirectory(remoteDir, context.Token), context.Token);
         }
         catch (Exception ex)
         {
-            SetStatus($"读远端目录失败:{ex.Message}");
-            return;
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus($"读远端目录失败:{ex.Message}");
+            return false;
         }
 
         foreach (var entry in entries)
         {
-            var local = System.IO.Path.Combine(localDir, entry.Name);
-            if (entry.IsDirectory)
-                await DownloadDirectoryAsync(client, entry.FullPath, local);
-            else
-                await DownloadFileAsync(client, entry.FullPath, local, entry.Size);
+            if (!IsCurrent(context))
+                return false;
+            try
+            {
+                SafePath.ValidateEntryName(entry.Name);
+                var info = await Task.Run(() => context.Client.LStat(entry.FullPath, context.Token), context.Token)
+                    ?? throw new IOException($"远端条目不存在: {entry.FullPath}");
+                if (info.IsSymbolicLink)
+                    throw new IOException($"拒绝下载远端符号链接: {entry.FullPath}");
+                var local = SafePath.CombineLocal(localDir, entry.Name);
+                if (info.IsDirectory)
+                {
+                    if (!await DownloadDirectoryAsync(context, entry.FullPath, local))
+                        return false;
+                }
+                else if (!await DownloadFileAsync(context, entry.FullPath, local, info.Size))
+                {
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (ex is OperationCanceledException)
+                    DisconnectIfCurrent(context);
+                if (IsCurrent(context))
+                    SetStatus($"递归下载失败:{ex.Message}");
+                return false;
+            }
         }
+        return true;
     }
 
     // ---- 传输 ----
 
     private async void OnUpload(object sender, RoutedEventArgs e)
     {
-        if (_client is null)
+        if (CurrentContext is null)
         {
             SetStatus("先连一台主机");
             return;
@@ -1054,8 +1310,8 @@ public partial class SftpView : UserControl
 
     private async void OnDownload(object sender, RoutedEventArgs e)
     {
-        var client = _client;
-        if (client is null)
+        var context = CurrentContext;
+        if (context is null)
         {
             SetStatus("先连一台主机");
             return;
@@ -1070,29 +1326,39 @@ public partial class SftpView : UserControl
 
         foreach (var entry in picks)
         {
-            if (entry.IsDirectory)
-                await DownloadDirectoryAsync(client, entry.FullPath, System.IO.Path.Combine(_localPath, entry.Name));
-            else
-                await DownloadFileAsync(client, entry.FullPath, System.IO.Path.Combine(_localPath, entry.Name), entry.Size);
+            if (!IsCurrent(context))
+                return;
+            var payload = new RemoteDragPayload(entry.FullPath, entry.Name, entry.IsDirectory, entry.Size);
+            if (!await DownloadRemoteAsync(payload))
+                return;
         }
-        LoadLocal();
     }
 
     private async Task DownloadEntryAsync(SftpEntry entry)
     {
-        var client = _client;
-        if (client is null)
+        var context = CurrentContext;
+        if (context is null)
             return;
 
-        var target = System.IO.Path.Combine(_localPath, entry.Name);
-        await DownloadFileAsync(client, entry.FullPath, target, entry.Size);
-        LoadLocal();
+        try
+        {
+            var target = SafePath.CombineLocal(_localPath, entry.Name);
+            if (await DownloadFileAsync(context, entry.FullPath, target, entry.Size) && IsCurrent(context))
+                LoadLocal();
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus($"下载失败:{ex.Message}");
+        }
     }
 
     private async Task DeleteEntryAsync(SftpEntry entry)
     {
-        var client = _client;
-        if (client is null)
+        var context = CurrentContext;
+        if (context is null)
             return;
 
         var answer = MessageBox.Show(Owner!, $"删除「{entry.Name}」?", "删除",
@@ -1105,16 +1371,21 @@ public partial class SftpView : UserControl
             await Task.Run(() =>
             {
                 if (entry.IsDirectory)
-                    client.DeleteDirectory(entry.FullPath);
+                    context.Client.DeleteDirectory(entry.FullPath, context.Token);
                 else
-                    client.DeleteFile(entry.FullPath);
-            });
+                    context.Client.DeleteFile(entry.FullPath, context.Token);
+            }, context.Token);
+            if (!IsCurrent(context))
+                return;
             SetStatus($"已删除 {entry.Name}");
-            await ReloadRemoteAsync();
+            await ReloadRemoteAsync(context);
         }
         catch (Exception ex)
         {
-            SetStatus($"删除失败: {ex.Message}");
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus($"删除失败: {ex.Message}");
         }
     }
 
@@ -1199,6 +1470,8 @@ public partial class SftpView : UserControl
 
     private void Report(TransferView view, long done, long total)
     {
+        if (_disposed || Dispatcher.HasShutdownStarted)
+            return;
         Dispatcher.Invoke(() =>
         {
             view.State.Text = total > 0
@@ -1209,6 +1482,8 @@ public partial class SftpView : UserControl
 
     private void FinishTransfer(TransferView view, string text, bool ok)
     {
+        if (_disposed || Dispatcher.HasShutdownStarted)
+            return;
         Dispatcher.Invoke(() =>
         {
             view.State.Text = text;

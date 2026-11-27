@@ -15,43 +15,20 @@ namespace TalosDesk.Tests;
 /// 送达、?1049 进出有没有生效,只有真服务端的话才算数。探针把每一步的线上字节
 /// 转义后落盘(TestResults/vim-probe-transcript.txt),出错时直接看转录定罪。
 ///
-/// 凭据从 devices.json 的 DPAPI 密文解(和主程序同一用户才能解);找不到记录或
-/// 连不上就整组空转,不让 CI 红。
+/// 默认跳过;启用后从环境变量读取主机、凭据和预期 SHA256 指纹,
+/// 缺配置或连接失败都直接失败,避免真机门禁静默空转。
 /// </summary>
+[Collection("KnownHosts")]
 public class RealHostVimProbeTests
 {
     private const string ProbeFile = "/tmp/talos-vim-probe.txt";
 
-    private static SshOptions? Options()
-    {
-        var store = new DeviceStore();
-        store.Load();
-        var record = store.Devices.FirstOrDefault(d =>
-            d.Protocol == HostProtocol.Ssh && !string.IsNullOrEmpty(d.PasswordCipher));
-        if (record is null)
-            return null;
+    private static SshOptions Options() => RealHostIntegration.CreateSshOptions();
 
-        var password = DeviceStore.ReadPassword(record);
-        if (string.IsNullOrEmpty(password))
-            return null;
-
-        return new SshOptions
-        {
-            Host = record.Host,
-            Port = record.Port == 0 ? 22 : record.Port,
-            User = record.User,
-            Password = password,
-            VerifyHostKey = false,
-        };
-    }
-
-    [Fact]
+    [RealHostFact]
     public void VimEscAndQuitRoundTripOnRealHost()
     {
         var options = Options();
-        if (options is null)
-            return;
-
         using var session = new SshSession(options.ToConnectOptions(), _ => { });
 
         // 输出按「当前步骤」归段:Step() 切段名并记下合并目标下标。
@@ -74,9 +51,7 @@ public class RealHostVimProbeTests
         using var connected = new ManualResetEventSlim();
         session.Connected += () => connected.Set();
 
-        // 连不上就空转:探针是取证用的,公网抖动不该把打包门禁弄红。
-        if (!connected.Wait(15000))
-            return;
+        Assert.True(connected.Wait(15000), "真机 SSH 会话未在 15 秒内完成认证");
 
         void Step(string name, string? send, int waitMs)
         {
@@ -97,9 +72,7 @@ public class RealHostVimProbeTests
         Step("quit", ":q!\r", 1800);
         Step("after", "echo PROBE-DONE\r", 1200);
 
-        // 中途掉线同样空转:取证测试不为公网稳定性背书。
-        if (!session.IsAlive)
-            return;
+        Assert.True(session.IsAlive, "真机 SSH 会话在探针执行中途断开");
 
         List<(string Step, byte[] Bytes)> snapshot;
         lock (segments) snapshot = segments.ToList();
@@ -139,16 +112,13 @@ public class RealHostVimProbeTests
         session.Write("rm -f " + ProbeFile + "\r");
     }
 
-    [Fact]
+    [RealHostFact]
     public void ReplyLoopbackDoesNotKillSession()
     {
         // 完全复刻主程序接线:Output→VtScreen.Feed,Feed 里产生的查询应答
         // (Reply)直接写回会话。1.0.80 上线后「ssh 终端键盘全死」的头号嫌疑
         // 就是这条回环:应答从收包线程发出去,若把会话泵死则双向全灭。
         var options = Options();
-        if (options is null)
-            return;
-
         using var session = new SshSession(options.ToConnectOptions(), _ => { });
         var screen = new VtScreen(80, 24);
         screen.Reply += seq => session.Write(seq);
@@ -163,8 +133,7 @@ public class RealHostVimProbeTests
 
         using var connected = new ManualResetEventSlim();
         session.Connected += () => connected.Set();
-        if (!connected.Wait(15000))
-            return;
+        Assert.True(connected.Wait(15000), "真机 SSH 会话未在 15 秒内完成认证");
 
         session.Write($"vi {ProbeFile}\r");
         Thread.Sleep(2500);

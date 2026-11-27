@@ -90,9 +90,23 @@ public class ApprovalPolicyTests
     public void AutoPassesEverythingExceptDangerous()
     {
         Assert.False(ApprovalPolicy.NeedsApproval(ApprovalMode.Auto, "run_command", "systemctl restart nginx"));
-        Assert.False(ApprovalPolicy.NeedsApproval(ApprovalMode.Auto, "sftp_write", "{}"));
+        Assert.True(ApprovalPolicy.NeedsApproval(ApprovalMode.Auto, "sftp_write", "{}"));
         Assert.True(ApprovalPolicy.NeedsApproval(ApprovalMode.Auto, "run_command", "rm -rf /data"));
         Assert.True(ApprovalPolicy.NeedsApproval(ApprovalMode.Auto, "run_command", "reboot"));
+    }
+
+    [Theory]
+    [InlineData("sftp_write")]
+    [InlineData("sftp_upload")]
+    [InlineData("sftp_download")]
+    [InlineData("sftp_mkdir")]
+    [InlineData("sftp_delete")]
+    [InlineData("sftp_rename")]
+    [InlineData("sftp_unknown")]
+    public void EverySftpWriteNeedsApprovalInEveryMode(string tool)
+    {
+        foreach (var mode in new[] { ApprovalMode.Manual, ApprovalMode.Smart, ApprovalMode.Auto })
+            Assert.True(ApprovalPolicy.NeedsApproval(mode, tool, "rm -rf /"));
     }
 
     // ---- 只读命令判定 ----

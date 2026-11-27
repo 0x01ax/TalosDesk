@@ -6,26 +6,17 @@ using Xunit.Abstractions;
 namespace TalosDesk.Tests;
 
 /// <summary>临时:验「下载一个本来就存在的远端文件」这条路径。</summary>
+[Collection("KnownHosts")]
 public class RealHostDownloadExistingTests
 {
     private readonly ITestOutputHelper _out;
     public RealHostDownloadExistingTests(ITestOutputHelper output) => _out = output;
 
-    [Fact]
+    [RealHostFact]
     public void DownloadExistingRemoteFile()
     {
-        var password = Environment.GetEnvironmentVariable("TALOS_SFTP_PASSWORD");
-        if (string.IsNullOrEmpty(password))
-            return;
-
-        using var client = SftpClient.Open(new SshConnectOptions
-        {
-            Host = "203.0.113.27",
-            Port = 22,
-            User = "root",
-            Password = password,
-            VerifyHostKey = false,
-        }, line => _out.WriteLine("[sftp] " + line));
+        var options = RealHostIntegration.CreateSshOptions();
+        using var client = SftpClient.Open(options.ToConnectOptions(), line => _out.WriteLine("[sftp] " + line));
 
         var home = client.Home;
         _out.WriteLine("HOME = " + home);

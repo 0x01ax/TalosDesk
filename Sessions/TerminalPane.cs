@@ -24,6 +24,7 @@ public sealed class TerminalPane : Grid, IDisposable
 {
     private ITerminalSession? _session;
     private bool _disposed;
+    private int _connectionGeneration;
 
     /// <summary>建会话的工厂,存下来 —— 断开后原地重连要用同一份参数再建一次。</summary>
     private readonly Func<int, int, ITerminalSession> _open;
@@ -71,11 +72,17 @@ public sealed class TerminalPane : Grid, IDisposable
     /// <summary>网格尺寸变了,状态栏据此刷新列行数。</summary>
     public event Action<TerminalPane>? GridChanged;
 
-    /// <summary>SSH 认证通过时触发一次。非 SSH 会话永远不触发。</summary>
+    /// <summary>SSH 每次认证通过都触发,重连不会再去重。非 SSH 会话永远不触发。</summary>
     public event Action<TerminalPane>? Connected;
+
+    /// <summary>SSH 已认证连接断开时触发。</summary>
+    public event Action<TerminalPane>? Disconnected;
 
     /// <summary>这个窗格是不是已经连上了(SSH 认证通过)。</summary>
     public bool IsConnected { get; private set; }
+
+    /// <summary>每次 SSH 认证成功递增,标签和文件面板用它拒绝旧连接结果。</summary>
+    public int ConnectionGeneration => Volatile.Read(ref _connectionGeneration);
 
     /// <summary>
     /// 这个会话的 SSH 连接参数。
@@ -159,8 +166,8 @@ public sealed class TerminalPane : Grid, IDisposable
         };
 
     /// <summary>清单里的主机:参数由清单加密码凑出来。</summary>
-    public static TerminalPane Ssh(DeviceRecord device, string title, string password) =>
-        Ssh(SshOptions.FromDevice(device, password), title);
+    public static TerminalPane Ssh(DeviceRecord device, string title, string password, string? keyPassphrase = null) =>
+        Ssh(SshOptions.FromDevice(device, password, keyPassphrase), title);
 
     /// <summary>Telnet 窗格。设备侧的登录提示是它自己弹的,我们只管字节流。</summary>
     /// <param name="proxy">设备挂的代理档,和 SSH 用同一条连路。</param>
@@ -447,7 +454,11 @@ public sealed class TerminalPane : Grid, IDisposable
             if (!IsLocal)
             {
                 _dead = true;
-                IsConnected = false;
+                if (IsConnected)
+                {
+                    IsConnected = false;
+                    Disconnected?.Invoke(this);
+                }
                 Terminal.Feed(Encoding.UTF8.GetBytes(ReconnectHint));
             }
 
@@ -460,13 +471,33 @@ public sealed class TerminalPane : Grid, IDisposable
         // 这里转一层,外面就不必知道 SshSession 的存在了。
         if (sess is SshSession ssh)
         {
-            ssh.Connected += () => Dispatcher.InvokeAsync(() =>
+            ssh.Connected += () =>
             {
-                if (!ReferenceEquals(_session, sess))
-                    return;
-                IsConnected = true;
-                Connected?.Invoke(this);
-            });
+                var generation = ssh.ConnectionGeneration;
+                Dispatcher.InvokeAsync(() =>
+                {
+                    if (_disposed || !ReferenceEquals(_session, sess) ||
+                        !ssh.IsAuthenticated || generation != ssh.ConnectionGeneration)
+                        return;
+                    IsConnected = true;
+                    Interlocked.Increment(ref _connectionGeneration);
+                    Connected?.Invoke(this);
+                });
+            };
+            ssh.Disconnected += () =>
+            {
+                var generation = ssh.ConnectionGeneration;
+                Dispatcher.InvokeAsync(() =>
+                {
+                    if (_disposed || !ReferenceEquals(_session, sess) ||
+                        generation > ConnectionGeneration)
+                        return;
+                    if (!IsConnected)
+                        return;
+                    IsConnected = false;
+                    Disconnected?.Invoke(this);
+                });
+            };
         }
 
         AppLog.Write($"会话启动 {Title} ({Subtitle}) pid={sess.ProcessId} {cols}x{rows}");
@@ -497,9 +528,7 @@ public sealed class TerminalPane : Grid, IDisposable
 
     private static ITerminalSession OpenSsh(SshOptions options, int cols, int rows)
     {
-        var session = new SshSession(options.ToConnectOptions(cols, rows), AppLog.Write);
-        session.HostKeyLearned += fingerprint => KnownHosts.Set(options.Host, options.Port, fingerprint);
-        return session;
+        return new SshSession(options.ToConnectOptions(cols, rows), AppLog.Write);
     }
 
     private void OnGridResized(int cols, int rows)
@@ -513,6 +542,11 @@ public sealed class TerminalPane : Grid, IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        if (IsConnected)
+        {
+            IsConnected = false;
+            Disconnected?.Invoke(this);
+        }
         Terminal.TextWritten -= OnLoggedText;
         _recorder?.Stop();
         _session?.Dispose();

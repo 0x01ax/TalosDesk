@@ -235,16 +235,24 @@ public partial class VaultView
         if (device is null)
             return;
 
+        var hasKey = !string.IsNullOrWhiteSpace(device.KeyPath);
         var password = DeviceStore.ReadPassword(device);
-        if (string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(device.User))
+        var owner = Window.GetWindow(this);
+        if (owner is null)
+            return;
+        if (string.IsNullOrWhiteSpace(device.User) || (!hasKey && string.IsNullOrEmpty(password)))
         {
-            var owner = Window.GetWindow(this);
-            if (owner is null || !PasswordPrompt.TryAsk(owner, device, out password))
+            if (!PasswordPrompt.TryAsk(owner, device, out password))
                 return;
         }
 
+        var keyPassphrase = DeviceStore.ReadKeyPassphrase(device);
+        if (hasKey && string.IsNullOrEmpty(keyPassphrase)
+            && !PasswordPrompt.TryAskKeyPassphrase(owner, device, out keyPassphrase))
+            return;
+
         // 建连 + 认证要几百毫秒到十几秒,放后台跑;状态变化会经 ForwardRunner.Changed 回来。
-        _ = Task.Run(() => ForwardRunner.Instance.Start(rule, device, password));
+        _ = Task.Run(() => ForwardRunner.Instance.Start(rule, device, password ?? "", keyPassphrase, HostKeyPrompt.Confirm));
         RenderForwardsPageRefresh();
     }
 

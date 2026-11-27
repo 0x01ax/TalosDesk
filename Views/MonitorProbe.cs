@@ -31,12 +31,14 @@ public static class MonitorProbe
         "echo @MEM; head -3 /proc/meminfo; " +
         "echo @DISK; df -kP / | tail -1";
 
-    public static MonitorSample Collect(DeviceRecord device, string? password, int timeoutMs = 12000)
+    public static MonitorSample Collect(DeviceRecord device, string? password, int timeoutMs = 12000,
+        string? keyPassphrase = null)
     {
         var latency = Ping(device.Host, device.Port);
         var latencyText = latency is null ? "—" : $"{latency} ms";
 
-        if (string.IsNullOrEmpty(password))
+        var hasKey = !string.IsNullOrWhiteSpace(device.KeyPath);
+        if (!hasKey && string.IsNullOrEmpty(password))
             return Failed(device, latencyText, "未存密码");
 
         var options = new SshConnectOptions
@@ -44,9 +46,12 @@ public static class MonitorProbe
             Host = device.Host,
             Port = device.Port,
             User = device.User,
-            Password = password,
+            Password = password ?? "",
+            KeyPath = hasKey ? device.KeyPath : null,
+            KeyPassphrase = keyPassphrase ?? DeviceStore.ReadKeyPassphrase(device),
             VerifyHostKey = device.VerifyHostKey,
             KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
+            HostKeyAcceptor = HostKeyPrompt.Confirm,
             Proxy = ProxyStore.Instance.Find(device.ProxyId),
         };
 

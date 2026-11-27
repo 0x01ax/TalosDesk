@@ -12,7 +12,7 @@
     <!--
         临时连一台没存过的设备:填完就直接用,默认不落盘。
         协议三选一,字段跟着变:串口只要口名和波特率,网络协议要地址端口。
-        这里只做密码认证(和终端那边一致),不假装支持私钥。
+        SSH 支持账户密码或私钥;私钥口令与账户密码分开,默认不保存。
 
         单层外壳:自绘标题栏 + 内容。
     -->
@@ -97,6 +97,14 @@
                     <Button Grid.Column="1" Style="{StaticResource OutlineButton}" Content="浏览"
                             Margin="8,0,0,0" Click="OnBrowseKey" />
                 </Grid>
+            </StackPanel>
+
+            <StackPanel x:Name="KeyPassphrasePanel" Margin="0,12,0,0">
+                <TextBlock Text="私钥口令(可选)" FontSize="11" Margin="0,0,0,6"
+                           Foreground="{DynamicResource TextFaintBrush}" />
+                <PasswordBox x:Name="KeyPassphraseInput" Style="{StaticResource SecretBox}" />
+                <CheckBox x:Name="RememberKeyPassphraseCheck" Style="{StaticResource CheckBoxItem}"
+                          Content="记住私钥口令(默认不保存)" Margin="0,10,0,0" />
             </StackPanel>
 
             <CheckBox x:Name="SaveCheck" Style="{StaticResource CheckBoxItem}"

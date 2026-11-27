@@ -67,6 +67,11 @@
                     <TextBlock Text="下载" FontSize="11" VerticalAlignment="Center"
                                Foreground="{DynamicResource TextFaintBrush}" />
                 </Button>
+                <Button x:Name="CancelButton" Style="{StaticResource ChromeButton}" Click="OnCancel"
+                        ToolTip="取消并作废当前连接;未连接时可重连" Padding="6,1" IsEnabled="False">
+                    <TextBlock Text="取消" FontSize="11" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextFaintBrush}" />
+                </Button>
             </StackPanel>
         </Grid>
 

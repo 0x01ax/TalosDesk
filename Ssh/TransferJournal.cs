@@ -13,6 +13,7 @@ namespace TalosDesk.Ssh;
 /// <param name="Total">总字节数,未知时是 0。</param>
 /// <param name="State">进行中 / 完成 / 失败。</param>
 /// <param name="Error">失败原因。</param>
+/// <param name="TicketId">关联的强校验续传 checkpoint;没有 checkpoint 时为空。</param>
 public sealed record TransferRecord(
     string Id,
     string Title,
@@ -21,11 +22,12 @@ public sealed record TransferRecord(
     long Bytes,
     long Total,
     string State,
-    string Error = "")
+    string Error = "",
+    string TicketId = "")
 {
     /// <summary>开一条新记录。</summary>
-    public static TransferRecord Create(string title, string direction, long total = 0) =>
-        new(Guid.NewGuid().ToString("N"), title, direction, DateTime.Now, 0, total, "进行中");
+    public static TransferRecord Create(string title, string direction, long total = 0, string ticketId = "") =>
+        new(Guid.NewGuid().ToString("N"), title, direction, DateTime.Now, 0, total, "进行中", "", ticketId);
 
     /// <summary>传输方向:上传 / 下载。</summary>
     public bool IsUpload => Direction == "上传";
@@ -104,9 +106,9 @@ public static class TransferJournal
     }
 
     /// <summary>开始一次传输,返回这条记录的键(用来更新进度)。</summary>
-    public static TransferRecord Start(string title, string direction, long total = 0)
+    public static TransferRecord Start(string title, string direction, long total = 0, string ticketId = "")
     {
-        var record = TransferRecord.Create(title, direction, total);
+        var record = TransferRecord.Create(title, direction, total, ticketId);
         OnUiThread(() =>
         {
             Records.Insert(0, record);
@@ -130,6 +132,14 @@ public static class TransferJournal
     public static void Report(TransferRecord record, long done, long total)
     {
         Update(record, r => r with { Bytes = done, Total = total, State = "进行中" });
+    }
+
+    /// <summary>把传输记录关联到 checkpoint;记录已结束时仍保留这个审计标识。</summary>
+    public static void BindTicket(TransferRecord record, string ticketId)
+    {
+        if (string.IsNullOrWhiteSpace(ticketId))
+            return;
+        Update(record, r => r with { TicketId = ticketId });
     }
 
     /// <summary>标记一条记录结束。</summary>

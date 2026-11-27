@@ -160,15 +160,24 @@ public partial class VaultView
         _monitorBusy = true;
         try
         {
+            var hasKey = !string.IsNullOrWhiteSpace(device.KeyPath);
             var password = DeviceStore.ReadPassword(device);
-            if ((string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(device.User)) &&
-                !PasswordPrompt.TryAsk(Window.GetWindow(this)!, device, out password))
+            var owner = Window.GetWindow(this);
+            if (owner is not null &&
+                (string.IsNullOrWhiteSpace(device.User) || (!hasKey && string.IsNullOrEmpty(password))) &&
+                !PasswordPrompt.TryAsk(owner, device, out password))
             {
-                password = null;
+                return;
             }
 
-            var captured = password;
-            var sample = await Task.Run(() => MonitorProbe.Collect(device, captured));
+            var keyPassphrase = DeviceStore.ReadKeyPassphrase(device);
+            if (owner is not null && hasKey && string.IsNullOrEmpty(keyPassphrase) &&
+                !PasswordPrompt.TryAskKeyPassphrase(owner, device, out keyPassphrase))
+            {
+                return;
+            }
+
+            var sample = await Task.Run(() => MonitorProbe.Collect(device, password, keyPassphrase: keyPassphrase));
             _samples[device.Id] = sample;
             RenderMonitorPage();
         }
@@ -190,7 +199,8 @@ public partial class VaultView
             foreach (var device in DeviceStore.Instance.Devices.ToList())
             {
                 var password = DeviceStore.ReadPassword(device);
-                var sample = await Task.Run(() => MonitorProbe.Collect(device, password));
+                var sample = await Task.Run(() => MonitorProbe.Collect(device, password,
+                    keyPassphrase: DeviceStore.ReadKeyPassphrase(device)));
                 _samples[device.Id] = sample;
             }
 

@@ -1,6 +1,8 @@
 using System.IO;
 using System.Windows.Input;
 using TalosDesk;
+using TalosDesk.Sessions;
+using TalosDesk.Ssh;
 using TalosDesk.Terminal;
 using Xunit;
 
@@ -169,6 +171,73 @@ public class AppPreferencesTests
         Assert.NotNull(loaded.QuickConnectHistory);
         Assert.Empty(loaded.QuickConnectHistory);
         Assert.Equal("SSH", loaded.QuickConnectProtocol);
+    }
+
+    [Fact]
+    public void SftpCapabilityCacheBindsUserAndHostKeyAndExpires()
+    {
+        var now = DateTime.UtcNow;
+        var prefs = new AppPreferences();
+        var endpoint = new EndpointIdentity("host.example", 22, "alice", "SHA256:alpha");
+
+        prefs.MarkSftpUnsupported(endpoint, "SSH-2.0-test", now);
+
+        Assert.True(prefs.IsSftpUnsupported(endpoint, now.AddDays(1)));
+        Assert.False(prefs.IsSftpUnsupported(endpoint with { User = "bob" }, now.AddDays(1)));
+        Assert.False(prefs.IsSftpUnsupported(endpoint with { HostKeyFingerprint = "SHA256:beta" }, now.AddDays(1)));
+        Assert.False(prefs.IsSftpUnsupported(endpoint with { Port = 2222 }, now.AddDays(1)));
+        var entry = Assert.Single(prefs.SftpUnsupportedEndpoints);
+        Assert.Equal("SSH-2.0-test", entry.ServerVersion);
+        Assert.Equal(now.AddDays(30), entry.ExpiresUtc);
+        Assert.False(prefs.IsSftpUnsupported(endpoint, now.AddDays(30)));
+        Assert.Empty(prefs.SftpUnsupportedEndpoints);
+    }
+
+    [Fact]
+    public void SftpCapabilityCacheKeepsNewestSixtyFourEntries()
+    {
+        var now = DateTime.UtcNow;
+        var prefs = new AppPreferences();
+        for (var i = 0; i < 70; i++)
+            prefs.MarkSftpUnsupported(new EndpointIdentity($"host{i}.example", 22, "root", "SHA256:key"), "", now);
+
+        Assert.Equal(64, prefs.SftpUnsupportedEndpoints.Count);
+        Assert.False(prefs.IsSftpUnsupported(new EndpointIdentity("host0.example", 22, "root", "SHA256:key"), now));
+        Assert.True(prefs.IsSftpUnsupported(new EndpointIdentity("host69.example", 22, "root", "SHA256:key"), now));
+    }
+
+    [Fact]
+    public void ManualSftpRetryClearsEveryIdentityForHostAndPort()
+    {
+        var now = DateTime.UtcNow;
+        var prefs = new AppPreferences();
+        var alice = new EndpointIdentity("host.example", 22, "alice", "SHA256:a");
+        var bob = new EndpointIdentity("host.example", 22, "bob", "SHA256:b");
+        var otherPort = new EndpointIdentity("host.example", 2222, "alice", "SHA256:a");
+        prefs.MarkSftpUnsupported(alice, "", now);
+        prefs.MarkSftpUnsupported(bob, "", now);
+        prefs.MarkSftpUnsupported(otherPort, "", now);
+
+        Assert.True(prefs.ClearSftpUnsupported("HOST.EXAMPLE.", 22));
+
+        Assert.False(prefs.IsSftpUnsupported(alice, now));
+        Assert.False(prefs.IsSftpUnsupported(bob, now));
+        Assert.True(prefs.IsSftpUnsupported(otherPort, now));
+    }
+
+    [Fact]
+    public void LegacySftpHostPortEntriesMigrateWithoutBecomingSafeCacheHits()
+    {
+        var prefs = AppPreferences.FromJson("""
+            {"sftpUnsupported":["old.example:22","[::1]:2222","broken","old.example:0"]}
+            """);
+
+        Assert.Empty(prefs.SftpUnsupported);
+        Assert.Equal(2, prefs.SftpUnsupportedEndpoints.Count);
+        Assert.All(prefs.SftpUnsupportedEndpoints, entry => Assert.True(entry.IsLegacy));
+        Assert.False(prefs.IsSftpUnsupported(new EndpointIdentity("old.example", 22, "root", "SHA256:a")));
+        Assert.True(prefs.ClearSftpUnsupported("old.example", 22));
+        Assert.Single(prefs.SftpUnsupportedEndpoints);
     }
 
     [Fact]

@@ -31,7 +31,7 @@ public sealed class DeviceRecord
     /// <summary>串口波特率,只有 Protocol=Serial 时用。设备 Host 字段存的是 COM3 这种口名。</summary>
     public int BaudRate { get; set; } = 9600;
 
-    /// <summary>SSH 私钥文件路径。留空就是纯密码认证;填了就先试公钥,过不去再退回密码。</summary>
+    /// <summary>SSH 私钥文件路径。留空就是纯密码认证;填了可只用公钥,也保留账户密码回退。</summary>
     public string KeyPath { get; set; } = "";
 
     /// <summary>界面上用于说明这台设备怎么认证。</summary>
@@ -45,12 +45,17 @@ public sealed class DeviceRecord
         _ => string.IsNullOrWhiteSpace(KeyPath) ? "密码" : "公钥 + 密码",
     };
 
-    /// <summary>DPAPI 加密后的密码,只有当前用户能解开。</summary>
+    /// <summary>DPAPI 加密后的账户密码,只有当前用户能解开。</summary>
     public string? PasswordCipher { get; set; }
 
     public bool RememberPassword { get; set; } = true;
 
-    /// <summary>关掉之后不跟记住的指纹比对 —— 设备重装系统后不用手动删记录。</summary>
+    /// <summary>私钥口令与账户密码分开保存;默认不持久化。</summary>
+    public string? KeyPassphraseCipher { get; set; }
+
+    public bool RememberKeyPassphrase { get; set; }
+
+    /// <summary>兼容旧 JSON;主机指纹始终校验,变化指纹只能人工确认后替换。</summary>
     public bool VerifyHostKey { get; set; } = true;
 
     /// <summary>分组名。空串就归默认分组,树形视图据此建层级。</summary>
@@ -234,6 +239,41 @@ public sealed class DeviceStore
         {
             record.PasswordCipher = null;
             AppLog.Write($"加密密码失败({record.Name}): {ex.Message}");
+        }
+    }
+
+    public static string? ReadKeyPassphrase(DeviceRecord record)
+    {
+        if (!record.RememberKeyPassphrase || string.IsNullOrEmpty(record.KeyPassphraseCipher))
+            return null;
+
+        try
+        {
+            return SecretProtector.Unprotect(record.KeyPassphraseCipher);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"解密私钥口令失败({record.Name}): {ex.Message}");
+            return null;
+        }
+    }
+
+    public static void WriteKeyPassphrase(DeviceRecord record, string? passphrase)
+    {
+        if (string.IsNullOrEmpty(passphrase) || !record.RememberKeyPassphrase)
+        {
+            record.KeyPassphraseCipher = null;
+            return;
+        }
+
+        try
+        {
+            record.KeyPassphraseCipher = SecretProtector.Protect(passphrase);
+        }
+        catch (Exception ex)
+        {
+            record.KeyPassphraseCipher = null;
+            AppLog.Write($"加密私钥口令失败({record.Name}): {ex.Message}");
         }
     }
 }

@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
+using TalosDesk.Sessions;
 using TalosDesk.Ssh;
 using Xunit;
 
@@ -21,17 +22,15 @@ namespace TalosDesk.Tests;
 ///
 /// 没装 python 或 paramiko 时整组空转,和实机测试一个路子。
 /// </summary>
+[Collection("KnownHosts")]
 public class StubSshTests
 {
     private const string Password = "talos-stub";
 
-    [Fact]
+    [ParamikoFact]
     public async Task SilentLinkIsCaughtByHeartbeat()
     {
         using var stub = StubSsh.Start();
-        if (stub is null)
-            return;
-
         using var forwarder = OpenForwarder(stub, TimeSpan.FromSeconds(1));
 
         var reported = Watch(forwarder);
@@ -43,13 +42,10 @@ public class StubSshTests
         Assert.Contains("心跳超时", await reported.Task);
     }
 
-    [Fact]
+    [ParamikoFact]
     public async Task LinkThatActuallyBreaksIsReportedRightAway()
     {
         using var stub = StubSsh.Start();
-        if (stub is null)
-            return;
-
         using var forwarder = OpenForwarder(stub, TimeSpan.FromSeconds(1));
         var reported = Watch(forwarder);
 
@@ -60,13 +56,10 @@ public class StubSshTests
         Assert.DoesNotContain("心跳超时", await reported.Task);
     }
 
-    [Fact]
+    [ParamikoFact]
     public void LocalRuleActuallyCarriesBytes()
     {
         using var stub = StubSsh.Start();
-        if (stub is null)
-            return;
-
         using var echo = new EchoServer();
         using var forwarder = OpenForwarder(stub, TimeSpan.FromSeconds(1));
 
@@ -99,13 +92,10 @@ public class StubSshTests
     /// 服务端没提供 publickey 就碰都不碰,哪怕设备记录里挂着私钥。
     /// 旧代码无条件先探公钥,在这个 stub 上必失败;修复后密码首试即过。
     /// </summary>
-    [Fact]
+    [ParamikoFact]
     public void PasswordOnlyServerNeverSeesPublicKeyProbe()
     {
         using var stub = StubSsh.Start(quirk: true);
-        if (stub is null)
-            return;
-
         var keyPath = Path.Combine(Path.GetTempPath(), "talos-quirk-" + Guid.NewGuid().ToString("N") + ".pem");
         using (var rsa = RSA.Create(2048))
             File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
@@ -119,7 +109,7 @@ public class StubSshTests
                 User = "root",
                 Password = Password,
                 KeyPath = keyPath,
-                VerifyHostKey = false,
+                KnownFingerprint = TestHostKey.Fingerprint,
                 Timeout = TimeSpan.FromSeconds(15),
             };
 
@@ -136,13 +126,10 @@ public class StubSshTests
     }
 
     /// <summary>对照:服务端真提供 publickey 时,配了私钥就该走公钥,别把修复矫枉过正。</summary>
-    [Fact]
+    [ParamikoFact]
     public void PublicKeyStillUsedWhenServerOffersIt()
     {
         using var stub = StubSsh.Start();
-        if (stub is null)
-            return;
-
         var keyPath = Path.Combine(Path.GetTempPath(), "talos-pk-" + Guid.NewGuid().ToString("N") + ".pem");
         using (var rsa = RSA.Create(2048))
             File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
@@ -156,7 +143,7 @@ public class StubSshTests
                 User = "root",
                 Password = Password,
                 KeyPath = keyPath,
-                VerifyHostKey = false,
+                KnownFingerprint = TestHostKey.Fingerprint,
                 Timeout = TimeSpan.FromSeconds(15),
             };
 
@@ -172,6 +159,117 @@ public class StubSshTests
         }
     }
 
+    [ParamikoFact]
+    public void EncryptedPrivateKeyUsesSeparatePassphraseAndSkipsAccountPassword()
+    {
+        using var stub = StubSsh.Start();
+        var keyPath = Path.Combine(Path.GetTempPath(), "talos-encrypted-" + Guid.NewGuid().ToString("N") + ".pem");
+        using (var rsa = RSA.Create(2048))
+            File.WriteAllText(keyPath, rsa.ExportEncryptedPkcs8PrivateKeyPem(
+                "key-passphrase", new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 10_000)));
+
+        try
+        {
+            using var forwarder = SshPortForwarder.Open(new SshConnectOptions
+            {
+                Host = "127.0.0.1",
+                Port = stub.Port,
+                User = "root",
+                Password = Password,
+                KeyPath = keyPath,
+                KeyPassphrase = "key-passphrase",
+                KnownFingerprint = TestHostKey.Fingerprint,
+                Timeout = TimeSpan.FromSeconds(15),
+            }, null, TimeSpan.FromSeconds(5));
+
+            var trace = stub.AuthTrace();
+            Assert.Contains("publickey ok", trace);
+            Assert.DoesNotContain("password", trace);
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
+    }
+
+    [ParamikoFact]
+    public void WrongPrivateKeyPassphraseDoesNotFallBackToAccountPassword()
+    {
+        using var stub = StubSsh.Start();
+        var keyPath = Path.Combine(Path.GetTempPath(), "talos-wrong-key-pass-" + Guid.NewGuid().ToString("N") + ".pem");
+        using (var rsa = RSA.Create(2048))
+            File.WriteAllText(keyPath, rsa.ExportEncryptedPkcs8PrivateKeyPem(
+                "key-passphrase", new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 10_000)));
+
+        try
+        {
+            var options = new SshConnectOptions
+            {
+                Host = "127.0.0.1",
+                Port = stub.Port,
+                User = "root",
+                Password = Password,
+                KeyPath = keyPath,
+                KeyPassphrase = "wrong-passphrase",
+                KnownFingerprint = TestHostKey.Fingerprint,
+                Timeout = TimeSpan.FromSeconds(15),
+            };
+
+            var error = Assert.Throws<SshException>(() => SshPortForwarder.Open(options, null, TimeSpan.FromSeconds(5)));
+            Assert.Contains("私钥解析失败或口令不正确", error.Message);
+            Assert.DoesNotContain("password", stub.AuthTrace());
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
+    }
+
+    /// <summary>认证成功只递增一次 generation;远端断开和 Dispose 都清掉认证状态,且不重复上报。</summary>
+    [ParamikoFact]
+    public async Task SshSessionTracksAuthenticationGenerationAndDisconnect()
+    {
+        using var stub = StubSsh.Start();
+        var options = new SshConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = stub.Port,
+            User = "root",
+            Password = Password,
+            KnownFingerprint = TestHostKey.Fingerprint,
+            Timeout = TimeSpan.FromSeconds(15),
+        };
+        var connected = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnectCount = 0;
+
+        using var session = new SshSession(options, _ => { });
+        session.Connected += () => connected.TrySetResult(session.ConnectionGeneration);
+        session.Disconnected += () =>
+        {
+            Interlocked.Increment(ref disconnectCount);
+            disconnected.TrySetResult(true);
+        };
+        // 本机 stub 可能快过订阅:补查一次,避免把已完成认证误判成没有事件。
+        if (session.IsAuthenticated)
+            connected.TrySetResult(session.ConnectionGeneration);
+
+        var generation = await connected.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(generation > 0);
+        Assert.True(session.IsAuthenticated);
+
+        stub.Drop();
+        await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(session.IsAuthenticated);
+        Assert.Equal(generation, session.ConnectionGeneration);
+        Assert.Equal(1, Volatile.Read(ref disconnectCount));
+
+        session.Dispose();
+        Assert.False(session.IsAuthenticated);
+        Assert.Equal(generation, session.ConnectionGeneration);
+        Assert.Equal(1, Volatile.Read(ref disconnectCount));
+    }
+
     private static SshPortForwarder OpenForwarder(StubSsh stub, TimeSpan heartbeat)
     {
         var options = new SshConnectOptions
@@ -180,7 +278,7 @@ public class StubSshTests
             Port = stub.Port,
             User = "root",
             Password = Password,
-            VerifyHostKey = false,
+            KnownFingerprint = TestHostKey.Fingerprint,
             Timeout = TimeSpan.FromSeconds(15),
         };
 
@@ -281,16 +379,19 @@ internal sealed class StubSsh : IDisposable
     public string AuthTrace() =>
         _authLog is not null && File.Exists(_authLog) ? File.ReadAllText(_authLog) : "";
 
-    public static StubSsh? Start(bool quirk = false, [CallerFilePath] string sourceFile = "")
+    public static StubSsh Start(bool quirk = false, [CallerFilePath] string sourceFile = "")
     {
+        ParamikoIntegration.EnsureAvailable();
         var script = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(sourceFile)!, "..", "tools", "stub_ssh.py"));
         if (!File.Exists(script))
-            return null;
+            throw new InvalidOperationException($"找不到假 SSH 服务端脚本: {script}");
 
         var folder = Path.Combine(Path.GetTempPath(), "talos-stub-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         var ready = Path.Combine(folder, "ready.txt");
         var control = Path.Combine(folder, "mode.json");
+        var hostKey = Path.Combine(folder, "host-key.pem");
+        File.WriteAllText(hostKey, TestHostKey.PrivateKeyPem);
         File.WriteAllText(control, "{\"mode\":\"ok\"}");
         var authLog = Path.Combine(folder, "auth.log");
 
@@ -314,18 +415,19 @@ internal sealed class StubSsh : IDisposable
             start.ArgumentList.Add(ready);
             start.ArgumentList.Add("--authlog");
             start.ArgumentList.Add(authLog);
+            start.ArgumentList.Add("--host-key");
+            start.ArgumentList.Add(hostKey);
             if (quirk)
                 start.ArgumentList.Add("--quirk");
             process = Process.Start(start)!;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            // 机器上没有 python:和实机测试一样空转,不当失败。
-            Directory.Delete(folder, true);
-            return null;
+            try { Directory.Delete(folder, true); } catch (Exception) { }
+            throw new InvalidOperationException("无法启动本机 Python 假 SSH 服务端", ex);
         }
 
-        // 生成 2048 位主机密钥要一两秒,给足余量。
+        // 固定密钥省去现场生成时间,给服务端启动留足余量。
         for (var i = 0; i < 240; i++)
         {
             // 共享读 + 失败重试:stub 进程正在写 ready.txt 时独占读会撞
@@ -349,7 +451,10 @@ internal sealed class StubSsh : IDisposable
         }
 
         try { process.Kill(true); } catch (Exception) { }
-        throw new InvalidOperationException("假 SSH 服务端 24 秒内没有就绪");
+        try { process.WaitForExit(); } catch (Exception) { }
+        var error = process.StandardError.ReadToEnd();
+        process.Dispose();
+        throw new InvalidOperationException($"假 SSH 服务端 24 秒内没有就绪: {error}");
     }
 
     public void Freeze() => File.WriteAllText(_control, "{\"mode\":\"freeze\"}");
