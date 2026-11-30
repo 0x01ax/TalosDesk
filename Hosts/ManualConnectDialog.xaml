@@ -53,13 +53,13 @@
                 <StackPanel>
                     <TextBlock x:Name="HostLabel" Text="主机 / IP" FontSize="11" Margin="0,0,0,6"
                                Foreground="{DynamicResource TextFaintBrush}" />
-                    <TextBox x:Name="HostBox" Style="{StaticResource FieldBox}" />
+                    <TextBox x:Name="HostBox" Style="{StaticResource FieldBox}" TextChanged="OnProbeInputChanged" />
                 </StackPanel>
 
                 <StackPanel x:Name="PortPanel" Grid.Column="1" Margin="8,0,0,0">
                     <TextBlock Text="端口" FontSize="11" Margin="0,0,0,6"
                                Foreground="{DynamicResource TextFaintBrush}" />
-                    <TextBox x:Name="PortBox" Style="{StaticResource FieldBox}" Text="22" />
+                    <TextBox x:Name="PortBox" Style="{StaticResource FieldBox}" Text="22" TextChanged="OnProbeInputChanged" />
                 </StackPanel>
 
                 <StackPanel x:Name="BaudPanel" Grid.Column="1" Margin="8,0,0,0"
@@ -69,6 +69,17 @@
                     <TextBox x:Name="BaudBox" Style="{StaticResource FieldBox}" Text="9600" />
                 </StackPanel>
             </Grid>
+
+            <StackPanel x:Name="ProbePanel" Margin="0,8,0,0">
+                <StackPanel Orientation="Horizontal">
+                    <Button x:Name="ProbeButton" Style="{StaticResource OutlineButton}" Content="检测"
+                            Width="64" Click="OnProbe" />
+                    <TextBlock Text="DNS / TCP 直连检测" FontSize="11" Margin="8,0,0,0"
+                               VerticalAlignment="Center" Foreground="{DynamicResource TextFaintBrush}" />
+                </StackPanel>
+                <TextBlock x:Name="ProbeResultText" FontSize="11.5" TextWrapping="Wrap"
+                           Margin="0,6,0,0" Visibility="Collapsed" />
+            </StackPanel>
 
             <!-- 串口模式下把本机能看到的口列出来,点一下填进口名。 -->
             <WrapPanel x:Name="SerialListPanel" Margin="0,8,0,0" Visibility="Collapsed" />

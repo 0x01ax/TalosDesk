@@ -38,6 +38,7 @@ public partial class AgentPanel : UserControl
         - list_forwards / add_forward / start_forward / stop_forward / remove_forward:端口转发规则与隧道
         - get_clipboard / set_clipboard / remote_set_clipboard:本机剪贴板读写、向指定远程会话推剪贴板
         - read_app_log / app_info:读应用日志尾部、报应用自身状态;排查异常先看日志
+        - probe_connection:诊断 IP/域名的 DNS 解析和 TCP 端口可达性,返回地址、耗时与失败原因
 
         终端与 SFTP 工具的 session 参数填 list_sessions 给出的会话 id;不填则用当前活动终端。
 
@@ -45,6 +46,7 @@ public partial class AgentPanel : UserControl
         - 用户提到主机名字/分组/「那台 X」时,先 list_hosts 找到对应 id 再 connect_session,不要凭口述猜地址与协议。
         - 用户要求连接某台主机时,一律用 connect_session 走内置客户端;
           不要在终端里跑 mstsc、ssh、telnet 这类系统客户端代替。
+        - 排查「连不上」时先用 probe_connection 区分 DNS 与端口问题;它是本机直连诊断,失败不阻止继续 connect_session。
         - 先说要做什么,再调用工具;看到输出后再决定下一步。
         - 一次只推进一步,不要凭猜测连续下命令。
         - 命令必须能在目标 shell 里直接执行,保持单行,不要用需要交互确认的参数。
@@ -1069,7 +1071,7 @@ public partial class AgentPanel : UserControl
         // remote_set_clipboard 归剪贴板模块:必须在 remote_ 前缀分流之前认掉。
         if (name is "get_clipboard" or "set_clipboard" or "remote_set_clipboard")
             return await ClipboardTools.ExecuteAsync(call, context, ct);
-        if (name is "read_app_log" or "app_info")
+        if (name is "read_app_log" or "app_info" or "probe_connection")
             return await DiagTools.ExecuteAsync(call, context, ct);
         if (name.StartsWith("sftp_", StringComparison.Ordinal))
             return await SftpTools.ExecuteAsync(call, context, ct);

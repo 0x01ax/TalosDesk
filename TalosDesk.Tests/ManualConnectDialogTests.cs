@@ -45,6 +45,8 @@ public class ManualConnectDialogTests
         Assert.Equal(HostProtocol.Ssh, dialog.Protocol);
         Assert.Equal("active", dialog.ProtoSsh.Tag);
         Assert.Equal("22", dialog.PortBox.Text);
+        Assert.Equal(Visibility.Visible, dialog.ProbePanel.Visibility);
+        Assert.True(dialog.ProbeButton.IsEnabled);
         // SSH 才有私钥格。
         Assert.Equal(Visibility.Visible, dialog.KeyPanel.Visibility);
     });
@@ -74,6 +76,19 @@ public class ManualConnectDialogTests
     });
 
     [Fact]
+    public void EditingProbeTargetClearsStaleResult() => OnUi(() =>
+    {
+        var dialog = Make(HostProtocol.Ssh);
+        dialog.ProbeResultText.Text = "旧结果";
+        dialog.ProbeResultText.Visibility = Visibility.Visible;
+
+        dialog.HostBox.Text = "192.0.2.10";
+
+        Assert.Equal(Visibility.Collapsed, dialog.ProbeResultText.Visibility);
+        Assert.Equal("", dialog.ProbeResultText.Text);
+    });
+
+    [Fact]
     public void PresetSerialSwapsPortForBaudAndHidesCredentials() => OnUi(() =>
     {
         var dialog = Make(HostProtocol.Serial);
@@ -82,6 +97,7 @@ public class ManualConnectDialogTests
         Assert.Equal("串口", dialog.HostLabel.Text);
         Assert.Equal(Visibility.Visible, dialog.BaudPanel.Visibility);
         Assert.Equal(Visibility.Collapsed, dialog.PortPanel.Visibility);
+        Assert.Equal(Visibility.Collapsed, dialog.ProbePanel.Visibility);
         // 串口没有账号密码那一套。
         Assert.Equal(Visibility.Collapsed, dialog.UserPanel.Visibility);
         Assert.Equal(Visibility.Collapsed, dialog.SecretPanel.Visibility);
