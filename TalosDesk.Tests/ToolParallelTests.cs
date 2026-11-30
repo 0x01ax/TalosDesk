@@ -11,6 +11,7 @@ public class ToolParallelTests
     [InlineData("search_knowledge")]
     [InlineData("read_app_log")]
     [InlineData("app_info")]
+    [InlineData("probe_connection")]
     public void ParallelSafeWhitelist(string name)
     {
         Assert.True(ApprovalPolicy.IsParallelSafeTool(name));

@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using TalosDesk.Chrome;
+using TalosDesk.Net;
 
 namespace TalosDesk.Hosts;
 
@@ -11,6 +12,8 @@ namespace TalosDesk.Hosts;
 public partial class ManualConnectDialog : Window
 {
     private HostProtocol _protocol = HostProtocol.Ssh;
+    private CancellationTokenSource? _probeCts;
+    private bool _probeRunning;
 
     public string Host => HostBox.Text.Trim();
     public int Port { get; private set; } = 22;
@@ -78,6 +81,7 @@ public partial class ManualConnectDialog : Window
 
         HostLabel.Text = serial ? "串口" : "主机 / IP";
         PortPanel.Visibility = serial ? Visibility.Collapsed : Visibility.Visible;
+        ProbePanel.Visibility = serial ? Visibility.Collapsed : Visibility.Visible;
         BaudPanel.Visibility = serial ? Visibility.Visible : Visibility.Collapsed;
         SerialListPanel.Visibility = serial ? Visibility.Visible : Visibility.Collapsed;
         UserPanel.Visibility = serial || vnc ? Visibility.Collapsed : Visibility.Visible;
@@ -104,6 +108,91 @@ public partial class ManualConnectDialog : Window
             };
 
         ErrorText.Visibility = Visibility.Collapsed;
+        CancelProbe();
+        ClearProbeResult();
+    }
+
+    private void OnProbeInputChanged(object sender, TextChangedEventArgs e)
+    {
+        CancelProbe();
+        ClearProbeResult();
+    }
+
+    private async void OnProbe(object sender, RoutedEventArgs e)
+    {
+        if (_probeRunning || _protocol == HostProtocol.Serial)
+            return;
+
+        var host = Host;
+        if (host.Length == 0)
+        {
+            ShowProbeMessage("主机不能为空。", "DangerBrush");
+            return;
+        }
+
+        if (!int.TryParse(PortBox.Text.Trim(), out var port) || port is <= 0 or > 65535)
+        {
+            ShowProbeMessage("端口要是 1-65535 之间的数字。", "DangerBrush");
+            return;
+        }
+
+        CancelProbe();
+        var cts = new CancellationTokenSource();
+        _probeCts = cts;
+        _probeRunning = true;
+        ProbeButton.IsEnabled = false;
+        ShowProbeMessage("正在检测 DNS 和 TCP 端口…", "TextFaintBrush");
+
+        try
+        {
+            var result = await NetworkProbe.RunAsync(host, port, NetworkProbe.DefaultTimeoutMs, cts.Token);
+            if (cts.IsCancellationRequested || !ReferenceEquals(_probeCts, cts))
+                return;
+            ShowProbeMessage(result.Describe(),
+                result.Status == NetworkProbeStatus.Succeeded ? "TextBrush" : "DangerBrush");
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            // 用户改了地址、切了协议或关窗口:旧结果直接丢弃。
+        }
+        catch (Exception ex)
+        {
+            if (!cts.IsCancellationRequested && ReferenceEquals(_probeCts, cts))
+                ShowProbeMessage($"检测失败:{ex.Message}", "DangerBrush");
+        }
+        finally
+        {
+            if (ReferenceEquals(_probeCts, cts))
+            {
+                _probeCts = null;
+                _probeRunning = false;
+                ProbeButton.IsEnabled = true;
+            }
+            cts.Dispose();
+        }
+    }
+
+    private void CancelProbe() => _probeCts?.Cancel();
+
+    private void ClearProbeResult()
+    {
+        if (ProbeResultText is null)
+            return;
+        ProbeResultText.Text = "";
+        ProbeResultText.Visibility = Visibility.Collapsed;
+    }
+
+    private void ShowProbeMessage(string message, string brush)
+    {
+        ProbeResultText.Text = message;
+        ProbeResultText.SetResourceReference(TextBlock.ForegroundProperty, brush);
+        ProbeResultText.Visibility = Visibility.Visible;
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        CancelProbe();
+        base.OnClosed(e);
     }
 
     /// <summary>本机能看到的串口拼成一行胶囊,点一下填进口名。</summary>

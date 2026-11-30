@@ -40,7 +40,7 @@ public static class ApprovalPolicy
         "read_terminal" or "list_sessions" or "sftp_list" or "sftp_read"
         or "remote_screenshot" or "search_knowledge" or "list_knowledge"
         or "list_hosts" or "get_host" or "list_forwards"
-        or "get_clipboard" or "read_app_log" or "app_info"
+        or "get_clipboard" or "read_app_log" or "app_info" or "probe_connection"
         // 自我升级的沉淀只写本地知识库/守则库,不碰任何远端状态,
         // 风险等同写日志 —— 放行才能让助手在自动档下自主沉淀经验。
         or "save_knowledge" or "save_lesson";
@@ -50,7 +50,7 @@ public static class ApprovalPolicy
     /// sftp_read 内部有锁,并发安全;sftp_list/read_terminal/list_* 没锁或读 UI 线程状态,不并行。
     /// </summary>
     public static bool IsParallelSafeTool(string name) => name is
-        "sftp_read" or "search_knowledge" or "read_app_log" or "app_info";
+        "sftp_read" or "search_knowledge" or "read_app_log" or "app_info" or "probe_connection";
 
     /// <summary>
     /// 这次调用要不要人确认。payload 是命令文本或写入内容(危险模式用它判)。

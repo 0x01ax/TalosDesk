@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using TalosDesk.Net;
 
 namespace TalosDesk.Agent;
 
@@ -29,6 +30,18 @@ public static class DiagTools
         }
         """;
 
+    private const string ProbeSchema = """
+        {
+          "type": "object",
+          "properties": {
+            "host": { "type": "string", "description": "要诊断的主机地址(IP/域名),不要带协议、用户名或路径" },
+            "port": { "type": "integer", "description": "TCP 端口,默认 22", "minimum": 1, "maximum": 65535 },
+            "timeout_ms": { "type": "integer", "description": "总超时毫秒数,默认 3000,限制在 500-10000", "minimum": 500, "maximum": 10000 }
+          },
+          "required": ["host"]
+        }
+        """;
+
     public static readonly IReadOnlyList<ToolSpec> Specs = new[]
     {
         new ToolSpec(
@@ -39,9 +52,14 @@ public static class DiagTools
             "app_info",
             "报应用自身状态:版本、安装路径、主机/会话/转发数量、当前模型与审批档、视觉是否可用。不含任何密钥。",
             InfoSchema),
+        new ToolSpec(
+            "probe_connection",
+            "诊断主机的 DNS 解析和 TCP 端口可达性,返回解析地址、连接结果、耗时与失败原因。" +
+            "只做本机直连探测,不使用凭据、不建立协议会话,失败不阻止继续 connect_session。",
+            ProbeSchema),
     };
 
-    public static Task<string> ExecuteAsync(ToolCall call, ToolContext context, CancellationToken ct)
+    public static async Task<string> ExecuteAsync(ToolCall call, ToolContext context, CancellationToken ct)
     {
         try
         {
@@ -50,17 +68,48 @@ public static class DiagTools
                 : call.Function.Arguments);
             var args = doc.RootElement;
 
-            return Task.FromResult(call.Function.Name switch
+            return call.Function.Name switch
             {
                 "read_app_log" => ReadLog(args),
                 "app_info" => Info(context),
+                "probe_connection" => await ProbeConnection(args, ct).ConfigureAwait(false),
                 _ => $"没有这个工具: {call.Function.Name}",
-            });
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            return "已取消";
         }
         catch (Exception ex)
         {
-            return Task.FromResult($"自检操作失败: {ex.Message}");
+            return $"自检操作失败: {ex.Message}";
         }
+    }
+
+    private static async Task<string> ProbeConnection(JsonElement args, CancellationToken ct)
+    {
+        var host = args.TryGetProperty("host", out var h) ? h.GetString()?.Trim() : null;
+        if (string.IsNullOrEmpty(host))
+            return "host 不能空:给一个 IP 或域名,比如 192.0.2.10。";
+
+        var port = 22;
+        if (args.TryGetProperty("port", out var p))
+        {
+            if (!p.TryGetInt32(out port))
+                return "port 要是 1-65535 之间的整数。";
+        }
+        if (port is < 1 or > 65535)
+            return "port 要是 1-65535 之间的整数。";
+
+        var timeoutMs = NetworkProbe.DefaultTimeoutMs;
+        if (args.TryGetProperty("timeout_ms", out var t))
+        {
+            if (!t.TryGetInt32(out timeoutMs))
+                return "timeout_ms 要是毫秒数。";
+        }
+
+        var result = await NetworkProbe.RunAsync(host, port, timeoutMs, ct).ConfigureAwait(false);
+        return result.Describe();
     }
 
     private static string ReadLog(JsonElement args)
