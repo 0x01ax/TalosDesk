@@ -335,6 +335,8 @@ dotnet test TalosDesk.Tests\TalosDesk.Tests.csproj --filter FullyQualifiedName~L
 
 打包前会查进程占用:程序开着会直接报“先关掉再打包”,不会留下删一半的目录。
 
+版本号统一为 `主版本.次版本.修订号` 三段,每段 1-2 位数字,最大 `99.99.99`;例如 `1.1.0`。`1.0.100` 这类某一段超过两位数的版本号会被构建脚本拒绝。
+
 免安装目录是真自包含发布(`dotnet publish -r win-x64 --self-contained true`):
 运行时、WPF 框架程序集、`hostfxr` 连同 `TalosDesk.deps.json` 一起进目录,目标机不需要
 预装 .NET 10。

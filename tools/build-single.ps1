@@ -1,4 +1,4 @@
-# Talos Desk 单文件加固版打包。
+﻿# Talos Desk 单文件加固版打包。
 #
 #   .\tools\build-single.ps1                 版本号复用 tools/VERSION.txt
 #   .\tools\build-single.ps1 -Version 1.0.93 指定版本号
@@ -24,6 +24,9 @@ $ErrorActionPreference = 'Stop'
 $desk = Split-Path $PSScriptRoot
 $versionFile = Join-Path $PSScriptRoot 'VERSION.txt'
 if ($Version -eq '') { $Version = (Get-Content $versionFile -Raw).Trim() }
+if ($Version -notmatch '^\d{1,2}\.\d{1,2}\.\d{1,2}$') {
+    throw "版本号格式不对: '$Version'。规定为三段,每段 1-2 位数字,例如 1.1.0,最大 99.99.99。"
+}
 try { [version]$Version | Out-Null } catch { throw "版本号格式不对: '$Version'" }
 
 # 进程门禁:混淆要覆盖 bin 里的 dll,发布要删旧输出,进程占着文件就全卡住。
