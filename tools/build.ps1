@@ -30,7 +30,11 @@ $lastVersion = '0.0.0'
 if (Test-Path $versionFile) { $lastVersion = (Get-Content $versionFile -Raw).Trim() }
 if ($Version -eq '') { $Version = $lastVersion }
 
-# 版本号门禁:手工递增靠记忆,容易打错/重复/跳号 —— 让打包脚本当唯一关卡。
+# 版本号门禁:统一为三段,每段 1-2 位数字(最大 99.99.99)。
+# 旧 VERSION.txt 可能留有 1.0.100 这类历史值,只用于大小比较,不阻止新版本纠正格式。
+if ($Version -notmatch '^\d{1,2}\.\d{1,2}\.\d{1,2}$') {
+    throw "版本号格式不对: '$Version'。规定为三段,每段 1-2 位数字,例如 1.1.0,最大 99.99.99。"
+}
 try { $parsedVersion = [version]$Version } catch { throw "版本号格式不对: '$Version'" }
 try { $parsedLast = [version]$lastVersion } catch { $parsedLast = [version]'0.0.0' }
 if ($Setup -and $parsedVersion -le $parsedLast) {

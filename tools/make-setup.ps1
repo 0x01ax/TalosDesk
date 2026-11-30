@@ -13,6 +13,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+if ($Version -notmatch '^\d{1,2}\.\d{1,2}\.\d{1,2}$') {
+    throw "版本号格式不对: '$Version'。规定为三段,每段 1-2 位数字,例如 1.1.0,最大 99.99.99。"
+}
+
 $desk = Split-Path $PSScriptRoot
 $artifacts = Join-Path $desk 'artifacts'
 $work = Join-Path $artifacts '_setup'
