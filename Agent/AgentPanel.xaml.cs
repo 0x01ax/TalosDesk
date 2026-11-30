@@ -38,7 +38,7 @@ public partial class AgentPanel : UserControl
         - list_forwards / add_forward / start_forward / stop_forward / remove_forward:端口转发规则与隧道
         - get_clipboard / set_clipboard / remote_set_clipboard:本机剪贴板读写、向指定远程会话推剪贴板
         - read_app_log / app_info:读应用日志尾部、报应用自身状态;排查异常先看日志
-        - probe_connection:诊断 IP/域名的 DNS 解析和 TCP 端口可达性,返回地址、耗时与失败原因
+        - probe_connection:诊断 IP/域名的 DNS 解析、TCP 端口可达性或 UDP 响应,返回地址、耗时与失败原因;UDP 无回复表示不确定
 
         终端与 SFTP 工具的 session 参数填 list_sessions 给出的会话 id;不填则用当前活动终端。
 

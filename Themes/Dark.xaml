@@ -357,6 +357,7 @@
     <Geometry x:Key="IconCad">M2,4.5 H14 V11.5 H2 Z M4.5,7 H5.5 M7.5,7 H8.5 M10.5,7 H11.5 M5,9.5 H11</Geometry>
     <Geometry x:Key="IconProxy">M3,5 H11 A2,2 0 0 1 11,9 H5 A2,2 0 0 0 5,13 H13 M11,3 L13,5 L11,7 M3,11 L5,13 L3,15</Geometry>
     <Geometry x:Key="IconPort">M2.5,5.5 H11 M8.5,3 L11,5.5 L8.5,8 M13.5,10.5 H5 M7.5,8 L5,10.5 L7.5,13</Geometry>
+    <Geometry x:Key="IconNetwork">M2,8.5 H4.5 L6.5,4 L9.5,12 L11.5,7 L13,8.5 H14</Geometry>
     <Geometry x:Key="IconShield">M8,2.2 L13,4 V8.2 C13,11.2 10.8,13 8,14.2 C5.2,13 3,11.2 3,8.2 V4 Z</Geometry>
     <Geometry x:Key="IconLogs">M3,4 H13 M3,8 H13 M3,12 H9.5</Geometry>
     <Geometry x:Key="IconTerminal">M2.5,3.5 H13.5 V12.5 H2.5 Z M5,6.5 L7,8.5 L5,10.5 M8.5,10.5 H11</Geometry>

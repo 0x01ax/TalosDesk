@@ -12,6 +12,96 @@ namespace TalosDesk.Tests;
 public class NetworkProbeTests
 {
     [Fact]
+    public async Task DnsOnlyIpLiteralSkipsResolver()
+    {
+        var result = await NetworkProbe.ResolveAsync(
+            "127.0.0.1", NetworkProbe.DefaultTimeoutMs, CancellationToken.None,
+            (_, _) => throw new InvalidOperationException("IP 字面量不应解析 DNS"));
+
+        Assert.Equal(DnsProbeStatus.Succeeded, result.Status);
+        Assert.True(result.IsIpLiteral);
+        Assert.Equal(IPAddress.Loopback, Assert.Single(result.Addresses));
+        Assert.Contains("跳过解析", result.Describe());
+    }
+
+    [Fact]
+    public async Task DnsOnlyDeduplicatesAddresses()
+    {
+        var first = IPAddress.Parse("192.0.2.1");
+        var second = IPAddress.Parse("192.0.2.2");
+        var result = await NetworkProbe.ResolveAsync(
+            "example.test", NetworkProbe.DefaultTimeoutMs, CancellationToken.None,
+            (_, _) => Task.FromResult(new[] { first, first, second }));
+
+        Assert.Equal(DnsProbeStatus.Succeeded, result.Status);
+        Assert.Equal(new[] { first, second }, result.Addresses);
+        Assert.Contains("不连接任何端口", result.Describe());
+    }
+
+    [Fact]
+    public async Task DnsOnlyFailureIsReported()
+    {
+        var result = await NetworkProbe.ResolveAsync(
+            "missing.invalid", NetworkProbe.DefaultTimeoutMs, CancellationToken.None,
+            (_, _) => throw new SocketException((int)SocketError.HostNotFound));
+
+        Assert.Equal(DnsProbeStatus.DnsFailed, result.Status);
+        Assert.Empty(result.Addresses);
+        Assert.Contains("DNS 解析失败", result.Describe());
+    }
+
+    [Fact]
+    public async Task DnsOnlyTimeoutIsReported()
+    {
+        var result = await NetworkProbe.ResolveAsync(
+            "example.test", 1, CancellationToken.None,
+            async (_, ct) =>
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+                return Array.Empty<IPAddress>();
+            });
+
+        Assert.Equal(DnsProbeStatus.TimedOut, result.Status);
+        Assert.Contains("解析超时", result.Describe());
+    }
+
+    [Fact]
+    public async Task DnsOnlyCallerCancellationPropagates()
+    {
+        using var cts = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var task = NetworkProbe.ResolveAsync(
+            "example.test", NetworkProbe.DefaultTimeoutMs, cts.Token,
+            async (_, ct) =>
+            {
+                entered.SetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return Array.Empty<IPAddress>();
+            });
+
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+    }
+
+    [Fact]
+    public async Task DnsTimeoutIsNotReportedAsIpLiteral()
+    {
+        var result = await NetworkProbe.RunAsync(
+            "example.test", 22, 1, CancellationToken.None,
+            async (_, ct) =>
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+                return Array.Empty<IPAddress>();
+            },
+            (_, _, _) => throw new InvalidOperationException("DNS 超时后不应探测端口"));
+
+        Assert.Equal(NetworkProbeStatus.TimedOut, result.Status);
+        Assert.False(result.IsIpLiteral);
+        Assert.Contains("DNS 解析超时", result.Describe());
+    }
+
+    [Fact]
     public async Task IpLiteralSkipsDnsAndConnectsToLiteral()
     {
         IPAddress? connected = null;
