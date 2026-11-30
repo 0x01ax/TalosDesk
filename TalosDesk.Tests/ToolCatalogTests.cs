@@ -30,8 +30,10 @@ public class ToolCatalogTests
     public void LabelsComeFromTheSingleTable()
     {
         Assert.Equal("密钥", ToolCatalog.PageName(SessionTree.ToolKind.Keys));
+        Assert.Equal("网络诊断", ToolCatalog.PageName(SessionTree.ToolKind.NetworkDiagnostics));
         Assert.Equal("文件传输", ToolCatalog.PageName(SessionTree.ToolKind.Sftp));
         Assert.Equal("运行日志", ToolCatalog.SectionTitle(VaultSection.Logs));
+        Assert.Equal("网络诊断", ToolCatalog.SectionTitle(VaultSection.NetworkDiagnostics));
     }
 
     [Fact]

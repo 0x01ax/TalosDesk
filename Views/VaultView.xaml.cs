@@ -21,6 +21,7 @@ namespace TalosDesk.Views;
 public enum VaultSection
 {
     Monitor,
+    NetworkDiagnostics,
     Keys,
     Proxies,
     PortForwarding,
@@ -76,6 +77,9 @@ public partial class VaultView : UserControl
                 break;
             case VaultSection.Monitor:
                 RenderMonitorPage();
+                break;
+            case VaultSection.NetworkDiagnostics:
+                PageHost.Children.Add(new NetworkDiagnosticsView());
                 break;
             case VaultSection.Keys:
                 RenderKeysPage();

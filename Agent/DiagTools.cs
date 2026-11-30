@@ -35,7 +35,8 @@ public static class DiagTools
           "type": "object",
           "properties": {
             "host": { "type": "string", "description": "要诊断的主机地址(IP/域名),不要带协议、用户名或路径" },
-            "port": { "type": "integer", "description": "TCP 端口,默认 22", "minimum": 1, "maximum": 65535 },
+            "protocol": { "type": "string", "enum": ["dns", "tcp", "udp"], "description": "dns 只解析; tcp 测端口连通性; udp 发送探测报文并等待回复,默认 tcp" },
+            "port": { "type": "integer", "description": "TCP/UDP 端口,默认 22; protocol=dns 时忽略", "minimum": 1, "maximum": 65535 },
             "timeout_ms": { "type": "integer", "description": "总超时毫秒数,默认 3000,限制在 500-10000", "minimum": 500, "maximum": 10000 }
           },
           "required": ["host"]
@@ -54,8 +55,8 @@ public static class DiagTools
             InfoSchema),
         new ToolSpec(
             "probe_connection",
-            "诊断主机的 DNS 解析和 TCP 端口可达性,返回解析地址、连接结果、耗时与失败原因。" +
-            "只做本机直连探测,不使用凭据、不建立协议会话,失败不阻止继续 connect_session。",
+            "诊断主机的 DNS 解析、TCP 端口可达性或 UDP 响应,返回解析地址、探测结果、耗时与失败原因。" +
+            "UDP 无回复表示不确定,不能证明端口关闭。只做本机直连探测,不使用凭据、不建立协议会话,失败不阻止继续 connect_session。",
             ProbeSchema),
     };
 
@@ -92,13 +93,21 @@ public static class DiagTools
         if (string.IsNullOrEmpty(host))
             return "host 不能空:给一个 IP 或域名,比如 192.0.2.10。";
 
+        var protocol = "tcp";
+        if (args.TryGetProperty("protocol", out var protocolElement))
+        {
+            protocol = protocolElement.GetString()?.Trim().ToLowerInvariant() ?? "";
+            if (protocol is not ("dns" or "tcp" or "udp"))
+                return "protocol 只能是 dns、tcp 或 udp。";
+        }
+
         var port = 22;
-        if (args.TryGetProperty("port", out var p))
+        if (protocol != "dns" && args.TryGetProperty("port", out var p))
         {
             if (!p.TryGetInt32(out port))
                 return "port 要是 1-65535 之间的整数。";
         }
-        if (port is < 1 or > 65535)
+        if (protocol != "dns" && port is (< 1 or > 65535))
             return "port 要是 1-65535 之间的整数。";
 
         var timeoutMs = NetworkProbe.DefaultTimeoutMs;
@@ -106,6 +115,18 @@ public static class DiagTools
         {
             if (!t.TryGetInt32(out timeoutMs))
                 return "timeout_ms 要是毫秒数。";
+        }
+
+        if (protocol == "dns")
+        {
+            var dns = await NetworkProbe.ResolveAsync(host, timeoutMs, ct).ConfigureAwait(false);
+            return dns.Describe();
+        }
+
+        if (protocol == "udp")
+        {
+            var udp = await UdpProbe.RunAsync(host, port, timeoutMs, ct).ConfigureAwait(false);
+            return udp.Describe();
         }
 
         var result = await NetworkProbe.RunAsync(host, port, timeoutMs, ct).ConfigureAwait(false);

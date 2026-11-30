@@ -99,6 +99,7 @@ public partial class SessionTree : UserControl
     public enum ToolKind
     {
         Monitor,
+        NetworkDiagnostics,
         Keys,
         Proxies,
         PortForwarding,

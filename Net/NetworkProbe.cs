@@ -15,6 +15,72 @@ public static class NetworkProbe
         string host, int port, int timeoutMs = DefaultTimeoutMs, CancellationToken ct = default) =>
         RunAsync(host, port, timeoutMs, ct, Dns.GetHostAddressesAsync, ConnectTcpAsync);
 
+    public static Task<DnsProbeResult> ResolveAsync(
+        string host, int timeoutMs = DefaultTimeoutMs, CancellationToken ct = default) =>
+        ResolveAsync(host, timeoutMs, ct, Dns.GetHostAddressesAsync);
+
+    /// <summary>只解析 DNS,不探测端口。可注入解析器供确定性测试使用。</summary>
+    internal static async Task<DnsProbeResult> ResolveAsync(
+        string host,
+        int timeoutMs,
+        CancellationToken ct,
+        Func<string, CancellationToken, Task<IPAddress[]>> resolver)
+    {
+        var normalizedHost = NormalizeHost(host);
+        ArgumentNullException.ThrowIfNull(resolver);
+
+        var timeout = Math.Clamp(timeoutMs, MinTimeoutMs, MaxTimeoutMs);
+        var started = Stopwatch.StartNew();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(timeout);
+
+        if (IPAddress.TryParse(normalizedHost, out var literalAddress))
+        {
+            started.Stop();
+            return new DnsProbeResult(
+                normalizedHost, true, new[] { literalAddress! }, DnsProbeStatus.Succeeded,
+                null, started.ElapsedMilliseconds);
+        }
+
+        IPAddress[] addresses;
+        try
+        {
+            addresses = await resolver(normalizedHost, budget.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            started.Stop();
+            return new DnsProbeResult(
+                normalizedHost, false, Array.Empty<IPAddress>(), DnsProbeStatus.TimedOut,
+                "DNS 解析超时。", started.ElapsedMilliseconds);
+        }
+        catch (Exception ex) when (ex is SocketException or ArgumentException)
+        {
+            started.Stop();
+            return new DnsProbeResult(
+                normalizedHost, false, Array.Empty<IPAddress>(), DnsProbeStatus.DnsFailed,
+                $"DNS 解析失败:{ex.Message}", started.ElapsedMilliseconds);
+        }
+
+        addresses = addresses.Distinct(IPAddressComparer.Instance).ToArray();
+        if (addresses.Length == 0)
+        {
+            started.Stop();
+            return new DnsProbeResult(
+                normalizedHost, false, Array.Empty<IPAddress>(), DnsProbeStatus.DnsFailed,
+                "DNS 解析没有返回地址。", started.ElapsedMilliseconds);
+        }
+
+        started.Stop();
+        return new DnsProbeResult(
+            normalizedHost, false, addresses, DnsProbeStatus.Succeeded,
+            null, started.ElapsedMilliseconds);
+    }
+
     /// <summary>
     /// 可注入解析器与连接器的测试入口。生产调用只走上面的重载,
     /// 避免为了单测把真实 DNS/网络行为散落到各层。
@@ -56,7 +122,7 @@ public static class NetworkProbe
             }
             catch (OperationCanceledException)
             {
-                return Failure(normalizedHost, port, true, NetworkProbeStatus.TimedOut,
+                return Failure(normalizedHost, port, false, NetworkProbeStatus.TimedOut,
                     "DNS 解析超时。", started, Array.Empty<NetworkProbeAddressResult>());
             }
             catch (Exception ex) when (ex is SocketException or ArgumentException)
@@ -165,7 +231,7 @@ public static class NetworkProbe
         _ => NetworkProbeStatus.Failed,
     };
 
-    private static string NormalizeHost(string host)
+    internal static string NormalizeHost(string host)
     {
         var text = host?.Trim() ?? "";
         if (text.StartsWith('[') && text.EndsWith(']'))
@@ -189,6 +255,44 @@ public static class NetworkProbe
             x is not null && y is not null && x.Equals(y);
 
         public int GetHashCode(IPAddress obj) => obj.GetHashCode();
+    }
+}
+
+public enum DnsProbeStatus
+{
+    Succeeded,
+    DnsFailed,
+    TimedOut,
+}
+
+public sealed record DnsProbeResult(
+    string Host,
+    bool IsIpLiteral,
+    IReadOnlyList<IPAddress> Addresses,
+    DnsProbeStatus Status,
+    string? Error,
+    long ElapsedMilliseconds)
+{
+    public string Describe()
+    {
+        var lines = new List<string> { $"目标:{Host}" };
+        if (IsIpLiteral)
+        {
+            lines.Add("DNS:使用 IP 字面量,跳过解析。");
+        }
+        else if (Status == DnsProbeStatus.Succeeded)
+        {
+            lines.Add($"DNS:解析成功({string.Join("、", Addresses.Select(a => a.ToString()))}),耗时 {ElapsedMilliseconds} ms。");
+        }
+        else
+        {
+            lines.Add($"DNS:{(Status == DnsProbeStatus.TimedOut ? "解析超时" : "解析失败")}。");
+            if (!string.IsNullOrWhiteSpace(Error))
+                lines.Add($"诊断:{Error}");
+        }
+
+        lines.Add("说明:只做 DNS 解析,不连接任何端口。");
+        return string.Join(Environment.NewLine, lines);
     }
 }
 
