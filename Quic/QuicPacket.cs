@@ -46,6 +46,12 @@ public sealed class QuicHeader
 
     public int PacketNumberLength { get; init; }
 
+    /// <summary>
+    /// 短头的密钥相位位(RFC 9001 §6)。长头没有这个概念,固定为 0。
+    /// 它翻转一次就意味着对端做了一次 key update —— 再用旧密钥解就是整包 AEAD 失败。
+    /// </summary>
+    public int KeyPhase { get; init; }
+
     public ulong PacketNumber { get; init; }
 
     /// <summary>长头 length 字段的原文(包号 + 密文 + 标签)。短头为 0。</summary>
@@ -115,11 +121,12 @@ public static class QuicPacket
         ulong packetNumber,
         ReadOnlySpan<byte> frames,
         QuicPacketKeys keys,
-        int packetNumberLength = 2)
+        int packetNumberLength = 2,
+        int keyPhase = 0)
     {
         var header = new QuicWriter(64);
         // 0x40 固定位 + (kp<<2) + 包号长度。
-        header.WriteByte((byte)(0x40 | (packetNumberLength - 1)));
+        header.WriteByte((byte)(0x40 | ((keyPhase & 1) << 2) | (packetNumberLength - 1)));
         header.WriteBytes(destinationConnectionId);
 
         var packetNumberOffset = header.Length;
@@ -292,6 +299,8 @@ public static class QuicPacket
 
             work[0] ^= (byte)(mask[0] & (longHeader ? 0x0F : 0x1F));
             var packetNumberLength = (work[0] & 0x03) + 1;
+            // 解掩码后才能读到密钥相位位 —— 它被掩码盖住了。
+            var keyPhase = longHeader ? 0 : (work[0] >> 2) & 1;
 
             ulong packetNumber = 0;
             for (var i = 0; i < packetNumberLength; i++)
@@ -321,6 +330,7 @@ public static class QuicPacket
                 Token = token,
                 PacketNumberOffset = packetNumberOffset,
                 PacketNumberLength = packetNumberLength,
+                KeyPhase = keyPhase,
                 PayloadOffset = payloadOffset,
                 PayloadLength = remaining,
                 WireLength = lengthField,
@@ -339,7 +349,11 @@ public static class QuicPacket
 
             if (!opened)
             {
-                error = new QuicException($"包 {packetNumber} 的 AEAD 校验失败(密钥或包号不对)");
+                // 把「解掩码后的首字节」也带出来:密钥相位翻转(对端 key update)
+                // 与包号/密钥真错,唯一能区分的信号就是这一位的值。
+                error = new QuicException(
+                    $"包 {packetNumber} 的 AEAD 校验失败(密钥或包号不对;解掩码首字节 0x{work[0]:X2} " +
+                    $"kp={keyPhase} pnl={packetNumberLength} len={packet.Length})");
                 header = null;
                 return false;
             }

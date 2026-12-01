@@ -119,6 +119,15 @@ public sealed class Tls13Handshake
 
     public QuicPacketKeys? ServerApplicationKeys { get; private set; }
 
+    /// <summary>
+    /// 1-RTT 流量密钥的原文。密钥更新(RFC 9001 §6)只能从 secret 再派生,
+    /// 而 secret 只在握手中算得出来 —— 不留着它,对端一旦 key update
+    /// 我们就只能眼看后续所有包 AEAD 失败。
+    /// </summary>
+    public byte[]? ClientApplicationSecret { get; private set; }
+
+    public byte[]? ServerApplicationSecret { get; private set; }
+
     /// <summary>协商出来的 ALPN。</summary>
     public string NegotiatedAlpn { get; private set; } = "";
 
@@ -496,6 +505,8 @@ public sealed class Tls13Handshake
 
         ClientApplicationKeys = QuicHkdf.DerivePacketKeys(clientSecret);
         ServerApplicationKeys = QuicHkdf.DerivePacketKeys(serverAppSecret);
+        ClientApplicationSecret = clientSecret;
+        ServerApplicationSecret = serverAppSecret;
 
         // 客户端 Finished:握手级交通密钥在 ServerHello 那一步就定了,直接用它;
         // 校验值覆盖的则是「含服务端 Finished」的完整转录。
