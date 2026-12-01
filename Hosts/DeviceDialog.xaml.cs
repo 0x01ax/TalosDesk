@@ -299,7 +299,7 @@ public partial class DeviceDialog : Window
 
     private void OnCancel(object sender, RoutedEventArgs e) => DialogResult = false;
 
-    // ---- 代理档 ----
+    // ---- 代理设置 ----
 
     private void RefreshProxyButton() => ProxyButton.Content = _proxy is null
         ? "直连"
@@ -339,12 +339,12 @@ public partial class DeviceDialog : Window
         menu.Items.Add(new Separator());
         var create = new MenuItem
         {
-            Header = new TextBlock { Text = "新建代理档…" },
+            Header = new TextBlock { Text = "新建代理设置…" },
             Style = (Style)FindResource("MenuItemDark"),
         };
         create.Click += (_, _) =>
         {
-            // 在设备对话框里就地建一条,省得保存一半跑去代理档页再回来。
+            // 在设备对话框里就地建一条,省得保存一半跑去代理设置页再回来。
             if (TalosDesk.Views.ProxyDialog.TryAsk(this, null, out var created))
             {
                 _proxy = created;

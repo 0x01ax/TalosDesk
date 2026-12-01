@@ -11,7 +11,7 @@ namespace TalosDesk.Tests;
 ///
 /// 【为什么单独写一个】
 /// 应用里的路径是:SshOptions.FromDevice/FromQuick → ToConnectOptions → SftpClient.Open。
-/// 前两步会读 known_hosts、代理档这些全局状态,
+/// 前两步会读 known_hosts、代理设置这些全局状态,
 /// 单元测试里那条「裸 options」的路径覆盖不到 —— 真机上出问题的正是这一段。
 ///
 /// 默认跳过;启用后必须提供完整环境配置和预期主机指纹。
@@ -29,7 +29,7 @@ public class RealHostAppPathTests
         // 跟应用里「快捷连接条」建出来的那份一模一样,但强制使用预期指纹。
         var options = RealHostIntegration.CreateQuickSshOptions();
 
-        // 这一步会碰 known_hosts / 代理档 —— 应用里也是在这条路上出的事。
+        // 这一步会碰 known_hosts / 代理设置 —— 应用里也是在这条路上出的事。
         var connect = options.ToConnectOptions();
         _out.WriteLine($"host={connect.Host} port={connect.Port} user={connect.User} " +
                        $"verify={connect.VerifyHostKey} fp={connect.KnownFingerprint ?? "(空)"}");

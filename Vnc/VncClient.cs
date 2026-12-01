@@ -117,7 +117,7 @@ public sealed class VncClient : IRemoteSession
     /// 连一台 VNC 服务端并完成握手。失败直接抛 VncException,消息可以直接给用户看。
     /// 返回时画面还没到,读线程已经起来了。
     /// </summary>
-    /// <param name="proxy">设备挂的代理档。为空直连;给了就走 SOCKS5 / HTTP CONNECT / 跳板机。</param>
+    /// <param name="proxy">设备挂的代理设置。为空直连;给了就走 SOCKS5 / HTTP CONNECT / 跳板机。</param>
     public static VncClient Connect(string host, int port, string password, Action<string> log,
         ProxyRecord? proxy = null)
     {

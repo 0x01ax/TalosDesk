@@ -268,6 +268,40 @@ public class SettingsTests
         Assert.Equal("sensenova-6.8-flash", ep.Model);
     }
 
+    // ---- 模型请求的出网代理 ----
+
+    [Fact]
+    public void ProviderProxyOverridesGlobalAndCanForceDirect()
+    {
+        // 海外中转站与国内直连可达的厂商会同时存在,所以要有「全局默认 + 厂商覆盖」。
+        var settings = new Settings { ProxyId = "global-1" };
+        var entry = new ProviderSettings();
+
+        Assert.Equal("global-1", settings.ResolveProxyId("openai", entry)); // 没选就跟随全局
+
+        entry.ProxyId = "own-1";
+        Assert.Equal("own-1", settings.ResolveProxyId("openai", entry)); // 这一家单走一条
+
+        entry.ProxyId = Settings.DirectProxyId;
+        Assert.Equal("", settings.ResolveProxyId("openai", entry)); // 全局有代理,这一家强制直连
+
+        settings.ProxyId = "";
+        Assert.Equal("", settings.ResolveProxyId("openai", new ProviderSettings()));
+    }
+
+    [Fact]
+    public void ProxySelectionSurvivesRoundTrip()
+    {
+        var settings = WithProvider("openai", "sk-1", "gpt-x");
+        settings.ProxyId = "global-1";
+        settings.Providers["openai"].ProxyId = "own-1";
+
+        var loaded = Settings.FromJson(settings.ToJson());
+
+        Assert.Equal("global-1", loaded.ProxyId);
+        Assert.Equal("own-1", loaded.Providers["openai"].ProxyId);
+    }
+
     [Fact]
     public void SaveIsAtomicAndLeavesNoTempFile()
     {

@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using TalosDesk.Hosts;
+using TalosDesk.Tunnel;
 using Path = System.Windows.Shapes.Path;
 
 namespace TalosDesk.Views;
@@ -23,7 +24,7 @@ public enum VaultSection
     Monitor,
     NetworkDiagnostics,
     Keys,
-    Proxies,
+    ProxySettings,
     PortForwarding,
     KnownHosts,
     Logs,
@@ -54,7 +55,16 @@ public partial class VaultView : UserControl
 
         // 转发隧道在后台建连/断开,状态回来说不准用户正停在这一页,统一由它重画。
         ForwardRunner.Instance.Changed += OnForwardStateChanged;
+
+        // 订阅在后台线程上拉取,回来时可能正停在其他页;只在这一页才重画。
+        SubscriptionSync.Changed += OnSubscriptionChanged;
     }
+
+    private void OnSubscriptionChanged() => Dispatcher.BeginInvoke(() =>
+    {
+        if (CurrentSection == VaultSection.ProxySettings)
+            RefreshProxySettings();
+    });
 
     // ---- 导航 ----
 
@@ -84,8 +94,8 @@ public partial class VaultView : UserControl
             case VaultSection.Keys:
                 RenderKeysPage();
                 break;
-            case VaultSection.Proxies:
-                RenderProxiesPage();
+            case VaultSection.ProxySettings:
+                RenderProxySettingsPage();
                 break;
             case VaultSection.PortForwarding:
                 RenderForwardsPage();
@@ -138,10 +148,11 @@ public partial class VaultView : UserControl
                     RefreshForwards();
             }));
         }
-        else if (CurrentSection == VaultSection.Proxies)
+        else if (CurrentSection == VaultSection.ProxySettings)
         {
             AddCountPill(left, ProxyStore.Instance.Proxies.Count);
-            right.Children.Add(BuildPrimaryButton("新建代理档", "IconPlus", AddProxy));
+            right.Children.Add(BuildGhostButton("导入订阅", AddSubscription));
+            right.Children.Add(BuildPrimaryButton("新建代理", "IconPlus", AddProxy));
         }
 
         ToolbarHost.Children.Add(left);

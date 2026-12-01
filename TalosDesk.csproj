@@ -73,6 +73,9 @@
         <!-- SSH 探针(tools\probe-ssh)同样从源码链接改成了 ProjectReference,
              SshAgentClient/SshAgentKey 等 internal 成员靠这条取得同等可见性。 -->
         <InternalsVisibleTo Include="sshprobe" />
+        <!-- 订阅验收探针(tools\probe-sub):要 AppLog.Redirect 把日志隔离到临时文件,
+             不往用户真实日志里塞探针输出的报文。 -->
+        <InternalsVisibleTo Include="subprobe" />
   </ItemGroup>
 
 </Project>

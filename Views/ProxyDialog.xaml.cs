@@ -2,12 +2,13 @@ using System.Windows;
 using System.Windows.Controls;
 using TalosDesk.Chrome;
 using TalosDesk.Hosts;
+using TalosDesk.Tunnel;
 
 namespace TalosDesk.Views;
 
 /// <summary>
-/// 新建 / 编辑一份代理档。三类中间站共用一个窗口,按类型只显示用得上的字段 ——
-/// 分成三个对话框会让"改主意换个类型"变成关掉再开。
+/// 新建 / 编辑一份代理设置。四种中间站共用一个窗口,按类型只显示用得上的字段 ——
+/// 分成四个对话框会让"改主意换个类型"变成关掉再开。
 /// </summary>
 public partial class ProxyDialog : Window
 {
@@ -29,7 +30,7 @@ public partial class ProxyDialog : Window
         _kind = _proxy.Kind;
         _device = DeviceStore.Instance.Devices.FirstOrDefault(d => d.Id == _proxy.DeviceId);
 
-        Title = existing is null ? "新建代理档" : "编辑代理档";
+        Title = existing is null ? "新建代理设置" : "编辑代理设置";
         NameBox.Text = _proxy.Name;
         HostBox.Text = _proxy.Host;
         PortBox.Text = (_proxy.Port == 0 ? _proxy.DefaultPort : _proxy.Port).ToString();
@@ -45,24 +46,15 @@ public partial class ProxyDialog : Window
         Loaded += (_, _) => NameBox.Focus();
     }
 
-    private static ProxyRecord Clone(ProxyRecord source) => new()
-    {
-        Id = source.Id,
-        Name = source.Name,
-        Kind = source.Kind,
-        DeviceId = source.DeviceId,
-        Host = source.Host,
-        Port = source.Port,
-        User = source.User,
-        PasswordCipher = source.PasswordCipher,
-        Note = source.Note,
-    };
+    private static ProxyRecord Clone(ProxyRecord source) => source.Clone();
 
     private void OnPickJump(object sender, RoutedEventArgs e) => SetKind(ProxyKind.Jump);
 
     private void OnPickSocks(object sender, RoutedEventArgs e) => SetKind(ProxyKind.Socks5);
 
     private void OnPickHttp(object sender, RoutedEventArgs e) => SetKind(ProxyKind.Http);
+
+    private void OnPickTunnel(object sender, RoutedEventArgs e) => SetKind(ProxyKind.Tunnel);
 
     private void SetKind(ProxyKind kind)
     {
@@ -73,25 +65,68 @@ public partial class ProxyDialog : Window
     private void ApplyKind()
     {
         var jump = _kind == ProxyKind.Jump;
+        var tunnel = _kind == ProxyKind.Tunnel;
+
         JumpButton.Tag = jump ? "active" : null;
         SocksButton.Tag = _kind == ProxyKind.Socks5 ? "active" : null;
         HttpButton.Tag = _kind == ProxyKind.Http ? "active" : null;
+        TunnelButton.Tag = tunnel ? "active" : null;
 
         JumpPanel.Visibility = jump ? Visibility.Visible : Visibility.Collapsed;
-        SocketPanel.Visibility = jump ? Visibility.Collapsed : Visibility.Visible;
+        SocketPanel.Visibility = jump || tunnel ? Visibility.Collapsed : Visibility.Visible;
+        TunnelPanel.Visibility = tunnel ? Visibility.Visible : Visibility.Collapsed;
 
-        if (!jump && string.IsNullOrWhiteSpace(PortBox.Text))
+        if (!jump && !tunnel && string.IsNullOrWhiteSpace(PortBox.Text))
             PortBox.Text = _proxy.DefaultPort.ToString();
+
+        if (tunnel)
+            TunnelDetail.Text = DescribeNode(_proxy.Node);
 
         HintText.Text = _kind switch
         {
             ProxyKind.Jump =>
-                "先登到这台设备,再用它的 SSH 通道往目标拨。跳板设备自己也可以挂代理档,多跳就是这样串起来的。",
+                "先登到这台设备,再用它的 SSH 通道往目标拨。跳板设备自己也可以挂代理设置,多跳就是这样串起来的。",
             ProxyKind.Socks5 =>
                 "只做 SOCKS5 的 CONNECT,不走 UDP。私有代理要用户名密码的话填在下面两格。",
+            ProxyKind.Tunnel =>
+                "节点参数由订阅导入,这个窗口只改名字与备注。要换节点请在「代理设置」里重新导入订阅;" +
+                "改成其他类型会丢掉这个节点的参数。",
             _ =>
                 "只做 HTTP CONNECT 隧道,不转发普通 HTTP 请求。代理要认证时填用户名与密码(Basic)。",
         };
+    }
+
+    private static string DescribeNode(TunnelNode? node)
+    {
+        if (node is null)
+            return "(这条设置里没有节点参数 —— 重新导入订阅,或删掉它重建)";
+
+        var lines = new List<string>
+        {
+            $"协议    {node.ProtocolName}",
+            $"传输    {node.TransportName}",
+            $"地址    {node.Endpoint}",
+            $"加密    {(node.Method.Length > 0 ? node.Method : "—")}",
+        };
+
+        if (node.Sni.Length > 0)
+            lines.Add($"SNI     {node.Sni}");
+        if (node.Path.Length > 0)
+            lines.Add($"路径    {node.Path}");
+        if (node.ServiceName.Length > 0)
+            lines.Add($"服务名  {node.ServiceName}");
+
+        if (node.SourceId.Length > 0)
+        {
+            var source = SubscriptionStore.Instance.Find(node.SourceId);
+            lines.Add($"来源    {source?.DisplayName ?? "(订阅已删除)"}");
+        }
+
+        var problem = TunnelRules.Unusable(node);
+        if (problem is not null)
+            lines.Add($"不可用  {problem}");
+
+        return string.Join("\n", lines);
     }
 
     private void RefreshDeviceButton()
@@ -137,7 +172,16 @@ public partial class ProxyDialog : Window
 
     private void OnSave(object sender, RoutedEventArgs e)
     {
-        if (_kind == ProxyKind.Jump)
+        if (_kind == ProxyKind.Tunnel)
+        {
+            if (_proxy.Node is null)
+            {
+                MessageBox.Show(this, "这条设置里没有节点参数,先在「代理设置」里导入订阅再来改名字。",
+                    "没有节点", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+        else if (_kind == ProxyKind.Jump)
         {
             if (_device is null)
             {
@@ -146,13 +190,13 @@ public partial class ProxyDialog : Window
                 return;
             }
 
-            // 最直接的一环:这条代理档已经被某台设备用着,又让它去跳那台设备自己。
+            // 最直接的一环:这条代理设置已经被某台设备用着,又让它去跳那台设备自己。
             var selfLoop = DeviceStore.Instance.Devices
                 .FirstOrDefault(d => d.ProxyId == _proxy.Id && d.Id == _device.Id);
             if (selfLoop is not null)
             {
                 MessageBox.Show(this,
-                    $"「{DisplayName(selfLoop)}」正在用这条代理档,不能让它再经自己跳。换一台跳板设备。",
+                    $"「{DisplayName(selfLoop)}」正在用这条代理设置,不能让它再经自己跳。换一台跳板设备。",
                     "成了个环", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
@@ -177,27 +221,47 @@ public partial class ProxyDialog : Window
         }
 
         _proxy.Kind = _kind;
-        _proxy.DeviceId = _kind == ProxyKind.Jump ? _device!.Id : "";
-        _proxy.Host = _kind == ProxyKind.Jump ? "" : HostBox.Text.Trim();
-        _proxy.Port = _kind == ProxyKind.Jump
-            ? 22
-            : int.Parse(PortBox.Text.Trim());
-        _proxy.User = _kind == ProxyKind.Jump ? "" : UserBox.Text.Trim();
+
+        if (_kind == ProxyKind.Tunnel)
+        {
+            // 节点参数原样留着,只改名。从别的类型转过来时没有节点,这里会保持 null,
+            // 上面的校验已经拦住了那种情况。
+            _proxy.DeviceId = "";
+            _proxy.Host = "";
+            _proxy.Port = _proxy.Node?.Port ?? 443;
+            _proxy.User = "";
+        }
+        else
+        {
+            // 换类型就把节点丢掉:留着会让另一条协议拿着别人的参数去拨,比丢更危险。
+            _proxy.Node = null;
+            _proxy.DeviceId = _kind == ProxyKind.Jump ? _device!.Id : "";
+            _proxy.Host = _kind == ProxyKind.Jump ? "" : HostBox.Text.Trim();
+            _proxy.Port = _kind == ProxyKind.Jump
+                ? 22
+                : int.Parse(PortBox.Text.Trim());
+            _proxy.User = _kind == ProxyKind.Jump ? "" : UserBox.Text.Trim();
+        }
 
         // 留空 = 不改:编辑时不该因为没重新输入就把已存密码抹掉。
+        // 隧道节点的口令在节点参数里,这一格对它没意义。
         var typed = PasswordBox.Password;
-        if (typed.Length > 0)
+        if (typed.Length > 0 && _kind != ProxyKind.Tunnel)
             _proxy.WritePassword(typed);
 
         var name = NameBox.Text.Trim();
-        _proxy.Name = name.Length > 0 ? name : $"{_proxy.KindName} {_proxy.Endpoint}";
+        _proxy.Name = name.Length > 0
+            ? name
+            : _kind == ProxyKind.Tunnel
+                ? $"{_proxy.Node!.ProtocolName} {_proxy.Node.Endpoint}"
+                : $"{_proxy.KindName} {_proxy.Endpoint}";
 
         DialogResult = true;
     }
 
     private void OnCancel(object sender, RoutedEventArgs e) => DialogResult = false;
 
-    /// <summary>弹出对话框;确认时把代理档写进清单并返回 true。</summary>
+    /// <summary>弹出对话框;确认时把代理设置写进清单并返回 true。</summary>
     public static bool TryAsk(Window? owner, ProxyRecord? existing, out ProxyRecord proxy)
     {
         var dialog = new ProxyDialog(existing) { Owner = owner };

@@ -36,7 +36,7 @@ internal static class Socks5
             case 0xFF:
                 throw new SshException(hasUser
                     ? $"SOCKS5 代理 {where} 不接受无认证,也不接受用户名密码"
-                    : $"SOCKS5 代理 {where} 要求认证,请在这条代理档里填用户名和密码");
+                    : $"SOCKS5 代理 {where} 要求认证,请在这条代理设置里填用户名和密码");
 
             default:
                 throw new SshException($"SOCKS5 代理 {where} 选了不支持的认证方法 0x{greeting[1]:X2}");

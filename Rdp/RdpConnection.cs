@@ -27,7 +27,7 @@ public sealed class RdpConnectOptions
     public int TimeoutSeconds { get; init; } = 10;
 
     /// <summary>
-    /// 连路:设备挂了代理档就把它传进来,为空就是直连。
+    /// 连路:设备挂了代理设置就把它传进来,为空就是直连。
     ///
     /// RDP 不关心代理是 SOCKS5、HTTP CONNECT 还是跳板机 —— 拿到一条流之后
     /// X.224 / TLS / MCS 全跑在它上面,和直连时没有区别。代理语义只在这一处收口,

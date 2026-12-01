@@ -103,7 +103,7 @@ public sealed class TelnetSession : ITerminalSession
         }
     }
 
-    /// <param name="proxy">设备挂的代理档。网络设备的 Console server 常在跳板后面,
+    /// <param name="proxy">设备挂的代理设置。网络设备的 Console server 常在跳板后面,
     /// 所以 telnet 也走同一条连路,不另开一条直连。</param>
     public TelnetSession(string host, int port, int cols, int rows, Action<string> log,
         ProxyRecord? proxy = null)

@@ -7,7 +7,7 @@ namespace TalosDesk.Hosts;
 ///
 /// 【为什么要有这个类型】
 /// 终端会话和 SFTP 文件面板是**两条独立的连接**,但它们必须用**同一套凭据**:
-/// 同一台机器、同一个用户、同一个密码/私钥、同一个代理档。
+/// 同一台机器、同一个用户、同一个密码/私钥、同一个代理设置。
 ///
 /// 以前这些参数散在各个方法签名里,终端那边一份、SFTP 那边又一份 ——
 /// 迟早有一处漏掉某个参数(最典型的就是私钥密码),结果就是
@@ -44,7 +44,7 @@ public sealed record SshOptions
     /// <summary>严格模式下 UI 连接提供指纹确认;Agent 等无 UI 路径保持 null。</summary>
     public Func<HostKeyVerification, bool>? HostKeyAcceptor { get; init; }
 
-    /// <summary>连路要经过的代理档。空就是直连。</summary>
+    /// <summary>连路要经过的代理设置。空就是直连。</summary>
     public ProxyRecord? Proxy { get; init; }
 
     /// <summary>

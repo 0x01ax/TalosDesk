@@ -131,11 +131,11 @@ public class DiagToolsTests
     [Fact]
     public async Task ProbeConnectionRejectsUnknownProxyInsteadOfSilentlyGoingDirect()
     {
-        // 代理档写错时不能默默直连:那样模型会把「直连通了」当成「经代理通了」。
+        // 代理设置写错时不能默默直连:那样模型会把「直连通了」当成「经代理通了」。
         var result = await DiagTools.ExecuteAsync(
             Probe("""{"host":"127.0.0.1","proxy_id":"没有这一条"}"""),
             Context(), CancellationToken.None);
 
-        Assert.Contains("找不到代理档", result);
+        Assert.Contains("找不到代理设置", result);
     }
 }

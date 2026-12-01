@@ -254,6 +254,21 @@
                 <TextBlock x:Name="ThinkingHint" FontSize="11" TextWrapping="Wrap" Margin="0,5,0,0"
                            Foreground="{DynamicResource TextFaintBrush}" />
 
+                <!-- 出网代理:海外中转站往往要经代理,国内厂商直连更快,所以厂商级能单独覆盖全局。 -->
+                <TextBlock Text="这家走哪条代理" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
+                <ComboBox x:Name="ProviderProxyBox" Style="{StaticResource FieldCombo}"
+                          ItemContainerStyle="{StaticResource FieldComboItem}"
+                          SelectionChanged="OnProviderProxyChanged">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                        </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                </ComboBox>
+                <TextBlock Text="海外中转站常需要经代理才能连上;国内厂商直连更快。选「跟随全局」就按下面的默认设置。"
+                           FontSize="11" TextWrapping="Wrap" Margin="0,5,0,0"
+                           Foreground="{DynamicResource TextFaintBrush}" />
+
                 <TextBlock Text="审批模式" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
                 <ComboBox x:Name="ApprovalBox" Style="{StaticResource FieldCombo}"
                           ItemContainerStyle="{StaticResource FieldComboItem}"
@@ -271,6 +286,19 @@
                          HorizontalAlignment="Left" />
                 <TextBlock Text="1–64,默认 24。耗尽时模型会总结进度收尾,不会戛然而止。" FontSize="11"
                            Margin="0,5,0,0" Foreground="{DynamicResource TextFaintBrush}" />
+
+                <TextBlock Text="模型请求的默认代理" Style="{StaticResource SectionLabel}" Margin="0,18,0,6" />
+                <ComboBox x:Name="GlobalProxyBox" Style="{StaticResource FieldCombo}"
+                          ItemContainerStyle="{StaticResource FieldComboItem}"
+                          SelectionChanged="OnGlobalProxyChanged">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                        </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                </ComboBox>
+                <TextBlock x:Name="GlobalProxyHint" FontSize="11" TextWrapping="Wrap" Margin="0,5,0,0"
+                           Foreground="{DynamicResource TextFaintBrush}" />
 
                 <!-- 视觉模型:可折叠,不配则 RDP/VNC 操作工具禁用 -->
                 <TextBlock x:Name="VisionHeader" Text="视觉模型(可选,点击展开)"

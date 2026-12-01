@@ -16,6 +16,7 @@ using TalosDesk.Remote;
 using TalosDesk.Sessions;
 using TalosDesk.Terminal;
 using TalosDesk.Theming;
+using TalosDesk.Tunnel;
 using TalosDesk.Views;
 using TalosDesk.Vnc;
 
@@ -123,6 +124,11 @@ public partial class MainWindow : Window
         KeyStore.Instance.Load();
         ForwardStore.Instance.Load();
         ProxyStore.Instance.Load();
+        SubscriptionStore.Instance.Load();
+
+        // 订阅巡检每分钟后按各源自定的间隔与退避时间判断要不要拉。
+        // 起在这里而不是 App.OnStartup:巡检本身不改界面,但入库后要重画订阅卡片。
+        SubscriptionSync.Start();
 
         // 界面偏好要早于界面创建:主题决定颜色,字号决定终端格子大小。
         AppPreferences.Load();

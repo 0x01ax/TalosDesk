@@ -60,7 +60,7 @@ internal static class HostPeek
         // ---- 身:关键字段 ----
         panel.Children.Add(Field("协议", device.ProtocolName));
 
-        // 挂了代理档才单独占一行:直连是默认,不必每台都提醒一遍。
+        // 挂了代理设置才单独占一行:直连是默认,不必每台都提醒一遍。
         if (device.Protocol == HostProtocol.Ssh && ProxyStore.Instance.Find(device.ProxyId) is { } route)
             panel.Children.Add(Field("连路", $"经{route.KindName} {route.Endpoint}"));
 

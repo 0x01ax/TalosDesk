@@ -4,13 +4,14 @@ using System.Net.Sockets;
 using System.Text;
 using TalosDesk.Hosts;
 using TalosDesk.Net;
+using TalosDesk.Tunnel;
 
 namespace TalosDesk.Ssh;
 
 /// <summary>
-/// 按代理档把连接铺到目标跟前。
+/// 按代理设置把连接铺到目标跟前。
 ///
-/// 跳板机是拿另一台设备的 SSH 连接开一条 direct-tcpip 通道,而那条设备自己也可以挂代理档,
+/// 跳板机是拿另一台设备的 SSH 连接开一条 direct-tcpip 通道,而那条设备自己也可以挂代理设置,
 /// 于是多跳是递归出来的,不需要"第几跳"这种字段。成环在建立时检测。
 ///
 /// 出口只有一个(返回 HostLink),所以 SSH / RDP / VNC / Telnet 共用这一份代理语义,
@@ -26,7 +27,7 @@ public static class ProxyConnector
 
     /// <summary>
     /// 协议无关的入口:RDP / VNC / Telnet 都从这里拿连路。
-    /// proxy 为空就是直连,给了就按代理档铺(SOCKS5 / HTTP CONNECT / 跳板机,可多跳)。
+    /// proxy 为空就是直连,给了就按代理设置铺(SOCKS5 / HTTP CONNECT / 跳板机,可多跳)。
     /// </summary>
     public static HostLink Connect(string host, int port, TimeSpan timeout, ProxyRecord? proxy,
         Action<string>? log = null, CancellationToken token = default,
@@ -42,7 +43,7 @@ public static class ProxyConnector
 
     /// <summary>
     /// 顺着 ProxyId / DeviceId 把整条链走一遍,只读数据,不建连接。
-    /// 每跳都要落到一台设备上,所以设备一旦重复就是环,不用另外记代理档。
+    /// 每跳都要落到一台设备上,所以设备一旦重复就是环,不用另外记代理设置。
     /// </summary>
     private static void CheckChain(ProxyRecord? start)
     {
@@ -53,7 +54,7 @@ public static class ProxyConnector
         {
             var device = FindJumpDevice(proxy);
             if (!visited.Add(device.Id))
-                throw new SshException($"跳板链成环了:又回到了「{device.Name}」,请检查代理档之间的引用");
+                throw new SshException($"跳板链成环了:又回到了「{device.Name}」,请检查代理设置之间的引用");
 
             proxy = ProxyStore.Instance.Find(device.ProxyId);
         }
@@ -70,8 +71,32 @@ public static class ProxyConnector
             ProxyKind.Jump => ViaJump(proxy, host, port, timeout, log, chain, token, hostKeyAcceptor),
             ProxyKind.Socks5 => ViaSocks5(proxy, host, port, timeout, token),
             ProxyKind.Http => ViaHttpProxy(proxy, host, port, timeout, token),
+            ProxyKind.Tunnel => ViaTunnel(proxy, host, port, timeout, token),
             _ => throw new SshException($"不认识的代理类型 {proxy.Kind}"),
         };
+    }
+
+    // ---- 订阅节点隧道 ----
+
+    /// <summary>
+    /// 订阅节点:协议握手交给 Tunnel 层,这里只把它接进同一条连路。
+    /// 于是 SSH / RDP / VNC / Telnet / 诊断 / Agent 模型请求全都自动获得支持。
+    /// </summary>
+    private static HostLink ViaTunnel(ProxyRecord proxy, string host, int port, TimeSpan timeout, CancellationToken token)
+    {
+        var node = proxy.Node
+            ?? throw new SshException($"代理设置「{proxy.DisplayName}」里没有节点参数,请重新导入订阅");
+
+        try
+        {
+            var stream = TunnelRegistry.Open(node, host, port, timeout, token);
+            return new HostLink(stream, $"经 {node.ProtocolName} {node.Endpoint}", stream);
+        }
+        catch (TunnelException ex)
+        {
+            // 上层只认 SshException(它是所有连路失败的统一形状),在这里换一下。
+            throw new SshException(ex.Message, ex);
+        }
     }
 
     // ---- 直连 ----
@@ -201,7 +226,7 @@ public static class ProxyConnector
 
     private static DeviceRecord FindJumpDevice(ProxyRecord proxy) =>
         DeviceStore.Instance.Devices.FirstOrDefault(d => d.Id == proxy.DeviceId)
-        ?? throw new SshException($"代理档「{proxy.DisplayName}」的跳板设备已经不在主机清单里了,请重新选一台");
+        ?? throw new SshException($"代理设置「{proxy.DisplayName}」的跳板设备已经不在主机清单里了,请重新选一台");
 
     private static HostLink ViaJump(ProxyRecord proxy, string host, int port, TimeSpan timeout, Action<string>? log,
         HashSet<string> chain, CancellationToken token, Func<HostKeyVerification, bool>? hostKeyAcceptor)
@@ -211,7 +236,7 @@ public static class ProxyConnector
         // CheckChain 已经读过一遍了,这里是运行时护栏:设备清单在长命进程里会被改,
         // 真递归下去时再挡一次,免得两条路有一头漏掉。
         if (!chain.Add(device.Id))
-            throw new SshException($"跳板链成环了:又回到了「{device.Name}」,请检查代理档之间的引用");
+            throw new SshException($"跳板链成环了:又回到了「{device.Name}」,请检查代理设置之间的引用");
 
         try
         {
@@ -228,7 +253,7 @@ public static class ProxyConnector
                 VerifyHostKey = device.VerifyHostKey,
                 KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
                 HostKeyAcceptor = hostKeyAcceptor,
-                // 跳板机自己也能挂代理档 —— 多跳就是这里递归出来的
+                // 跳板机自己也能挂代理设置 —— 多跳就是这里递归出来的
                 Proxy = ProxyStore.Instance.Find(device.ProxyId),
                 Timeout = timeout,
             };

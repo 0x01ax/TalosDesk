@@ -15,7 +15,7 @@ public sealed class SshConnectOptions
     public string User { get; init; } = "";
     public string Password { get; init; } = "";
 
-    /// <summary>连路要经过的代理档。空就是直连。</summary>
+    /// <summary>连路要经过的代理设置。空就是直连。</summary>
     public ProxyRecord? Proxy { get; init; }
 
     /// <summary>私钥文件路径。给了就先试公钥认证;解析或口令失败不会回退账户密码。</summary>

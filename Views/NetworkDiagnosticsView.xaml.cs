@@ -72,7 +72,7 @@ public partial class NetworkDiagnosticsView : UserControl
 
     private ProxyRecord? SelectedProxy => (ViaBox.SelectedItem as ProbeViaOption)?.Proxy;
 
-    /// <summary>代理档是全局清单,页面每次进来都重建一份,免得看到已经删掉的路。</summary>
+    /// <summary>代理设置是全局清单,页面每次进来都重建一份,免得看到已经删掉的路。</summary>
     private void LoadViaOptions()
     {
         var options = new List<ProbeViaOption> { new("直连", null) };
@@ -774,7 +774,7 @@ public partial class NetworkDiagnosticsView : UserControl
     }
 }
 
-/// <summary>连路下拉的一项:直连(Proxy 为 null)或一条代理档。</summary>
+/// <summary>连路下拉的一项:直连(Proxy 为 null)或一条代理设置。</summary>
 internal sealed class ProbeViaOption
 {
     public ProbeViaOption(string label, ProxyRecord? proxy)

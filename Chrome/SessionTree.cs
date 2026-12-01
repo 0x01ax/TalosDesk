@@ -25,7 +25,7 @@ namespace TalosDesk.Chrome;
 /// 选中树上的一项,右边的内容区就跟着换。
 ///
 /// 【★ 工具不再在树里】
-/// 工具(监控/密钥/代理档/…)原来排在树底,10 项要滚动才看得全,
+/// 工具(监控/密钥/代理设置/…)原来排在树底,10 项要滚动才看得全,
 /// 而且跟会话、主机混在一棵树上,层级不对。2026-11 起挪到顶栏横幅,
 /// 工具是横向的,横幅就是横向的位置。树现在只管「会话」和「主机」。
 ///
@@ -101,7 +101,7 @@ public partial class SessionTree : UserControl
         Monitor,
         NetworkDiagnostics,
         Keys,
-        Proxies,
+        ProxySettings,
         PortForwarding,
         KnownHosts,
         Logs,
