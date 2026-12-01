@@ -11,7 +11,8 @@ public partial class PromptDialog : Window
 {
     public string Value => Input.Text.Trim();
 
-    private PromptDialog(string title, string caption, string initial, string confirmText, string hint)
+    // internal 是给测试留的缝:唯一入口仍是 Ask(),外部代码走不进来。
+    internal PromptDialog(string title, string caption, string initial, string confirmText, string hint)
     {
         InitializeComponent();
 
