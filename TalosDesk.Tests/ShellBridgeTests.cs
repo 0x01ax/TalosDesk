@@ -94,7 +94,7 @@ public class ShellBridgeTests
         }
         finally
         {
-            Directory.Delete(dir, true);
+            TempClean.Delete(dir);
         }
     }
 }
