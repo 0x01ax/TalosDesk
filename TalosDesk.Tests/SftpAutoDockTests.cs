@@ -316,7 +316,7 @@ internal sealed class StubSftp : IDisposable
         }
         catch (Exception ex)
         {
-            try { Directory.Delete(root, true); } catch (Exception) { }
+            TempClean.Delete(root);
             throw new InvalidOperationException("无法启动本机 Python 假 SFTP 服务端", ex);
         }
 
@@ -358,6 +358,7 @@ internal sealed class StubSftp : IDisposable
         try { _process.WaitForExit(3000); } catch (Exception) { }
         _process.Dispose();
 
-        try { Directory.Delete(_root, true); } catch (Exception) { }
+        // 进程刚死时 python 还攥着 port.txt,一次性删会抛 IOException 漏目录。
+        TempClean.Delete(_root);
     }
 }

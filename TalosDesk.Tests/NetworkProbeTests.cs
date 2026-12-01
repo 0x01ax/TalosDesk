@@ -39,6 +39,31 @@ public class NetworkProbeTests
     }
 
     [Fact]
+    public async Task AddressFamilyFilterKeepsOnlyThatFamily()
+    {
+        var v4 = IPAddress.Parse("192.0.2.9");
+        var v6 = IPAddress.Parse("2001:db8::9");
+        var result = await NetworkProbe.ResolveAsync(
+            "example.test", NetworkProbe.DefaultTimeoutMs, CancellationToken.None,
+            (_, _) => Task.FromResult(new[] { v6, v4 }), AddressFamily.InterNetwork);
+
+        Assert.Equal(DnsProbeStatus.Succeeded, result.Status);
+        Assert.Equal(new[] { v4 }, result.Addresses);
+    }
+
+    [Fact]
+    public async Task MissingAddressFamilyIsAFailureNotAnEmptySuccess()
+    {
+        var v6 = IPAddress.Parse("2001:db8::9");
+        var result = await NetworkProbe.ResolveAsync(
+            "example.test", NetworkProbe.DefaultTimeoutMs, CancellationToken.None,
+            (_, _) => Task.FromResult(new[] { v6 }), AddressFamily.InterNetwork);
+
+        Assert.Equal(DnsProbeStatus.DnsFailed, result.Status);
+        Assert.Contains("IPv4", result.Error);
+    }
+
+    [Fact]
     public async Task DnsOnlyFailureIsReported()
     {
         var result = await NetworkProbe.ResolveAsync(

@@ -35,9 +35,11 @@ public static class DiagTools
           "type": "object",
           "properties": {
             "host": { "type": "string", "description": "要诊断的主机地址(IP/域名),不要带协议、用户名或路径" },
-            "protocol": { "type": "string", "enum": ["dns", "tcp", "udp"], "description": "dns 只解析; tcp 测端口连通性; udp 发送探测报文并等待回复,默认 tcp" },
-            "port": { "type": "integer", "description": "TCP/UDP 端口,默认 22; protocol=dns 时忽略", "minimum": 1, "maximum": 65535 },
-            "timeout_ms": { "type": "integer", "description": "总超时毫秒数,默认 3000,限制在 500-10000", "minimum": 500, "maximum": 10000 }
+            "protocol": { "type": "string", "enum": ["dns", "tcp", "udp", "tracepath"], "description": "dns 只解析; tcp 测端口连通性; udp 发送探测报文并等待回复; tracepath 逐跳路径与路径 MTU; 默认 tcp" },
+            "port": { "type": "integer", "description": "TCP/UDP 端口,默认 22; protocol 为 dns 或 tracepath 时忽略", "minimum": 1, "maximum": 65535 },
+            "timeout_ms": { "type": "integer", "description": "TCP/UDP 总超时或 tracepath 每跳超时,默认 3000,限制在 500-10000", "minimum": 500, "maximum": 10000 },
+            "max_hops": { "type": "integer", "description": "tracepath 最大跳数,默认 20,限制在 1-30", "minimum": 1, "maximum": 30 },
+            "proxy_id": { "type": "string", "description": "经代理探测:填代理档的 Id 或名字。省略则直连。UDP 只支持 SOCKS5;dns 与 tracepath 不支持代理" }
           },
           "required": ["host"]
         }
@@ -55,8 +57,10 @@ public static class DiagTools
             InfoSchema),
         new ToolSpec(
             "probe_connection",
-            "诊断主机的 DNS 解析、TCP 端口可达性或 UDP 响应,返回解析地址、探测结果、耗时与失败原因。" +
-            "UDP 无回复表示不确定,不能证明端口关闭。只做本机直连探测,不使用凭据、不建立协议会话,失败不阻止继续 connect_session。",
+            "诊断主机的 DNS 解析、TCP 端口可达性、UDP 响应,或到目标的逐跳路径(tracepath,含路径 MTU)," +
+            "返回解析地址、探测结果、耗时与失败原因。UDP 无回复表示不确定,不能证明端口关闭。" +
+            "可填 proxy_id 让 TCP/UDP 经代理去拨,用来分清目标不通与本机到目标的路不通。" +
+            "不建立协议会话,失败不阻止继续 connect_session。",
             ProbeSchema),
     };
 
@@ -97,17 +101,17 @@ public static class DiagTools
         if (args.TryGetProperty("protocol", out var protocolElement))
         {
             protocol = protocolElement.GetString()?.Trim().ToLowerInvariant() ?? "";
-            if (protocol is not ("dns" or "tcp" or "udp"))
-                return "protocol 只能是 dns、tcp 或 udp。";
+            if (protocol is not ("dns" or "tcp" or "udp" or "tracepath"))
+                return "protocol 只能是 dns、tcp、udp 或 tracepath。";
         }
 
         var port = 22;
-        if (protocol != "dns" && args.TryGetProperty("port", out var p))
+        if (protocol is "tcp" or "udp" && args.TryGetProperty("port", out var p))
         {
             if (!p.TryGetInt32(out port))
                 return "port 要是 1-65535 之间的整数。";
         }
-        if (protocol != "dns" && port is (< 1 or > 65535))
+        if (protocol is "tcp" or "udp" && port is (< 1 or > 65535))
             return "port 要是 1-65535 之间的整数。";
 
         var timeoutMs = NetworkProbe.DefaultTimeoutMs;
@@ -117,20 +121,83 @@ public static class DiagTools
                 return "timeout_ms 要是毫秒数。";
         }
 
+        var maxHops = TracepathProbe.DefaultMaxHops;
+        if (args.TryGetProperty("max_hops", out var mh))
+        {
+            if (!mh.TryGetInt32(out maxHops))
+                return "max_hops 要是整数。";
+        }
+
+        var proxy = ResolveProxy(args, out var proxyError);
+        if (proxyError is not null)
+            return proxyError;
+
+        if (proxy is not null)
+        {
+            // 协议本身定死的边界:ICMP 穿不过 TCP 隧道,HTTP CONNECT 与跳板机也只转 TCP。
+            if (protocol is "dns" or "tracepath")
+            {
+                return $"{protocol} 不走代理:它{protocol switch
+                {
+                    "dns" => "用的是本机 DNS 解析",
+                    _ => "靠 ICMP,穿不过 TCP 隧道",
+                }}。要去掉 proxy_id 再试,或改用 tcp(UDP 仅 SOCKS5)。";
+            }
+
+            if (protocol == "udp" && proxy.Kind != Hosts.ProxyKind.Socks5)
+                return "UDP 只能经 SOCKS5 代理:HTTP CONNECT 与跳板机只转 TCP。";
+        }
+
         if (protocol == "dns")
         {
             var dns = await NetworkProbe.ResolveAsync(host, timeoutMs, ct).ConfigureAwait(false);
             return dns.Describe();
         }
 
+        if (protocol == "tracepath")
+        {
+            var trace = await TracepathProbe
+                .RunAsync(host, maxHops, timeoutMs, probePathMtu: true, ct: ct)
+                .ConfigureAwait(false);
+            return trace.Describe();
+        }
+
         if (protocol == "udp")
         {
-            var udp = await UdpProbe.RunAsync(host, port, timeoutMs, ct).ConfigureAwait(false);
+            var udp = proxy is null
+                ? await UdpProbe.RunAsync(host, port, timeoutMs, ct: ct).ConfigureAwait(false)
+                : await ProxyProbe.RunUdpAsync(host, port, timeoutMs, null, proxy, ct).ConfigureAwait(false);
             return udp.Describe();
         }
 
-        var result = await NetworkProbe.RunAsync(host, port, timeoutMs, ct).ConfigureAwait(false);
+        var result = proxy is null
+            ? await NetworkProbe.RunAsync(host, port, timeoutMs, ct).ConfigureAwait(false)
+            : await ProxyProbe.RunTcpAsync(host, port, timeoutMs, proxy, ct).ConfigureAwait(false);
         return result.Describe();
+    }
+
+    /// <summary>按 Id 或名字找到代理档;没填就是直连。找不到时把现有清单报出来,省一轮来回。</summary>
+    private static Hosts.ProxyRecord? ResolveProxy(JsonElement args, out string? error)
+    {
+        error = null;
+        if (!args.TryGetProperty("proxy_id", out var element))
+            return null;
+
+        var key = element.GetString()?.Trim();
+        if (string.IsNullOrEmpty(key))
+            return null;
+
+        var proxies = Hosts.ProxyStore.Instance.Proxies;
+        var proxy = proxies.FirstOrDefault(x => x.Id == key)
+                    ?? proxies.FirstOrDefault(x =>
+                        string.Equals(x.Name, key, StringComparison.CurrentCultureIgnoreCase));
+        if (proxy is not null)
+            return proxy;
+
+        error = proxies.Count == 0
+            ? $"找不到代理档 {key}:代理清单是空的,先让用户在代理页建一条。"
+            : $"找不到代理档 {key}。现有:{string.Join("、", proxies.Select(x => $"{x.DisplayName}({x.Id})"))}。";
+        return null;
     }
 
     private static string ReadLog(JsonElement args)

@@ -116,6 +116,19 @@ public class UdpProbeTests
         Assert.Contains("不确定", result.Describe());
     }
 
+    [Fact]
+    public async Task CustomPayloadLengthIsEchoedInTheRawText()
+    {
+        var result = await UdpProbe.RunAsync(
+            "127.0.0.1", 53, NetworkProbe.DefaultTimeoutMs, CancellationToken.None,
+            (_, _) => throw new InvalidOperationException("IP 字面量不应解析 DNS"),
+            (_, _, _) => Task.FromResult(new UdpProbeReply(UdpProbeStatus.NoResponse, null, null)),
+            payloadBytes: 5);
+
+        Assert.Equal(5, result.PayloadBytes);
+        Assert.Contains("发送 5 字节探测报文", result.RawText());
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("ssh://example.com")]

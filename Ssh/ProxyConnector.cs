@@ -107,60 +107,14 @@ public static class ProxyConnector
             stream.ReadTimeout = TimeoutMs(timeout);
             stream.WriteTimeout = TimeoutMs(timeout);
 
-            var user = proxy.User;
-            var hasUser = !string.IsNullOrEmpty(user);
-            var password = hasUser ? proxy.ReadPassword() ?? "" : "";
-
-            // 方法协商:只提供「无认证」和「用户名密码」两种,其它方法(SOCKS4/GSSAPI)不支持。
-            WriteExactly(stream, hasUser ? new byte[] { 5, 2, 0, 2 } : new byte[] { 5, 1, 0 }, token);
-            var greeting = ReadExactly(stream, 2, token);
-            if (greeting[0] != 5)
-                throw new SshException($"SOCKS5 代理 {where} 回的版本是 {greeting[0]},不是 5");
-
-            switch (greeting[1])
-            {
-                case 0x00:
-                    break;
-
-                case 0x02 when hasUser:
-                    SocksAuth(stream, where, user, password, token);
-                    break;
-
-                case 0xFF:
-                    throw new SshException(hasUser
-                        ? $"SOCKS5 代理 {where} 不接受无认证,也不接受用户名密码"
-                        : $"SOCKS5 代理 {where} 要求认证,请在这条代理档里填用户名和密码");
-
-                default:
-                    throw new SshException($"SOCKS5 代理 {where} 选了不支持的认证方法 0x{greeting[1]:X2}");
-            }
+            // 方法协商(含用户名密码子协商),CONNECT 与 UDP ASSOCIATE 共用一份实现。
+            Socks5.Negotiate(stream, proxy, where, token);
 
             // CONNECT:地址按 IP 还是域名分三种写法,RFC 1928 §4
-            var address = SocksAddress(host);
-            var request = new byte[3 + address.Length + 2];
-            request[0] = 5;
-            request[1] = 1; // CONNECT
-            request[2] = 0; // 保留位
-            Buffer.BlockCopy(address, 0, request, 3, address.Length);
-            request[^2] = (byte)(port >> 8);
-            request[^1] = (byte)port;
-            WriteExactly(stream, request, token);
-
-            var head = ReadExactly(stream, 4, token);
-            if (head[0] != 5)
-                throw new SshException($"SOCKS5 代理 {where} 的 CONNECT 应答版本异常({head[0]})");
-            if (head[1] != 0)
-                throw new SshException($"SOCKS5 代理 {where} 拒绝连接到 {host}:{port}:{SocksReplyText(head[1])}");
-
-            // 应答里带着它自己绑定的地址,长度随类型变化,必须读干净,否则隧道第一个字节就错位。
-            var skip = head[3] switch
-            {
-                1 => 4 + 2,
-                3 => 1 + ReadExactly(stream, 1, token)[0] + 2,
-                4 => 16 + 2,
-                _ => throw new SshException($"SOCKS5 代理 {where} 回了不认识的地址类型 {head[3]}"),
-            };
-            ReadExactly(stream, skip, token);
+            Socks5.SendRequest(stream, Socks5.CommandConnect, host, port, token);
+            var reply = Socks5.ReadReply(stream, where, token);
+            if (reply.Rep != 0)
+                throw new SshException($"SOCKS5 代理 {where} 拒绝连接到 {host}:{port}:{Socks5.ReplyText(reply.Rep)}");
 
             // 握手结束就把超时撤掉:之后这条流跑的是 SSH 的长连接,不能带着握手的那点时限。
             // 复位是 Timeout.Infinite(-1),写 0 会被 NetworkStream 直接拒掉。
@@ -174,61 +128,6 @@ public static class ProxyConnector
             throw;
         }
     }
-
-    private static void SocksAuth(Stream stream, string where, string user, string password, CancellationToken token)
-    {
-        var userBytes = Encoding.UTF8.GetBytes(user);
-        var passBytes = Encoding.UTF8.GetBytes(password);
-        if (userBytes.Length > 255 || passBytes.Length > 255)
-            throw new SshException("SOCKS5 的用户名或密码超过 255 字节,代理装不下");
-
-        var auth = new byte[3 + userBytes.Length + passBytes.Length];
-        auth[0] = 1;
-        auth[1] = (byte)userBytes.Length;
-        Buffer.BlockCopy(userBytes, 0, auth, 2, userBytes.Length);
-        auth[2 + userBytes.Length] = (byte)passBytes.Length;
-        Buffer.BlockCopy(passBytes, 0, auth, 3 + userBytes.Length, passBytes.Length);
-        WriteExactly(stream, auth, token);
-
-        var reply = ReadExactly(stream, 2, token);
-        if (reply[1] != 0)
-            throw new SshException($"SOCKS5 代理 {where} 不接受这组用户名密码");
-    }
-
-    private static byte[] SocksAddress(string host)
-    {
-        if (IPAddress.TryParse(host, out var ip))
-        {
-            var bytes = ip.GetAddressBytes();
-            var buffer = new byte[1 + bytes.Length];
-            buffer[0] = (byte)(ip.AddressFamily == AddressFamily.InterNetworkV6 ? 4 : 1);
-            Buffer.BlockCopy(bytes, 0, buffer, 1, bytes.Length);
-            return buffer;
-        }
-
-        var name = Encoding.ASCII.GetBytes(host);
-        if (name.Length > 255)
-            throw new SshException($"主机名太长({name.Length} 字节),SOCKS5 装不下");
-
-        var result = new byte[2 + name.Length];
-        result[0] = 3;
-        result[1] = (byte)name.Length;
-        Buffer.BlockCopy(name, 0, result, 2, name.Length);
-        return result;
-    }
-
-    private static string SocksReplyText(byte code) => code switch
-    {
-        1 => "代理内部故障",
-        2 => "代理的规则不允许连这个地址",
-        3 => "网络不可达",
-        4 => "主机不可达",
-        5 => "目标拒绝连接",
-        6 => "TTL 超时",
-        7 => "代理不支持 CONNECT",
-        8 => "代理不支持这种地址类型",
-        _ => $"未知原因({code})",
-    };
 
     // ---- HTTP CONNECT ----
 
@@ -256,13 +155,13 @@ public static class ProxyConnector
             request.Append("\r\n");
 
             var bytes = Encoding.ASCII.GetBytes(request.ToString());
-            WriteExactly(stream, bytes, token);
+            Socks5.WriteExactly(stream, bytes, token);
 
             // 逐字节读到空行为止:代理可能回 407 带一堆头,也可能直接回 200。
             var header = new StringBuilder();
             while (header.Length < 8192)
             {
-                var one = ReadExactly(stream, 1, token)[0];
+                var one = Socks5.ReadExactly(stream, 1, token)[0];
                 if (one < 0)
                     throw new SshException($"HTTP 代理 {where} 在应答中途断开");
                 header.Append((char)one);
@@ -405,42 +304,4 @@ public static class ProxyConnector
         return inner is SocketException socket ? socket.Message : inner.Message;
     }
 
-    private static byte[] ReadExactly(Stream stream, int count, CancellationToken token)
-    {
-        var buffer = new byte[count];
-        var read = 0;
-        while (read < count)
-        {
-            token.ThrowIfCancellationRequested();
-            int n;
-            try
-            {
-                // NetworkStream 的同步握手读在 Windows 上更稳定;取消由外层注册的
-                // client.Dispose 解除阻塞,不需要把 CancellationToken 传进 Stream 重载。
-                n = stream.Read(buffer, read, count - read);
-            }
-            catch (Exception) when (token.IsCancellationRequested)
-            {
-                throw new OperationCanceledException(token);
-            }
-            if (n <= 0)
-                throw new SshException("代理在握手应答中途断开");
-            read += n;
-        }
-
-        return buffer;
-    }
-
-    private static void WriteExactly(Stream stream, byte[] buffer, CancellationToken token)
-    {
-        token.ThrowIfCancellationRequested();
-        try
-        {
-            stream.Write(buffer, 0, buffer.Length);
-        }
-        catch (Exception) when (token.IsCancellationRequested)
-        {
-            throw new OperationCanceledException(token);
-        }
-    }
 }

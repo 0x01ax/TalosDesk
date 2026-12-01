@@ -16,15 +16,21 @@ public static class NetworkProbe
         RunAsync(host, port, timeoutMs, ct, Dns.GetHostAddressesAsync, ConnectTcpAsync);
 
     public static Task<DnsProbeResult> ResolveAsync(
-        string host, int timeoutMs = DefaultTimeoutMs, CancellationToken ct = default) =>
-        ResolveAsync(host, timeoutMs, ct, Dns.GetHostAddressesAsync);
+        string host, int timeoutMs = DefaultTimeoutMs, CancellationToken ct = default,
+        AddressFamily? family = null) =>
+        ResolveAsync(host, timeoutMs, ct, Dns.GetHostAddressesAsync, family);
 
-    /// <summary>只解析 DNS,不探测端口。可注入解析器供确定性测试使用。</summary>
+    /// <summary>
+    /// 只解析 DNS,不探测端口。可注入解析器供确定性测试使用。
+    /// <paramref name="family"/> 不为空时只要该地址族的记录 —— 双栈主机上
+    /// 同名域名常常同时有 A 和 AAAA,而排查时往往只关心其中一条。
+    /// </summary>
     internal static async Task<DnsProbeResult> ResolveAsync(
         string host,
         int timeoutMs,
         CancellationToken ct,
-        Func<string, CancellationToken, Task<IPAddress[]>> resolver)
+        Func<string, CancellationToken, Task<IPAddress[]>> resolver,
+        AddressFamily? family = null)
     {
         var normalizedHost = NormalizeHost(host);
         ArgumentNullException.ThrowIfNull(resolver);
@@ -37,6 +43,14 @@ public static class NetworkProbe
         if (IPAddress.TryParse(normalizedHost, out var literalAddress))
         {
             started.Stop();
+            if (family is not null && literalAddress!.AddressFamily != family.Value)
+            {
+                return new DnsProbeResult(
+                    normalizedHost, true, Array.Empty<IPAddress>(), DnsProbeStatus.DnsFailed,
+                    $"填的是 {FamilyName(literalAddress.AddressFamily)} 地址,但只查 {FamilyName(family.Value)}。",
+                    started.ElapsedMilliseconds);
+            }
+
             return new DnsProbeResult(
                 normalizedHost, true, new[] { literalAddress! }, DnsProbeStatus.Succeeded,
                 null, started.ElapsedMilliseconds);
@@ -67,12 +81,16 @@ public static class NetworkProbe
         }
 
         addresses = addresses.Distinct(IPAddressComparer.Instance).ToArray();
+        if (family is not null)
+            addresses = addresses.Where(a => a.AddressFamily == family.Value).ToArray();
+
         if (addresses.Length == 0)
         {
             started.Stop();
             return new DnsProbeResult(
                 normalizedHost, false, Array.Empty<IPAddress>(), DnsProbeStatus.DnsFailed,
-                "DNS 解析没有返回地址。", started.ElapsedMilliseconds);
+                family is null ? "DNS 解析没有返回地址。" : $"这个域名没有 {FamilyName(family.Value)} 记录。",
+                started.ElapsedMilliseconds);
         }
 
         started.Stop();
@@ -247,6 +265,14 @@ public static class NetworkProbe
         return text;
     }
 
+    /// <summary>用户看得懂的地址族名字,和界面上「全部 / 仅 IPv4 / 仅 IPv6」对得上。</summary>
+    internal static string FamilyName(AddressFamily family) => family switch
+    {
+        AddressFamily.InterNetwork => "IPv4(A)",
+        AddressFamily.InterNetworkV6 => "IPv6(AAAA)",
+        _ => family.ToString(),
+    };
+
     private sealed class IPAddressComparer : IEqualityComparer<IPAddress>
     {
         public static readonly IPAddressComparer Instance = new();
@@ -294,6 +320,56 @@ public sealed record DnsProbeResult(
         lines.Add("说明:只做 DNS 解析,不连接任何端口。");
         return string.Join(Environment.NewLine, lines);
     }
+
+    /// <summary>原始输出:问了什么、拿到什么,原样摆出来。</summary>
+    public string RawText()
+    {
+        var lines = new List<string> { $"查询: {Host}" };
+        if (IsIpLiteral)
+        {
+            lines.Add($"地址: {Host} (IP 字面量)");
+            lines.Add("DNS: 跳过解析。");
+            return string.Join(Environment.NewLine, lines);
+        }
+
+        if (Status == DnsProbeStatus.Succeeded)
+        {
+            foreach (var address in Addresses)
+                lines.Add($"地址: {address}");
+        }
+        else
+        {
+            lines.Add($"结果: {(Status == DnsProbeStatus.TimedOut ? "解析超时" : "解析失败")}");
+            if (!string.IsNullOrWhiteSpace(Error))
+                lines.Add($"错误: {Error}");
+        }
+
+        lines.Add($"耗时: {ElapsedMilliseconds} ms");
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    public string Analysis()
+    {
+        if (IsIpLiteral)
+            return "填的是 IP 字面量,没有域名可解析;后面两步直接对着这个地址测。";
+
+        if (Status == DnsProbeStatus.Succeeded)
+        {
+            return $"解析到 {Addresses.Count} 个地址({string.Join("、", Addresses.Select(a => a.ToString()))})," +
+                   $"耗时 {ElapsedMilliseconds} ms。名字能变成地址只说明 DNS 正常,连不连得上还要看端口。";
+        }
+
+        return $"名字没能变成地址({(Status == DnsProbeStatus.TimedOut ? "解析超时" : "解析失败")})。" +
+               "先核对拼写,再查本机 DNS 设置;这一步不过,后面的端口测试也不会有结果。";
+    }
+
+    public string Meta() => IsIpLiteral
+        ? $"跳过解析 · {ElapsedMilliseconds} ms"
+        : Status == DnsProbeStatus.Succeeded
+            ? $"{Addresses.Count} 个地址 · {ElapsedMilliseconds} ms"
+            : $"{(Status == DnsProbeStatus.TimedOut ? "解析超时" : "解析失败")} · {ElapsedMilliseconds} ms";
+
+    public ProbeTone Tone() => Status == DnsProbeStatus.Succeeded ? ProbeTone.Ok : ProbeTone.Danger;
 }
 
 public enum NetworkProbeStatus
@@ -323,21 +399,33 @@ public sealed record NetworkProbeResult(
     string? Error,
     long ElapsedMilliseconds)
 {
+    /// <summary>
+    /// 经代理时写着代理端点(如「SOCKS5 10.0.0.1:1080」),直连为 null。
+    /// 经代理时本机不解析 DNS,地址列表为空,连没连上由代理告诉我们。
+    /// </summary>
+    public string? Via { get; init; }
+
     public string Describe()
     {
         var lines = new List<string>
         {
             $"目标:{Host}:{Port}",
-            IsIpLiteral
-                ? "DNS:使用 IP 字面量,跳过解析。"
-                : Status == NetworkProbeStatus.DnsFailed
-                    ? "DNS:解析失败。"
-                    : $"DNS:解析成功({string.Join("、", Addresses.Select(a => a.ToString()))})。",
+            Via is not null
+                ? $"经路:{Via}(由代理侧解析域名)"
+                : IsIpLiteral
+                    ? "DNS:使用 IP 字面量,跳过解析。"
+                    : Status == NetworkProbeStatus.DnsFailed
+                        ? "DNS:解析失败。"
+                        : $"DNS:解析成功({string.Join("、", Addresses.Select(a => a.ToString()))})。",
         };
 
         if (Status == NetworkProbeStatus.Succeeded && ConnectedAddress is not null)
         {
             lines.Add($"端口:可连接,实际地址 {ConnectedAddress},耗时 {ElapsedMilliseconds} ms。");
+        }
+        else if (Status == NetworkProbeStatus.Succeeded && Via is not null)
+        {
+            lines.Add($"端口:经 {Via} 可连接,隧道建立耗时 {ElapsedMilliseconds} ms。");
         }
         else
         {
@@ -358,9 +446,80 @@ public sealed record NetworkProbeResult(
             }
         }
 
-        lines.Add("说明:这是本机直连 TCP 探测,不代表协议握手或认证成功。");
+        lines.Add(Via is null
+            ? "说明:这是本机直连 TCP 探测,不代表协议握手或认证成功。"
+            : "说明:这是经代理的 TCP 探测,耗时含代理握手;不代表协议握手或认证成功。");
         return string.Join(Environment.NewLine, lines);
     }
+
+    /// <summary>原始输出:每条地址试了什么、回什么、花了多久。</summary>
+    public string RawText()
+    {
+        var lines = new List<string> { $"目标: {Host}:{Port} (TCP)" };
+        if (Via is not null)
+            lines.Add($"经路: {Via}");
+        else if (IsIpLiteral)
+            lines.Add($"地址: {Host} (IP 字面量,跳过 DNS)");
+        else if (Addresses.Count > 0)
+            lines.Add($"地址: {string.Join("、", Addresses.Select(a => a.ToString()))}");
+
+        if (Status == NetworkProbeStatus.Succeeded && ConnectedAddress is not null)
+        {
+            lines.Add($"连接 {ConnectedAddress}:{Port} 成功(三次握手完成),耗时 {ElapsedMilliseconds} ms");
+            return string.Join(Environment.NewLine, lines);
+        }
+
+        if (Status == NetworkProbeStatus.Succeeded)
+        {
+            lines.Add($"经 {Via} 建立到 {Host}:{Port} 的隧道成功,耗时 {ElapsedMilliseconds} ms");
+            return string.Join(Environment.NewLine, lines);
+        }
+
+        if (!string.IsNullOrWhiteSpace(Error))
+            lines.Add($"结果: {Error}");
+
+        foreach (var attempt in Attempts)
+        {
+            var detail = string.IsNullOrWhiteSpace(attempt.Error) ? "" : $",{attempt.Error}";
+            lines.Add($"连接 {attempt.Address}:{Port} 失败:{StatusText(attempt.Status)}{detail},耗时 {attempt.ElapsedMilliseconds} ms");
+        }
+
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    public string Analysis() => Via is not null && Status == NetworkProbeStatus.Succeeded
+        ? $"经代理 {Via} 连到了 {Host}:{Port}:代理出口到目标端口的 TCP 链路是通的。" +
+          "耗时包含代理握手,不等于直连 RTT;这条结果也只证明端口可达,能不能登录仍要看协议握手。"
+        : Status switch
+        {
+            NetworkProbeStatus.Succeeded =>
+                $"端口可达,握手耗时 {ElapsedMilliseconds} ms。到这里只证明端口有服务在听," +
+                "能不能登录还要看协议握手和认证结果。",
+            NetworkProbeStatus.ConnectionRefused =>
+                Via is not null
+                    ? $"代理 {Via} 成功连上了 {Host}:{Port},但目标回了拒绝:这个端口没有服务在监听。"
+                    : "收到拒绝(RST):主机在线,但这个端口没有服务在监听,或被策略主动拒绝。先确认服务端端口对不对。",
+            NetworkProbeStatus.TimedOut =>
+                Via is not null
+                    ? $"经代理 {Via} 等不到目标回应:代理到目标的这一段被丢包或过滤了。先用直连模式对照一次,分清是代理出口的问题还是目标的问题。"
+                    : "连接没等到回应:可能是防火墙直接丢包,也可能主机不在线。先用 Ping 测试看 ICMP 通不通,再判断是“没开端口”还是“路被挡”。",
+            NetworkProbeStatus.NetworkUnreachable =>
+                "网络不可达:本机或上游没有到目标的路径,先查网段、网关和路由。",
+            NetworkProbeStatus.DnsFailed =>
+                $"域名没解析出来:{Error} 端口还没测到就已经失败了。",
+            _ => Via is not null ? $"经代理 {Via} 探测失败:{Error}" : $"端口探测失败:{Error}",
+        };
+
+    public string Meta() => Via is null
+        ? $"{Host}:{Port} · {ElapsedMilliseconds} ms"
+        : $"{Host}:{Port} · 经 {Via} · {ElapsedMilliseconds} ms";
+
+    public ProbeTone Tone() => Status switch
+    {
+        NetworkProbeStatus.Succeeded => ProbeTone.Ok,
+        NetworkProbeStatus.TimedOut => ProbeTone.Warn,
+        _ => ProbeTone.Danger,
+    };
 
     private static string StatusText(NetworkProbeStatus status) => status switch
     {
@@ -371,4 +530,12 @@ public sealed record NetworkProbeResult(
         NetworkProbeStatus.NetworkUnreachable => "网络不可达",
         _ => "失败",
     };
+}
+
+/// <summary>结果卡左侧状态点的颜色语义:只是视觉分级,不参与任何判断逻辑。</summary>
+public enum ProbeTone
+{
+    Ok,
+    Warn,
+    Danger,
 }
