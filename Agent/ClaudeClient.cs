@@ -13,12 +13,17 @@ namespace TalosDesk.Agent;
 /// </summary>
 public sealed class ClaudeClient : IChatClient
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(120) };
-    private static readonly HttpClient HttpStream = new() { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly TimeSpan WholeTimeout = TimeSpan.FromSeconds(120);
 
     private readonly ModelEndpoint _ep;
 
     public ClaudeClient(ModelEndpoint ep) => _ep = ep;
+
+    /// <summary>这次的请求走哪条连路:直连,或用户给这个厂商(全局)配的代理设置。</summary>
+    private HttpClient Http => ApiTransport.For(_ep.ProxyId, WholeTimeout);
+
+    /// <summary>流式响应可能持续几分钟(长思考),不设 HttpClient 超时。</summary>
+    private HttpClient HttpStream => ApiTransport.For(_ep.ProxyId, TimeSpan.Zero);
 
     public ChatUsage? LastUsage { get; private set; }
 
@@ -130,7 +135,7 @@ public sealed class ClaudeClient : IChatClient
             : baseUrl + "/messages";
     }
 
-    private static async Task<string> SendWholeAsync(HttpRequestMessage request, CancellationToken ct)
+    private async Task<string> SendWholeAsync(HttpRequestMessage request, CancellationToken ct)
     {
         HttpResponseMessage response;
         try

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    订阅验收探针:拉一份真实订阅 → 解析 → 每种协议挑一条真的拨到公网。
+    只用于本地验收,不是产品的一部分。
+
+    走 ProjectReference 而不是链源文件:隧道要拉上 ProxyConnector、
+    五种协议实现、WebSocket/gRPC 传输,链文件会把半个工程抄一遍。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>subprobe</AssemblyName>
+    <PlatformTarget>x64</PlatformTarget>
+    <BaseOutputPath>bin\</BaseOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\TalosDesk.csproj" />
+  </ItemGroup>
+</Project>

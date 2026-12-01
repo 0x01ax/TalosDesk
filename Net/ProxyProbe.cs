@@ -18,7 +18,7 @@ namespace TalosDesk.Net;
 /// </summary>
 public static class ProxyProbe
 {
-    /// <summary>把代理档说成人话,给结果卡和原始输出用。</summary>
+    /// <summary>把代理设置说成人话,给结果卡和原始输出用。</summary>
     public static string DescribeVia(ProxyRecord proxy) => proxy.Kind switch
     {
         ProxyKind.Jump => $"跳板机 {proxy.JumpDeviceName}",

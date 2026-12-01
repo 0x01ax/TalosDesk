@@ -28,6 +28,31 @@ public sealed class Settings
     /// <summary>审批模式:manual(人工确认) / smart(智能确认) / auto(自动执行)。</summary>
     public string ApprovalMode { get; set; } = "manual";
 
+    // ---- 出网代理 ----
+
+    /// <summary>
+    /// 所有模型请求默认走哪条代理设置(存 ProxyRecord.Id);空 = 直连。
+    /// 海外中转站与国内直连可达的厂商可以并存,所以厂商级还能各自覆盖。
+    /// </summary>
+    public string ProxyId { get; set; } = "";
+
+    /// <summary>厂商级代理的“强制直连”标记:全局配了代理,这一家也不走。</summary>
+    public const string DirectProxyId = "direct";
+
+    /// <summary>
+    /// 某厂商实际用的代理 id(空串 = 直连)。
+    /// 厂商自己选了就用它的;没选就跟着全局;全局也是空就是直连。
+    /// </summary>
+    public string ResolveProxyId(string providerId, ProviderSettings? settings = null)
+    {
+        var own = (settings ?? ProviderOf(providerId)).ProxyId;
+        if (string.Equals(own, DirectProxyId, StringComparison.Ordinal))
+            return "";
+        if (!string.IsNullOrWhiteSpace(own))
+            return own;
+        return string.Equals(ProxyId, DirectProxyId, StringComparison.Ordinal) ? "" : ProxyId;
+    }
+
     // ---- 视觉模型(RDP/VNC 画面操作专用,可选) ----
 
     public string VisionBaseUrl { get; set; } = "";
@@ -158,7 +183,7 @@ public sealed class Settings
     {
         var p = ProviderOf(ActiveProviderId);
         var (ctx, maxOut) = EffectiveModelParams(ActiveProviderId, p.Model);
-        return p.ToEndpoint(ActiveProviderId, ctx, maxOut);
+        return p.ToEndpoint(ActiveProviderId, ctx, maxOut, ResolveProxyId(ActiveProviderId, p));
     }
 
     /// <summary>模型参数字典的键:厂商与模型名都可能带斜杠,用不会撞的分隔符。</summary>
@@ -195,7 +220,8 @@ public sealed class Settings
     /// <summary>视觉接入点:独立的一套地址/密钥/模型,看图不需要思考。</summary>
     public ModelEndpoint VisionEndpoint() => new(
         ProviderCatalog.CustomId, VisionBaseUrl, VisionApiKey, VisionModel,
-        ChatFormats.Parse(VisionFormat), false, "medium");
+        ChatFormats.Parse(VisionFormat), false, "medium",
+        ProxyId: ResolveProxyId(ProviderCatalog.CustomId));
 
     /// <summary>读到了老版本的明文密钥:下次保存时要把它换成密文。</summary>
     private bool _plaintextKeyFound;
@@ -384,12 +410,19 @@ public sealed class ProviderSettings
     /// <summary>思考强度:low / medium / high。</summary>
     public string ThinkingLevel { get; set; } = "medium";
 
+    /// <summary>
+    /// 这一家单独走哪条代理设置。空 = 跟随全局;"direct" = 就算全局配了代理也直连。
+    /// 海外中转站常常需要代理、国内厂商不该绕,所以两家放一个对话里也要各走各的。
+    /// </summary>
+    public string ProxyId { get; set; } = "";
+
     [JsonIgnore]
     public ChatFormat FormatEnum => ChatFormats.Parse(Format);
 
-    public ModelEndpoint ToEndpoint(string providerId, int? contextWindow = null, int? maxOutputTokens = null) => new(
+    public ModelEndpoint ToEndpoint(string providerId, int? contextWindow = null, int? maxOutputTokens = null,
+        string proxyId = "") => new(
         providerId, BaseUrl, ApiKey, Model, FormatEnum, ThinkingEnabled, ThinkingLevel,
-        contextWindow, maxOutputTokens);
+        contextWindow, maxOutputTokens, proxyId);
 
     public ProviderSettings Clone() => new()
     {
@@ -402,6 +435,7 @@ public sealed class ProviderSettings
         Format = Format,
         ThinkingEnabled = ThinkingEnabled,
         ThinkingLevel = ThinkingLevel,
+        ProxyId = ProxyId,
     };
 }
 
@@ -418,7 +452,8 @@ public sealed record ModelEndpoint(
     bool ThinkingEnabled,
     string ThinkingLevel,
     int? ContextWindow = null,
-    int? MaxOutputTokens = null)
+    int? MaxOutputTokens = null,
+    string ProxyId = "")
 {
     public bool IsConfigured =>
         !string.IsNullOrWhiteSpace(BaseUrl)

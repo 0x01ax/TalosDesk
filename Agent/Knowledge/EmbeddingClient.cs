@@ -13,7 +13,7 @@ namespace TalosDesk.Agent.Knowledge;
 /// </summary>
 public static class EmbeddingClient
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(60) };
+    private static readonly TimeSpan FetchTimeout = TimeSpan.FromSeconds(60);
 
     public static async Task<float[][]> EmbedAsync(Settings settings, IReadOnlyList<string> texts, CancellationToken ct)
     {
@@ -56,7 +56,9 @@ public static class EmbeddingClient
             };
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.EmbeddingApiKey);
 
-            using var response = await Http.SendAsync(request, ct);
+            using var response = await ApiTransport
+                .For(settings.ProxyId, FetchTimeout)
+                .SendAsync(request, ct);
             var body = await response.Content.ReadAsStringAsync(ct);
             if (!response.IsSuccessStatusCode)
                 throw new InvalidOperationException($"embedding 接口返回 {(int)response.StatusCode}: {Shorten(body)}");

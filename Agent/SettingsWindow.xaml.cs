@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using TalosDesk.Chrome;
+using TalosDesk.Hosts;
 using TalosDesk.Terminal;
 using TalosDesk.Theming;
 
@@ -151,6 +152,9 @@ public partial class SettingsWindow : Window
     /// <summary>缓冲里当前正在编辑的厂商 id。</summary>
     private string _editingProviderId = ProviderCatalog.CustomId;
 
+    /// <summary>缓冲里的全局默认代理;和其他模型配置一样,点「保存」才落到 _settings。</summary>
+    private string _editingGlobalProxyId = "";
+
     /// <summary>把已存配置刷到模型页控件上。只在进窗口时调一次。</summary>
     private void LoadModelPage()
     {
@@ -166,6 +170,12 @@ public partial class SettingsWindow : Window
         LoadProviderFields();
 
         StepsBox.Text = _settings.MaxSteps.ToString();
+
+        _editingGlobalProxyId = _settings.ProxyId;
+        var globalChoices = ProxyChoices(includeFollowGlobal: false, currentId: _settings.ProxyId);
+        GlobalProxyBox.ItemsSource = globalChoices;
+        GlobalProxyBox.SelectedItem = globalChoices.FirstOrDefault(c => c.Id == _settings.ProxyId) ?? globalChoices[0];
+        UpdateGlobalProxyHint();
 
         SelectByTag(ApprovalBox, ApprovalPolicy.ModeId(ApprovalPolicy.ParseMode(_settings.ApprovalMode)));
         UpdateApprovalHint();
@@ -227,6 +237,8 @@ public partial class SettingsWindow : Window
         SelectByTag(ThinkingLevelBox, ThinkingWire.NormalizeLevel(entry.ThinkingLevel));
         UpdateThinkingState();
 
+        LoadProviderProxy(entry);
+
         UpdateFetchState();
         if (entry.Enabled && !string.IsNullOrWhiteSpace(entry.ApiKey))
             BeginFetchModels(force: false);
@@ -256,6 +268,100 @@ public partial class SettingsWindow : Window
         entry.Format = custom ? CurrentFormat() : ChatFormats.Id(preset.Format);
         entry.ThinkingEnabled = ThinkingCheck.IsEnabled && ThinkingCheck.IsChecked == true;
         entry.ThinkingLevel = ThinkingWire.NormalizeLevel(TagOf(ThinkingLevelBox));
+        entry.ProxyId = SelectedId(ProviderProxyBox);
+    }
+
+    // ---- 出网代理 ----
+
+    /// <summary>下拉项:Id 是存进配置的值,Label 是给人看的。</summary>
+    private sealed record ProxyChoice(string Id, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    /// <summary>
+    /// 代理候选。厂商级多两项语义:「跟随全局」与「强制直连」——
+    /// 全局配了代理但某家不该绕的时候,得能单独说不要。
+    /// 已经删掉的代理设置也留一个占位项,否则一开设置页就把用户的选择静默改成直连。
+    /// </summary>
+    private static List<ProxyChoice> ProxyChoices(bool includeFollowGlobal, string currentId = "")
+    {
+        var choices = new List<ProxyChoice>
+        {
+            new("", includeFollowGlobal ? "跟随全局设置" : "直连(不用代理)"),
+        };
+
+        if (includeFollowGlobal)
+            choices.Add(new(Settings.DirectProxyId, "不用代理(强制直连)"));
+
+        foreach (var proxy in ProxyStore.Instance.Proxies
+                     .OrderBy(p => p.DisplayName, StringComparer.CurrentCultureIgnoreCase))
+            choices.Add(new(proxy.Id, proxy.MenuLabel));
+
+        if (currentId.Length > 0 && currentId != Settings.DirectProxyId
+            && choices.All(c => c.Id != currentId))
+            choices.Add(new(currentId, "(这条代理设置已被删除)"));
+
+        return choices;
+    }
+
+    private void LoadProviderProxy(ProviderSettings entry)
+    {
+        var choices = ProxyChoices(includeFollowGlobal: true, currentId: entry.ProxyId);
+        ProviderProxyBox.ItemsSource = choices;
+        ProviderProxyBox.SelectedItem = choices.FirstOrDefault(c => c.Id == entry.ProxyId) ?? choices[0];
+    }
+
+    /// <summary>读下拉当前项的 Id(字符串或 Tag 都认)。</summary>
+    private static string SelectedId(ComboBox box) => box.SelectedItem switch
+    {
+        ProxyChoice choice => choice.Id,
+        ComboBoxItem item => item.Tag?.ToString() ?? "",
+        _ => "",
+    };
+
+    /// <summary>
+    /// 拉模型清单时的代理:按正在编辑的那份配置算(而不是已保存那份),
+    /// 否则用户在设置页刚选完代理、还没保存就点「从接口获取」,走的是旧连路。
+    /// </summary>
+    private string ResolveEditingProxy(string providerId)
+    {
+        var own = _edit.TryGetValue(providerId, out var entry) ? entry.ProxyId : "";
+        if (string.Equals(own, Settings.DirectProxyId, StringComparison.Ordinal))
+            return "";
+        if (!string.IsNullOrWhiteSpace(own))
+            return own;
+        return string.Equals(_editingGlobalProxyId, Settings.DirectProxyId, StringComparison.Ordinal)
+            ? ""
+            : _editingGlobalProxyId;
+    }
+
+    private void OnProviderProxyChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+            return;
+
+        EditEntry(_editingProviderId).ProxyId = SelectedId(ProviderProxyBox);
+    }
+
+    private void OnGlobalProxyChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+            return;
+
+        _editingGlobalProxyId = SelectedId(GlobalProxyBox);
+        UpdateGlobalProxyHint();
+    }
+
+    /// <summary>没设代理时把话说清楚:模型请求会直连,海外中转站可能就拉不到。</summary>
+    private void UpdateGlobalProxyHint()
+    {
+        if (GlobalProxyHint is null)
+            return;
+
+        GlobalProxyHint.Text = _editingGlobalProxyId.Length == 0
+            ? "直连:模型请求不经过任何代理。海外中转站连不上时,去「代理设置」导入订阅再回来选一条。"
+            : "全局生效;厂商自己选了代理的,以厂商为准。视觉与知识库 Embedding 也跟这个默认。";
     }
 
     private void OnProviderChanged(object sender, SelectionChangedEventArgs e)
@@ -387,9 +493,14 @@ public partial class SettingsWindow : Window
         FetchModelsButton.IsEnabled = false;
         FetchStateText.Text = "正在拉模型清单…";
 
+        // 代理 id 在 UI 线程上先算好:后台任务里不应该再去读正在被编辑的字典。
+        var proxyId = ResolveEditingProxy(target);
+
         _ = Task.Run(async () =>
         {
-            var result = await ModelCatalog.RefreshAsync(target, baseUrl, apiKey, format, force);
+            // 拉清单跟对话请求走同一条连路:海外中转站不走代理的话,这里也拉不到。
+            var result = await ModelCatalog.RefreshAsync(target, baseUrl, apiKey, format, force,
+                proxyId: proxyId);
             if (Dispatcher.HasShutdownStarted)
                 return;
 
@@ -788,6 +899,8 @@ public partial class SettingsWindow : Window
         _settings.ApprovalMode = ApprovalPolicy.ModeId(ApprovalPolicy.ParseMode(TagOf(ApprovalBox)));
         if (int.TryParse(StepsBox.Text.Trim(), out var steps))
             _settings.MaxSteps = Math.Clamp(steps, 1, 64);
+
+        _settings.ProxyId = _editingGlobalProxyId;
 
         _settings.VisionBaseUrl = VisionBaseUrlBox.Text.Trim();
         _settings.VisionModel = VisionModelBox.Text.Trim();

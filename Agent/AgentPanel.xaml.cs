@@ -267,7 +267,8 @@ public partial class AgentPanel : UserControl
 
             _ = Task.Run(async () =>
             {
-                var result = await ModelCatalog.RefreshAsync(id, baseUrl, apiKey, format);
+                var result = await ModelCatalog.RefreshAsync(id, baseUrl, apiKey, format,
+                    proxyId: _settings.ResolveProxyId(id, entry));
                 if (!result.Ok || Dispatcher.HasShutdownStarted)
                     return;
 

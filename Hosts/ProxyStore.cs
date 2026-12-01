@@ -2,10 +2,11 @@ using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using TalosDesk.Tunnel;
 
 namespace TalosDesk.Hosts;
 
-/// <summary>连路的三种中间站。</summary>
+/// <summary>连路的四种中间站。</summary>
 public enum ProxyKind
 {
     /// <summary>跳板机:先登到另一台 SSH 设备,再用它的 direct-tcpip 通道往目标拨。</summary>
@@ -16,12 +17,18 @@ public enum ProxyKind
 
     /// <summary>HTTP CONNECT 隧道。只做 CONNECT,没有普通 HTTP 请求转发。</summary>
     Http,
+
+    /// <summary>
+    /// 订阅节点隧道(SS / SS2022 / Trojan / VLESS / VMess)。
+    /// 协议细节全在 <see cref="TunnelNode"/> 里,这一档只负责把它接进同一条连路。
+    /// </summary>
+    Tunnel,
 }
 
 /// <summary>
-/// 一份代理档:目标之前要经过什么。
+/// 一份代理设置:目标之前要经过什么。
 ///
-/// 跳板机引用主机清单里的一台设备,所以它自己也能挂代理档 —— 链是递归出来的,
+/// 跳板机引用主机清单里的一台设备,所以它自己也能挂代理设置 —— 链是递归出来的,
 /// 不需要单独的「第几跳」字段。成环在录入时挡一次、建连前再按引用关系查一次。
 /// </summary>
 public sealed class ProxyRecord
@@ -44,12 +51,22 @@ public sealed class ProxyRecord
 
     public string Note { get; set; } = "";
 
+    /// <summary>
+    /// 上次从订阅拿到的名字。订阅刷新时拿它和 <see cref="Name"/> 比:
+    /// 不一致就是用户自己改过名,不能再被机场的新名字冲掉。手填的记录为空。
+    /// </summary>
+    public string ImportName { get; set; } = "";
+
+    /// <summary>Kind=Tunnel 时的订阅节点。节点直接内嵌:删掉这一档就把节点一起带走,不留悬空引用。</summary>
+    public TunnelNode? Node { get; set; }
+
     [JsonIgnore]
     public string KindName => Kind switch
     {
         ProxyKind.Jump => "跳板机",
         ProxyKind.Socks5 => "SOCKS5",
-        _ => "HTTP 代理",
+        ProxyKind.Http => "HTTP 代理",
+        _ => Node?.ProtocolName ?? "隧道节点",
     };
 
     [JsonIgnore]
@@ -57,6 +74,7 @@ public sealed class ProxyRecord
     {
         ProxyKind.Socks5 => 1080,
         ProxyKind.Http => 8080,
+        ProxyKind.Tunnel => Node?.Port ?? 443,
         _ => 22,
     };
 
@@ -85,10 +103,11 @@ public sealed class ProxyRecord
     public string Endpoint => Kind switch
     {
         ProxyKind.Jump => JumpDeviceName,
+        ProxyKind.Tunnel => Node?.Endpoint ?? "(还没导入节点)",
         _ => string.IsNullOrWhiteSpace(Host) ? "(还没填地址)" : $"{Host}:{Port}",
     };
 
-    /// <summary>选代理档的下拉里显示的那一行。</summary>
+    /// <summary>选代理设置的下拉里显示的那一行。</summary>
     [JsonIgnore]
     public string MenuLabel => $"{DisplayName} —— {KindName} {Endpoint}";
 
@@ -101,10 +120,16 @@ public sealed class ProxyRecord
         PasswordCipher = string.IsNullOrEmpty(password) ? null : SecretProtector.Protect(password);
     }
 
-    public ProxyRecord Clone() => (ProxyRecord)MemberwiseClone();
+    public ProxyRecord Clone()
+    {
+        var copy = (ProxyRecord)MemberwiseClone();
+        // 节点是引用类型:浅拷会让编辑窗口直接改掉清单里那一份。
+        copy.Node = Node?.Clone();
+        return copy;
+    }
 }
 
-/// <summary>代理档清单,落在 %APPDATA%\TalosDesk\proxies.json。</summary>
+/// <summary>代理设置清单,落在 %APPDATA%\TalosDesk\proxies.json。</summary>
 public sealed class ProxyStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -136,7 +161,7 @@ public sealed class ProxyStore
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
-            AppLog.Write($"读取代理档失败: {ex.Message}");
+            AppLog.Write($"读取代理设置失败: {ex.Message}");
         }
     }
 
@@ -151,7 +176,7 @@ public sealed class ProxyStore
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            AppLog.Write($"保存代理档失败: {ex.Message}");
+            AppLog.Write($"保存代理设置失败: {ex.Message}");
         }
     }
 
@@ -175,7 +200,7 @@ public sealed class ProxyStore
             Save();
     }
 
-    /// <summary>删掉一条代理档,同时把引用它的设备解绑,别留下指向空气的 ProxyId。</summary>
+    /// <summary>删掉一条代理设置,同时把引用它的设备解绑,别留下指向空气的 ProxyId。</summary>
     public void RemoveAndDetach(ProxyRecord record)
     {
         _proxies.RemoveAll(p => p.Id == record.Id);

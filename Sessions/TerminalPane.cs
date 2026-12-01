@@ -170,7 +170,7 @@ public sealed class TerminalPane : Grid, IDisposable
         Ssh(SshOptions.FromDevice(device, password, keyPassphrase), title);
 
     /// <summary>Telnet 窗格。设备侧的登录提示是它自己弹的,我们只管字节流。</summary>
-    /// <param name="proxy">设备挂的代理档,和 SSH 用同一条连路。</param>
+    /// <param name="proxy">设备挂的代理设置,和 SSH 用同一条连路。</param>
     public static TerminalPane Telnet(string host, int port, string title, ProxyRecord? proxy = null) =>
         new(title, $"{host}:{port}",
             (cols, rows) => new TelnetSession(host, port, cols, rows, AppLog.Write, proxy))

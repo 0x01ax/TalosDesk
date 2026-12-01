@@ -9,7 +9,7 @@ using Xunit;
 namespace TalosDesk.Tests;
 
 /// <summary>
-/// 代理档本身是纯数据,但卡片上显示的每一行都从这些派生属性来,
+/// 代理设置本身是纯数据,但卡片上显示的每一行都从这些派生属性来,
 /// 「跳板设备被删了」这类状态更要准 —— 写错就是把一条走不通的路显示成可用。
 /// </summary>
 public class ProxyRecordTests
@@ -259,7 +259,7 @@ public class ProxyConnectorTests
     {
         using var echo = new FakeServer(s => Echo(s));
 
-        // 不传代理档就是直连 —— RDP/VNC/Telnet 的默认路径,行为必须和以前手写 TcpClient 一致
+        // 不传代理设置就是直连 —— RDP/VNC/Telnet 的默认路径,行为必须和以前手写 TcpClient 一致
         using var link = ProxyConnector.Connect("127.0.0.1", echo.Port, Timeout, proxy: null);
 
         Assert.Equal("直连", link.Route);
@@ -271,7 +271,7 @@ public class ProxyConnectorTests
     {
         using var socks = new FakeSocks5();
 
-        // 目标写成 3389:这条测试断的就是「RDP 也能挂代理档」——
+        // 目标写成 3389:这条测试断的就是「RDP 也能挂代理设置」——
         // 以前 RdpConnection 自己 new TcpClient,代理只在 SSH 系生效。
         using var link = ProxyConnector.Connect("rdp.example", 3389, Timeout,
             new ProxyRecord { Kind = ProxyKind.Socks5, Host = "127.0.0.1", Port = socks.Port });

@@ -22,7 +22,8 @@ public static class ModelCatalog
     /// <summary>一次拉取的新鲜期;期内重复请求直接回缓存。</summary>
     public static readonly TimeSpan FreshFor = TimeSpan.FromMinutes(10);
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
+    /// <summary>拉模型清单的整体超时。走代理时链路上可能多几次握手,给 10 秒不够,放宽到 20。</summary>
+    private static readonly TimeSpan FetchTimeout = TimeSpan.FromSeconds(20);
 
     private static readonly ConcurrentDictionary<string, Entry> Cache = new();
 
@@ -55,7 +56,7 @@ public static class ModelCatalog
     /// </summary>
     public static async Task<ModelFetchResult> RefreshAsync(
         string providerId, string baseUrl, string apiKey, ChatFormat format,
-        bool force = false, CancellationToken ct = default)
+        bool force = false, CancellationToken ct = default, string proxyId = "")
     {
         if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(apiKey))
             return new ModelFetchResult(false, Array.Empty<string>(), "先填接口地址与 API Key");
@@ -80,7 +81,7 @@ public static class ModelCatalog
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
                 }
 
-                using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
+                using var response = await ApiTransport.For(proxyId, FetchTimeout).SendAsync(request, ct).ConfigureAwait(false);
                 var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                     return Fail(entry, $"接口返回 {(int)response.StatusCode}");

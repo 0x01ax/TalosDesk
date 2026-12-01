@@ -1,0 +1,142 @@
+<Window x:Class="TalosDesk.Views.SubscriptionDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:chrome="clr-namespace:TalosDesk.Chrome"
+        Title="导入订阅" Width="660" Height="640"
+        Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Background="{DynamicResource BgBrush}"
+        FontFamily="{StaticResource UiFont}">
+
+    <!-- 单层外壳:自绘标题栏 + 内容。 -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <chrome:ChromeBar Grid.Row="0" ShowMaximize="False" />
+
+        <Grid Grid.Row="1" Margin="20,14,20,16">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <StackPanel Grid.Row="0">
+                <TextBlock Text="订阅源名称" Foreground="{DynamicResource TextDimBrush}"
+                           FontSize="11.5" Margin="0,0,0,6" />
+                <TextBox x:Name="NameBox" Style="{StaticResource FieldBox}" />
+            </StackPanel>
+
+            <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,14,0,0">
+                <Button x:Name="UrlTab" Style="{StaticResource ViewTab}" Content="订阅链接"
+                        Click="OnPickUrlMode" Tag="active" />
+                <Button x:Name="PasteTab" Style="{StaticResource ViewTab}" Content="粘贴内容"
+                        Click="OnPickPasteMode" Margin="4,0,0,0" />
+            </StackPanel>
+
+            <StackPanel Grid.Row="2" Margin="0,12,0,0">
+                <StackPanel x:Name="UrlPanel">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <TextBox x:Name="UrlBox" Style="{StaticResource FieldBox}"
+                                 ToolTip="机场给的 Clash / v2ray 订阅地址" />
+
+                        <Button x:Name="FetchButton" Grid.Column="1" Style="{StaticResource PrimaryButton}"
+                                Content="拉取并预览" Margin="8,0,0,0" Height="32" Click="OnFetch" />
+                    </Grid>
+                </StackPanel>
+
+                <StackPanel x:Name="PastePanel" Visibility="Collapsed">
+                    <TextBox x:Name="PasteBox" Height="96" AcceptsReturn="True" TextWrapping="NoWrap"
+                             VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                             FontFamily="{StaticResource MonoFont}" FontSize="11.5"
+                             Background="{DynamicResource BgInsetBrush}"
+                             Foreground="{DynamicResource TextBrush}"
+                             BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                             Padding="8" CaretBrush="{DynamicResource TextBrush}" />
+                    <Button x:Name="ParseButton" Style="{StaticResource PrimaryButton}" Content="解析内容"
+                            HorizontalAlignment="Left" Height="32" Margin="0,8,0,0" Click="OnParsePaste" />
+                </StackPanel>
+            </StackPanel>
+
+            <TextBlock x:Name="StatusText" Grid.Row="3" FontSize="11.5" Margin="0,10,0,0"
+                       TextWrapping="Wrap" Foreground="{DynamicResource TextFaintBrush}" />
+
+            <Grid Grid.Row="4" Margin="0,10,0,6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <TextBlock x:Name="PreviewHeading" Text="预览" FontWeight="SemiBold" FontSize="12"
+                           VerticalAlignment="Center" Foreground="{DynamicResource TextBrush}" />
+
+                <TextBlock x:Name="PreviewCount" Grid.Column="1" FontSize="11" Margin="10,0,0,0"
+                           VerticalAlignment="Center" Foreground="{DynamicResource TextFaintBrush}" />
+
+                <StackPanel Grid.Column="2" Orientation="Horizontal">
+                    <CheckBox x:Name="SelectAllBox" Style="{StaticResource CheckBoxItem}"
+                              Content="全选可用" VerticalAlignment="Center" Checked="OnSelectAll"
+                              Unchecked="OnUnselectAll" IsChecked="True" />
+                </StackPanel>
+            </Grid>
+
+            <Border Grid.Row="5" BorderThickness="1" CornerRadius="2"
+                    Background="{DynamicResource BgElevBrush}"
+                    BorderBrush="{DynamicResource LineBrush}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                              Padding="10,8">
+                    <StackPanel x:Name="PreviewHost" />
+                </ScrollViewer>
+            </Border>
+
+            <Grid Grid.Row="6" Margin="0,12,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+
+                <CheckBox x:Name="SaveSourceCheck" Style="{StaticResource CheckBoxItem}"
+                          Content="保存为订阅源" VerticalAlignment="Center" IsChecked="True" />
+                <CheckBox x:Name="AutoSyncCheck" Grid.Column="1" Style="{StaticResource CheckBoxItem}"
+                          Content="定时刷新" VerticalAlignment="Center" Margin="14,0,0,0" IsChecked="True" />
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="14,0,0,0"
+                            VerticalAlignment="Center">
+                    <TextBlock Text="每" FontSize="11.5" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextDimBrush}" />
+                    <TextBox x:Name="IntervalBox" Width="58" Height="26" Margin="6,0,6,0"
+                             Text="360" VerticalContentAlignment="Center" HorizontalContentAlignment="Center"
+                             Background="{DynamicResource BgInsetBrush}"
+                             Foreground="{DynamicResource TextBrush}"
+                             BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                             CaretBrush="{DynamicResource TextBrush}" />
+                    <TextBlock Text="分钟" FontSize="11.5" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextDimBrush}" />
+                </StackPanel>
+            </Grid>
+
+            <StackPanel Grid.Row="7" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+                <Button Style="{StaticResource DialogButton}" Content="取消" Click="OnCancel"
+                        Margin="0,0,6,0" />
+                <Button x:Name="ImportButton" Style="{StaticResource PrimaryButton}" Content="导入选中"
+                        IsDefault="True" Click="OnImport" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

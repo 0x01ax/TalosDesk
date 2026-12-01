@@ -298,7 +298,7 @@ public sealed class RdpClient : IRemoteSession
     /// <param name="driveRedirection">能力协商后是否宣告本地磁盘(设备清单)。默认关,只在探针/对照实验里开:
     /// 打开后会建一个**只读**文件系统后端(<see cref="RdpRdpdrDrive"/>)应答 IRP——远端可浏览/读盘,
     /// 任何写请求一律回写保护。生产路径保持关,避免默认把本地盘暴露给远端。</param>
-    /// <param name="proxy">设备挂的代理档。为空直连;给了就走 SOCKS5 / HTTP CONNECT / 跳板机,
+    /// <param name="proxy">设备挂的代理设置。为空直连;给了就走 SOCKS5 / HTTP CONNECT / 跳板机,
     /// 和 SSH 系完全同一套连路语义。</param>
     public static RdpClient Connect(
         string host, int port, string user, string password, Action<string> log,

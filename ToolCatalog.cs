@@ -26,7 +26,7 @@ public static class ToolCatalog
         new ToolEntry(SessionTree.ToolKind.Monitor, VaultSection.Monitor, "监控", "IconMonitor"),
         new ToolEntry(SessionTree.ToolKind.NetworkDiagnostics, VaultSection.NetworkDiagnostics, "网络诊断", "IconNetwork"),
         new ToolEntry(SessionTree.ToolKind.Keys, VaultSection.Keys, "密钥", "IconKey"),
-        new ToolEntry(SessionTree.ToolKind.Proxies, VaultSection.Proxies, "代理档", "IconProxy"),
+        new ToolEntry(SessionTree.ToolKind.ProxySettings, VaultSection.ProxySettings, "代理设置", "IconProxy"),
         new ToolEntry(SessionTree.ToolKind.PortForwarding, VaultSection.PortForwarding, "端口转发", "IconPort"),
         new ToolEntry(SessionTree.ToolKind.KnownHosts, VaultSection.KnownHosts, "主机指纹", "IconShield"),
         new ToolEntry(SessionTree.ToolKind.Logs, VaultSection.Logs, "运行日志", "IconLogs"),

@@ -39,7 +39,7 @@ public static class DiagTools
             "port": { "type": "integer", "description": "TCP/UDP 端口,默认 22; protocol 为 dns 或 tracepath 时忽略", "minimum": 1, "maximum": 65535 },
             "timeout_ms": { "type": "integer", "description": "TCP/UDP 总超时或 tracepath 每跳超时,默认 3000,限制在 500-10000", "minimum": 500, "maximum": 10000 },
             "max_hops": { "type": "integer", "description": "tracepath 最大跳数,默认 20,限制在 1-30", "minimum": 1, "maximum": 30 },
-            "proxy_id": { "type": "string", "description": "经代理探测:填代理档的 Id 或名字。省略则直连。UDP 只支持 SOCKS5;dns 与 tracepath 不支持代理" }
+            "proxy_id": { "type": "string", "description": "经代理探测:填代理设置的 Id 或名字。省略则直连。UDP 只支持 SOCKS5;dns 与 tracepath 不支持代理" }
           },
           "required": ["host"]
         }
@@ -176,7 +176,7 @@ public static class DiagTools
         return result.Describe();
     }
 
-    /// <summary>按 Id 或名字找到代理档;没填就是直连。找不到时把现有清单报出来,省一轮来回。</summary>
+    /// <summary>按 Id 或名字找到代理设置;没填就是直连。找不到时把现有清单报出来,省一轮来回。</summary>
     private static Hosts.ProxyRecord? ResolveProxy(JsonElement args, out string? error)
     {
         error = null;
@@ -195,8 +195,8 @@ public static class DiagTools
             return proxy;
 
         error = proxies.Count == 0
-            ? $"找不到代理档 {key}:代理清单是空的,先让用户在代理页建一条。"
-            : $"找不到代理档 {key}。现有:{string.Join("、", proxies.Select(x => $"{x.DisplayName}({x.Id})"))}。";
+            ? $"找不到代理设置 {key}:代理清单是空的,先让用户在代理页建一条。"
+            : $"找不到代理设置 {key}。现有:{string.Join("、", proxies.Select(x => $"{x.DisplayName}({x.Id})"))}。";
         return null;
     }
 
