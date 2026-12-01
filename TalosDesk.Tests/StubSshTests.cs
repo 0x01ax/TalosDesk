@@ -364,13 +364,15 @@ internal sealed class StubSsh : IDisposable
     private readonly Process _process;
     private readonly string _control;
     private readonly string? _authLog;
+    private readonly string _folder;
 
-    private StubSsh(Process process, int port, string control, string? authLog)
+    private StubSsh(Process process, int port, string control, string? authLog, string folder)
     {
         _process = process;
         Port = port;
         _control = control;
         _authLog = authLog;
+        _folder = folder;
     }
 
     public int Port { get; }
@@ -423,7 +425,7 @@ internal sealed class StubSsh : IDisposable
         }
         catch (Exception ex)
         {
-            try { Directory.Delete(folder, true); } catch (Exception) { }
+            TempClean.Delete(folder);
             throw new InvalidOperationException("无法启动本机 Python 假 SSH 服务端", ex);
         }
 
@@ -439,7 +441,7 @@ internal sealed class StubSsh : IDisposable
                     using var fs = new FileStream(ready, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                     using var rd = new StreamReader(fs);
                     if (int.TryParse(rd.ReadToEnd().Trim(), out var port))
-                        return new StubSsh(process, port, control, authLog);
+                        return new StubSsh(process, port, control, authLog, folder);
                 }
             }
             catch (IOException)
@@ -454,6 +456,7 @@ internal sealed class StubSsh : IDisposable
         try { process.WaitForExit(); } catch (Exception) { }
         var error = process.StandardError.ReadToEnd();
         process.Dispose();
+        TempClean.Delete(folder);
         throw new InvalidOperationException($"假 SSH 服务端 24 秒内没有就绪: {error}");
     }
 
@@ -466,5 +469,8 @@ internal sealed class StubSsh : IDisposable
         try { _process.Kill(true); } catch (Exception) { }
         try { _process.WaitForExit(3000); } catch (Exception) { }
         _process.Dispose();
+
+        // 以前这里不收尸,folder 里四个文件连同目录一直留在 %TEMP%。
+        TempClean.Delete(_folder);
     }
 }

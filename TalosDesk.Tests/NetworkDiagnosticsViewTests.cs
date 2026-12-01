@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using TalosDesk.Hosts;
 using TalosDesk.Views;
 using Xunit;
 
@@ -32,22 +33,67 @@ public class NetworkDiagnosticsViewTests
     }
 
     [Fact]
-    public void ShowsSeparateDnsTcpUdpButtons() => OnUi(() =>
+    public void EachKindShowsOnlyItsOwnParameters() => OnUi(() =>
     {
         var view = Make();
 
-        Assert.Equal("DNS 测试", view.DnsButton.Content);
-        Assert.Equal("TCP 测试", view.TcpButton.Content);
-        Assert.Equal("UDP 探测", view.UdpButton.Content);
+        // 默认 Ping:次数/包大小/超时,没有端口
+        Assert.Equal(Visibility.Visible, view.PingParams.Visibility);
+        Assert.Equal(Visibility.Collapsed, view.DnsParams.Visibility);
+        Assert.Equal(Visibility.Collapsed, view.TcpParams.Visibility);
+        Assert.Equal(Visibility.Collapsed, view.UdpParams.Visibility);
+        Assert.Equal("active", view.KindPingButton.Tag);
+        Assert.Equal("开始测试", view.StartButton.Content);
+
+        view.KindTcpButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(Visibility.Collapsed, view.PingParams.Visibility);
+        Assert.Equal(Visibility.Visible, view.TcpParams.Visibility);
+        Assert.Equal("22", view.TcpPortBox.Text);
+        Assert.Null(view.KindPingButton.Tag);
+        Assert.Equal("active", view.KindTcpButton.Tag);
+
+        view.KindUdpButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(Visibility.Visible, view.UdpParams.Visibility);
+        Assert.Equal("53", view.UdpPortBox.Text);
+
+        view.KindDnsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(Visibility.Visible, view.DnsParams.Visibility);
+        Assert.Equal(Visibility.Collapsed, view.UdpParams.Visibility);
+        Assert.Equal(0, view.FamilyBox.SelectedIndex);
+    });
+
+    [Fact]
+    public void SwitchingKindDropsTheOldResult() => OnUi(() =>
+    {
+        var view = Make();
+        view.ResultText.Text = "Ping 的结果";
+        view.ResultPanel.Visibility = Visibility.Visible;
+
+        view.KindTcpButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        // 换成TCP 后,上一条 Ping 的结果不能再留着冒充 TCP 的结论。
         Assert.Equal(Visibility.Collapsed, view.ResultPanel.Visibility);
-        Assert.True(view.DnsButton.IsEnabled);
-        Assert.True(view.TcpButton.IsEnabled);
-        Assert.True(view.UdpButton.IsEnabled);
+        Assert.Equal("", view.ResultText.Text);
+    });
+
+    [Fact]
+    public void RawOutputBlockIsHiddenUntilThereIsSome() => OnUi(() =>
+    {
+        var view = Make();
+        Assert.Equal(Visibility.Collapsed, view.RawPanel.Visibility);
+
+        // 报错时没有原始输出,黑框不该空着。
+        view.RawPanel.Visibility = Visibility.Visible;
+        view.StartButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        Assert.Equal(Visibility.Collapsed, view.RawPanel.Visibility);
     });
 
     [Fact]
     public void VaultShowsNetworkDiagnosticsPage() => OnUi(() =>
     {
+        // 单独跑这个用例时没人先加载主题,UiFont 这类 StaticResource 就找不到。
+        EnsureTheme();
         var view = new VaultView();
 
         view.ShowSection(VaultSection.NetworkDiagnostics);
@@ -66,6 +112,36 @@ public class NetworkDiagnosticsViewTests
 
         Assert.Equal(Visibility.Collapsed, view.ResultPanel.Visibility);
         Assert.Equal("", view.ResultText.Text);
+        Assert.Equal("", view.RawText.Text);
+    });
+
+    [Fact]
+    public void CopyIsOnlyOfferedWhenSomethingCameBack() => OnUi(() =>
+    {
+        var view = Make();
+        Assert.False(view.CopyButton.IsEnabled);
+
+        // 报错文案也是可以复制的。
+        view.StartButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.True(view.CopyButton.IsEnabled);
+
+        // 改输入就把旧结果连同复制入口一起收掉。
+        view.HostBox.Text = "192.0.2.10";
+        Assert.False(view.CopyButton.IsEnabled);
+    });
+
+    [Fact]
+    public void OutOfRangeParameterIsReportedNotSilentlyClamped() => OnUi(() =>
+    {
+        var view = Make();
+        view.HostBox.Text = "192.0.2.7";
+        view.CountBox.Text = "0";
+
+        view.StartButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        Assert.Equal(Visibility.Visible, view.ResultPanel.Visibility);
+        Assert.Contains("次数", view.ResultText.Text);
+        Assert.Equal(Visibility.Collapsed, view.RawPanel.Visibility);
     });
 
     [Fact]
@@ -73,9 +149,81 @@ public class NetworkDiagnosticsViewTests
     {
         var view = Make();
 
-        view.DnsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        view.StartButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
         Assert.Equal(Visibility.Visible, view.ResultPanel.Visibility);
         Assert.Contains("主机地址不能为空", view.ResultText.Text);
+    });
+
+    [Fact]
+    public void TracepathHasItsOwnParameters() => OnUi(() =>
+    {
+        var view = Make();
+
+        view.KindTraceButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        Assert.Equal(Visibility.Visible, view.TraceParams.Visibility);
+        Assert.Equal(Visibility.Collapsed, view.PingParams.Visibility);
+        Assert.Equal(Visibility.Collapsed, view.TcpParams.Visibility);
+        Assert.Equal("20", view.MaxHopsBox.Text);
+        Assert.Equal("1000", view.HopTimeoutBox.Text);
+        Assert.True(view.MtuCheck.IsChecked);
+        Assert.Equal("active", view.KindTraceButton.Tag);
+    });
+
+    [Fact]
+    public void ChoosingAProxyDisablesIcmpKindsAndFallsBackToTcp() => OnUi(() =>
+    {
+        var view = Make();
+        view.ViaBox.ItemsSource = new[]
+        {
+            new ProbeViaOption("直连", null),
+            new ProbeViaOption("办公室", new ProxyRecord
+            {
+                Kind = ProxyKind.Socks5,
+                Host = "10.0.0.9",
+                Port = 1080,
+            }),
+        };
+
+        view.ViaBox.SelectedIndex = 1;
+
+        // Ping / Tracepath 走 ICMP、DNS 用本机解析:选了连路就不能再选它们。
+        Assert.False(view.KindPingButton.IsEnabled);
+        Assert.False(view.KindTraceButton.IsEnabled);
+        Assert.False(view.KindDnsButton.IsEnabled);
+        Assert.True(view.KindTcpButton.IsEnabled);
+        Assert.True(view.KindUdpButton.IsEnabled);
+        Assert.Equal("active", view.KindTcpButton.Tag);
+        Assert.Equal(Visibility.Visible, view.ViaHint.Visibility);
+        Assert.Contains("SOCKS5", view.ViaHint.Text);
+
+        // 换回直连:全部恢复。
+        view.ViaBox.SelectedIndex = 0;
+        Assert.True(view.KindPingButton.IsEnabled);
+        Assert.Equal(Visibility.Collapsed, view.ViaHint.Visibility);
+    });
+
+    [Fact]
+    public void HttpProxyLeavesUdpUnavailable() => OnUi(() =>
+    {
+        var view = Make();
+        view.ViaBox.ItemsSource = new[]
+        {
+            new ProbeViaOption("直连", null),
+            new ProbeViaOption("公司出口", new ProxyRecord
+            {
+                Kind = ProxyKind.Http,
+                Host = "10.0.0.9",
+                Port = 8080,
+            }),
+        };
+
+        view.ViaBox.SelectedIndex = 1;
+
+        // HTTP CONNECT 只转 TCP,UDP 只能走 SOCKS5。
+        Assert.True(view.KindTcpButton.IsEnabled);
+        Assert.False(view.KindUdpButton.IsEnabled);
+        Assert.Contains("只有 TCP", view.ViaHint.Text);
     });
 }

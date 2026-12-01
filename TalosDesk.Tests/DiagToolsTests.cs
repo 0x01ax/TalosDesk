@@ -29,6 +29,9 @@ public class DiagToolsTests
         Assert.Contains("\"host\"", spec.ParametersJson);
         Assert.Contains("\"protocol\"", spec.ParametersJson);
         Assert.Contains("\"udp\"", spec.ParametersJson);
+        Assert.Contains("\"tracepath\"", spec.ParametersJson);
+        Assert.Contains("\"proxy_id\"", spec.ParametersJson);
+        Assert.Contains("\"max_hops\"", spec.ParametersJson);
         Assert.Contains("connect_session", spec.Description);
     }
 
@@ -123,5 +126,16 @@ public class DiagToolsTests
             Probe("""{"host":"127.0.0.1","port":22}"""), Context(), cts.Token);
 
         Assert.Equal("已取消", result);
+    }
+
+    [Fact]
+    public async Task ProbeConnectionRejectsUnknownProxyInsteadOfSilentlyGoingDirect()
+    {
+        // 代理档写错时不能默默直连:那样模型会把「直连通了」当成「经代理通了」。
+        var result = await DiagTools.ExecuteAsync(
+            Probe("""{"host":"127.0.0.1","proxy_id":"没有这一条"}"""),
+            Context(), CancellationToken.None);
+
+        Assert.Contains("找不到代理档", result);
     }
 }
