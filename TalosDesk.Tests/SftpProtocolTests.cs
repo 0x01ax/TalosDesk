@@ -151,7 +151,7 @@ public class SftpProtocolTests
         }
         finally
         {
-            Directory.Delete(directory, true);
+            TempClean.Delete(directory);
         }
     }
 
@@ -174,7 +174,7 @@ public class SftpProtocolTests
         }
         finally
         {
-            Directory.Delete(directory, true);
+            TempClean.Delete(directory);
         }
     }
 
@@ -198,7 +198,7 @@ public class SftpProtocolTests
         }
         finally
         {
-            Directory.Delete(directory, true);
+            TempClean.Delete(directory);
         }
     }
 
@@ -225,7 +225,7 @@ public class SftpProtocolTests
         }
         finally
         {
-            Directory.Delete(directory, true);
+            TempClean.Delete(directory);
         }
     }
 
@@ -248,7 +248,7 @@ public class SftpProtocolTests
         }
         finally
         {
-            Directory.Delete(directory, true);
+            TempClean.Delete(directory);
         }
     }
 
@@ -270,7 +270,7 @@ public class SftpProtocolTests
         }
         finally
         {
-            Directory.Delete(directory, true);
+            TempClean.Delete(directory);
         }
     }
 
@@ -296,7 +296,7 @@ public class SftpProtocolTests
         }
         finally
         {
-            Directory.Delete(directory, true);
+            TempClean.Delete(directory);
         }
     }
 
@@ -322,7 +322,7 @@ public class SftpProtocolTests
         {
             locked.Dispose();
             Assert.Equal("local-old", File.ReadAllText(local));
-            Directory.Delete(directory, true);
+            TempClean.Delete(directory);
         }
     }
 
@@ -367,7 +367,7 @@ public class SftpProtocolTests
         }
         finally
         {
-            Directory.Delete(root, true);
+            TempClean.Delete(root);
         }
     }
 
@@ -392,8 +392,11 @@ public class SftpProtocolTests
         finally
         {
             if (Directory.Exists(junction))
-                Directory.Delete(junction);
-            Directory.Delete(temporary, true);
+            {
+                // junction 只能删链接本身(不能递归),删不掉也不该让测试失败。
+                try { Directory.Delete(junction); } catch (Exception) { }
+            }
+            TempClean.Delete(temporary);
         }
     }
 
@@ -401,6 +404,11 @@ public class SftpProtocolTests
         SftpClient.Open(Options(stub).ToConnectOptions(), null, CancellationToken.None,
             store ?? TransferTicketStore.CreateInMemory());
 
+    /// <summary>
+    /// 临时目录一律用 TempClean.Delete 收尾:下载失败路径刚写完 .talos-part,
+    /// 裸 Directory.Delete 会撞上杀软/索引器的短暂句柄而抛 IOException,
+    /// 让测试报出与断言无关的假失败,还会盖掉真正的断言消息。
+    /// </summary>
     private static string TempDirectory()
     {
         var path = Path.Combine(Path.GetTempPath(), "talos-sftp-safety-" + Guid.NewGuid().ToString("N"));

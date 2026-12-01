@@ -324,7 +324,7 @@ internal sealed class StubSftp : IDisposable
         var portFile = Path.Combine(root, "port.txt");
         for (var i = 0; i < 240; i++)
         {
-            if (File.Exists(portFile) && int.TryParse(File.ReadAllText(portFile).Trim(), out var port) && port > 0)
+            if (TryReadPort(portFile, out var port))
                 return new StubSftp(process, port, root);
             if (process.HasExited)
             {
@@ -337,6 +337,34 @@ internal sealed class StubSftp : IDisposable
 
         try { process.Kill(true); } catch (Exception) { }
         throw new InvalidOperationException("假 SFTP 服务端 24 秒内没有就绪");
+    }
+
+    /// <summary>
+    /// 读 python 写回来的端口。服务端刚写完这个文件时句柄还没松,
+    /// File.ReadAllText 会撞 IOException("being used by another process");
+    /// 并行/满载时几乎必现,所以只当「还没就绪」继续轮询,不能让轮询本身抛成测试失败。
+    /// </summary>
+    private static bool TryReadPort(string portFile, out int port)
+    {
+        port = 0;
+        // 与 StubSsh 同一套做法:共享读 + 失败重试。stub 进程正在写 port.txt 时
+        // 独占读会撞 IOException(FileShare.None),不能把这种时序竞态当测试失败。
+        try
+        {
+            if (!File.Exists(portFile))
+                return false;
+            using var fs = new FileStream(portFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var rd = new StreamReader(fs);
+            return int.TryParse(rd.ReadToEnd().Trim(), out port) && port > 0;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     public void WriteFile(string name, string content)

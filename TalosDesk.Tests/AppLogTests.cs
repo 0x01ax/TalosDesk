@@ -5,11 +5,23 @@ using Xunit;
 namespace TalosDesk.Tests;
 
 /// <summary>
+/// AppLog 是进程级静态句柄,Redirect 改的是全局状态。并行跑时兄弟测试写的日志
+/// 会混进被测文件(实测抓到过「解密模型密钥失败」的行抢在第一行),
+/// 所以这个集合必须与其他集合并行隔离。
+/// </summary>
+[CollectionDefinition("AppLog 全局重定向", DisableParallelization = true)]
+public sealed class AppLogCollection
+{
+}
+
+/// <summary>
 /// <see cref="AppLog"/> 是队列 + 后台批量写:调用线程只入队,落盘由后台线程按批做。
 /// 批量写最怕的是省了几次 syscall 却把日志丢了 —— 下面钉住「写了就一定落盘」。
 ///
 /// 每个用例都把日志重定向到自己的临时文件,不碰用户目录里那份。
+/// 注意:断言首行时间戳时要求文件里只有本用例写的行,所以本类必须独占运行。
 /// </summary>
+[Collection("AppLog 全局重定向")]
 public class AppLogTests
 {
     private static string TempLogPath()

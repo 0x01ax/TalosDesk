@@ -853,7 +853,7 @@ public class RdpChannelTests
         }
         finally
         {
-            Directory.Delete(dir, true);
+            TempClean.Delete(dir);
         }
     }
 
@@ -878,7 +878,7 @@ public class RdpChannelTests
         }
         finally
         {
-            Directory.Delete(dir, true);
+            TempClean.Delete(dir);
         }
     }
 
@@ -906,7 +906,7 @@ public class RdpChannelTests
         }
         finally
         {
-            Directory.Delete(dir, true);
+            TempClean.Delete(dir);
         }
     }
 
