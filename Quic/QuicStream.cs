@@ -11,8 +11,14 @@ namespace TalosDesk.Quic;
 /// </summary>
 public sealed class QuicStream : Stream
 {
-    private readonly QuicConnection _connection;
+    private readonly QuicConnection? _connection;
     private readonly bool _bidirectional;
+
+    /// <summary>连接的生命期令牌:连接一死就取消,读方据此立刻放弃而不是干等。</summary>
+    private readonly CancellationToken _lifetime;
+
+    /// <summary>取连接死因;单测可以给一个假的。</summary>
+    private readonly Func<string>? _closedReason;
 
     /// <summary>还没接上的乱序段:偏移 → 数据。</summary>
     private readonly SortedDictionary<ulong, byte[]> _outOfOrder = new();
@@ -28,10 +34,29 @@ public sealed class QuicStream : Stream
     private bool _sendClosed;
     private bool _disposed;
 
+    /// <summary>FIN 声明出来的流总长。读到这个位置才算完,不是「FIN 到了就算完」。</summary>
+    private ulong _finalSize;
+
+    /// <summary>对端 RESET_STREAM 的错误码;-1 表示没被重置。</summary>
+    private int _resetErrorCode = -1;
+
     internal QuicStream(QuicConnection connection, ulong id, bool bidirectional)
+        : this(connection, id, bidirectional, connection.LifetimeToken, () => connection.ClosedReason)
+    {
+    }
+
+    /// <summary>
+    /// 只带「生命期令牌 + 死因」的构造:流的读半边只依赖这两样东西。
+    /// 拆出来是为了单测能在不建连接的情况下验「连接一死,读方立刻失败」。
+    /// </summary>
+    internal QuicStream(
+        QuicConnection? connection, ulong id, bool bidirectional,
+        CancellationToken lifetime, Func<string>? closedReason)
     {
         _connection = connection;
         _bidirectional = bidirectional;
+        _lifetime = lifetime;
+        _closedReason = closedReason;
         Id = id;
     }
 
@@ -57,6 +82,15 @@ public sealed class QuicStream : Stream
         get { lock (_gate) return _finReceived; }
     }
 
+    /// <summary>
+    /// 对端 RESET_STREAM 时给的错误码(HHTP/3 的 H3_* 码也在这一层);-1 表示没重置。
+    /// 上层报错时带上它,才分得清「服务端说请求不完整」与「服务端不要了」。
+    /// </summary>
+    public int ResetErrorCode
+    {
+        get { lock (_gate) return _resetErrorCode; }
+    }
+
     // ---- 读 ----
 
     public override int Read(byte[] buffer, int offset, int count) =>
@@ -69,6 +103,11 @@ public sealed class QuicStream : Stream
     {
         if (buffer.Length == 0)
             return 0;
+
+        // 连接一死就立刻醒:否则读方只能盯着一个永远不会来的信号,干等到上层
+        // 超时才放弃,而真实死因(重传耗尽/接收异常/对端关闭)被淹没成
+        // 一句「操作超时」—— 探针上表现为「正文读到一半卡住二十秒」。
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime);
 
         while (true)
         {
@@ -84,11 +123,26 @@ public sealed class QuicStream : Stream
                     return available;
                 }
 
-                if (_finReceived)
-                    return 0;   // 干净的流结束
+                // 只有「读游标走到 FIN 声明的最终长度」才是干净的流结束。
+                // 只看 _finReceived 会在「FIN 包先到、数据包还在重传路上」时
+                // 把缺数据当成 EOF —— 读方拿到半截响应,报「响应流提前结束」。
+                if (_finReceived && ((ulong)_received.Position >= _finalSize || _resetErrorCode >= 0))
+                    return 0;   // 干净的流结束(或被对端重置)
             }
 
-            await _signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await _signal.WaitAsync(linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // 调用方还在等,是连接自己没了。把原因原样交给它。
+                if (!_lifetime.IsCancellationRequested)
+                    throw;
+
+                var reason = _closedReason?.Invoke() ?? "";
+                throw new QuicException(reason.Length > 0 ? $"QUIC 连接已关闭:{reason}" : "QUIC 连接已关闭");
+            }
         }
     }
 
@@ -105,7 +159,10 @@ public sealed class QuicStream : Stream
         if (_sendClosed)
             throw new QuicException("流已经关了发送方向");
 
-        await _connection.SendStreamAsync(Id, buffer, cancellationToken).ConfigureAwait(false);
+        if (_connection is not { } connection)
+            throw new QuicException("这条流没有接在连接上,不能发数据");
+
+        await connection.SendStreamAsync(Id, buffer, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>关掉发送半边:发一个空的 FIN 帧。</summary>
@@ -115,7 +172,7 @@ public sealed class QuicStream : Stream
             return;
 
         _sendClosed = true;
-        _connection.SendStreamFin(Id);
+        _connection?.SendStreamFin(Id);
     }
 
     // ---- 由连接层回调 ----
@@ -133,14 +190,16 @@ public sealed class QuicStream : Stream
 
             if (fin)
             {
-                // FIN 之后不会再补数据;把能拼的都放出去,读方读到空即结束。
-                DrainContiguous();
+                // FIN 的 offset + 长度就是这条流的最终大小。它可能比已收数据大
+                // (中间还缺包,重传在路上),所以 EOF 判定要用它,不能用「收到 FIN」。
+                var end = offset + (ulong)data.Length;
+                if (end > _finalSize)
+                    _finalSize = end;
+
                 _finReceived = true;
             }
-            else
-            {
-                DrainContiguous();
-            }
+
+            DrainContiguous();
         }
 
         _signal.Release();
@@ -150,6 +209,8 @@ public sealed class QuicStream : Stream
     {
         lock (_gate)
         {
+            // RESET 是不可逆的:对端明确说这段不要了,读方立即结束,不再等重传。
+            _resetErrorCode = errorCode;
             _finReceived = true;
         }
 
@@ -159,7 +220,11 @@ public sealed class QuicStream : Stream
 
     private void Insert(ulong offset, byte[] data)
     {
-        if (offset >= _readOffset + (ulong)data.Length)
+        // 「整段都在已读位置之前」才是纯重复。写成 offset >= _readOffset + len
+        // 会把任何落在读游标前方的乱序段当成重复扔掉 —— 而 UDP 上乱序是常态:
+        // 服务端先发 [1246,1469) 再发 [0,1246) 时,前半截就这么没了,读方最后
+        // 只能拿到 1246 字节,现象是 HTTP/3 那句「响应流提前结束」。
+        if (offset + (ulong)data.Length <= _readOffset)
             return;   // 整段都在已读位置之前:纯重复
 
         if (offset < _readOffset)

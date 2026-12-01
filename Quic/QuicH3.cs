@@ -470,7 +470,14 @@ public sealed class Http3Client
             _position = 0;
 
             if (_buffered == 0)
-                throw new QuicException("HTTP/3 响应流提前结束");
+            {
+                // 被 RESET 时把错误码带出来:HTTP/3 的 0x10D 是「请求不完整」,
+                // 跟「服务端根本不要这条流」(0x100) 是两种完全不同的故障。
+                var reset = _stream.ResetErrorCode;
+                throw new QuicException(reset >= 0
+                    ? $"HTTP/3 响应流提前结束(对端重置,错误码 0x{reset:X})"
+                    : "HTTP/3 响应流提前结束");
+            }
         }
     }
 }

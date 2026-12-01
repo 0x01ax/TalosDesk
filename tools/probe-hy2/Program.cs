@@ -23,6 +23,10 @@ var pin = (Environment.GetEnvironmentVariable("HY2_PIN") ?? "")
     .Replace(":", "").Replace("-", "").Trim().ToLowerInvariant();
 var target = Environment.GetEnvironmentVariable("HY2_TARGET") ?? "www.gstatic.com";
 var targetPort = int.Parse(Environment.GetEnvironmentVariable("HY2_TARGET_PORT") ?? "80");
+// GET 用于看「多条 STREAM 包一起发」时的表现:HEAD 只有一个包,
+// 测不到在途窗口与丢包重传;GET 一个大页面能跑出几十个包。
+var method = Environment.GetEnvironmentVariable("HY2_METHOD") ?? "HEAD";
+var path = Environment.GetEnvironmentVariable("HY2_PATH") ?? "/";
 
 var node = new TunnelNode
 {
@@ -55,11 +59,11 @@ try
     await using var stream = (Stream)await tunnel.OpenAsync(target, targetPort, CancellationToken.None);
     var handshake = watch.ElapsedMilliseconds;
 
-    var request = Encoding.ASCII.GetBytes($"HEAD / HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
+    var request = Encoding.ASCII.GetBytes($"{method} {path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
     await stream.WriteAsync(request);
     await stream.FlushAsync();
 
-    var buffer = new byte[512];
+    var buffer = new byte[16 * 1024];
     var read = await stream.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
     var line = read > 0
         ? Encoding.ASCII.GetString(buffer, 0, read).Split("\r\n")[0]
@@ -67,6 +71,22 @@ try
 
     Console.WriteLine($"OK   QUIC+认证+TCP {handshake}ms,回程 {watch.ElapsedMilliseconds - handshake}ms");
     Console.WriteLine($"     目标站回: {line}");
+
+    if (method == "GET")
+    {
+        // 读到 EOF 或封顶:确认「上百个包连发」不会把连接拖死或丢字节。
+        long total = read;
+        const long Cap = 512 * 1024;
+        while (total < Cap)
+        {
+            var n = await stream.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(20));
+            if (n == 0)
+                break;
+            total += n;
+        }
+
+        Console.WriteLine($"     正文: {total}B({(total >= Cap ? "已截断" : "读到 EOF")})");
+    }
 
     // 把服务端证书的指纹也打出来:自签服务器要写 pinSHA256 时,这个值可以直接用。
     if (tunnel.ServerCertificate is { } certificate)

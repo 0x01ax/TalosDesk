@@ -25,6 +25,15 @@ public sealed class QuicPacketKeys : IDisposable
     private readonly Aes _hp;
     private readonly byte[] _iv;
 
+    /// <summary>
+    /// 加解密与掩码计算必须互斥:AesGcm 与 Aes 的实例方法都要复用内部缓冲,
+    /// .NET 明确说它们不是线程安全的。而在发送侧,接收线程(回 ACK)、定时器
+    /// (重传)和用户线程(写数据)会同时进来 —— 不加锁时加密输出会被踩坏,
+    /// 对端解不开就丢包,包头保护算错还会把「密钥相位」位抹成随机值,
+    /// 让对端误以为我们做了 key update。
+    /// </summary>
+    private readonly object _gate = new();
+
     public QuicPacketKeys(byte[] key, byte[] iv, byte[] hp)
     {
         if (iv.Length != 12)
@@ -66,20 +75,28 @@ public sealed class QuicPacketKeys : IDisposable
     }
 
     /// <summary>加密载荷。header 是受保护的包头(AAD),载荷密文与原文等长。</summary>
-    public void Seal(ulong packetNumber, ReadOnlySpan<byte> header, ReadOnlySpan<byte> payload, Span<byte> ciphertext, Span<byte> tag) =>
-        _aead.Encrypt(Nonce(packetNumber), payload, ciphertext, tag, header);
+    public void Seal(ulong packetNumber, ReadOnlySpan<byte> header, ReadOnlySpan<byte> payload, Span<byte> ciphertext, Span<byte> tag)
+    {
+        var nonce = Nonce(packetNumber);
+        lock (_gate)
+            _aead.Encrypt(nonce, payload, ciphertext, tag, header);
+    }
 
     /// <summary>解密载荷。标签不符返回 false —— 别抛异常,丢包与篡改在 QUIC 里都得当丢包处理。</summary>
     public bool TryOpen(ulong packetNumber, ReadOnlySpan<byte> header, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> tag, Span<byte> plaintext)
     {
-        try
+        var nonce = Nonce(packetNumber);
+        lock (_gate)
         {
-            _aead.Decrypt(Nonce(packetNumber), ciphertext, tag, plaintext, header);
-            return true;
-        }
-        catch (CryptographicException)
-        {
-            return false;
+            try
+            {
+                _aead.Decrypt(nonce, ciphertext, tag, plaintext, header);
+                return true;
+            }
+            catch (CryptographicException)
+            {
+                return false;
+            }
         }
     }
 
@@ -92,15 +109,11 @@ public sealed class QuicPacketKeys : IDisposable
         if (sample.Length < SampleSize)
             throw new QuicException("包头保护取样不足 16 字节");
 
-        using var ecb = _hp.CreateEncryptor();
-        var written = ecb.TransformBlock(sample[..SampleSize].ToArray(), 0, SampleSize, _mask, 0);
-        if (written != SampleSize)
-            throw new QuicException("包头保护掩码长度异常");
-
-        _mask.AsSpan(0, SampleSize).CopyTo(mask);
+        // EncryptEcb 是一次性调用,不经过可变的内部缓冲;外面那把锁是为了
+        // 把 Aes 实例的并发访问也挡在门外(与 Seal/TryOpen 共用同一把)。
+        lock (_gate)
+            _hp.EncryptEcb(sample[..SampleSize], mask[..SampleSize], PaddingMode.None);
     }
-
-    private readonly byte[] _mask = new byte[SampleSize];
 
     public void Dispose()
     {
@@ -156,6 +169,16 @@ public static class QuicHkdf
         var hp = ExpandLabel(trafficSecret, "quic hp", ReadOnlySpan<byte>.Empty, keyLength);
         return new QuicPacketKeys(key, iv, hp);
     }
+
+    /// <summary>
+    /// 密钥更新后的下一把 traffic secret(RFC 9001 §6.1):
+    /// secret_next = HKDF-Expand-Label(secret, "quic ku", "", 32)。
+    ///
+    /// 注意它更新的是 secret 本身,不是已经派生的 key/iv/hp —— 直接拿旧的
+    /// key 再做 ExpandLabel 会得到对端完全对不上的一把密钥。
+    /// </summary>
+    public static byte[] NextTrafficSecret(ReadOnlySpan<byte> trafficSecret, int length = 32) =>
+        ExpandLabel(trafficSecret, "quic ku", ReadOnlySpan<byte>.Empty, length);
 
     /// <summary>
     /// Initial 的客户端/服务端密钥。只看客户端首个包的 DCID —— 这是 RFC 里
