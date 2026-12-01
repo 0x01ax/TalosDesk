@@ -45,6 +45,11 @@ public partial class SubscriptionDialog : Window
         // 单层外壳:去掉系统标题栏,我们自己画一层。
         ChromeHost.Apply(this);
 
+        // 「全选可用」默认勾上。必须放在 InitializeComponent 之后:XAML 里设
+        // 会在控件字段按声明顺序赋值的途中触发 Checked,那时 UpdateCount 依赖的
+        // ImportButton 还不存在。
+        SelectAllBox.IsChecked = true;
+
         _editing = existing is not null;
         _source = existing is null ? new SubscriptionSource() : Copy(existing);
 
@@ -260,8 +265,10 @@ public partial class SubscriptionDialog : Window
 
     private void UpdateCount()
     {
-        if (PreviewCount is null)
-            return; // XAML 初始化期间 SelectAllBox 的 Checked 会先到一步
+        // XAML 初始化期间控件字段是按声明顺序逐个赋值的,事件可能先到;
+        // 两个控件都要判,只判 PreviewCount 不够(它会比 ImportButton 先就位)。
+        if (PreviewCount is null || ImportButton is null)
+            return;
 
         var picked = _rows.Count(r => r.Box.IsEnabled && r.Box.IsChecked == true);
         PreviewCount.Text = _summary.Length > 0
