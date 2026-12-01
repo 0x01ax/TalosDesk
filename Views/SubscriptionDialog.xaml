@@ -89,9 +89,12 @@
                            VerticalAlignment="Center" Foreground="{DynamicResource TextFaintBrush}" />
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal">
+                    <!-- 不能在这里写 IsChecked="True":XAML 解析到这一行会立刻触发 Checked,
+                         而底部 ImportButton 还没构造出来,UpdateCount 会撞空引用(1.1.3 装包实撞过)。
+                         初始勾选改到构造函数 InitializeComponent 之后设。 -->
                     <CheckBox x:Name="SelectAllBox" Style="{StaticResource CheckBoxItem}"
                               Content="全选可用" VerticalAlignment="Center" Checked="OnSelectAll"
-                              Unchecked="OnUnselectAll" IsChecked="True" />
+                              Unchecked="OnUnselectAll" />
                 </StackPanel>
             </Grid>
 
