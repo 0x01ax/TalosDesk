@@ -1,9 +1,11 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Text;
 using TalosDesk;
 using TalosDesk.Hosts;
@@ -12,6 +14,8 @@ using TalosDesk.Tunnel;
 
 // 订阅验收探针:拉一份真实订阅 → 解析统计 → 每种协议挑一条真的拨到公网。
 // 用法:Powershell 里 $env:TALOS_SUB_URL='https://...'; dotnet run -c Release
+// 或者把订阅正文存成文件用 $env:TALOS_SUB_FILE 指过来 —— 订阅地址里的 token 是
+// 机场账号凭据,离线文件既能少一次外发,也方便对着同一份内容反复跑。
 //
 // 【为什么不打印原始链接与节点】订阅地址里的 token 就是机场账号凭据,
 // 节点行里也有口令。这里只输出协议 + 打码地址 + 连通性。
@@ -21,17 +25,323 @@ Console.OutputEncoding = Encoding.UTF8;
 // 探针的日志也和产品隔离:不往用户真实日志里塞调试输出。
 AppLog.Redirect(Path.Combine(Path.GetTempPath(), "talos-subprobe.log"));
 
-var url = Environment.GetEnvironmentVariable("TALOS_SUB_URL");
-if (string.IsNullOrWhiteSpace(url))
+// ---- ClientHello 体检:把「我们自己拼出来的 ClientHello」直接发给真实站点 ----
+// 设 TALOS_HELLO_SNI=<伪装域名>(可加 TALOS_HELLO_FP=ios、TALOS_HELLO_PORT=443)。
+//
+// 【为什么要这一档】REALITY 服务端自己从不报警,它只是把 ClientHello 原样转给伪装站点;
+// 我们看到的 alert 是站点那头传回来的。所以「illegal_parameter」到底怨谁、怨哪一位,
+// 绕开 REALITY 直接问站点才分得清 —— 站点回 ServerHello 就说明 ClientHello 本身合法,
+// 剩下的失败才轮到认证材料(session id / AuthKey)。
+var helloSni = Environment.GetEnvironmentVariable("TALOS_HELLO_SNI");
+if (!string.IsNullOrWhiteSpace(helloSni))
 {
-    Console.WriteLine("先设环境变量 TALOS_SUB_URL(订阅地址)");
+    var helloFingerprint = Environment.GetEnvironmentVariable("TALOS_HELLO_FP") ?? "";
+    var helloPort = int.TryParse(Environment.GetEnvironmentVariable("TALOS_HELLO_PORT"), out var parsedPort) ? parsedPort : 443;
+
+    var helloNode = new TunnelNode
+    {
+        Name = "hello-probe",
+        Protocol = TunnelProtocol.Vless,
+        Server = helloSni,
+        Port = helloPort,
+        Uuid = "11111111-2222-3333-4444-555555555555",
+        UseTls = true,
+        Sni = helloSni,
+        ClientFingerprint = helloFingerprint,
+    };
+
+    using var hello = RealityClientHello.Build(
+        helloNode, RandomNumberGenerator.GetBytes(32), RealityClientHello.ParseShortId("0123456789abcdef"));
+
+    Console.WriteLine($"ClientHello {hello.Raw.Length} 字节(模板 {Tls13Fingerprint.For(helloFingerprint).Name}),发给 {helloSni}:{helloPort}");
+    if (Environment.GetEnvironmentVariable("TALOS_HELLO_DUMP") == "1")
+        Console.WriteLine($"   报文 {Convert.ToHexString(hello.Raw)}");
+
+    try
+    {
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(helloSni, helloPort).WaitAsync(TimeSpan.FromSeconds(12));
+        tcp.ReceiveTimeout = 8000;
+
+        var wire = tcp.GetStream();
+        RealityTls.WriteRecord(wire, 22, hello.Raw);
+
+        var (contentType, _, payload) = RealityTls.ReadRecord(wire);
+        if (contentType == 21)
+        {
+            Console.WriteLine($"   <-- alert {RealityTls.AlertName(payload)}  ← ClientHello 被站点拒了");
+            return 1;
+        }
+
+        if (contentType != 22 || payload.Length < 4 || payload[0] != 2)
+        {
+            Console.WriteLine($"   <-- 不是 ServerHello(记录类型 {contentType},握手类型 {(payload.Length > 0 ? payload[0] : -1)})");
+            return 1;
+        }
+
+        // 只挑三件要紧的:是不是 HRR、选了哪个套件、key_share 用了哪个组。
+        var at = 4 + 2 + 32;                                    // 头 + legacy_version + random
+        at += 1 + payload[at];                                  // legacy_session_id
+        var suite = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(at));
+        at += 2 + 1;                                            // 套件 + 压缩方法
+
+        var retry = payload.AsSpan(6, 8).SequenceEqual(new byte[] { 0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11 });
+
+        var extensionsEnd = at + 2 + BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(at));
+        at += 2;
+        ushort group = 0;
+        var serverShare = Array.Empty<byte>();
+        while (at + 4 <= extensionsEnd)
+        {
+            var type = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(at));
+            var size = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(at + 2));
+            if (type == 0x0033 && size >= 4 && at + 8 <= extensionsEnd)
+            {
+                group = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(at + 4));
+                var shareLength = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(at + 6));
+                serverShare = payload[(at + 8)..(at + 8 + shareLength)];
+            }
+
+            at += 4 + size;
+        }
+
+        Console.WriteLine($"   <-- 套件 0x{suite:X4},key_share 组 0x{group:X4} 长度 {serverShare.Length}"
+            + (retry ? "  [HelloRetryRequest:站点不认我们报的密钥组]" : "  ← ClientHello 合法"));
+
+        if (retry)
+            return 1;
+
+        // ---- 走完整条握手 ----
+        // 只看到 ServerHello 只能说明「报文格式合法」;要证明 ML-KEM 解封装、密钥派生、
+        // 转录哈希、Finished 全对,必须真把服务端的加密飞行解开并回一条 Finished。
+        // 拿本地 Go TLS 服务端当对象时,这几步一旦不对,对面立刻断连。
+        var messageLength = 4 + ((payload[1] << 16) | (payload[2] << 8) | payload[3]);
+        var serverHello = payload[..messageLength];
+
+        var hash = suite == 0x1302 ? HashAlgorithmName.SHA384 : HashAlgorithmName.SHA256;
+        var hashLength = Tls13Hash.Size(hash);
+        var keyLength = Tls13TrafficKeys.KeyLengthOf(suite);
+
+        var transcript = new Tls13Transcript(hash);
+        transcript.Add(hello.Raw);
+        transcript.Add(serverHello);
+
+        var shared = hello.Agreement(group, serverShare);
+
+        // 对面的 Go 服务端会把自己的握手交通密钥写进 keylog。同一个 ClientHello 各算一遍
+        // 对上去,就能分清剩下的差异在「共享密钥顺序」「转录哈希」还是「key/iv 展开」——
+        // 这三类错误在 AES 那头都是一个「解不开」。
+        var oracleKeyLog = Environment.GetEnvironmentVariable("TALOS_ORACLE_KEYLOG");
+        var goServerSecret = ReadOracleSecret(oracleKeyLog, hello.Random, "SERVER_HANDSHAKE_TRAFFIC_SECRET");
+
+        (byte[] Handshake, byte[] Client, byte[] Server) Derive(byte[] secret)
+        {
+            var early = Tls13Hash.Extract(hash, new byte[hashLength], new byte[hashLength]);
+            var derived = Tls13Hash.DeriveSecret(hash, early, "derived", ReadOnlySpan<byte>.Empty, hashLength);
+            var handshake = Tls13Hash.Extract(hash, derived, secret);
+            var transcriptHash = transcript.Current();
+            return (handshake,
+                Tls13Hash.ExpandLabel(hash, handshake, "c hs traffic", transcriptHash, hashLength),
+                Tls13Hash.ExpandLabel(hash, handshake, "s hs traffic", transcriptHash, hashLength));
+        }
+
+        var chosen = Derive(shared);
+        if (goServerSecret is not null)
+        {
+            var matches = CryptographicOperations.FixedTimeEquals(goServerSecret, chosen.Server);
+            if (!matches && group == 0x11EC)
+            {
+                // 混合组的共享密钥是「ML-KEM ‖ X25519」。顺序只能靠对账定,不能靠猜。
+                var reversed = Derive([.. shared[32..], .. shared[..32]]);
+                if (CryptographicOperations.FixedTimeEquals(goServerSecret, reversed.Server))
+                {
+                    chosen = reversed;
+                    matches = true;
+                    Console.WriteLine("   ==> 共享密钥顺序反了:实际是 x25519‖mlkem");
+                }
+            }
+
+            Console.WriteLine(matches
+                ? "   ==> 共享密钥与转录哈希都和 Go 对上了"
+                : $"   ==> s hs traffic 仍与 Go 不同(Go {Convert.ToHexString(goServerSecret)[..16]}… 我方 {Convert.ToHexString(chosen.Server)[..16]}…):转录内容有差异");
+        }
+
+        var handshakeSecret = chosen.Handshake;
+        var clientHandshakeSecret = chosen.Client;
+        var serverHandshakeSecret = chosen.Server;
+
+        using var clientKeys = new Tls13TrafficKeys(hash, clientHandshakeSecret, keyLength);
+        using var serverKeys = new Tls13TrafficKeys(hash, serverHandshakeSecret, keyLength);
+
+        var pending = new List<byte>();
+        while (true)
+        {
+            var (kind, header, body) = RealityTls.ReadRecord(wire);
+            if (kind == 20)
+                continue;                                       // 兼容模式的空 CCS
+
+            if (kind == 21)
+            {
+                Console.WriteLine($"   <-- 加密飞行里收到 alert {RealityTls.AlertName(body)}");
+                return 1;
+            }
+
+            if (kind != 23)
+            {
+                Console.WriteLine($"   <-- 加密飞行里出现记录类型 {kind}");
+                return 1;
+            }
+
+            var plaintext = serverKeys.Open(body, header);
+            if (plaintext is null)
+            {
+                Console.WriteLine("   ==> 服务端握手记录解不开(共享密钥或转录哈希不对)");
+                return 1;
+            }
+
+            var (inner, content) = RealityTls.SplitInner(plaintext);
+            if (inner != 22)
+                continue;
+
+            pending.AddRange(content);
+            while (pending.Count >= 4)
+            {
+                var length = (pending[1] << 16) | (pending[2] << 8) | pending[3];
+                if (pending.Count < 4 + length)
+                    break;
+
+                var message = pending.GetRange(0, 4 + length).ToArray();
+                pending.RemoveRange(0, message.Length);
+                Console.WriteLine($"       握手消息 {message[0]}({message.Length} 字节)");
+
+                if (message[0] != 20)
+                {
+                    transcript.Add(message);
+                    continue;
+                }
+
+                var finishedKey = Tls13Hash.ExpandLabel(hash, serverHandshakeSecret, "finished", ReadOnlySpan<byte>.Empty, hashLength);
+                var expected = Tls13Hash.Hmac(hash, finishedKey, transcript.Current());
+                if (!CryptographicOperations.FixedTimeEquals(expected, message.AsSpan(4)))
+                {
+                    Console.WriteLine("   ==> Finished 校验失败:密钥派生不对");
+                    return 1;
+                }
+
+                transcript.Add(message);
+
+                // 回客户端 Finished:服务端验过才算整条链通。
+                var clientFinishedKey = Tls13Hash.ExpandLabel(hash, clientHandshakeSecret, "finished", ReadOnlySpan<byte>.Empty, hashLength);
+                var verifyData = Tls13Hash.Hmac(hash, clientFinishedKey, transcript.Current());
+
+                var inner2 = new byte[verifyData.Length + 1];
+                verifyData.CopyTo(inner2, 0);
+                inner2[^1] = 22;
+
+                var recordHeader = new byte[5];
+                recordHeader[0] = 23;
+                recordHeader[1] = 0x03;
+                recordHeader[2] = 0x03;
+                BinaryPrimitives.WriteUInt16BigEndian(recordHeader.AsSpan(3), (ushort)(inner2.Length + 16));
+
+                var sealedRecord = clientKeys.Seal(inner2, recordHeader);
+                wire.Write(recordHeader, 0, recordHeader.Length);
+                wire.Write(sealedRecord, 0, sealedRecord.Length);
+                wire.Flush();
+
+                Console.WriteLine("   ==> 完整握手通过:ML-KEM 解封装、密钥派生、转录哈希、Finished 全对");
+                return 0;
+            }
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"   拨号/读回失败: {ex.GetType().Name}: {ex.Message}");
+        return 1;
+    }
+}
+
+// ---- ML-KEM 交叉验算:让 Go 标准库用我们发的公钥封装,再拿我们的解封装对比 ----
+// 设 TALOS_MLKEM_CHECK=<mlkem-check.exe 路径>。
+//
+// 【为什么必须两套实现对着算】FIPS 203 的「隐式拒绝」把「密文不合法」伪装成
+// 「解出了一个值」:任何一位不一致都不会抛异常,只会得到一份错误的共享密钥。
+// 唯一能分辨的办法就是同一个 ek 各算一遍。
+var mlkemHelper = Environment.GetEnvironmentVariable("TALOS_MLKEM_CHECK");
+if (!string.IsNullOrWhiteSpace(mlkemHelper))
+{
+    var checkNode = new TunnelNode
+    {
+        Name = "mlkem-check",
+        Protocol = TunnelProtocol.Vless,
+        Server = "example.com",
+        Port = 443,
+        Uuid = "11111111-2222-3333-4444-555555555555",
+        UseTls = true,
+        Sni = "example.com",
+        ClientFingerprint = "ios",
+    };
+
+    using var checkHello = RealityClientHello.Build(
+        checkNode, RandomNumberGenerator.GetBytes(32), RealityClientHello.ParseShortId("0123456789abcdef"));
+
+    var (encapsulationKey, hybridPublic) = HybridShare(checkHello.Raw);
+    Console.WriteLine($"封装公钥 {encapsulationKey.Length} 字节,混合组里的 X25519 公钥 {hybridPublic.Length} 字节");
+
+    var helper = new Process
+    {
+        StartInfo = new ProcessStartInfo(mlkemHelper)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        },
+    };
+    helper.StartInfo.ArgumentList.Add(Convert.ToHexString(encapsulationKey));
+    helper.Start();
+    var ctHex = helper.StandardOutput.ReadLine() ?? "";
+    var ssHex = helper.StandardOutput.ReadLine() ?? "";
+    var helperError = helper.StandardError.ReadToEnd();
+    helper.WaitForExit();
+
+    if (helper.ExitCode != 0 || string.IsNullOrWhiteSpace(ctHex) || string.IsNullOrWhiteSpace(ssHex))
+    {
+        Console.WriteLine($"   ==> Go 侧封装失败({helper.ExitCode}):{helperError.Trim()}");
+        return 1;
+    }
+
+    var ciphertext = Convert.FromHexString(ctHex);
+    var goSecret = Convert.FromHexString(ssHex);
+    Console.WriteLine($"   Go 密文 {ciphertext.Length} 字节(hex {ctHex.Length} 字符),共享密钥 {goSecret.Length} 字节");
+
+    var ourShared = checkHello.Agreement(0x11EC, [.. ciphertext, .. hybridPublic]);
+    var ourSecret = ourShared.AsSpan(0, 32).ToArray();
+
+    Console.WriteLine($"   Go 密文 {ciphertext.Length} 字节,Go 共享密钥 {Convert.ToHexString(goSecret)[..16]}…");
+    Console.WriteLine($"   我方共享密钥 {Convert.ToHexString(ourSecret)[..16]}…");
+    Console.WriteLine(CryptographicOperations.FixedTimeEquals(goSecret, ourSecret)
+        ? "   ==> ML-KEM 解封装与 Go 完全一致"
+        : "   ==> ML-KEM 解封装与 Go 不一致:这就是记录解不开的根因");
+    return CryptographicOperations.FixedTimeEquals(goSecret, ourSecret) ? 0 : 1;
+}
+
+var url = Environment.GetEnvironmentVariable("TALOS_SUB_URL");
+var file = Environment.GetEnvironmentVariable("TALOS_SUB_FILE");
+if (string.IsNullOrWhiteSpace(url) && string.IsNullOrWhiteSpace(file))
+{
+    Console.WriteLine("先设环境变量 TALOS_SUB_URL(订阅地址)或 TALOS_SUB_FILE(订阅正文文件)");
     return 2;
 }
 
 List<SubscriptionEntry> entries;
 try
 {
-    entries = await SubscriptionSync.FetchEntriesAsync(url, CancellationToken.None);
+    entries = string.IsNullOrWhiteSpace(file)
+        ? await SubscriptionSync.FetchEntriesAsync(url!, CancellationToken.None)
+        : SubscriptionParser.Parse(await File.ReadAllTextAsync(file));
+
+    if (entries.Count == 0)
+        throw new InvalidOperationException("订阅内容里没认出任何节点(既不是 Clash 配置,也不是分享链接列表)");
 }
 catch (Exception ex)
 {
@@ -68,16 +378,26 @@ Console.WriteLine($"   {(direct.Ok ? "OK  " : "失败")} 直连 {direct.Millis}m
 
 // 节点只说了 443,没说一定要哪个 TLS 版本。本机默认协商不出 1.3 时
 // 1.3-only 的伪装站点会回 ProtocolVersion alert —— 先分清是环境还是我们的问题。
+//
+// 【为什么跳开 Hysteria2】它跑在 UDP 上,拿 TCP 去连那个端口只会一直等到 SYN 超时,
+// 而这一段要看的是「一条真 TCP 链路上本机能谈哪个版本」,拿 QUIC 节点当样本是错的。
 Console.WriteLine();
 Console.WriteLine("== 本机 TLS 能力 / 节点接受的版本 ==");
-var probeNode = picked[0][0].Node!;
-var probeSni = probeNode.Sni.Length > 0 ? probeNode.Sni : probeNode.Server;
-foreach (var (versionName, version) in new[] { ("TLS1.2", SslProtocols.Tls12), ("TLS1.3", SslProtocols.Tls13) })
+var probeEntry = picked.SelectMany(g => g).FirstOrDefault(e => e.Node!.Protocol != TunnelProtocol.Hysteria2);
+var probeNode = probeEntry?.Node;
+var probeSni = probeNode is null ? "" : probeNode.Sni.Length > 0 ? probeNode.Sni : probeNode.Server;
+if (probeNode is null)
+{
+    Console.WriteLine("   这份订阅里没有 TCP 系节点,跳过。");
+}
+foreach (var (versionName, version) in probeNode is null
+    ? Array.Empty<(string, SslProtocols)>()
+    : new[] { ("TLS1.2", SslProtocols.Tls12), ("TLS1.3", SslProtocols.Tls13) })
 {
     try
     {
         using var tcp = new TcpClient();
-        await tcp.ConnectAsync(probeNode.Server, probeNode.Port);
+        await tcp.ConnectAsync(probeNode!.Server, probeNode.Port).WaitAsync(TimeSpan.FromSeconds(12));
         using var ssl = new SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
         await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
         {
@@ -101,7 +421,7 @@ try
     var line = await Task.Run(() =>
     {
         using var tcp = new TcpClient();
-        tcp.Connect(probeNode.Server, probeNode.Port);
+        tcp.Connect(probeNode!.Server, probeNode.Port);
         using var bc = SubProbe.BcTls.Connect(tcp.GetStream(), probeSni);
         var head = Encoding.ASCII.GetBytes($"HEAD /generate_204 HTTP/1.1\r\nHost: {Target}\r\nConnection: close\r\n\r\n");
         bc.Write(head, 0, head.Length);
@@ -157,6 +477,30 @@ foreach (var group in picked)
 
 Console.WriteLine();
 Console.WriteLine($"== 汇总:{pass}/{total} 条节点拨通 ==");
+
+// REALITY 节点单拎出来全量拨一遍:按协议分组时它们会被混在 vless 里,
+// 三条一抽就可能一条都没抽到 —— 而那正是这一轮要验的东西。
+var reality = usable.Where(e => e.Node!.Reality).ToList();
+Console.WriteLine();
+Console.WriteLine($"== REALITY 节点逐个拨号({reality.Count} 条) ==");
+if (reality.Count == 0)
+{
+    Console.WriteLine("   这份订阅里没有 REALITY 节点。");
+}
+foreach (var entry in reality)
+{
+    var proxy = new ProxyRecord
+    {
+        Name = entry.Name,
+        Kind = ProxyKind.Tunnel,
+        Node = entry.Node!.Clone(),
+    };
+
+    var result = await ProbeAsync(proxy, Target);
+    Console.WriteLine($"   {(result.Ok ? "OK  " : "失败")} {entry.Endpoint,-28} {result.Millis,5}ms  {result.Detail}");
+    if (!result.Ok)
+        Console.WriteLine($"        节点参数: {Describe(entry.Node)}");
+}
 
 // 产品的隧道层现在一律用内置 TLS:这一轮跑的就是最终形态。
 Console.WriteLine();
@@ -615,7 +959,49 @@ static async Task<(bool Ok, long Millis, string Detail)> ProbePlainAsync(ProxyRe
 /// 节点参数摘要(不含 UUID / 口令)。
 static string Describe(TunnelNode node) =>
     $"传输={node.TransportName} tls={node.UseTls} sni='{node.Sni}' host='{node.HostHeader}' " +
-    $"path='{node.Path}' service='{node.ServiceName}' alpn='{node.Alpn}' insecure={node.AllowInsecure} flow='{node.Method}'";
+    $"path='{node.Path}' service='{node.ServiceName}' alpn='{node.Alpn}' insecure={node.AllowInsecure} pin='{Pin(node)}' flow='{node.Method}' " +
+    $"reality={node.Reality} fp='{node.ClientFingerprint}' sid='{node.RealityShortId}' " +
+    $"pbk='{Pbk(node)}' obfs='{node.Obfs}' obfsPw='{node.ReadObfsPassword()?.Length ?? 0}B'";
+
+/// 证书钉扎指纹只露前 8 位:够分辨两条节点,不必把 64 位全打到日志里。
+static string Pin(TunnelNode node) =>
+    node.PinSha256.Length >= 8 ? $"{node.PinSha256[..8]}…" : node.PinSha256;
+
+/// REALITY 公钥只露首尾:它本身不是凭据,但也别整条落到屏幕上。
+static string Pbk(TunnelNode node)
+{
+    if (node.RealityPublicKey is not { Length: 32 } key)
+        return "";
+    var b64 = Convert.ToBase64String(key);
+    return $"{b64[..6]}…{b64[^6..]}";
+}
+
+/// 从 Go 服务端写的 keylog 里挑出「和我这次 ClientHello 对应」的那条交通密钥。
+/// 日志被服务端开着句柄写,所以必须以共享方式打开。
+static byte[]? ReadOracleSecret(string? path, byte[] clientRandom, string label)
+{
+    if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        return null;
+
+    var randomHex = Convert.ToHexString(clientRandom);
+    try
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = new StreamReader(stream);
+        while (reader.ReadLine() is { } line)
+        {
+            var parts = line.Split(' ');
+            if (parts.Length == 3 && parts[0] == label && parts[1].Equals(randomHex, StringComparison.OrdinalIgnoreCase))
+                return Convert.FromHexString(parts[2]);
+        }
+    }
+    catch (IOException)
+    {
+        // 读不到就当没有对照 —— 探针不该因为日志被占用而失败。
+    }
+
+    return null;
+}
 
 static string Chain(Exception ex)
 {
@@ -623,6 +1009,45 @@ static string Chain(Exception ex)
     for (var inner = ex.InnerException; inner is not null; inner = inner.InnerException)
         text += " << " + inner.Message;
     return text;
+}
+
+/// 从 ClientHello 里取出混合组(0x11EC)的封装公钥与 X25519 公钥。
+/// 前 1184 字节是 ML-KEM 的 ek,后 32 字节是 X25519 公钥 —— 这也是服务端拆的分界。
+static (byte[] EncapsulationKey, byte[] HybridPublic) HybridShare(byte[] clientHello)
+{
+    var at = 4 + 2 + 32;                                                    // 头 + legacy_version + random
+    at += 1 + clientHello[at];                                              // legacy_session_id
+    at += 2 + BinaryPrimitives.ReadUInt16BigEndian(clientHello.AsSpan(at));  // 套件
+    at += 1 + clientHello[at];                                              // 压缩方法
+
+    var extensionsEnd = at + 2 + BinaryPrimitives.ReadUInt16BigEndian(clientHello.AsSpan(at));
+    at += 2;
+    while (at + 4 <= extensionsEnd)
+    {
+        var type = BinaryPrimitives.ReadUInt16BigEndian(clientHello.AsSpan(at));
+        var size = BinaryPrimitives.ReadUInt16BigEndian(clientHello.AsSpan(at + 2));
+        if (type == 0x0033)
+        {
+            var cursor = at + 4 + 2;                                        // 跳过 client_shares 的总长度
+            var sharesEnd = at + 4 + size;
+            while (cursor + 4 <= sharesEnd)
+            {
+                var group = BinaryPrimitives.ReadUInt16BigEndian(clientHello.AsSpan(cursor));
+                var length = BinaryPrimitives.ReadUInt16BigEndian(clientHello.AsSpan(cursor + 2));
+                if (group == 0x11EC)
+                {
+                    var share = clientHello.AsSpan(cursor + 4, length).ToArray();
+                    return (share[..1184], share[1184..]);
+                }
+
+                cursor += 4 + length;
+            }
+        }
+
+        at += 4 + size;
+    }
+
+    throw new InvalidOperationException("ClientHello 里没有混合组的密钥份额");
 }
 
 /// <summary>

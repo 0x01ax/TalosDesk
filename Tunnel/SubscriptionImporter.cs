@@ -231,10 +231,14 @@ public static class SubscriptionImporter
                 || !Same(current.Sni, next.Sni)
                 || !Same(current.Alpn, next.Alpn)
                 || current.AllowInsecure != next.AllowInsecure
+                || !Same(current.PinSha256, next.PinSha256)
                 || current.Transport != next.Transport
                 || !Same(current.Path, next.Path)
                 || !Same(current.HostHeader, next.HostHeader)
                 || !Same(current.ServiceName, next.ServiceName)
+                || !Same(current.RealityShortId, next.RealityShortId)
+                || !Same(current.ClientFingerprint, next.ClientFingerprint)
+                || !Same(Key64(current.RealityPublicKey), Key64(next.RealityPublicKey))
                 || !Same(current.ReadPassword(), next.ReadPassword());
         }
 
@@ -252,6 +256,9 @@ public static class SubscriptionImporter
 
     private static bool Same(string? left, string? right) =>
         string.Equals(left ?? "", right ?? "", StringComparison.Ordinal);
+
+    /// <summary>公钥是字节,不是字符串;直接比内容,避免引用相等导致的「看着一样却总刷新」。</summary>
+    private static string Key64(byte[]? key) => key is null ? "" : Convert.ToBase64String(key);
 
     /// <summary>
     /// 用订阅里的新参数刷新一条已有记录。名字只在用户没改过的情况下跟着换 ——

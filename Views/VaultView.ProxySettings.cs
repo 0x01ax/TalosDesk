@@ -16,6 +16,15 @@ namespace TalosDesk.Views;
 /// </summary>
 public partial class VaultView
 {
+    /// <summary>
+    /// 最近一次延迟测试的结果。只活在内存里 —— 它说的是「刚才那一刻这条路还通」,
+    /// 不是这条代理设置的属性;落盘反而会让下次开窗看到一个早已过期的数字。
+    /// </summary>
+    private readonly Dictionary<string, string> _latency = new(StringComparer.Ordinal);
+
+    /// <summary>正在测的条目,防止连点两下开两条隧道。</summary>
+    private readonly HashSet<string> _testing = new(StringComparer.Ordinal);
+
     private void RenderProxySettingsPage()
     {
         RenderSubscriptionSection();
@@ -25,7 +34,7 @@ public partial class VaultView
         {
             RenderPlaceholder("还没有代理设置",
                 "直连不通的时候给一条连路:从订阅导入,或自己建一条 —— 经另一台 SSH 设备跳(跳板机)、" +
-                "经 SOCKS5 / HTTP CONNECT 代理,或直接用一个订阅节点(Shadowsocks / SS2022 / Trojan / VLESS / VMess)。" +
+                "经 SOCKS5 / HTTP CONNECT 代理,或直接用一个订阅节点(Shadowsocks / SS2022 / Trojan / VLESS / VMess / Hysteria2)。" +
                 "建好之后在主机上选它,那台设备的会话、SFTP、端口转发和采集都会走这条连路。");
             return;
         }
@@ -265,6 +274,14 @@ public partial class VaultView
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        if (proxy.Kind == ProxyKind.Tunnel && proxy.Node is not null)
+        {
+            var testing = _testing.Contains(proxy.Id);
+            var button = BuildGhostButton(testing ? "测延迟…" : "测延迟", () => MeasureLatency(proxy));
+            button.IsEnabled = !testing;
+            actions.Children.Add(button);
+        }
+
         actions.Children.Add(BuildGhostButton("编辑", () => EditProxy(proxy)));
         actions.Children.Add(BuildGhostButton("删除", () => DeleteProxy(proxy)));
 
@@ -276,7 +293,7 @@ public partial class VaultView
     }
 
     /// <summary>一张卡片上最该看见的是「这条路现在还能不能走」。</summary>
-    private static FrameworkElement BuildProxyStateLine(ProxyRecord proxy)
+    private FrameworkElement BuildProxyStateLine(ProxyRecord proxy)
     {
         var users = DeviceStore.Instance.Devices.Count(d => d.ProxyId == proxy.Id);
         var broken = proxy.Kind == ProxyKind.Jump && !string.IsNullOrWhiteSpace(proxy.DeviceId) &&
@@ -287,6 +304,14 @@ public partial class VaultView
             : proxy.Kind == ProxyKind.Jump && string.IsNullOrWhiteSpace(proxy.DeviceId)
                 ? ("还没选跳板设备 —— 保存之前用不了", "DangerBrush")
                 : (users == 0 ? "没有设备在用" : $"被 {users} 台设备使用", "TextFaintBrush");
+
+        // 延迟结果是这一行里最该看的新信息,接在后面;失败时整行转成警示色。
+        if (_latency.TryGetValue(proxy.Id, out var measured))
+        {
+            text += " · " + measured;
+            if (measured.StartsWith("测延迟失败", StringComparison.Ordinal))
+                brush = "DangerBrush";
+        }
 
         var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 7, 0, 0) };
 
@@ -311,6 +336,34 @@ public partial class VaultView
     {
         if (ProxyDialog.TryAsk(Window.GetWindow(this), null, out _))
             RefreshProxySettings();
+    }
+
+    /// <summary>
+    /// 测一条隧道节点现在有多快。与订阅拉取共用「穿透系统代理」开关:
+    /// 用户开着代理才上得了网的时候,测的应该是同一路。
+    /// </summary>
+    private async void MeasureLatency(ProxyRecord proxy)
+    {
+        if (proxy.Kind != ProxyKind.Tunnel || proxy.Node is null || !_testing.Add(proxy.Id))
+            return;
+
+        _latency[proxy.Id] = "测延迟…";
+        RefreshProxySettings();
+
+        try
+        {
+            var result = await LatencyProbe.MeasureAsync(
+                proxy.Node, AppPreferences.Instance.UseSystemProxy, CancellationToken.None);
+
+            _latency[proxy.Id] = result.Ok
+                ? $"延迟 {result.Milliseconds} ms"
+                : $"测延迟失败:{result.Error}";
+        }
+        finally
+        {
+            _testing.Remove(proxy.Id);
+            RefreshProxySettings();
+        }
     }
 
     private void EditProxy(ProxyRecord proxy)

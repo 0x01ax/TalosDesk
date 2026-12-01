@@ -492,3 +492,28 @@ Net/Remote/Vnc,918 个类型);UI 胶水层与 JSON 序列化类保留原名 —�
 - **YUV444→BGRA 别用浮点**:2560×1440 每帧 368 万像素,`yy + 1.5748 * vv` 配 `Math.Clamp`
   要 24.9ms/帧。换成 16.16 定点查表(`rTable` / `gTableU` / `gTableV` / `bTable`,
   按原始色度值直接索引)之后降到 12ms/帧,浮点运算全部消失。
+- **TLS 1.3 的 Derive-Secret 里 `""` 是「空转录」而不是「空上下文」**:RFC 8446 写成
+  `Derive-Secret(., "derived", "")`,上下文实际是 `Hash("")`(SHA256 是 e3b0c442… 那个
+  32 字节常量)。传零长度上下文会算出另一把钥匙,症状只有「服务端握手记录解不开」——
+  和「共享密钥算错」「密钥长度取错」长得一模一样。REALITY 的 6 条节点曾全卡在这里,
+  最后靠「本地起一个 Go TLS 服务端,让它把握手交通密钥写进 keylog,两边逐字节对账」定位。
+- **ML-KEM 解封装失败不会报错**:FIPS 203 规定密文非法时走「隐式拒绝」,照样吐一个
+  (由密文哈希算出的)伪随机密钥。于是实现不一致的表现永远是「记录解不开」。判断办法只有
+  交叉验算:同一个 ek 让 Go 的 `crypto/mlkem` 封装、我方解封装,两侧密钥逐字节比。
+  顺带:Go 的 `Encapsulate()` 返回 **(共享密钥, 密文)**,顺序和别的实现相反。
+- **.NET 10 的 `MLKem` 绑在系统 CNG 上**:Windows 10 / Server 2022 直接
+  `PlatformNotSupportedException`。用随机字节冒充公钥能过长度检查,但过不了 FIPS 203 的
+  模数检查 —— Go 写的 REALITY 服务端回 `illegal_parameter`,而 BoringSSL 的伪装站点
+  直接忽略那个混合组、照样回 ServerHello,两端表现相反。纯托管的 BouncyCastle 哪台机器都一样。
+- **TLS 1.3 的 ECDSA 签名是 ASN.1 DER,而 .NET 的 `ECDsa.VerifyData` 默认按 IEEE P1363
+  (r‖s 定长拼接)解**:不显式传 `DSASignatureFormat.Rfc3279DerSequence`,P-256 证书的
+  CertificateVerify 永远验不过,报错只有一句「签名校验失败」,看不出是格式问题。
+  这个坑只在 ECDSA 证书上出现 —— REALITY 那些站点的证书是 RSA,所以一直没暴露;
+  换到自签 ECDSA 的 hysteria2 节点才露头。SSH 那边恰好相反(签名就是 r‖s),两处不能照抄。
+- **Clash 的 `fingerprint` 与 hysteria2 的 `pinSHA256` 是同一个值**:叶子证书 **DER 字节**
+  的 SHA-256(openssl x509 -fingerprint -sha256),不是公钥指纹。两条订阅里的 hy2 节点
+  全都带 `fingerprint`,以前没解析它,于是「证书链不受信任」成了所有 hy2 节点的共同结局 ——
+  以为要等用户补 `insecure`,其实是现成的指纹没用上。语义上两套参考实现不一样:
+  hysteria 把 pin 叠加在 `InsecureSkipVerify` 上(必须同时写 insecure=1),mihomo 的
+  `fingerprint` 则是「叶子证书命中即放行、不做额外校验」。订阅主要是 Clash 格式,这里取后者:
+  pin 命中就不再查 CA 链,安全性不降(钉扎比 CA 链更强)。

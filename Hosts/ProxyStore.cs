@@ -19,7 +19,7 @@ public enum ProxyKind
     Http,
 
     /// <summary>
-    /// 订阅节点隧道(SS / SS2022 / Trojan / VLESS / VMess)。
+    /// 订阅节点隧道(SS / SS2022 / Trojan / VLESS / VMess / Hysteria2)。
     /// 协议细节全在 <see cref="TunnelNode"/> 里,这一档只负责把它接进同一条连路。
     /// </summary>
     Tunnel,

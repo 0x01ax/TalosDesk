@@ -135,6 +135,9 @@
             </Grid>
 
             <StackPanel Grid.Row="7" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+                <Button x:Name="LatencyButton" Style="{StaticResource DialogButton}" Content="测延迟"
+                        Margin="0,0,6,0" Click="OnMeasureLatency"
+                        ToolTip="对勾选的节点各跑一次端到端 TLS 握手,结果写在那一行后面" />
                 <Button Style="{StaticResource DialogButton}" Content="取消" Click="OnCancel"
                         Margin="0,0,6,0" />
                 <Button x:Name="ImportButton" Style="{StaticResource PrimaryButton}" Content="导入选中"

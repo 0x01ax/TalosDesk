@@ -15,9 +15,9 @@ namespace TalosDesk.Tunnel;
 /// 【为什么不走我们自己的代理】拉订阅本身要是绕代理,机场域名解析不到的时候反而
 /// 永远恢复不了。这里始终独立出去;代理只用于它导进来的节点。
 ///
-/// 【但要走系统代理】被墙的面板靠用户已经开着的代理/VPN 才能拉到,而那是「这台机器
+/// 【但可以走系统代理】被墙的面板靠用户已经开着的代理/VPN 才能拉到,而那是「这台机器
 /// 现在怎么上网」的事实,不是我们的连路设置。所以这里用 UseSystemProxy,
-/// 而不是 ProxyStore 里那一条。
+/// 而不是 ProxyStore 里那一条。要不要借道由代理设置页的开关决定(<see cref="AppPreferences.UseSystemProxy"/>)。
 ///
 /// 【用自研 HTTP 而不是系统栈】面板常把订阅挂 CDN(302)、用自签或换过证书的 CDN,
 /// 还可能只开 TLS 1.3。内置 TLS + 自研 HTTP 这三件事都能接住,系统栈在 Win10 上
@@ -28,10 +28,18 @@ public static class SubscriptionSync
     private const int MinBackoffMinutes = 2;
     private const int MaxBackoffMinutes = 60;
 
-    private static readonly HttpClient Http = new(new BuiltInHttpHandler("", allowInsecure: true, useSystemProxy: true))
+    // 两条通道各留一个实例:开关是「这台机器怎么上网」的事实,不该每拉一次都重建 handler。
+    private static readonly HttpClient ViaSystemProxy = CreateHttp(useSystemProxy: true);
+    private static readonly HttpClient Direct = CreateHttp(useSystemProxy: false);
+
+    private static HttpClient CreateHttp(bool useSystemProxy) => new(
+        new BuiltInHttpHandler("", allowInsecure: true, useSystemProxy))
     {
         Timeout = TimeSpan.FromSeconds(30),
     };
+
+    /// <summary>按用户在「代理设置」页上的开关选通道,见 <see cref="AppPreferences.UseSystemProxy"/>。</summary>
+    private static HttpClient Http => AppPreferences.Instance.UseSystemProxy ? ViaSystemProxy : Direct;
 
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static int _started;

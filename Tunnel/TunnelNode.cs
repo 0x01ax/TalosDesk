@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using TalosDesk.Hosts;
+using TalosDesk.Quic;
 
 namespace TalosDesk.Tunnel;
 
@@ -20,6 +21,12 @@ public enum TunnelProtocol
 
     /// <summary>VMess(AEAD 头 + 分块加密)。</summary>
     Vmess,
+
+    /// <summary>
+    /// Hysteria2。与前四种不是同一层的东西:TLS 跑在 QUIC 里,目标地址走自定义帧。
+    /// 端口可以是一个列表(端口跳跃),我们只取第一个能连的。
+    /// </summary>
+    Hysteria2,
 }
 
 /// <summary>节点外层用什么传:裸 TCP、WebSocket、gRPC。TLS 由 <see cref="TunnelNode.UseTls"/> 单独管。</summary>
@@ -81,6 +88,19 @@ public sealed class TunnelNode
     /// <summary>跳过证书校验(自签中转站常见)。</summary>
     public bool AllowInsecure { get; set; }
 
+    /// <summary>
+    /// 证书钉扎:叶子证书 DER 的 SHA-256,小写十六进制。空 = 不钉扎。
+    ///
+    /// 【两个名字一个值】Hysteria2 的 pinSHA256 与 Clash 的 fingerprint 都是
+    /// 「整张叶子证书的 SHA-256」(openssl x509 -fingerprint -sha256),不是公钥指纹。
+    ///
+    /// 【与 insecure 的关系】pin 命中就不再查 CA 链 —— 这是 Clash 的语义,
+    /// 也是订阅里 fingerprint 单独生效的前提。hysteria 参考实现把 pin 叠加在
+    /// insecure 上(必须同时写 insecure=1);这里有意取其宽的那一半,
+    /// 安全性不降:钉扎比 CA 链更强。没有指纹可钉的自签节点仍靠 insecure。
+    /// </summary>
+    public string PinSha256 { get; set; } = "";
+
     public TunnelTransport Transport { get; set; } = TunnelTransport.Tcp;
 
     /// <summary>WebSocket 的路径,默认 /。</summary>
@@ -92,11 +112,44 @@ public sealed class TunnelNode
     /// <summary>gRPC 的 serviceName。</summary>
     public string ServiceName { get; set; } = "";
 
+    /// <summary>Hysteria2 的混淆类型。目前只做 salamander;空就是裸 QUIC。</summary>
+    public string Obfs { get; set; } = "";
+
+    /// <summary>Hysteria2 的混淆口令(与认证口令是两回事)。DPAPI 密文。</summary>
+    public string? ObfsPasswordCipher { get; set; }
+
+    /// <summary>
+    /// REALITY 的服务端公钥(pbk),固定 32 字节。非空即表示这个节点走 REALITY 握手。
+    /// 订阅里是 base64,解析阶段就解成字节 —— 留到拨号时再解只会把错误推到手背上。
+    /// </summary>
+    public byte[]? RealityPublicKey { get; set; }
+
+    /// <summary>
+    /// REALITY 的 shortId(十六进制串,最多 16 位)。服务端用它在一堆客户端里认你;
+    /// 空就是 8 字节全零 —— 少数服务端允许全零,多数不允许。
+    /// </summary>
+    public string RealityShortId { get; set; } = "";
+
+    /// <summary>
+    /// 伪装用的 TLS 指纹名字(firefox / safari / ios / chrome…)。空 = chrome。
+    /// 它只决定 ClientHello 按哪套扩展模板拼,不影响能不能握手。
+    /// </summary>
+    public string ClientFingerprint { get; set; } = "";
+
     /// <summary>订阅来源的 id;手填的节点为空。</summary>
     public string SourceId { get; set; } = "";
 
     /// <summary>订阅里原始的 type 字样(vmess/ss/trojan/hysteria2…),用于「暂不支持」的展示与诊断。</summary>
     public string RawType { get; set; } = "";
+
+    /// <summary>
+    /// 只在这一次拨号里生效:连节点服务器那一跳改走系统 HTTP 代理(CONNECT)。不落盘。
+    ///
+    /// 目前只有延迟测试会置上 —— 测的是「顺着我现在上网的路,这条节点还通不通」。
+    /// 设备会话永远自己拨,不读这个字段。
+    /// </summary>
+    [JsonIgnore]
+    public bool ViaSystemProxy { get; set; }
 
     /// <summary>原始节点行(口令已打码),导入预览与排障时给人看。</summary>
     public string RawLine { get; set; } = "";
@@ -126,11 +179,25 @@ public sealed class TunnelNode
         TunnelProtocol.Shadowsocks2022 => "SS2022",
         TunnelProtocol.Trojan => "Trojan",
         TunnelProtocol.Vless => "VLESS",
+        TunnelProtocol.Hysteria2 => "Hysteria2",
         _ => "VMess",
     };
 
     [JsonIgnore]
     public string Endpoint => string.IsNullOrWhiteSpace(Server) ? "(还没填地址)" : $"{Server}:{Port}";
+
+    /// <summary>这个节点要不要走 REALITY(能不能用另说,见 <see cref="TunnelRules"/>)。</summary>
+    [JsonIgnore]
+    public bool Reality => RealityPublicKey is { Length: 32 };
+
+    /// <summary>
+    /// 这个 VLESS 节点要不要走 xtls-rprx-vision 流控(订阅里写在 flow 里)。
+    /// 它只改报文的分帧方式,不换协议 —— 但服务端会把「账号配了 vision 而请求没声明」
+    /// 的连接当作伪装流量丢掉,所以声明与否必须与服务端一致。
+    /// </summary>
+    [JsonIgnore]
+    public bool Vision => Protocol == TunnelProtocol.Vless
+        && Method.Contains("vision", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>描述传输层:给人看的 "TLS+WS" 这种短标签。</summary>
     [JsonIgnore]
@@ -138,13 +205,22 @@ public sealed class TunnelNode
     {
         get
         {
+            // Hysteria2 自带 TLS,而且只活在 QUIC 里,没有「再叠一层 TLS」这种说法。
+            if (Protocol == TunnelProtocol.Hysteria2)
+                return Obfs.Length > 0 ? $"QUIC+{Obfs}" : "QUIC";
+
             var parts = new List<string>();
-            if (UseTls)
+            if (Reality)
+                parts.Add("REALITY");
+            else if (UseTls)
                 parts.Add("TLS");
             if (Transport == TunnelTransport.WebSocket)
                 parts.Add("WS");
             else if (Transport == TunnelTransport.Grpc)
                 parts.Add("gRPC");
+            // vision 改的是「里面怎么分帧」,与 TCP/WS 那一层并列给人看最直观。
+            if (Vision)
+                parts.Add("vision");
             return parts.Count == 0 ? "TCP" : string.Join("+", parts);
         }
     }
@@ -161,6 +237,15 @@ public sealed class TunnelNode
         PasswordCipher = string.IsNullOrEmpty(password) ? null : SecretProtector.Protect(password);
     }
 
+    public string? ReadObfsPassword() => string.IsNullOrEmpty(ObfsPasswordCipher)
+        ? null
+        : SecretProtector.Unprotect(ObfsPasswordCipher);
+
+    public void WriteObfsPassword(string password)
+    {
+        ObfsPasswordCipher = string.IsNullOrEmpty(password) ? null : SecretProtector.Protect(password);
+    }
+
     public TunnelNode Clone() => (TunnelNode)MemberwiseClone();
 }
 
@@ -168,8 +253,7 @@ public sealed class TunnelNode
 /// 「这个节点现在能不能用」的判定,纯函数。
 ///
 /// 导入时就把不能用的原因说清楚(而不是等到建连失败):订阅里混着
-/// hysteria2 / REALITY / xtls-vision 这些我们明确不做的组合,
-/// 默默丢进列表只会让用户以为工具坏了。
+/// hysteria2 / REALITY / xtls-vision 这些特别组合,默默丢进列表只会让用户以为工具坏了。
 /// </summary>
 public static class TunnelRules
 {
@@ -190,6 +274,11 @@ public static class TunnelRules
     {
         if (string.IsNullOrWhiteSpace(node.Server) || node.Port is < 1 or > 65535)
             return "地址或端口不完整";
+
+        // pinSHA256 只在 Hysteria2 的 QUIC 握手里接了。别的协议静默忽略它,
+        // 用户会以为「钉住了」而实际什么都没查 —— 宁可在这里说清楚。
+        if (node.PinSha256.Length > 0 && !CertificatePin.IsSha256Hex(CertificatePin.Normalize(node.PinSha256)))
+            return $"pinSHA256 不是 64 位十六进制:{node.PinSha256}";
 
         switch (node.Protocol)
         {
@@ -217,9 +306,17 @@ public static class TunnelRules
             case TunnelProtocol.Vless:
                 if (node.Uuid.Length is not (32 or 36))
                     return "VLESS 缺少合法的用户 id";
-                // vision 要在 TLS 记录层做特殊填充,我们没有实现 —— 直连会握手失败,不如提前说清。
-                if (node.Method.Contains("vision", StringComparison.OrdinalIgnoreCase))
-                    return "VLESS 的 xtls-rprx-vision 流控暂不支持";
+                if (node.Method.Length > 0 && !node.Vision)
+                    return $"不支持 VLESS 的 {node.Method} 流控";
+                if (node.Vision)
+                {
+                    // vision 在填充结束后要越过外层 TLS 直接从 socket 拿字节,
+                    // 自研连路里只有 REALITY 能交出那条裸流;WS/gRPC 更无从谈起。
+                    if (!node.Reality)
+                        return "xtls-rprx-vision 只在 REALITY 节点上支持";
+                    if (node.Transport != TunnelTransport.Tcp)
+                        return "xtls-rprx-vision 只能跑在裸 TCP 上";
+                }
                 break;
 
             case TunnelProtocol.Vmess:
@@ -233,19 +330,69 @@ public static class TunnelRules
                     && !node.Method.Equals("none", StringComparison.OrdinalIgnoreCase))
                     return $"不支持 VMess 加密方式 {node.Method}(只做 aes-128-gcm / zero)";
                 break;
+
+            case TunnelProtocol.Hysteria2:
+                if (string.IsNullOrEmpty(node.ReadPassword()))
+                    return "Hysteria2 缺少认证口令";
+
+                // 混淆只做了 salamander:它在 UDP 层按口令重写每个包的字节,
+                // 与 Hysteria2 的版本无关,不需要额外握手协商。
+                if (node.Obfs.Length > 0 && !node.Obfs.Equals("salamander", StringComparison.OrdinalIgnoreCase))
+                    return $"不支持 Hysteria2 的 {node.Obfs} 混淆(只做了 salamander)";
+
+                if (node.Obfs.Length > 0 && string.IsNullOrEmpty(node.ReadObfsPassword()))
+                    return $"{node.Obfs} 混淆缺少 obfs-password";
+
+                // 参考实现要求口令至少 4 字节;少了服务端只会丢包,表现为「握手超时」。
+                if (node.Obfs.Length > 0 && node.ReadObfsPassword() is { } obfsKey
+                    && System.Text.Encoding.UTF8.GetByteCount(obfsKey) < Salamander.MinSecretLength)
+                    return $"{node.Obfs} 混淆口令至少要 {Salamander.MinSecretLength} 字节";
+
+                return null;
         }
 
         if (node.Transport == TunnelTransport.Grpc && string.IsNullOrWhiteSpace(node.ServiceName))
             return "gRPC 传输缺少 serviceName";
 
+        if (node.PinSha256.Length > 0)
+            return "pinSHA256 目前只支持 Hysteria2 节点";
+
+        // REALITY 的认证材料缺一样都握不上手,而症状全是「对面给了一张真证书」——
+        // 分不清是配置错还是被探测,所以这里逐项查。
+        if (node.Reality)
+        {
+            if (string.IsNullOrWhiteSpace(node.Sni))
+                return "REALITY 缺少伪装域名(sni)";
+
+            if (node.Transport != TunnelTransport.Tcp)
+                return "REALITY 只能跑在裸 TCP 上";
+
+            if (node.RealityShortId.Length > 0 && !IsHex(node.RealityShortId))
+                return $"REALITY 的 shortId 不是十六进制:{node.RealityShortId}";
+        }
+
         return null;
+    }
+
+    private static bool IsHex(string text)
+    {
+        if (text.Length is 0 or > 16 || text.Length % 2 != 0)
+            return false;
+
+        foreach (var c in text)
+        {
+            if (!Uri.IsHexDigit(c))
+                return false;
+        }
+
+        return true;
     }
 
     public static bool IsUsable(TunnelNode node) => Unusable(node) is null;
 
     /// <summary>
     /// 从订阅里的 type 字样判断协议。认不出返回 null —— 由调用方记成「暂不支持」。
-    /// hysteria / hysteria2 / tuic / reality 都会落到 null。
+    /// hysteria / tuic 都会落到 null;reality 不是一个 type,而是 vless/trojan 的 security。
     /// </summary>
     public static TunnelProtocol? ParseProtocol(string? rawType)
     {
@@ -257,6 +404,7 @@ public static class TunnelRules
             "trojan" => TunnelProtocol.Trojan,
             "vless" => TunnelProtocol.Vless,
             "vmess" => TunnelProtocol.Vmess,
+            "hysteria2" or "hy2" => TunnelProtocol.Hysteria2,
             _ => null,
         };
     }
