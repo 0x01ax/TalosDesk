@@ -12,7 +12,9 @@ public partial class PasteTextDialog : Window
     public string DocName => NameBox.Text.Trim();
     public string Body => BodyBox.Text;
 
-    private PasteTextDialog()
+    // internal 是给测试留的缝:唯一入口仍是 Ask(),外部代码走不进来;
+    // 单测只构造不显示,验证 XAML 初始化期不会因为控件字段尚未就位而炸。
+    internal PasteTextDialog()
     {
         InitializeComponent();
         ChromeHost.Apply(this);
