@@ -45,6 +45,13 @@ __pycache__/
 /cu-evidence/
 tools/tvnviewer/
 
+# ---- 本机订阅、参考源码与探针二进制 ----
+# 订阅文件里有真实节点与口令;ref/ 是上游(如 xray)拷来的参考片段,
+# 只作实现对照,不随仓库分发。
+/sub-clash.yaml
+/ref/
+tools/**/*.exe
+
 # ---- 本机取证抓包转储与探针输出 ----
 tools/**/*.bin
 !tools/**/TestData/**/*.bin

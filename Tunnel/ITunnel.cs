@@ -6,8 +6,11 @@ namespace TalosDesk.Tunnel;
 /// 一种订阅协议的隧道。输入是「目标 host:port」,输出是一条已经可以和目标
 /// 直接收发字节的流 —— 证书、握手、加密全部在这一层做完。
 ///
-/// 五个实现(SS / SS2022 / Trojan / VLESS / VMess)都满足这个形状,
+/// 五种实现(SS / SS2022 / Trojan / VLESS / VMess)都满足这个形状,
 /// 上层(ProxyConnector / Agent 的 HttpClient)只认它,不认协议。
+///
+/// Hysteria2 同样落在这个接口上,只是它底下不是一条 TCP 流,而是自己建的 QUIC 连接。
+/// 对上层来说没区别:拿到的仍是一条能和目标收发字节的 Stream。
 /// </summary>
 public interface ITunnel
 {
@@ -29,6 +32,7 @@ public static class TunnelRegistry
         TunnelProtocol.Trojan => new TrojanTunnel(node),
         TunnelProtocol.Vless => new VlessTunnel(node),
         TunnelProtocol.Vmess => new VmessTunnel(node),
+        TunnelProtocol.Hysteria2 => new Hysteria2Tunnel(node),
         _ => throw new TunnelException($"没有实现的协议 {node.Protocol}"),
     };
 

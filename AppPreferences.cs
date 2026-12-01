@@ -75,6 +75,18 @@ public sealed class AppPreferences
     /// <summary>助手面板宽度(逻辑像素)。拖拽左缘调整后落盘,下次开启用这个宽度。</summary>
     public double AgentPanelWidth { get; set; } = 368;
 
+    /// <summary>
+    /// 订阅拉取与节点延迟测试要不要借这台机器当前的系统代理(Clash / VPN 开的那个)。
+    ///
+    /// 【为什么默认开】机场面板常被墙,用户之所以能打开订阅页,本来就是因为他已经挂着一个代理;
+    /// 我们顺着它出去才拉得到。
+    ///
+    /// 【为什么要能关】系统代理挂了却不通的时候(比如 Clash 规则把机场域名判直连),
+    /// 拉订阅会被它拖死;关掉就直连,走另一条路。这个开关只影响这两件事,
+    /// 设备会话与节点隧道永远自己拨,绝不套在系统代理后面。
+    /// </summary>
+    public bool UseSystemProxy { get; set; } = true;
+
     /// <summary>记一条快速连接历史:重复的提到最前,满了剔最旧。</summary>
     public void AddQuickHistory(string entry)
     {

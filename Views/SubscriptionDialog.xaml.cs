@@ -11,7 +11,7 @@ namespace TalosDesk.Views;
 /// 订阅导入:贴一个订阅地址(或直接粘内容) → 解析 → 预览勾选 → 入库。
 ///
 /// 【为什么要预览这一步】订阅是别人给的清单,一次几十上百条。全盘收下会带来
-/// 一堆用不上、甚至本工具不支持(reality / hysteria2)的节点;
+/// 一堆用不上的节点(协议不支持、加密方式没实现、缺口令);
 /// 预览让用户只留自己要的,并且把「为什么这条不可用」写在那一行上。
 ///
 /// 同一个窗口也用来改订阅源本身(地址、间隔),省一个对话框。
@@ -23,6 +23,12 @@ public partial class SubscriptionDialog : Window
         public required SubscriptionEntry Entry { get; init; }
         public required CheckBox Box { get; init; }
         public required FrameworkElement Container { get; init; }
+
+        /// <summary>那一行的说明文字(延迟结果接在它后面)。</summary>
+        public required TextBlock Detail { get; init; }
+
+        /// <summary>没测延迟时的原文。重测时从它重新拼,不会越接越长。</summary>
+        public required string BaseDetail { get; init; }
     }
 
     private readonly SubscriptionSource _source;
@@ -222,10 +228,20 @@ public partial class SubscriptionDialog : Window
         box.Checked += (_, _) => UpdateCount();
         box.Unchecked += (_, _) => UpdateCount();
 
+        // 证书这一层对自签机场是真实的分叉:用户得知道自己在信什么。
+        // 钉扎要有 pin 才说「已钉扎」—— 单写 pin 不写 insecure 时链校验照样会失败,
+        // 所以两者分开标。
+        var security = entry.Node switch
+        {
+            { PinSha256.Length: 64 } => " · 证书已钉扎",
+            { AllowInsecure: true } => " · 不校验证书",
+            _ => "",
+        };
+
         var detail = new TextBlock
         {
             Text = usable
-                ? $"{tag} · {entry.RawType} {entry.Endpoint}"
+                ? $"{tag} · {entry.RawType} {entry.Endpoint}{security}"
                 : $"{tag} · {entry.RawType} {entry.Endpoint} · {entry.Unsupported}",
             FontSize = 10.5,
             Margin = new Thickness(20, 2, 0, 0),
@@ -245,7 +261,14 @@ public partial class SubscriptionDialog : Window
             ToolTip = entry.RawLine.Length > 0 ? entry.RawLine : null,
         };
 
-        return new PreviewRow { Entry = entry, Box = box, Container = container };
+        return new PreviewRow
+        {
+            Entry = entry,
+            Box = box,
+            Container = container,
+            Detail = detail,
+            BaseDetail = detail.Text,
+        };
     }
 
     private void OnSelectAll(object sender, RoutedEventArgs e) => SetAll(checkedState: true);
@@ -275,6 +298,83 @@ public partial class SubscriptionDialog : Window
             ? $"{_summary} · 已选 {picked}"
             : "";
         ImportButton.Content = picked > 0 ? $"导入选中 ({picked})" : "导入选中";
+    }
+
+    // ---- 延迟测试 ----
+
+    /// <summary>
+    /// 对勾选的可用节点各跑一次端到端测试,结果写回各自那一行。
+    ///
+    /// 【为什么要限制并发】预览里可能是上百条;同时开 100 条隧道既容易把本机句柄打满,
+    /// 也会把节点自己的出口拥死 —— 那样量出来的数字谁都不信。
+    /// </summary>
+    private async void OnMeasureLatency(object sender, RoutedEventArgs e)
+    {
+        var targets = _rows.Where(r => r.Box.IsEnabled && r.Box.IsChecked == true).ToList();
+        if (targets.Count == 0)
+        {
+            Warn("先勾选至少一条可用节点再测。");
+            return;
+        }
+
+        LatencyButton.IsEnabled = false;
+        ImportButton.IsEnabled = false;
+        Cursor = System.Windows.Input.Cursors.Wait;
+
+        var viaSystemProxy = AppPreferences.Instance.UseSystemProxy;
+        var gate = new SemaphoreSlim(4, 4);
+        var done = new Counter();
+        var reachable = new Counter();
+
+        try
+        {
+            var jobs = targets.Select(async row =>
+            {
+                await gate.WaitAsync();
+                try
+                {
+                    var result = row.Entry.Node is null
+                        ? LatencyResult.Fail("这条不是隧道节点")
+                        : await LatencyProbe.MeasureAsync(row.Entry.Node, viaSystemProxy, CancellationToken.None);
+
+                    if (result.Ok)
+                    {
+                        row.Detail.Text = $"{row.BaseDetail} · 延迟 {result.Milliseconds} ms";
+                        reachable.Next();
+                    }
+                    else
+                    {
+                        row.Detail.Text = $"{row.BaseDetail} · 不可用:{result.Error}";
+                        row.Detail.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+                    }
+                }
+                finally
+                {
+                    gate.Release();
+                    StatusText.Text = $"测延迟 {done.Next()}/{targets.Count}(通 {reachable.Value} 条)";
+                }
+            }).ToList();
+
+            await Task.WhenAll(jobs);
+            SetStatus($"测延迟结束:通 {reachable.Value} 条 / 共 {targets.Count} 条。", "TextFaintBrush");
+        }
+        finally
+        {
+            gate.Dispose();
+            LatencyButton.IsEnabled = true;
+            ImportButton.IsEnabled = true;
+            Cursor = null;
+        }
+    }
+
+    /// <summary>并发任务里改计数,只为了给状态行一个数。</summary>
+    private sealed class Counter
+    {
+        private int _value;
+
+        public int Value => Volatile.Read(ref _value);
+
+        public int Next() => Interlocked.Increment(ref _value);
     }
 
     // ---- 导入 ----
@@ -351,6 +451,7 @@ public partial class SubscriptionDialog : Window
         FetchButton.IsEnabled = !busy;
         ParseButton.IsEnabled = !busy;
         ImportButton.IsEnabled = !busy;
+        LatencyButton.IsEnabled = !busy;
         SelectAllBox.IsEnabled = !busy;
         Cursor = busy ? System.Windows.Input.Cursors.Wait : null;
 

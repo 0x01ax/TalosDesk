@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    单个 Hysteria2 节点的拨号探针:订阅里挑不出「开着 salamander 混淆」的节点时,
+    拿它对着本机的参照中继(tools/salamander-relay)做验收。
+    只用于本地验收,不是产品的一部分。
+
+    参数全走环境变量,不落盘、不写进命令行历史:HY2_SERVER / HY2_PORT / HY2_AUTH /
+    HY2_SNI / HY2_INSECURE / HY2_OBFS / HY2_OBFS_PASS / HY2_TARGET / HY2_TARGET_PORT
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>hy2probe</AssemblyName>
+    <PlatformTarget>x64</PlatformTarget>
+    <BaseOutputPath>bin\</BaseOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\TalosDesk.csproj" />
+  </ItemGroup>
+</Project>

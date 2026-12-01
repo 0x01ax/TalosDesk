@@ -1,12 +1,13 @@
 using System.Text;
 using System.Text.Json;
 using TalosDesk.Hosts;
+using TalosDesk.Quic;
 
 namespace TalosDesk.Tunnel;
 
 /// <summary>
 /// 订阅里的一条节点。认得出的协议给出 <see cref="Node"/>;认不出的
-/// (hysteria2 / tuic / reality …)保留原始类型并写明原因,导入时灰显而不是静默丢掉。
+/// (tuic / anytls / wireguard …)保留原始类型并写明原因,导入时灰显而不是静默丢掉。
 /// </summary>
 public sealed class SubscriptionEntry
 {
@@ -106,8 +107,85 @@ public static class SubscriptionParser
             "trojan" => ParseTrojanUri(line),
             "vless" => ParseVlessUri(line),
             "vmess" => ParseVmessUri(line),
+            "hysteria2" or "hy2" => ParseHysteria2Uri(line),
             _ => null,
         };
+    }
+
+    /// <summary>
+    /// hysteria2://认证@主机:端口/?insecure=1&amp;sni=…&amp;obfs=salamander&amp;obfs-password=…#名字
+    ///
+    /// 与 v2ray 系链接不同,它的认证就是一段不透明字符串(可能写成 user:pass)。
+    /// 端口在一些机场是区间或列表(端口跳跃),这里只取第一个 —— 通不通用由测试说话,
+    /// 总比把整条节点当成「解析不了」扔掉强。
+    /// </summary>
+    private static SubscriptionEntry ParseHysteria2Uri(string line)
+    {
+        var schemeEnd = line.IndexOf("://", StringComparison.Ordinal);
+        var body = line[(schemeEnd + 3)..];
+
+        var name = "";
+        var hash = body.IndexOf('#');
+        if (hash >= 0)
+        {
+            name = Uri.UnescapeDataString(body[(hash + 1)..]);
+            body = body[..hash];
+        }
+
+        var query = "";
+        var q = body.IndexOf('?');
+        if (q >= 0)
+        {
+            query = body[(q + 1)..];
+            body = body[..q];
+        }
+
+        body = body.TrimEnd('/');
+
+        var auth = "";
+        var at = body.LastIndexOf('@');
+        if (at >= 0)
+        {
+            auth = Uri.UnescapeDataString(body[..at]);
+            body = body[(at + 1)..];
+        }
+
+        var (host, port) = SplitHostPort(body);
+        if (host.Length == 0 || port is < 1 or > 65535)
+            return Unsupported(line, "hysteria2", "地址或端口不完整");
+
+        var values = ParseQuery(query);
+        var node = new TunnelNode
+        {
+            Protocol = TunnelProtocol.Hysteria2,
+            Name = name,
+            Server = host,
+            Port = port,
+            RawType = "hysteria2",
+            UseTls = true,
+            // Hysteria2 的服务端只认 h3;显式写错就等于连不上。
+            Alpn = "h3",
+        };
+
+        var password = auth.Length > 0 ? auth : QueryOf(values, "auth");
+        if (password.Length == 0)
+            return Unsupported(line, "hysteria2", "链接里没有认证口令");
+        node.WritePassword(password);
+
+        node.Sni = QueryOf(values, "sni");
+        if (node.Sni.Length == 0)
+            node.Sni = QueryOf(values, "peer");
+        node.AllowInsecure = QueryOf(values, "insecure") is "1" or "true";
+        node.PinSha256 = CertificatePin.Normalize(QueryOf(values, "pinSHA256"));
+        if (node.PinSha256.Length == 0)
+            node.PinSha256 = CertificatePin.Normalize(QueryOf(values, "pin-sha256"));
+
+        node.Obfs = QueryOf(values, "obfs");
+        var obfsPassword = QueryOf(values, "obfs-password");
+        if (obfsPassword.Length > 0)
+            node.WriteObfsPassword(obfsPassword);
+
+        return WithNode(node, line, "hysteria2");
     }
 
     private static SubscriptionEntry ParseSsUri(string line)
@@ -196,7 +274,11 @@ public static class SubscriptionParser
 
         var security = QueryOf(query, "security");
         if (security.Equals("reality", StringComparison.OrdinalIgnoreCase))
-            return Unsupported(line, "trojan", "REALITY 需要自定义 TLS 指纹,本工具暂不支持");
+        {
+            var problem = ApplyReality(node, QueryOf(query, "pbk"), QueryOf(query, "sid"), QueryOf(query, "fp"));
+            if (problem is not null)
+                return Unsupported(line, "trojan", problem);
+        }
 
         return WithNode(node, line, "trojan");
     }
@@ -218,7 +300,11 @@ public static class SubscriptionParser
         ApplyTransport(node, query);
 
         if (security.Equals("reality", StringComparison.OrdinalIgnoreCase))
-            return Unsupported(line, "vless", "REALITY 需要自定义 TLS 指纹,本工具暂不支持");
+        {
+            var problem = ApplyReality(node, QueryOf(query, "pbk"), QueryOf(query, "sid"), QueryOf(query, "fp"));
+            if (problem is not null)
+                return Unsupported(line, "vless", problem);
+        }
 
         return WithNode(node, line, "vless");
     }
@@ -279,8 +365,15 @@ public static class SubscriptionParser
     // ---- Clash YAML ----
 
     /// <summary>
-    /// 只认 proxies 列表。块状与 flow map 两种写法都读,
+    /// 只认 proxies 列表。块状、flow map,以及「短横线单独占一行」三种写法都读,
     /// 嵌套的 ws-opts / grpc-opts 走一层递归。
+    ///
+    /// 【为什么要认裸 `-`】机场生成器经常输出:
+    ///     proxies:
+    ///       -
+    ///         name: 香港A1
+    /// 短横线自己是序列项,整张 map 放在下一层缩进。只认 `- name: x` 的话,这种配置
+    /// 会被当成「proxies 里什么都没有」—— 而它恰恰是最常见的一种写法。
     /// </summary>
     internal static List<SubscriptionEntry> TryParseClashYaml(string content)
     {
@@ -305,17 +398,23 @@ public static class SubscriptionParser
 
                 var indent = IndentOf(raw);
                 var text = raw.Trim();
-                if (indent <= proxiesIndent && !text.StartsWith("- ", StringComparison.Ordinal))
+                if (indent <= proxiesIndent && !IsSequenceItem(text))
                     break; // 下一个顶层键
 
                 var map = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                // RawLine 取这一项的起始行(而不是最后一个字段行),导入预览里才对得上人眼看到的那条。
+                var itemLine = text;
 
-                if (text.StartsWith("- ", StringComparison.Ordinal))
+                if (IsSequenceItem(text))
                 {
                     listIndent = indent;
-                    var head = text[2..].Trim();
+                    var head = text.Length > 2 ? text[2..].Trim() : "";
 
-                    if (head.StartsWith('{'))
+                    if (head.Length == 0)
+                    {
+                        // 「-」自己一行:map 全在下面更深的缩进里,由下面的续行循环读进来。
+                    }
+                    else if (head.StartsWith('{'))
                     {
                         ParseFlowMap(head, map);
                     }
@@ -349,14 +448,14 @@ public static class SubscriptionParser
                         continue;
                     var peekIndent = IndentOf(peek);
                     var peekText = peek.Trim();
-                    if (peekIndent <= listIndent || peekText.StartsWith("- ", StringComparison.Ordinal))
+                    if (peekIndent <= listIndent || IsSequenceItem(peekText))
                         break;
 
                     i = j;
                     ParseNested(lines, ref i, peekIndent, map, peekText);
                 }
 
-                entries.Add(BuildFromMap(map, lines[i]?.Trim() ?? ""));
+                entries.Add(BuildFromMap(map, itemLine));
             }
 
             break;
@@ -364,6 +463,13 @@ public static class SubscriptionParser
 
         return entries;
     }
+
+    /// <summary>
+    /// 这一行是不是 proxies 里的一项。两种写法:`- name: x`(项与首个字段同行),
+    /// 或一个孤零零的 `-`(项与字段分行)。
+    /// </summary>
+    private static bool IsSequenceItem(string text) =>
+        text == "-" || text.StartsWith("- ", StringComparison.Ordinal);
 
     /// <summary>
     /// 读一个块里的 key/value。值为空时它下面缩进更深的行就是子 map,递归展开,
@@ -510,7 +616,9 @@ public static class SubscriptionParser
         var rawType = Get("type");
         var name = Get("name");
         var server = Get("server");
-        var port = int.TryParse(Get("port"), out var p) ? p : 0;
+        // Hysteria2 的 port 可能是 "443" / "443-500" / "443,5000-6000"(端口跳跃),
+        // 直接 int.TryParse 会得到 0、整条节点被判成地址不完整。
+        var port = FirstPort(Get("port"));
 
         var protocol = TunnelRules.ParseProtocol(rawType);
         if (protocol is null)
@@ -566,10 +674,32 @@ public static class SubscriptionParser
                 node.Method = Get("cipher", "security") is { Length: > 0 } security ? security : "auto";
                 node.UseTls = Get("tls").Equals("true", StringComparison.OrdinalIgnoreCase);
                 break;
+
+            case TunnelProtocol.Hysteria2:
+                node.WritePassword(Get("password", "auth"));
+                node.UseTls = true;
+                node.Obfs = Get("obfs");
+                var obfsPassword = Get("obfs-password");
+                if (obfsPassword.Length > 0)
+                    node.WriteObfsPassword(obfsPassword);
+                node.PinSha256 = CertificatePin.Normalize(Get("pinSHA256", "pin-sha256"));
+                if (node.PinSha256.Length == 0)
+                {
+                    // Clash 的 fingerprint 就是同一个值(叶子证书 DER 的 SHA-256)。
+                    // 有些不规范订阅把它当 uTLS 指纹写(chrome/safari…),
+                    // 那种值不合法就直接忽略 —— 不能反过来把本来能用的节点判死。
+                    var fingerprint = CertificatePin.Normalize(Get("fingerprint"));
+                    if (CertificatePin.IsSha256Hex(fingerprint))
+                        node.PinSha256 = fingerprint;
+                }
+                break;
         }
 
         node.Sni = Get("servername", "sni");
         node.Alpn = Get("alpn");
+        // Hysteria2 的服务端只认 h3;订阅里没写时补上,写了就按它来。
+        if (node.Alpn.Length == 0 && node.Protocol == TunnelProtocol.Hysteria2)
+            node.Alpn = "h3";
         node.AllowInsecure = Get("skip-cert-verify").Equals("true", StringComparison.OrdinalIgnoreCase);
 
         var network = Get("network").ToLowerInvariant();
@@ -584,18 +714,45 @@ public static class SubscriptionParser
         node.HostHeader = Get("ws-opts.headers.Host", "ws-opts.headers.host", "ws-headers.Host", "ws-headers.host");
         node.ServiceName = TrimLeadingSlash(Get("grpc-opts.grpc-service-name", "grpc-service-name"));
 
+        // REALITY 三件套:公钥、shortId、指纹。三处订阅写法不同,统一收口。
         if (Get("reality-opts.public-key").Length > 0)
-            return new SubscriptionEntry
-            {
-                Name = name,
-                RawType = rawType,
-                Endpoint = $"{server}:{port}",
-                RawLine = Mask(rawLine),
-                Node = node,
-                Unsupported = "REALITY 需要自定义 TLS 指纹,本工具暂不支持",
-            };
+        {
+            var problem = ApplyReality(
+                node,
+                Get("reality-opts.public-key"),
+                Get("reality-opts.short-id"),
+                Get("client-fingerprint"));
+
+            if (problem is not null)
+                return Unsupported(rawLine, rawType, problem);
+        }
 
         return WithNode(node, rawLine, rawType);
+    }
+
+    /// <summary>
+    /// 把 REALITY 的认证材料填进节点。解析失败返回原因文字(调用方把它当「不可用」展示),
+    /// 成功返回 null。
+    ///
+    /// 【为何在这里就把公钥解开】base64 写错的 pbk 在拨号时只能表现成「对面给了一张
+    /// 真证书」—— 与「shortId 填错」根本无法区分。导入时就把解码错误说清楚,
+    /// 排查少走一大圈。
+    /// </summary>
+    private static string? ApplyReality(TunnelNode node, string publicKey, string shortId, string fingerprint)
+    {
+        try
+        {
+            node.RealityPublicKey = RealityClientHello.ParsePublicKey(publicKey);
+        }
+        catch (TunnelException ex)
+        {
+            return ex.Message;
+        }
+
+        node.RealityShortId = shortId.Trim();
+        node.ClientFingerprint = fingerprint.Trim();
+        node.UseTls = true;             // REALITY 本身就是 TLS
+        return null;
     }
 
     // ---- 代理池 ----
@@ -773,7 +930,27 @@ public static class SubscriptionParser
         var colon = hostPort.LastIndexOf(':');
         if (colon < 0)
             return (hostPort, 0);
-        return (hostPort[..colon].Trim('[', ']'), int.TryParse(hostPort[(colon + 1)..], out var port) ? port : 0);
+        return (hostPort[..colon].Trim('[', ']'), FirstPort(hostPort[(colon + 1)..]));
+    }
+
+    /// <summary>
+    /// 从 "443" / "443-500" / "443,5000-6000" 里取第一个具体端口。
+    /// 端口跳跃要一个 UDP 套接字向多个端口发包,那是节点实现的事;订阅解析只需要一个数。
+    /// </summary>
+    private static int FirstPort(string text)
+    {
+        foreach (var part in text.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var piece = part.Trim();
+            var dash = piece.IndexOf('-');
+            if (dash > 0)
+                piece = piece[..dash];
+
+            if (int.TryParse(piece, out var port) && port is >= 1 and <= 65535)
+                return port;
+        }
+
+        return 0;
     }
 
     private static int IndentOf(string line)

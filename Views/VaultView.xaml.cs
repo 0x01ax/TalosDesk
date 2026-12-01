@@ -151,12 +151,31 @@ public partial class VaultView : UserControl
         else if (CurrentSection == VaultSection.ProxySettings)
         {
             AddCountPill(left, ProxyStore.Instance.Proxies.Count);
+
+            // 这个开关管的是「我们自己的出网请求」:拉订阅、测节点延迟。
+            // 设备会话与节点隧道永远自己拨,不受它影响。
+            var systemProxy = BuildGhostButton(SystemProxyLabel(), ToggleSystemProxy);
+            systemProxy.ToolTip = "拉订阅与测延迟是否经这台机器当前的系统代理出去";
+            right.Children.Add(systemProxy);
+
             right.Children.Add(BuildGhostButton("导入订阅", AddSubscription));
             right.Children.Add(BuildPrimaryButton("新建代理", "IconPlus", AddProxy));
         }
 
         ToolbarHost.Children.Add(left);
         ToolbarHost.Children.Add(right);
+    }
+
+    private static string SystemProxyLabel() =>
+        $"穿透系统代理:{(AppPreferences.Instance.UseSystemProxy ? "开" : "关")}";
+
+    /// <summary>一秒就能切完,不必进设置页:它在「现在能不能拉到订阅」这件事上是高频开关。</summary>
+    private void ToggleSystemProxy()
+    {
+        var prefs = AppPreferences.Instance;
+        prefs.UseSystemProxy = !prefs.UseSystemProxy;
+        prefs.Save();
+        BuildToolbar();
     }
 
     /// <summary>标题后面的数量胶囊:它是标题的注解,不是正文。</summary>

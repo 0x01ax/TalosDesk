@@ -16,6 +16,10 @@ namespace TalosDesk.Tunnel;
 ///
 /// 【不读掉会怎样】上层看到的第一个字节永远是 0:明文 HTTP 变成 "\0\0HTTP/1.1",
 /// TLS 客户端的记录头被读成 0x0000,报「帧长度非法」—— 看起来像服务端不认请求。
+///
+/// 【vision 为什么要单独一档】xtls-rprx-vision 要求请求头里声明 flow,并在外层 TLS
+/// 之上再套一层自己的分帧(见 <see cref="VisionStream"/>)。声明了却没按帧发包,
+/// 或者按帧发了却没声明,服务端都会把这条连接当成伪装流量 —— 握手成功,零数据。
 /// </summary>
 public sealed class VlessTunnel : ITunnel
 {
@@ -27,30 +31,61 @@ public sealed class VlessTunnel : ITunnel
 
     public async Task<Stream> OpenAsync(string host, int port, CancellationToken ct)
     {
-        var outer = await TunnelDialer.DialAsync(_node, ct).ConfigureAwait(false);
+        var vision = _node.Vision;
+        var dialed = await TunnelDialer.DialExAsync(_node, ct, captureRaw: vision).ConfigureAwait(false);
+        var outer = dialed.Stream;
         try
         {
             var uuid = TunnelCrypto.UuidBytes(_node.Uuid);
-            var address = TunnelCrypto.TargetAddress(host, port, TargetStyle.Vless);
-
-            var header = new byte[1 + 16 + 1 + 1 + address.Length];
-            var at = 0;
-            header[at++] = 0; // 版本
-            uuid.CopyTo(header, at);
-            at += 16;
-            header[at++] = 0; // 附加项长度:我们不使用 flow 之外的扩展
-            header[at++] = 0x01; // TCP
-            address.CopyTo(header, at);
-
-            await outer.WriteAsync(header, ct).ConfigureAwait(false);
+            await outer.WriteAsync(RequestHeader(uuid, host, port, vision), ct).ConfigureAwait(false);
             await outer.FlushAsync(ct).ConfigureAwait(false);
-            return new VlessResponseStream(outer);
+
+            if (!vision)
+                return new VlessResponseStream(outer);
+
+            if (dialed.Raw is null)
+                throw new TunnelException("xtls-rprx-vision 需要裸 TCP 连路,当前节点拿不到(只有 REALITY 支持)");
+
+            return new VisionStream(outer, dialed.Raw, uuid);
         }
         catch
         {
             outer.Dispose();
             throw;
         }
+    }
+
+    /// <summary>
+    /// 请求头:version(0) + uuid(16) + 附加项 + 命令(1=TCP) + 地址。
+    /// vision 的附加项是 protobuf 编好的 flow 字段,长度前缀也包含在内。
+    /// </summary>
+    internal static byte[] RequestHeader(byte[] uuid, string host, int port, bool vision)
+    {
+        var address = TunnelCrypto.TargetAddress(host, port, TargetStyle.Vless);
+        var addons = vision ? VisionStream.RequestAddons : Array.Empty<byte>();
+
+        // vision 的附加项字节自带长度前缀;不用附加项时也要占一个 0 字节长度。
+        var addonBytes = vision ? addons.Length : 1;
+        var header = new byte[1 + 16 + addonBytes + 1 + address.Length];
+        var at = 0;
+        header[at++] = 0; // 版本
+        uuid.CopyTo(header, at);
+        at += 16;
+
+        if (vision)
+        {
+            // 附加项:长度字节 + protobuf 内容(自带前导长度)
+            addons.CopyTo(header, at);
+            at += addons.Length;
+        }
+        else
+        {
+            header[at++] = 0; // 不使用附加项
+        }
+
+        header[at++] = 0x01; // TCP
+        address.CopyTo(header, at);
+        return header;
     }
 }
 
