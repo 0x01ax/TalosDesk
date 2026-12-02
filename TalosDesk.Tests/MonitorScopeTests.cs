@@ -10,14 +10,17 @@ namespace TalosDesk.Tests;
 /// 监控是两件事叠起来的:采不采由人勾(MonitorOn),能采多深由协议定(MonitorScope)。
 /// 这两张表分别决定「采集全部」的队列和页面上每个格子的含义,写歪了就是对着 3389
 /// 开 SSH、每台白等一轮超时,所以单独钉住。
+///
+/// 远程桌面与串口没有命令通道:它们不进监控表、不进队列,就算 devices.json 里
+/// 还留着旧的 MonitorEnabled=true 也一律不采。
 /// </summary>
 public class MonitorScopeTests
 {
     [Theory]
     [InlineData(HostProtocol.Ssh, MonitorScope.Metrics)]
     [InlineData(HostProtocol.Telnet, MonitorScope.Reachability)]
-    [InlineData(HostProtocol.Vnc, MonitorScope.Reachability)]
-    [InlineData(HostProtocol.Rdp, MonitorScope.Reachability)]
+    [InlineData(HostProtocol.Vnc, MonitorScope.None)]
+    [InlineData(HostProtocol.Rdp, MonitorScope.None)]
     [InlineData(HostProtocol.Serial, MonitorScope.None)]
     public void DepthIsDecidedByProtocol(HostProtocol protocol, MonitorScope expected)
     {
@@ -35,18 +38,34 @@ public class MonitorScopeTests
         var record = new DeviceRecord { Protocol = protocol };
 
         Assert.Null(record.MonitorEnabled);
+        Assert.Equal(expected, record.Monitorable);
         Assert.Equal(expected, record.MonitorOn);
     }
 
     [Fact]
     public void ManualSwitchOverridesTheDefault()
     {
-        // 远程桌面也能手动打开:采不到系统指标,但“机器还活着吗”这个问题它答得上。
-        var rdp = new DeviceRecord { Protocol = HostProtocol.Rdp, MonitorEnabled = true };
+        // 采得动的机器可以逐台自由移出/纳入。
+        var telnet = new DeviceRecord { Protocol = HostProtocol.Telnet, MonitorEnabled = false };
         var ssh = new DeviceRecord { Protocol = HostProtocol.Ssh, MonitorEnabled = false };
+        var sshBack = new DeviceRecord { Protocol = HostProtocol.Ssh, MonitorEnabled = true };
 
-        Assert.True(rdp.MonitorOn);
+        Assert.False(telnet.MonitorOn);
         Assert.False(ssh.MonitorOn);
+        Assert.True(sshBack.MonitorOn);
+    }
+
+    [Fact]
+    public void UnsupportedProtocolsStayOffEvenWhenFlagged()
+    {
+        // 旧配置里可能留着远程桌面/串口的 MonitorEnabled=true;没有命令通道就不采。
+        var rdp = new DeviceRecord { Protocol = HostProtocol.Rdp, MonitorEnabled = true };
+        var vnc = new DeviceRecord { Protocol = HostProtocol.Vnc, MonitorEnabled = true };
+        var serial = new DeviceRecord { Protocol = HostProtocol.Serial, MonitorEnabled = true };
+
+        Assert.False(rdp.MonitorOn);
+        Assert.False(vnc.MonitorOn);
+        Assert.False(serial.MonitorOn);
     }
 
     [Fact]
@@ -61,8 +80,8 @@ public class MonitorScopeTests
 
         var queue = MonitorProbe.Queue([ssh, telnet, rdpOff, rdpOn, serialOn, sshOff]);
 
-        // 串口就算勾了也采不动;没勾的 SSH 也不该进队列。
-        Assert.Equal(new[] { ssh, telnet, rdpOn }, queue);
+        // 远程桌面/串口就算勾了也采不动;没勾的 SSH 也不该进队列。
+        Assert.Equal(new[] { ssh, telnet }, queue);
     }
 
     [Fact]
@@ -102,7 +121,7 @@ public class MonitorScopeTests
             MonitorEnabled = true,
         }, password: null);
 
-        Assert.Equal("不适用", sample.Note);
+        Assert.Equal("不采集", sample.Note);
         Assert.Equal("—", sample.Latency);
     }
 
@@ -116,10 +135,8 @@ public class MonitorScopeTests
         Assert.Null(MonitorProbe.Ping("127.0.0.1", 70000));
     }
 
-    [Theory]
-    [InlineData(HostProtocol.Telnet)]
-    [InlineData(HostProtocol.Rdp)]
-    public void ReachabilityOnlyNeedsThePortToAnswer(HostProtocol protocol)
+    [Fact]
+    public void ReachabilityOnlyNeedsThePortToAnswer()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -128,14 +145,14 @@ public class MonitorScopeTests
             var port = ((IPEndPoint)listener.LocalEndpoint).Port;
             var device = new DeviceRecord
             {
-                Protocol = protocol,
+                Protocol = HostProtocol.Telnet,
                 Host = "127.0.0.1",
                 Port = port,
                 User = "admin",
                 MonitorEnabled = true,
             };
 
-            // 不存密码也照采:这两种协议根本不发 SSH,也不该因为「未存密码」而报错。
+            // 不存密码也照采:Telnet 根本不发 SSH,也不该因为「未存密码」而报错。
             var sample = MonitorProbe.Collect(device, password: null);
 
             Assert.NotEqual("—", sample.Latency);
