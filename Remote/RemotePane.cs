@@ -9,6 +9,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using TalosDesk.Rdp;
+using TalosDesk.Views;
 using TalosDesk.Vnc;
 using Windows.Win32;
 
@@ -683,6 +684,9 @@ public sealed class RemotePane : Grid, IDisposable
             _firstScreenTimer.Stop();
         };
 
+        // 自定义组合键变了,缓存的菜单要作废重建。
+        RemoteKeys.Changed += OnRemoteKeysChanged;
+
         // 尺寸要等布局出来才知道,所以连接推到 Loaded,免得先按 1024x768 连一遍再改。
         Loaded += (_, _) => EnsureStarted();
         SizeChanged += (_, _) => OnSizeChanged();
@@ -751,34 +755,70 @@ public sealed class RemotePane : Grid, IDisposable
 
     private void ShowRemoteMenu()
     {
-        _remoteMenu ??= new ContextMenu
-        {
-            PlacementTarget = this,
-            Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint,
-        };
-        if (_remoteMenu.Items.Count == 0)
-        {
-            if (TryFindResource("MenuDark") is Style menuStyle)
-                _remoteMenu.Style = menuStyle;
-
-            var cad = new MenuItem { Header = "发送 Ctrl+Alt+Del" };
-            if (TryFindResource("MenuItemDark") is Style style)
-                cad.Style = style;
-            cad.Click += (_, _) => SendCtrlAltDel();
-            _remoteMenu.Items.Add(cad);
-
-            // 呈现模式切换。菜单只建一次,勾选态每次开菜单时刷新。
-            var zoom = new MenuItem { Header = "实际像素", IsCheckable = true };
-            if (TryFindResource("MenuItemDark") is Style zoomStyle)
-                zoom.Style = zoomStyle;
-            zoom.Click += (_, _) => SetActualPixels(zoom.IsChecked);
-            _remoteMenu.Items.Add(zoom);
-            _zoomMenuItem = zoom;
-        }
+        _remoteMenu ??= BuildRemoteMenu();
 
         if (_zoomMenuItem is { } zoomItem)
             zoomItem.IsChecked = _actualPixels;
         _remoteMenu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 窗格内的远程菜单(Shift+右键叫出来)。
+    ///
+    /// 【为什么把整组组合键都摆进来】
+    /// 原来这里只有一条「发送 Ctrl+Alt+Del」,其余组合还得回工具栏找。
+    /// 现在组合键目录统一在 <see cref="RemoteKeys"/> 里,这里直接铺满,
+    /// 和工具栏、标签右键看到的是同一份,不会漏、也不会各写各的。
+    /// 菜单只建一次;命令是只读目录,不随会话变化。
+    /// </summary>
+    private ContextMenu BuildRemoteMenu()
+    {
+        var menu = new ContextMenu
+        {
+            PlacementTarget = this,
+            Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint,
+        };
+        if (TryFindResource("MenuDark") is Style menuStyle)
+            menu.Style = menuStyle;
+
+        foreach (var command in RemoteKeys.All)
+        {
+            var item = new MenuItem { Header = command.Label };
+            if (TryFindResource("MenuItemDark") is Style style)
+                item.Style = style;
+            var captured = command;
+            item.Click += (_, _) => SendKeyCombo(captured);
+            menu.Items.Add(item);
+        }
+
+        menu.Items.Add(new Separator());
+
+        // 呈现模式切换。菜单只建一次,勾选态每次开菜单时刷新。
+        var zoom = new MenuItem { Header = "实际像素", IsCheckable = true };
+        if (TryFindResource("MenuItemDark") is Style zoomStyle)
+            zoom.Style = zoomStyle;
+        zoom.Click += (_, _) => SetActualPixels(zoom.IsChecked);
+        menu.Items.Add(zoom);
+        _zoomMenuItem = zoom;
+
+        menu.Items.Add(new Separator());
+
+        // 录一条自己的组合键。改完 RemoteKeys 会发 Changed,菜单在这里被置空,
+        // 下次右键就是带新条目的一份。
+        var custom = new MenuItem { Header = "自定义…" };
+        if (TryFindResource("MenuItemDark") is Style customStyle)
+            custom.Style = customStyle;
+        custom.Click += (_, _) => RemoteKeyDialog.Edit(Window.GetWindow(this));
+        menu.Items.Add(custom);
+
+        return menu;
+    }
+
+    /// <summary>自定义组合键改过:丢掉缓存的菜单,下次右键按新目录重建。</summary>
+    private void OnRemoteKeysChanged()
+    {
+        _remoteMenu = null;
+        _zoomMenuItem = null;
     }
 
     /// <summary>切适应/1:1。切回时平移归零,画面重新居中。</summary>
@@ -847,25 +887,32 @@ public sealed class RemotePane : Grid, IDisposable
     }
 
     /// <summary>
-    /// 把 Ctrl+Alt+Del 作为扫描码序列发给远端(④)。Windows 服务端把这条物理
-    /// 组合识别为安全注意序列(SAS),等价于 mstsc 菜单里的「发送 Ctrl+Alt+Del」;
-    /// 本机的 Ctrl+Alt+Del 是安全序列、应用拦不到也发不出去,只能走这条路。
+    /// 把一条组合键序列发给远端:按下按目录顺序、抬起按反序。
+    /// 本机的 Ctrl+Alt+Del、Alt+Tab 这类组合会被操作系统先截走、到不了窗格,
+    /// 只能由客户端按协议主动发(VNC/RDP 都是 keysym)。
     /// </summary>
-    public void SendCtrlAltDel()
+    public void SendKeyCombo(RemoteKeyCommand command)
     {
         var session = _session;
         if (session is null || !IsAlive)
             return;
 
-        session.SendKey(true, 0xFFE3);    // Control_L
-        session.SendKey(true, 0xFFE9);    // Alt_L
-        // Delete 必须发主键盘的 XK_Delete(0xFFFF)。0xFF9F 是小键盘 Delete,
-        // 服务端做 SAS 判定只认主键盘那个 —— 发错了组合齐了也不触发解锁。
-        session.SendKey(true, 0xFFFF);    // Delete
-        session.SendKey(false, 0xFFFF);
-        session.SendKey(false, 0xFFE9);
-        session.SendKey(false, 0xFFE3);
+        var keys = command.Keysyms;
+        if (keys.Count == 0)
+            return;
+
+        foreach (var keysym in keys)
+            session.SendKey(true, keysym);
+        for (var i = keys.Count - 1; i >= 0; i--)
+            session.SendKey(false, keys[i]);
     }
+
+    /// <summary>
+    /// 把 Ctrl+Alt+Del 作为扫描码序列发给远端(④)。Windows 服务端把这条物理
+    /// 组合识别为安全注意序列(SAS),等价于 mstsc 菜单里的「发送 Ctrl+Alt+Del」;
+    /// 本机的 Ctrl+Alt+Del 是安全序列、应用拦不到也发不出去,只能走这条路。
+    /// </summary>
+    public void SendCtrlAltDel() => SendKeyCombo(RemoteKeys.CtrlAltDel);
 
     // ---- 智能体操作入口 ----
     // 模型拿到的坐标是远端原始像素(截屏就是原始尺寸),不走窗格缩放换算,
@@ -2680,6 +2727,7 @@ public sealed class RemotePane : Grid, IDisposable
             return;
 
         _disposed = true;
+        RemoteKeys.Changed -= OnRemoteKeysChanged;
         KeyboardGrab.Detach(this);
         _resizeTimer.Stop();
         _sizeLockTimer.Stop();

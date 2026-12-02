@@ -2,6 +2,7 @@ using System.Windows;
 using TalosDesk.Agent;
 using TalosDesk.Agent.Knowledge;
 using TalosDesk.Hosts;
+using TalosDesk.Remote;
 using TalosDesk.Views;
 using Xunit;
 
@@ -139,5 +140,16 @@ public class DialogConstructionTests
         Assert.Contains("份资料", window.StatusText.Text);
         Assert.True(window.DocList.Children.Count > 0);
         window.Close();
+    });
+
+    [Fact]
+    public void RemoteKeyDialogShowsBuiltinsAndEmptyCustomState() => OnUi(() =>
+    {
+        EnsureTheme();
+        var dialog = new RemoteKeyDialog();
+
+        // 内置几条 + 空状态那一行:打开就有东西看,不是一片空白。
+        Assert.Equal(RemoteKeys.Builtins.Count + 1, dialog.RowHost.Children.Count);
+        dialog.Close();
     });
 }

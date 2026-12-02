@@ -25,6 +25,10 @@ namespace TalosDesk.Remote;
 ///
 /// 【本地修饰键状态】物理修饰键按下被吞后 WPF 看不到,窗口级快捷键与
 /// Shift+右键菜单改查 <see cref="HeldModifiers"/> 补上,不依赖注入平衡。
+///
+/// 【余额随时对账】只有闸门成立(本程序前台 + 鼠标在窗口内 + 焦点在窗格上)才记账;
+/// 闸门拒绝的击键原样放行,并按物理状态清一遍账本(见 ResyncModifiers) ——
+/// 不然用户在窗外按下的 Ctrl 会变成永久的幽灵修饰键,把普通字母误认成直通快捷键。
 /// </summary>
 internal static class KeyboardGrab
 {
@@ -64,6 +68,9 @@ internal static class KeyboardGrab
     private static RemotePane? _target;
     private static HWND _targetHwnd;
     private static readonly GrabState _state = new();
+
+    /// <summary>上一次回调时闸门不成立:回到窗内后的第一键要先对账。</summary>
+    private static bool _leftScope;
     private static HashSet<(int Vk, byte Mods)> _passthrough = [];
 
     // 钩子心跳:每次回调都刷新。低层钩子挂在 UI 线程消息循环上,UI 线程一旦被
@@ -151,6 +158,7 @@ internal static class KeyboardGrab
         _targetHwnd = source is null ? default : new HWND(source.Handle);
         _state.Pending.Clear();
         _state.UsedLocal.Clear();
+        _leftScope = true;
         _state.IsForwarded = pane.IsKeyForwarded;
         _state.Send = pane.ForwardKey;
         _state.TryBake = pane.TryBakeKey;
@@ -165,6 +173,7 @@ internal static class KeyboardGrab
             return;
         _target = null;
         _targetHwnd = default;
+        _leftScope = true;
         _state.Pending.Clear();
         _state.UsedLocal.Clear();
         AppLog.Write($"键盘托管释放: {pane.Title}");
@@ -255,7 +264,21 @@ internal static class KeyboardGrab
         // 托管闸门:只有「本程序在前台 且 鼠标在窗口内」才吞键。WPF 的逻辑焦点
         // 在窗口失活后仍挂在远程窗格上,不闸的话切到别的应用打字会被全系统吞掉。
         if (!InGrabScope())
+        {
+            // 闸门外的击键原样放行,但要把账本和物理键盘对一遍:
+            // 用户可能就在刚才这段时间里按下又松开了 Ctrl/Alt/Win。
+            _leftScope = true;
+            ResyncModifiers();
             return PInvoke.CallNextHookEx(_hook, nCode, wParam, lParam);
+        }
+
+        // 回到窗内后的第一键:先对一次账再处理。窗外那次修饰键抬起在回调里查物理状态
+        // 可能还没生效(读到按着),靠这一步以进入窗内时的真实状态补上。
+        if (_leftScope)
+        {
+            _leftScope = false;
+            ResyncModifiers();
+        }
 
         var swallow = ProcessKey(
             _state,
@@ -274,11 +297,20 @@ internal static class KeyboardGrab
     /// <summary>
     /// 闸门的两个条件:前台窗口是托管窗格所在的窗;光标落在该窗口矩形内。
     /// 用户把鼠标移出程序去别处打字时两者必有一个不成立,击键原样放行。
+    ///
+    /// 【拿不准就不吞】窗口句柄还没取到、窗格本身不可见(在别的标签页里)时一律判否:
+    /// 宁可让 WPF 兜底转发,也不能「不知道在哪就全系统吞键」。
     /// </summary>
     private static bool InGrabScope()
     {
-        if (_targetHwnd == default)
-            return true;
+        if (_target is null || _targetHwnd == default)
+            return false;
+        if (!_target.IsVisible)
+            return false;
+        // 键盘焦点已经不在窗格上(弹窗、侧栏输入框、菜单抢走了焦点)时一律不吞:
+        // LostKeyboardFocus 还没送到就先到的击键不能当远端的。
+        if (!_target.IsKeyboardFocusWithin)
+            return false;
         if (PInvoke.GetForegroundWindow() != _targetHwnd)
             return false;
         if (!PInvoke.GetCursorPos(out var pt))
@@ -291,6 +323,57 @@ internal static class KeyboardGrab
     /// <summary>闸门当前是否成立(前台窗口 + 光标在窗内)。不成立时钩子放行击键,
     /// WPF 层看到键就得自己转发,不能按「钩子已吞」处理。</summary>
     internal static bool InScope() => _target is not null && InGrabScope();
+
+    /// <summary>托管会记状态的修饰键 keysym(左右各四对)。</summary>
+    private static readonly int[] ModifierKeysyms =
+        [0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC];
+
+    /// <summary>这个 keysym 是不是托管记状态的修饰键。</summary>
+    private static bool IsGrabModifier(int keysym) => Array.IndexOf(ModifierKeysyms, keysym) >= 0;
+
+    /// <summary>这个修饰键此刻物理上还按着吗(按左右区分的虚拟键查)。</summary>
+    private static bool PhysicalDown(int keysym)
+    {
+        var vk = keysym switch
+        {
+            0xFFE1 => VkLShift,
+            0xFFE2 => VkRShift,
+            0xFFE3 => VkLCtrl,
+            0xFFE4 => VkRCtrl,
+            0xFFE9 => VkLAlt,
+            0xFFEA => VkRAlt,
+            0xFFEB => VkLWin,
+            0xFFEC => VkRWin,
+            _ => 0,
+        };
+        return vk != 0 && (PInvoke.GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+
+    /// <summary>
+    /// 把托管账本和物理键盘对齐。
+    ///
+    /// 【为什么必须对】闸门不成立(程序不在前台/鼠标在窗外)时钩子只放行、不记账 ——
+    /// 用户在这段时间里按下又松开 Ctrl/Alt/Win,状态里就留下幽灵修饰键:
+    /// 回到窗内敲普通字母时,直通判定会把它算成 Ctrl+T/Ctrl+W(本地新开或关掉标签),
+    /// 或者把一直「按着」的 Ctrl 补发给远端(远端输入全变成组合键)。
+    /// 这就是「键盘错乱接管」的来源。每次闸门拒绝都按物理状态清一遍。
+    /// </summary>
+    private static void ResyncModifiers()
+    {
+        var s = _state;
+        s.Pending.RemoveAll(k => !IsGrabModifier(k) || !PhysicalDown(k));
+        if (s.UsedLocal.Count > 0)
+            s.UsedLocal.RemoveWhere(k => !IsGrabModifier(k) || !PhysicalDown(k));
+
+        // 已经补发到远端、物理上却松开了的修饰键:给远端补一个抬起,别让它一直按着。
+        foreach (var keysym in ModifierKeysyms)
+        {
+            if (!s.IsForwarded(keysym) || PhysicalDown(keysym))
+                continue;
+            s.Send(false, keysym);
+            s.UsedLocal.Remove(keysym);
+        }
+    }
 
     /// <summary>
     /// 状态机本体(纯逻辑,单测直接喂事件序列)。返回 true = 吞掉,本地不再看到这个键。
