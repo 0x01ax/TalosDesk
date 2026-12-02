@@ -7,58 +7,103 @@ using Xunit;
 namespace TalosDesk.Tests;
 
 /// <summary>
-/// 监控的本事是协议给的:SSH 能读 /proc,Telnet 只能看端口,RDP/VNC/串口不参与。
-/// 这张决策表和「采集全部」的队列、监控页那张表共用,写歪了就是对着 3389 开 SSH、
-/// 每台白等一轮超时,所以单独钉住。
+/// 监控是两件事叠起来的:采不采由人勾(MonitorOn),能采多深由协议定(MonitorScope)。
+/// 这两张表分别决定「采集全部」的队列和页面上每个格子的含义,写歪了就是对着 3389
+/// 开 SSH、每台白等一轮超时,所以单独钉住。
 /// </summary>
 public class MonitorScopeTests
 {
     [Theory]
     [InlineData(HostProtocol.Ssh, MonitorScope.Metrics)]
     [InlineData(HostProtocol.Telnet, MonitorScope.Reachability)]
-    [InlineData(HostProtocol.Vnc, MonitorScope.None)]
-    [InlineData(HostProtocol.Rdp, MonitorScope.None)]
+    [InlineData(HostProtocol.Vnc, MonitorScope.Reachability)]
+    [InlineData(HostProtocol.Rdp, MonitorScope.Reachability)]
     [InlineData(HostProtocol.Serial, MonitorScope.None)]
-    public void ScopeIsDecidedByProtocol(HostProtocol protocol, MonitorScope expected)
+    public void DepthIsDecidedByProtocol(HostProtocol protocol, MonitorScope expected)
     {
         Assert.Equal(expected, new DeviceRecord { Protocol = protocol }.MonitorScope);
     }
 
-    [Fact]
-    public void SplitKeepsCollectableAndExcludedApart()
+    [Theory]
+    [InlineData(HostProtocol.Ssh, true)]
+    [InlineData(HostProtocol.Telnet, true)]
+    [InlineData(HostProtocol.Vnc, false)]
+    [InlineData(HostProtocol.Rdp, false)]
+    [InlineData(HostProtocol.Serial, false)]
+    public void MonitoringDefaultsFollowTheProtocol(HostProtocol protocol, bool expected)
     {
-        var ssh = new DeviceRecord { Name = "a", Protocol = HostProtocol.Ssh };
-        var telnet = new DeviceRecord { Name = "b", Protocol = HostProtocol.Telnet };
-        var rdp = new DeviceRecord { Name = "c", Protocol = HostProtocol.Rdp };
-        var vnc = new DeviceRecord { Name = "d", Protocol = HostProtocol.Vnc };
-        var serial = new DeviceRecord { Name = "e", Protocol = HostProtocol.Serial };
+        var record = new DeviceRecord { Protocol = protocol };
 
-        var (collectable, excluded) = MonitorProbe.Split([ssh, telnet, rdp, vnc, serial]);
-
-        Assert.Equal(new[] { ssh, telnet }, collectable);
-        Assert.Equal(new[] { rdp, vnc, serial }, excluded);
+        Assert.Null(record.MonitorEnabled);
+        Assert.Equal(expected, record.MonitorOn);
     }
 
     [Fact]
-    public void ExcludedDevicesAreNeverProbed()
+    public void ManualSwitchOverridesTheDefault()
     {
-        // 串口 Host 是 COM3、端口是 0;RDP/VNC 没有 SSH。采它们只等于白等一轮超时,
-        // 所以 Collect 在碰网络之前就该收手 —— 这里连网络都不需要。
-        foreach (var protocol in new[] { HostProtocol.Rdp, HostProtocol.Vnc, HostProtocol.Serial })
-        {
-            var sample = MonitorProbe.Collect(new DeviceRecord
-            {
-                Protocol = protocol,
-                Host = protocol == HostProtocol.Serial ? "COM3" : "192.0.2.1",
-                Port = protocol == HostProtocol.Serial ? 0 : 3389,
-            }, password: null);
+        // 远程桌面也能手动打开:采不到系统指标,但“机器还活着吗”这个问题它答得上。
+        var rdp = new DeviceRecord { Protocol = HostProtocol.Rdp, MonitorEnabled = true };
+        var ssh = new DeviceRecord { Protocol = HostProtocol.Ssh, MonitorEnabled = false };
 
-            Assert.Equal("不参与监控", sample.Note);
+        Assert.True(rdp.MonitorOn);
+        Assert.False(ssh.MonitorOn);
+    }
+
+    [Fact]
+    public void QueueKeepsOnlyCheckedAndCollectableDevices()
+    {
+        var ssh = new DeviceRecord { Name = "a", Protocol = HostProtocol.Ssh };
+        var telnet = new DeviceRecord { Name = "b", Protocol = HostProtocol.Telnet };
+        var rdpOff = new DeviceRecord { Name = "c", Protocol = HostProtocol.Rdp };
+        var rdpOn = new DeviceRecord { Name = "d", Protocol = HostProtocol.Rdp, MonitorEnabled = true };
+        var serialOn = new DeviceRecord { Name = "e", Protocol = HostProtocol.Serial, MonitorEnabled = true };
+        var sshOff = new DeviceRecord { Name = "f", Protocol = HostProtocol.Ssh, MonitorEnabled = false };
+
+        var queue = MonitorProbe.Queue([ssh, telnet, rdpOff, rdpOn, serialOn, sshOff]);
+
+        // 串口就算勾了也采不动;没勾的 SSH 也不该进队列。
+        Assert.Equal(new[] { ssh, telnet, rdpOn }, queue);
+    }
+
+    [Fact]
+    public void UncheckedDevicesAreNeverProbed()
+    {
+        // 没勾监控的设备,Collect 在碰网络之前就该收手 —— 这里连网络都不需要。
+        var devices = new[]
+        {
+            new DeviceRecord { Protocol = HostProtocol.Rdp, Host = "192.0.2.1", Port = 3389, User = "admin" },
+            new DeviceRecord { Protocol = HostProtocol.Vnc, Host = "192.0.2.1", Port = 5900, User = "admin" },
+            new DeviceRecord
+            {
+                Protocol = HostProtocol.Ssh, Host = "192.0.2.1", Port = 22, User = "admin",
+                MonitorEnabled = false,
+            },
+        };
+
+        foreach (var device in devices)
+        {
+            var sample = MonitorProbe.Collect(device, password: null);
+
+            Assert.Equal("不采集", sample.Note);
             Assert.Equal("—", sample.Latency);
             Assert.Equal("—", sample.Load);
-            Assert.Equal("—", sample.Memory);
-            Assert.Equal("—", sample.Disk);
         }
+    }
+
+    [Fact]
+    public void SerialHasNothingToProbeEvenWhenChecked()
+    {
+        // 串口 Host 是 COM3、端口是 0:开了也采不到,而且不该去调 Ping(会抛参数越界)。
+        var sample = MonitorProbe.Collect(new DeviceRecord
+        {
+            Protocol = HostProtocol.Serial,
+            Host = "COM3",
+            Port = 0,
+            MonitorEnabled = true,
+        }, password: null);
+
+        Assert.Equal("不适用", sample.Note);
+        Assert.Equal("—", sample.Latency);
     }
 
     [Fact]
@@ -71,8 +116,10 @@ public class MonitorScopeTests
         Assert.Null(MonitorProbe.Ping("127.0.0.1", 70000));
     }
 
-    [Fact]
-    public void TelnetOnlyNeedsThePortToAnswer()
+    [Theory]
+    [InlineData(HostProtocol.Telnet)]
+    [InlineData(HostProtocol.Rdp)]
+    public void ReachabilityOnlyNeedsThePortToAnswer(HostProtocol protocol)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -81,13 +128,14 @@ public class MonitorScopeTests
             var port = ((IPEndPoint)listener.LocalEndpoint).Port;
             var device = new DeviceRecord
             {
-                Protocol = HostProtocol.Telnet,
+                Protocol = protocol,
                 Host = "127.0.0.1",
                 Port = port,
                 User = "admin",
+                MonitorEnabled = true,
             };
 
-            // 不存密码也照采:Telnet 这边根本不发 SSH,也不该因为「未存密码」而报错。
+            // 不存密码也照采:这两种协议根本不发 SSH,也不该因为「未存密码」而报错。
             var sample = MonitorProbe.Collect(device, password: null);
 
             Assert.NotEqual("—", sample.Latency);

@@ -131,6 +131,7 @@ public partial class VaultView : UserControl
 
         if (CurrentSection == VaultSection.Monitor)
         {
+            right.Children.Add(BuildMonitorBatchButton());
             right.Children.Add(BuildPrimaryButton("采集全部", "IconBolt", () => _ = CollectAllAsync()));
         }
         else if (CurrentSection == VaultSection.Keys)

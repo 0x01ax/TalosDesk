@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -27,21 +28,10 @@ public partial class VaultView
             return;
         }
 
-        // 只有 SSH 能读 /proc,Telnet 只能看连通;远程桌面与串口根本没有可采的指标,
-        // 留在表里只会多出几列永远空的“—”。
-        var (collectable, excluded) = MonitorProbe.Split(devices);
-        if (collectable.Count == 0)
-        {
-            RenderPlaceholder("没有可监控的主机",
-                "监控只能采集 SSH 主机的系统指标。现在的设备都是远程桌面或串口,监控对它们不适用。");
-            return;
-        }
-
-        PageHost.Children.Add(BuildMonitorTable(collectable, excluded));
+        PageHost.Children.Add(BuildMonitorTable(devices));
     }
 
-    private FrameworkElement BuildMonitorTable(IReadOnlyList<DeviceRecord> devices,
-        IReadOnlyList<DeviceRecord> excluded)
+    private FrameworkElement BuildMonitorTable(IReadOnlyList<DeviceRecord> devices)
     {
         var stack = new StackPanel();
         stack.Children.Add(BuildMonitorHeader());
@@ -55,38 +45,7 @@ public partial class VaultView
         foreach (var device in devices)
             stack.Children.Add(BuildMonitorRow(device));
 
-        var note = ExcludedNote(excluded);
-        if (note.Length > 0)
-            stack.Children.Add(BuildExcludedNote(note));
-
         return stack;
-    }
-
-    /// <summary>表尾的灰字:被排除的设备按协议报个数,免得让人以为设备凭空少了。</summary>
-    private static string ExcludedNote(IReadOnlyList<DeviceRecord> excluded)
-    {
-        var remote = excluded.Count(d => d.Protocol is HostProtocol.Rdp or HostProtocol.Vnc);
-        var serial = excluded.Count(d => d.Protocol == HostProtocol.Serial);
-
-        var parts = new List<string>();
-        if (remote > 0)
-            parts.Add($"{remote} 台 RDP/VNC");
-        if (serial > 0)
-            parts.Add($"{serial} 台串口");
-
-        return parts.Count == 0 ? "" : $"另有 {string.Join("、", parts)}设备不参与指标采集";
-    }
-
-    private FrameworkElement BuildExcludedNote(string note)
-    {
-        var block = new TextBlock
-        {
-            Text = note,
-            FontSize = 11,
-            Margin = new Thickness(12, 8, 12, 2),
-        };
-        block.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
-        return block;
     }
 
     private FrameworkElement BuildMonitorHeader()
@@ -101,6 +60,17 @@ public partial class VaultView
         AddMonitorCell(grid, 4, "根分区");
         AddMonitorCell(grid, 5, "采样");
         AddMonitorCell(grid, 6, "");
+
+        var guard = new TextBlock
+        {
+            Text = "监控",
+            FontSize = 11.5,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        guard.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        Grid.SetColumn(guard, 7);
+        grid.Children.Add(guard);
         return grid;
     }
 
@@ -140,16 +110,39 @@ public partial class VaultView
 
         var status = new TextBlock
         {
-            Text = sample is null ? "" : StatusText(sample, device),
+            Text = StatusText(device, sample),
             FontSize = 11,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
             HorizontalAlignment = HorizontalAlignment.Right,
         };
-        status.SetResourceReference(TextBlock.ForegroundProperty,
-            sample is null ? "TextFaintBrush" : string.IsNullOrEmpty(sample.Note) ? "OkBrush" : "WarnBrush");
+        status.SetResourceReference(TextBlock.ForegroundProperty, StatusBrush(device, sample));
         Grid.SetColumn(status, 6);
         grid.Children.Add(status);
+
+        // 行尾那个勾就是这一台的监控开关。串口开了也采不动,所以直接禁掉。
+        var toggle = new CheckBox
+        {
+            Style = (Style)FindResource("CheckBoxItem"),
+            IsChecked = device.MonitorOn,
+            IsEnabled = device.MonitorScope != MonitorScope.None,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        AutomationProperties.SetName(toggle, $"监控 {DisplayName(device)}");
+        toggle.Click += (_, e) =>
+        {
+            // 别让这一下顺着行冒上去再触发一次“点行采这一台”。
+            e.Handled = true;
+            device.MonitorEnabled = toggle.IsChecked == true;
+            DeviceStore.Instance.Save();
+
+            // 只改这一行的状态字:整页重画会把滚动位置弹回顶部。
+            status.Text = StatusText(device, sample);
+            status.SetResourceReference(TextBlock.ForegroundProperty, StatusBrush(device, sample));
+        };
+        Grid.SetColumn(toggle, 7);
+        grid.Children.Add(toggle);
 
         var row = new Border
         {
@@ -166,13 +159,63 @@ public partial class VaultView
     }
 
     /// <summary>
-    /// 状态列说人话:Telnet 只测了端口,写“仅连通”而不是“正常” ——
+    /// 状态列说人话:没勾监控就是“不采集”,串口是“不适用”;
+    /// Telnet/VNC/RDP 只测了端口,写“仅连通”而不是“正常” ——
     /// 后者会让人以为负载内存都看着呢。
     /// </summary>
-    private static string StatusText(MonitorSample sample, DeviceRecord device) =>
-        string.IsNullOrEmpty(sample.Note)
-            ? device.MonitorScope == MonitorScope.Reachability ? "仅连通" : "正常"
-            : sample.Note;
+    private static string StatusText(DeviceRecord device, MonitorSample? sample)
+    {
+        if (!device.MonitorOn)
+            return "不采集";
+        if (device.MonitorScope == MonitorScope.None)
+            return "不适用";
+        if (sample is null)
+            return "";
+        if (!string.IsNullOrEmpty(sample.Note))
+            return sample.Note;
+        return device.MonitorScope == MonitorScope.Reachability ? "仅连通" : "正常";
+    }
+
+    /// <summary>状态列的颜色:没勾、采不动、还没采都归灰,采到了正常才点亮。</summary>
+    private static string StatusBrush(DeviceRecord device, MonitorSample? sample)
+    {
+        if (!device.MonitorOn || device.MonitorScope == MonitorScope.None || sample is null)
+            return "TextFaintBrush";
+        return string.IsNullOrEmpty(sample.Note) ? "OkBrush" : "WarnBrush";
+    }
+
+    // ---- 批量设定 ----
+
+    /// <summary>工具栏上的「批量设定」:整张清单一次改口径;单台还是用行尾那个勾。</summary>
+    private Button BuildMonitorBatchButton()
+    {
+        var button = BuildGhostButton("批量设定", () => { });
+        button.Click += (_, _) => ShowMonitorBatchMenu(button);
+        return button;
+    }
+
+    private void ShowMonitorBatchMenu(Button anchor)
+    {
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = anchor };
+        menu.Items.Add(BuildMenuItem("全部纳入监控", () => SetMonitorOn(_ => true)));
+        menu.Items.Add(BuildMenuItem("全部移出监控", () => SetMonitorOn(_ => false)));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(BuildMenuItem("只纳入 SSH", () => SetMonitorOn(d => d.Protocol == HostProtocol.Ssh)));
+        menu.Items.Add(BuildMenuItem("只纳入 SSH 与 Telnet",
+            () => SetMonitorOn(d => d.Protocol is HostProtocol.Ssh or HostProtocol.Telnet)));
+        menu.IsOpen = true;
+    }
+
+    /// <summary>按谓词重设每台的监控开关。串口开了也采不动,一律不给点亮。</summary>
+    private void SetMonitorOn(Func<DeviceRecord, bool> want)
+    {
+        foreach (var device in DeviceStore.Instance.Devices)
+            device.MonitorEnabled = want(device) && device.MonitorScope != MonitorScope.None;
+
+        DeviceStore.Instance.Save();
+        if (CurrentSection == VaultSection.Monitor)
+            RenderMonitorPage();
+    }
 
     private static Grid NewMonitorGrid()
     {
@@ -184,6 +227,7 @@ public partial class VaultView
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(128) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(48) });
         return grid;
     }
 
@@ -205,7 +249,7 @@ public partial class VaultView
 
     private async Task CollectOneAsync(DeviceRecord device)
     {
-        if (_monitorBusy || device.MonitorScope == MonitorScope.None)
+        if (_monitorBusy || !device.MonitorOn || device.MonitorScope == MonitorScope.None)
             return;
 
         _monitorBusy = true;
@@ -243,14 +287,14 @@ public partial class VaultView
         if (_monitorBusy)
             return;
 
-        // 只采能采的:远程桌面与串口既不做 SSH 也不会给表里添空行。
-        var (collectable, _) = MonitorProbe.Split(DeviceStore.Instance.Devices);
+        // 只采勾了监控的:远程桌面/串口默认不在队列里。
+        var queue = MonitorProbe.Queue(DeviceStore.Instance.Devices);
 
         _monitorBusy = true;
         try
         {
             // 串行采:同时连十几台设备对老交换机不友好,而且密码提示也没法并发。
-            foreach (var device in collectable)
+            foreach (var device in queue)
             {
                 var password = DeviceStore.ReadPassword(device);
                 try

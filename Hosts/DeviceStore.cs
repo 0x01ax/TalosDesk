@@ -17,9 +17,11 @@ public enum HostProtocol
 }
 
 /// <summary>
-/// 监控能采到多深。按协议定死,不靠「连上去试试看」——
-/// 只有 SSH 有 exec 通道能读 /proc;Telnet 只能确认端口通;
-/// 远程桌面与串口没有可读的系统指标,压根不进采集队列。
+/// 监控能采到多深。这是协议的本事,不是人的选择:
+/// 只有 SSH 有 exec 通道能读 /proc;Telnet/VNC/RDP 只能确认端口通;
+/// 串口连端口都没有,什么都测不到。
+///
+/// 采不采由 <see cref="DeviceRecord.MonitorOn"/> 决定,两者是两件事。
 /// </summary>
 public enum MonitorScope
 {
@@ -29,7 +31,7 @@ public enum MonitorScope
     /// <summary>只有 TCP 建连耗时,说明在不在线;系统指标拿不到。</summary>
     Reachability,
 
-    /// <summary>不参与监控采集,列表里也不出现。</summary>
+    /// <summary>协议上采不到任何东西(串口)。</summary>
     None,
 }
 
@@ -117,16 +119,27 @@ public sealed class DeviceRecord
     public bool UsesPassword => Protocol != HostProtocol.Serial;
 
     /// <summary>
-    /// 监控采样的深度。RDP/VNC 上去采负载是没有意义的,VNC 也不给 SSH 通道;
-    /// 串口的 Host 是 COM3,连「延迟」这个概念都没有,所以这两类一律 None。
+    /// 监控采样的深度。远程桌面没有 exec 通道,上去读负载本来就不可能;
+    /// 串口的 Host 是 COM3,连「延迟」这个概念都没有。
     /// </summary>
     [JsonIgnore]
     public MonitorScope MonitorScope => Protocol switch
     {
         HostProtocol.Ssh => Hosts.MonitorScope.Metrics,
-        HostProtocol.Telnet => Hosts.MonitorScope.Reachability,
-        _ => Hosts.MonitorScope.None,
+        HostProtocol.Serial => Hosts.MonitorScope.None,
+        _ => Hosts.MonitorScope.Reachability,
     };
+
+    /// <summary>
+    /// 这台设备是否纳入监控。null = 没手动设过,按协议默认:
+    /// SSH/Telnet 采,远程桌面与串口不采。监控页上勾一下就能覆盖。
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? MonitorEnabled { get; set; }
+
+    /// <summary>本轮采不采这台。人定的优先于协议默认;能采多深仍看 <see cref="MonitorScope"/>。</summary>
+    [JsonIgnore]
+    public bool MonitorOn => MonitorEnabled ?? Protocol is HostProtocol.Ssh or HostProtocol.Telnet;
 
     /// <summary>卡片头像上的那个字母:没名字就取主机名首字母。</summary>
     [JsonIgnore]
