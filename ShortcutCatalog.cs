@@ -41,7 +41,7 @@ public static class ShortcutCatalog
         ("view.sftp", "SFTP", "视图", "Ctrl+3"),
 
         // ---- 连接 ----
-        ("connect.quick", "聚焦快速连接栏", "连接", "Ctrl+K"),
+        ("connect.quick", "手动连接主机", "连接", "Ctrl+K"),
 
         // ---- 其它 ----
         ("app.agent", "助手面板", "其它", "Ctrl+J"),

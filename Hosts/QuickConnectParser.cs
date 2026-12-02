@@ -1,9 +1,10 @@
 namespace TalosDesk.Hosts;
 
 /// <summary>
-/// 快速连接栏的地址解析:把一行字符串翻成一台临时设备(不落盘)。
+/// 一行地址的解析:把「root@host:port」翻成一台临时设备(不落盘)。
+/// shell 内置的 ssh/rdp/vnc 命令走这里 —— 它们是唯一还在用「地址串」连未保存主机的入口。
 ///
-/// 支持的写法(协议下拉框给的是缺省协议):
+/// 支持的写法(调用方给的协议当缺省):
 ///   · 192.168.1.10            → 缺省协议 + 缺省端口
 ///   · host:2222               → 带端口
 ///   · root@host:2222          → 带用户名
@@ -26,7 +27,7 @@ public static class QuickConnectParser
             return null;
         }
 
-        // 协议前缀优先于下拉框 —— 用户显式写了 ssh:// 就是想用 SSH。
+        // 协议前缀优先于调用方给的缺省 —— 用户显式写了 ssh:// 就是想用 SSH。
         var protocol = fallback;
         foreach (var (prefix, proto) in new[]
                  {
