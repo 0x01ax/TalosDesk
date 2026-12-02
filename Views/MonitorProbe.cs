@@ -20,8 +20,10 @@ public sealed record MonitorSample(
 /// <summary>
 /// 监控采集。
 ///
+/// 采多深由 <see cref="DeviceRecord.MonitorScope"/> 定,不是连上去碰运气:
 /// 延迟是客户端自己量的(TCP 建连耗时),不需要登录就有效;
-/// 负载/内存/磁盘要靠 exec 通道读 /proc,网络设备一般不开 exec,那就如实说明采不到。
+/// 负载/内存/磁盘要靠 exec 通道读 /proc,只有 SSH 才有;Telnet 只测连通;
+/// RDP/VNC/串口不参与采集,既不发连接也不占一列「—」。
 /// </summary>
 public static class MonitorProbe
 {
@@ -31,11 +33,35 @@ public static class MonitorProbe
         "echo @MEM; head -3 /proc/meminfo; " +
         "echo @DISK; df -kP / | tail -1";
 
+    /// <summary>
+    /// 把设备清单拆成「能采」与「不参与」两组。监控页的表、表尾那句说明、
+    /// 还有「采集全部」的队列都读这一处,三边不会说岔。
+    /// </summary>
+    public static (IReadOnlyList<DeviceRecord> Collectable, IReadOnlyList<DeviceRecord> Excluded)
+        Split(IEnumerable<DeviceRecord> devices)
+    {
+        var collectable = new List<DeviceRecord>();
+        var excluded = new List<DeviceRecord>();
+        foreach (var device in devices)
+            (device.MonitorScope == MonitorScope.None ? excluded : collectable).Add(device);
+        return (collectable, excluded);
+    }
+
     public static MonitorSample Collect(DeviceRecord device, string? password, int timeoutMs = 12000,
         string? keyPassphrase = null)
     {
+        // 串口的 Host 是 COM3、端口是 0,连 Ping 都不该调 —— 那会抛参数越界。
+        if (device.MonitorScope == MonitorScope.None)
+            return Unavailable(device, "不参与监控");
+
         var latency = Ping(device.Host, device.Port);
         var latencyText = latency is null ? "—" : $"{latency} ms";
+
+        // Telnet 这类只有「通不通」可看:实测端口比尝试开 SSH 有意义,后者只会白等一轮超时。
+        if (device.MonitorScope == MonitorScope.Reachability)
+            return latency is null
+                ? Unavailable(device, "连不上")
+                : new MonitorSample(device.Id, latencyText, "—", "—", "—", DateTime.Now, "");
 
         var hasKey = !string.IsNullOrWhiteSpace(device.KeyPath);
         if (!hasKey && string.IsNullOrEmpty(password))
@@ -68,9 +94,16 @@ public static class MonitorProbe
         return Parse(device, output, latencyText);
     }
 
-    /// <summary>TCP 建连耗时。连不上返回 null —— 那本身就是一条有用的信息。</summary>
+    /// <summary>
+    /// TCP 建连耗时。连不上返回 null —— 那本身就是一条有用的信息。
+    /// 端口越界(串口的 0)与空主机名直接返回 null:IPEndPoint 会抛 Argument*,
+    /// 以前只有 SocketException 这一档,异常冒出去会把整轮采集打断。
+    /// </summary>
     public static long? Ping(string host, int port, int timeoutMs = 3000)
     {
+        if (string.IsNullOrWhiteSpace(host) || port <= 0 || port > 65535)
+            return null;
+
         var watch = Stopwatch.StartNew();
         using var client = new TcpClient();
         try
@@ -80,11 +113,18 @@ public static class MonitorProbe
                 return null;
             return watch.ElapsedMilliseconds;
         }
-        catch (Exception ex) when (ex is SocketException or AggregateException)
+        catch (Exception ex) when (ex is SocketException or AggregateException or ArgumentException)
         {
             return null;
         }
     }
+
+    /// <summary>
+    /// 采集失败也要落一条看得见的记录。给采集器兜底用:
+    /// 单台出事不能把后面十几台的队列一起带走。
+    /// </summary>
+    public static MonitorSample Unavailable(DeviceRecord device, string note) =>
+        Failed(device, "—", note);
 
     private static MonitorSample Parse(DeviceRecord device, string output, string latencyText)
     {
