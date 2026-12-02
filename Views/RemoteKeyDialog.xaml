@@ -1,0 +1,45 @@
+<Window x:Class="TalosDesk.Views.RemoteKeyDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:chrome="clr-namespace:TalosDesk.Chrome"
+        Title="远程按键" Width="420" SizeToContent="Height"
+        Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Background="{DynamicResource BgBrush}"
+        FontFamily="{StaticResource UiFont}">
+
+    <!--
+        自定义远程组合键:上面是内置的几条(不可删),下面是用户自己录的。
+        点「添加组合键」后直接按下想要的组合,松开即录入 —— 不弹二级输入框。
+    -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <chrome:ChromeBar Grid.Row="0" ShowMaximize="False" />
+
+        <StackPanel Grid.Row="1" Margin="20,16,20,16">
+            <Border Background="{DynamicResource BgInsetBrush}"
+                    BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                    CornerRadius="8" Padding="10,6">
+                <ScrollViewer x:Name="ListScroll" MaxHeight="262" VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="RowHost" />
+                </ScrollViewer>
+            </Border>
+
+            <Grid Margin="0,14,0,0">
+                <Button x:Name="AddButton" HorizontalAlignment="Left"
+                        Style="{StaticResource FlatButton}" Content="添加组合键"
+                        Click="OnAddClick" />
+                <Button x:Name="DoneButton" HorizontalAlignment="Right"
+                        Style="{StaticResource FlatButton}" Content="完成"
+                        IsDefault="True" Click="OnDoneClick"
+                        Background="{DynamicResource AccentFillBrush}"
+                        Foreground="{DynamicResource TextBrush}" />
+            </Grid>
+        </StackPanel>
+    </Grid>
+</Window>

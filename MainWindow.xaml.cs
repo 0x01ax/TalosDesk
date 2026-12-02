@@ -79,8 +79,14 @@ public partial class MainWindow : Window
     /// <summary>工具栏常驻的「左栏」开关:整栏收起后唯一的展开入口。</summary>
     private Button? _leftPaneToggle;
 
-    /// <summary>远程桌面专用:发送 Ctrl+Alt+Del。只在当前标签有活远程会话时露出来。</summary>
-    private Button? _cadButton;
+    /// <summary>
+    /// 远程桌面专用的「远程按键」下拉。有活远程会话时才露出来,
+    /// 点开可以选目标会话再发组合键(CAD、Alt+Tab 等)。
+    /// </summary>
+    private Button? _remoteKeysButton;
+
+    /// <summary>工具栏「远程按键」当前选中的目标会话。没选中时回落到当前标签/第一个在线远程。</summary>
+    private SessionTab? _remoteKeyTarget;
 
     /// <summary>本机剪贴板 ↔ 远端会话的桥。整个应用一个,挂在主窗口句柄上。</summary>
     private HostClipboard? _clipboard;
@@ -129,6 +135,9 @@ public partial class MainWindow : Window
 
         // 界面偏好要早于界面创建:主题决定颜色,字号决定终端格子大小。
         AppPreferences.Load();
+
+        // 自定义远程组合键(内置之外的那些)从 remote-keys.json 读回来。
+        RemoteKeys.Load();
 
         InitializeComponent();
 
@@ -903,10 +912,11 @@ public partial class MainWindow : Window
         AddToolButton("IconSplitH", "左右分屏", () => OnSplit(this, new RoutedEventArgs()));
         AddToolButton("IconSplitV", "上下分屏", OnSplitVertical);
 
-        // CAD 是安全序列,本机拦不到也发不出,只能走协议按钮 ——
-        // 原来藏在 Shift+右键菜单里找不到,提上工具栏(有活远程会话才显示)。
-        _cadButton = AddToolButton("IconCad", "发送 Ctrl+Alt+Del", () => _active?.Remote?.SendCtrlAltDel());
-        RefreshCadButton();
+        // 远程按键是「发给远端的组合键」的统一下拉 —— CAD 只是其中一条。
+        // 本机的 Ctrl+Alt+Del / Alt+Tab 会被系统先截走、根本到不了远程,只能走这里。
+        // 一个入口就能选目标会话 + 选组合键,比原来单摆一个 CAD 好找。
+        _remoteKeysButton = AddRemoteKeysButton();
+        RefreshRemoteKeysButton();
 
         AddToolSeparator();
 
@@ -1058,6 +1068,160 @@ public partial class MainWindow : Window
             Height = 15,
             VerticalAlignment = VerticalAlignment.Center,
         });
+    }
+
+    /// <summary>
+    /// 工具栏「远程按键」下拉:键盘图标 + 一个小箭头。
+    ///
+    /// 【为什么带箭头】
+    /// 原来单摆一个 CAD 图标,看不出它是个菜单,也不好发现。
+    /// 键盘图形旁边加个下拉箭头,一眼就知道点了会弹出组合键清单。
+    /// </summary>
+    private Button AddRemoteKeysButton()
+    {
+        var button = new Button
+        {
+            Style = (Style)FindResource("ToolbarIcon"),
+            Width = 34,
+        };
+        AutomationProperties.SetName(button, "远程按键");
+
+        var keyboard = new System.Windows.Shapes.Path
+        {
+            Style = (Style)FindResource("GlyphFit"),
+            Width = 14,
+            Height = 14,
+            Fill = Brushes.Transparent,
+        };
+        keyboard.SetResourceReference(System.Windows.Shapes.Path.DataProperty, "IconCad");
+        keyboard.SetBinding(Shape.StrokeProperty,
+            new Binding(nameof(Control.Foreground)) { Source = button });
+
+        var chevron = new System.Windows.Shapes.Path
+        {
+            Style = (Style)FindResource("GlyphFit"),
+            Width = 8,
+            Height = 8,
+            Margin = new Thickness(1, 2, 0, 0),
+            Fill = Brushes.Transparent,
+        };
+        chevron.SetResourceReference(System.Windows.Shapes.Path.DataProperty, "IconChevronDown");
+        chevron.SetBinding(Shape.StrokeProperty,
+            new Binding(nameof(Control.Foreground)) { Source = button });
+
+        var content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        content.Children.Add(keyboard);
+        content.Children.Add(chevron);
+        button.Content = content;
+
+        button.Click += (_, _) => ShowRemoteKeysMenu(button);
+
+        ToolBarHost.Children.Add(button);
+        return button;
+    }
+
+    /// <summary>
+    /// 工具栏「远程按键」下拉:先选目标会话,再点要发的组合键。
+    ///
+    /// 【为什么工具栏要选目标而不是直接发当前标签】
+    /// 工具栏是全局的 —— 可能同时开着好几个远程标签、甚至分了屏。
+    /// 先把在线远程列出来让用户选(默认当前标签/上次选的),选完再发;
+    /// 只开着一个远程时省掉这一步,直接就是它。
+    /// </summary>
+    private void ShowRemoteKeysMenu(FrameworkElement anchor)
+    {
+        var targets = _tabs.Where(t => t.Remote is { IsAlive: true }).ToList();
+
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = anchor };
+
+        if (targets.Count == 0)
+        {
+            menu.Items.Add(BuildSectionHeader("没有在线的远程桌面会话"));
+            menu.Items.Add(new Separator());
+            // 没会话也该能先把组合键配好,不用等连上再回来。
+            menu.Items.Add(BuildMenuEntry("自定义…", () => RemoteKeyDialog.Edit(this)));
+            menu.IsOpen = true;
+            return;
+        }
+
+        // 解析当前目标:上次选的 > 当前标签 > 第一个在线远程。
+        var target = targets.FirstOrDefault(t => ReferenceEquals(t, _remoteKeyTarget))
+            ?? targets.FirstOrDefault(t => ReferenceEquals(t, _active))
+            ?? targets[0];
+        _remoteKeyTarget = target;
+
+        if (targets.Count > 1)
+        {
+            menu.Items.Add(BuildSectionHeader("发送到"));
+            var targetItems = new List<(SessionTab Tab, MenuItem Item)>();
+            foreach (var t in targets)
+            {
+                var item = new MenuItem
+                {
+                    Header = TargetMark(ReferenceEquals(t, target)) + t.Title,
+                    // 选中目标后菜单留着开,好让用户紧接着点组合键。
+                    StaysOpenOnClick = true,
+                };
+                item.Style = (Style)FindResource("MenuItemDark");
+                targetItems.Add((t, item));
+                item.Click += (_, _) =>
+                {
+                    _remoteKeyTarget = t;
+                    foreach (var (tab, it) in targetItems)
+                        it.Header = TargetMark(ReferenceEquals(tab, t)) + tab.Title;
+                };
+                menu.Items.Add(item);
+            }
+            menu.Items.Add(new Separator());
+        }
+        else
+        {
+            // 只有一个远程时不用选,但把目标标在顶上,心里有数。
+            menu.Items.Add(BuildSectionHeader($"发送到：{target.Title}"));
+            menu.Items.Add(new Separator());
+        }
+
+        foreach (var command in RemoteKeys.All)
+        {
+            var captured = command;
+            menu.Items.Add(BuildMenuEntry(command.Label,
+                () => ResolveRemoteKeyTarget()?.Remote?.SendKeyCombo(captured)));
+        }
+
+        menu.Items.Add(new Separator());
+        menu.Items.Add(BuildMenuEntry("自定义…", () => RemoteKeyDialog.Edit(this)));
+
+        menu.IsOpen = true;
+    }
+
+    /// <summary>目标会话前面那个选中/未选中的圆点。</summary>
+    private static string TargetMark(bool selected) => selected ? "●  " : "○  ";
+
+    /// <summary>解析工具栏「远程按键」此刻该发给哪个会话(会话可能已经关掉)。</summary>
+    private SessionTab? ResolveRemoteKeyTarget()
+    {
+        var targets = _tabs.Where(t => t.Remote is { IsAlive: true }).ToList();
+        return targets.FirstOrDefault(t => ReferenceEquals(t, _remoteKeyTarget))
+            ?? targets.FirstOrDefault(t => ReferenceEquals(t, _active))
+            ?? targets.FirstOrDefault();
+    }
+
+    /// <summary>下拉菜单里的一行说明文字:不可点、不强强调。</summary>
+    private MenuItem BuildSectionHeader(string text)
+    {
+        var item = new MenuItem
+        {
+            Header = text,
+            Style = (Style)FindResource("MenuItemDark"),
+            IsHitTestVisible = false,
+            Focusable = false,
+        };
+        item.SetResourceReference(Control.ForegroundProperty, "TextFaintBrush");
+        return item;
     }
 
     /// <summary>
@@ -2650,6 +2814,22 @@ public partial class MainWindow : Window
             }
         }
         menu.Items.Add(new Separator());
+
+        // 远程会话:组合键直接绑到这个标签自己的远端,点哪条就发给这个会话 ——
+        // 不用先回工具栏选目标,右键哪个标签就是发给哪个。
+        if (tab.Remote is { IsAlive: true } remote)
+        {
+            menu.Items.Add(BuildSectionHeader("远程按键"));
+            foreach (var command in RemoteKeys.All)
+            {
+                var captured = command;
+                menu.Items.Add(BuildMenuEntry(command.Label,
+                    () => remote.SendKeyCombo(captured)));
+            }
+            menu.Items.Add(BuildMenuEntry("自定义…", () => RemoteKeyDialog.Edit(this)));
+            menu.Items.Add(new Separator());
+        }
+
         menu.Items.Add(BuildMenuEntry("关闭会话", () => CloseTab(tab)));
 
         menu.IsOpen = true;
@@ -2779,7 +2959,7 @@ public partial class MainWindow : Window
 
     private void UpdateStatus()
     {
-        RefreshCadButton();
+        RefreshRemoteKeysButton();
         SplitButton.IsEnabled = false;
 
         // 状态点默认是灰的(就绪)。有会话断了就转红 —— 颜色是这条提示的一部分。
@@ -2847,12 +3027,12 @@ public partial class MainWindow : Window
         SplitButton.IsEnabled = !_active.IsSplit && _active.Remote is null;
     }
 
-    /// <summary>CAD 按钮只服务于远程桌面:没有活远程会话时藏起来,免得工具栏摆个死键。</summary>
-    private void RefreshCadButton()
+    /// <summary>「远程按键」只服务于远程桌面:一个在线远程会话都没有时藏起来,免得工具栏摆个死键。</summary>
+    private void RefreshRemoteKeysButton()
     {
-        if (_cadButton is null)
+        if (_remoteKeysButton is null)
             return;
-        _cadButton.Visibility = _active?.Remote is { IsAlive: true }
+        _remoteKeysButton.Visibility = _tabs.Any(t => t.Remote is { IsAlive: true })
             ? Visibility.Visible
             : Visibility.Collapsed;
     }

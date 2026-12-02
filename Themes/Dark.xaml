@@ -353,7 +353,7 @@
     <Geometry x:Key="IconHosts">M2,3.5 H14 V7 H2 Z M2,9 H14 V12.5 H2 Z</Geometry>
     <Geometry x:Key="IconMonitor">M2,13 A7,7 0 1 1 14,13 M8,13 L11,6.5 M8,13 L5.2,7.6</Geometry>
     <Geometry x:Key="IconKey">M5.5,8 A2.5,2.5 0 1 0 5.5,3 A2.5,2.5 0 1 0 5.5,8 M8,5.5 H14 M11.5,5.5 V8 M13.5,5.5 V7.4</Geometry>
-    <!-- 键盘轮廓 + 三键:发送 Ctrl+Alt+Del 的工具栏图标。 -->
+    <!-- 键盘轮廓 + 三键:工具栏「远程按键」下拉的图标(发 CAD 等组合键)。 -->
     <Geometry x:Key="IconCad">M2,4.5 H14 V11.5 H2 Z M4.5,7 H5.5 M7.5,7 H8.5 M10.5,7 H11.5 M5,9.5 H11</Geometry>
     <Geometry x:Key="IconProxy">M3,5 H11 A2,2 0 0 1 11,9 H5 A2,2 0 0 0 5,13 H13 M11,3 L13,5 L11,7 M3,11 L5,13 L3,15</Geometry>
     <Geometry x:Key="IconPort">M2.5,5.5 H11 M8.5,3 L11,5.5 L8.5,8 M13.5,10.5 H5 M7.5,8 L5,10.5 L7.5,13</Geometry>
