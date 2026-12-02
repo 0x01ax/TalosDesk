@@ -7,7 +7,7 @@ namespace TalosDesk.Tests;
 /// <summary>
 /// shell 内置连接命令的解析:一个 CLI 操作所有协议。
 ///
-/// 【★ 钉的是「跟快速连接栏同一个习惯」】
+/// 【★ 钉的是「和 shell 命令同一套地址写法」】
 /// ssh/rdp/vnc 的地址写法复用 QuickConnectParser,这里验证折旗标、
 /// 串口波特率、以及各协议的缺省端口/前置校验真的接上了 ——
 /// 解析纯函数,不碰管道也不碰 UI。
@@ -41,7 +41,7 @@ public class ShellCommandParseTests
         Assert.Equal(3389, ok.Port);
 
         // 裸 IP 不带用户名:shell 放行,用户名/密码由连接前弹窗补;
-        // 快速连接栏仍在输入阶段拦(见 QuickConnectParserTests),两处故意不同。
+        // 其他命令(ssh/vnc)仍在解析阶段拦(见 QuickConnectParserTests)。
         var bare = ShellBridge.ParseCommand("rdp 10.0.0.1", out var error);
         Assert.NotNull(bare);
         Assert.Equal("", error);

@@ -154,8 +154,8 @@ public sealed class ShellBridge : IDisposable
     /// shell 命令 → 一台临时设备(不落盘),主窗口拿它走 ConnectDevice 开标签。
     ///
     /// 【一个 CLI 操作所有协议】
-    /// ssh / rdp / vnc 的地址写法跟快速连接栏完全一致(用户@主机:端口、协议前缀、IPv6 方括号),
-    /// 解析直接复用 QuickConnectParser —— 两处各写一套的话,习惯早晚会漂移。
+    /// ssh / rdp / vnc 的地址写法统一走一套(用户@主机:端口、协议前缀、IPv6 方括号),
+    /// 解析直接复用 QuickConnectParser —— 各处各写一套的话,习惯早晚会漂移。
     /// ssh 额外认 -p / -l 两个旗标,跟系统 ssh 的手感对齐;
     /// com / serial 是串口名 + 可选波特率。
     ///
@@ -197,7 +197,6 @@ public sealed class ShellBridge : IDisposable
 
             case "rdp":
                 // shell 里允许裸 IP:用户名/密码交给连接前弹窗补(ConnectDevice 见空用户名就弹)。
-                // 快速连接栏仍在输入阶段拦裸 IP,两处体验不同是故意的。
                 return ParseAddress(rest, HostProtocol.Rdp, out error, allowMissingUser: true);
 
             case "vnc":

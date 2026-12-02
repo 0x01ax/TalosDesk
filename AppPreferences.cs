@@ -66,12 +66,6 @@ public sealed class AppPreferences
     /// </summary>
     public List<string> CollapsedHostGroups { get; set; } = new();
 
-    /// <summary>快速连接栏敲过的地址,最近优先、去重、上限 20 条。</summary>
-    public List<string> QuickConnectHistory { get; set; } = new();
-
-    /// <summary>快速连接栏上次选的协议名(SSH/Telnet/RDP/VNC/串口)。</summary>
-    public string QuickConnectProtocol { get; set; } = "SSH";
-
     /// <summary>助手面板宽度(逻辑像素)。拖拽左缘调整后落盘,下次开启用这个宽度。</summary>
     public double AgentPanelWidth { get; set; } = 368;
 
@@ -89,20 +83,6 @@ public sealed class AppPreferences
     /// REALITY 会在第二跳上拿到真实站点证书,被误判成「认证失败」。所以这个开关只影响拉订阅。
     /// </summary>
     public bool UseSystemProxy { get; set; } = true;
-
-    /// <summary>记一条快速连接历史:重复的提到最前,满了剔最旧。</summary>
-    public void AddQuickHistory(string entry)
-    {
-        if (string.IsNullOrWhiteSpace(entry))
-            return;
-
-        QuickConnectHistory.RemoveAll(h => string.Equals(h, entry, StringComparison.OrdinalIgnoreCase));
-        QuickConnectHistory.Insert(0, entry);
-
-        const int max = 20;
-        while (QuickConnectHistory.Count > max)
-            QuickConnectHistory.RemoveAt(QuickConnectHistory.Count - 1);
-    }
 
     /// <summary>这个已验证端点是不是已经确认过不支持 SFTP。</summary>
     public bool IsSftpUnsupported(EndpointIdentity endpoint) => IsSftpUnsupported(endpoint, DateTime.UtcNow);
@@ -303,9 +283,6 @@ public sealed class AppPreferences
         prefs.MigrateLegacySftpUnsupported(DateTime.UtcNow);
         prefs.HostGroups ??= new List<string>();
         prefs.CollapsedHostGroups ??= new List<string>();
-        prefs.QuickConnectHistory ??= new List<string>();
-        if (string.IsNullOrWhiteSpace(prefs.QuickConnectProtocol))
-            prefs.QuickConnectProtocol = "SSH";
         if (prefs.AgentPanelWidth < 280 || prefs.AgentPanelWidth > 720)
             prefs.AgentPanelWidth = 368;
 

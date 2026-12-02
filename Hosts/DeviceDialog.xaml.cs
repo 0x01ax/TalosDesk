@@ -22,7 +22,7 @@ public partial class DeviceDialog : Window
     public string EnteredKeyPassphrase => KeyPassphraseBox.Password;
 
     /// <param name="existing">要编辑的设备;null 表示全新建。</param>
-    /// <param name="asNew">预填了一台新设备(快速连接栏「存为主机」/ 按分组新建): Record 非空但仍算新建。</param>
+    /// <param name="asNew">预填了一台新设备(按分组新建): Record 非空但仍算新建。</param>
     public DeviceDialog(DeviceRecord? existing, bool asNew = false)
     {
         InitializeComponent();
@@ -255,7 +255,7 @@ public partial class DeviceDialog : Window
         }
 
         // RDP 要「账号 + 密码」,空用户名存下来双击连接必然卡在远端登录 ——
-        // 和快速连接栏/手动连接对话框同一道门槛。
+        // 和手动连接对话框、shell 的 rdp 命令同一道门槛。
         if (_protocol == HostProtocol.Rdp && UserBox.Text.Trim().Length == 0)
         {
             Warn("RDP 需要用户名,比如 administrator");

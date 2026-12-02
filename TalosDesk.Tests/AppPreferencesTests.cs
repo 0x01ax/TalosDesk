@@ -128,49 +128,13 @@ public class AppPreferencesTests
     }
 
     [Fact]
-    public void QuickHistoryDedupesAndPutsNewestFirst()
-    {
-        // 重复敲同一个地址不该刷屏历史 —— 忽略大小写提到最前。
-        var prefs = new AppPreferences();
-        prefs.AddQuickHistory("root@a");
-        prefs.AddQuickHistory("root@b");
-        prefs.AddQuickHistory("ROOT@A");
-
-        Assert.Equal(new[] { "ROOT@A", "root@b" }, prefs.QuickConnectHistory);
-    }
-
-    [Fact]
-    public void QuickHistoryCapsAtTwenty()
-    {
-        var prefs = new AppPreferences();
-        for (var i = 0; i < 30; i++)
-            prefs.AddQuickHistory($"host{i}");
-
-        Assert.Equal(20, prefs.QuickConnectHistory.Count);
-        Assert.Equal("host29", prefs.QuickConnectHistory[0]);  // 最近的在前
-        Assert.Equal("host10", prefs.QuickConnectHistory[19]); // 最旧的被剔掉
-    }
-
-    [Fact]
-    public void QuickHistoryIgnoresBlankEntry()
-    {
-        var prefs = new AppPreferences();
-        prefs.AddQuickHistory("   ");
-
-        Assert.Empty(prefs.QuickConnectHistory);
-    }
-
-    [Fact]
     public void MissingNewFieldsFallBackToDefaults()
     {
-        // 老配置文件没有分组/快速连接字段 —— 不能让界面开不起来。
+        // 老配置文件没有分组字段 —— 不能让界面开不起来。
         var loaded = AppPreferences.FromJson("""{"terminalFontSize":14}""");
 
         Assert.NotNull(loaded.HostGroups);
         Assert.Empty(loaded.HostGroups);
-        Assert.NotNull(loaded.QuickConnectHistory);
-        Assert.Empty(loaded.QuickConnectHistory);
-        Assert.Equal("SSH", loaded.QuickConnectProtocol);
     }
 
     [Fact]

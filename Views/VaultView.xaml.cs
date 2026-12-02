@@ -152,6 +152,11 @@ public partial class VaultView : UserControl
         {
             AddCountPill(left, ProxyStore.Instance.Proxies.Count);
 
+            // 排序按钮在每张订阅卡上(点开就按那个源排);只有在没有订阅源、整页都是
+            // 手建记录时,才在工具栏给平铺区留一个入口。
+            if (SubscriptionStore.Instance.Sources.Count == 0)
+                right.Children.Add(BuildSortButton(""));
+
             // 这个开关只管「拉订阅要不要借系统代理」。测延迟与设备/节点拨号
             // 一律直连,和真实会话同口径,不受它影响。
             var systemProxy = BuildGhostButton(SystemProxyLabel(), ToggleSystemProxy);
@@ -228,6 +233,62 @@ public partial class VaultView : UserControl
         };
         AutomationProperties.SetName(button, text);
         button.Click += (_, _) => onClick();
+        return button;
+    }
+
+    /// <summary>
+    /// 一个菜单按钮:按钮上只写当前依据和方向(「延迟 ↓ ▾」),不再加「排序」两个字。
+    /// scope 框住它管的那一组记录(订阅源 id;空串 = 不属于任何订阅源的)。
+    /// </summary>
+    private Button BuildSortButton(string scope)
+    {
+        var current = SortFor(scope);
+        var ascending = IsAscending(scope);
+        var name = $"{ProxySortLabel(current)} {(ascending ? "\u2191" : "\u2193")}";
+        var label = new TextBlock
+        {
+            Text = name + " ▾",
+            FontSize = 12,
+        };
+        label.SetBinding(TextBlock.ForegroundProperty, new Binding(nameof(Control.Foreground))
+        {
+            RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(Button), 1),
+        });
+
+        var button = new Button
+        {
+            Style = (Style)FindResource("OutlineButton"),
+            Content = label,
+            Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        // 读屏读到的就是按钮上写的依据和方向,不再额外塞一个「排序」。
+        AutomationProperties.SetName(button, name);
+
+        button.Click += (_, _) =>
+        {
+            var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = button };
+
+            // 依据:当前这一项打勾 —— 菜单本身不带头选项样式,靠文字标。
+            foreach (var (mode, text) in ProxySortOptions)
+            {
+                var header = mode == current ? "\u2713 " + text : text;
+                menu.Items.Add(BuildMenuItem(header, () => SetSort(scope, mode)));
+            }
+
+            // 依据与方向之间拉一道线:上面选「看什么」,下面选「倒不倒过来」。
+            menu.Items.Add(new Separator());
+
+            // 方向:只改头尾,不重新测。
+            foreach (var (asc, text) in new[] { (true, "升序 \u2191"), (false, "降序 \u2193") })
+            {
+                var header = asc == ascending ? "\u2713 " + text : text;
+                menu.Items.Add(BuildMenuItem(header, () => SetSortAscending(scope, asc)));
+            }
+
+            menu.IsOpen = true;
+        };
+
         return button;
     }
 

@@ -256,7 +256,6 @@ public partial class MainWindow : Window
         ApplyShortcuts();
         BuildMenuBar();
         BuildToolBar();
-        InitQuickConnect();
 
         // 【工作区】
         //
@@ -944,216 +943,6 @@ public partial class MainWindow : Window
         AddToolButton("IconSliders", "设置", () => OnOpenSettings(this, new RoutedEventArgs()));
     }
 
-    // ---- 快速连接栏 ----
-
-    /// <summary>协议下拉的候选项。显示名与 DeviceRecord.ProtocolName 一致。</summary>
-    private static readonly (string Name, HostProtocol Proto)[] QuickProtocols =
-    {
-        ("SSH", HostProtocol.Ssh),
-        ("Telnet", HostProtocol.Telnet),
-        ("RDP", HostProtocol.Rdp),
-        ("VNC", HostProtocol.Vnc),
-        ("串口", HostProtocol.Serial),
-    };
-
-    private HostProtocol _quickProtocol = HostProtocol.Ssh;
-
-    /// <summary>历史翻到第几条(-1 = 没在翻,框里是用户自己敲的)。</summary>
-    private int _quickHistoryIndex = -1;
-
-    /// <summary>程序在回填历史/预填地址 —— 这时的 TextChanged 不算「用户敲了字」。</summary>
-    private bool _quickFilling;
-
-    private void InitQuickConnect()
-    {
-        var saved = AppPreferences.Instance.QuickConnectProtocol;
-        var match = QuickProtocols.FirstOrDefault(p => p.Name == saved);
-        _quickProtocol = match.Name is null ? HostProtocol.Ssh : match.Proto;
-
-        RefreshQuickProtoButton();
-        UpdateQuickHint();
-    }
-
-    private void RefreshQuickProtoButton()
-    {
-        var name = QuickProtocols.First(p => p.Proto == _quickProtocol).Name;
-        QuickProtoButton.Content = $"{name} ▾";
-    }
-
-    /// <summary>占位文字:有内容或聚焦时让位,免得光标压在字上。</summary>
-    private void UpdateQuickHint() =>
-        QuickHint.Visibility = QuickAddress.Text.Length == 0 && !QuickAddress.IsKeyboardFocusWithin
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-    private void OnQuickProto(object sender, RoutedEventArgs e)
-    {
-        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = QuickProtoButton };
-        foreach (var (name, proto) in QuickProtocols)
-        {
-            var item = new MenuItem
-            {
-                Header = new TextBlock { Text = name },
-                Style = (Style)FindResource("MenuItemDark"),
-            };
-            var captured = proto;
-            var capturedName = name;
-            item.Click += (_, _) =>
-            {
-                _quickProtocol = captured;
-                RefreshQuickProtoButton();
-                var prefs = AppPreferences.Instance;
-                prefs.QuickConnectProtocol = capturedName;
-                prefs.Save();
-            };
-            menu.Items.Add(item);
-        }
-
-        menu.IsOpen = true;
-    }
-
-    private void OnQuickAddressTextChanged(object sender, TextChangedEventArgs e)
-    {
-        UpdateQuickHint();
-
-        // 用户敲了字:上一次解析失败的红色描边/提示收掉,历史指针归零。
-        QuickAddress.ClearValue(BorderBrushProperty);
-        QuickAddress.ToolTip = null;
-        if (!_quickFilling)
-            _quickHistoryIndex = -1;
-    }
-
-    private void OnQuickAddressFocus(object sender, RoutedEventArgs e) => UpdateQuickHint();
-
-    private void OnQuickAddressKeyDown(object sender, KeyEventArgs e)
-    {
-        switch (e.Key)
-        {
-            case Key.Enter:
-                e.Handled = true;
-                QuickConnect();
-                break;
-            case Key.Up:
-                e.Handled = true;
-                NavigateQuickHistory(1);
-                break;
-            case Key.Down:
-                e.Handled = true;
-                NavigateQuickHistory(-1);
-                break;
-        }
-    }
-
-    /// <summary>↑ 往旧里翻,↓ 往新里退;退到头(-1)清空框。</summary>
-    private void NavigateQuickHistory(int direction)
-    {
-        var history = AppPreferences.Instance.QuickConnectHistory;
-        if (history.Count == 0)
-            return;
-
-        _quickHistoryIndex = Math.Clamp(_quickHistoryIndex + direction, -1, history.Count - 1);
-
-        _quickFilling = true;
-        QuickAddress.Text = _quickHistoryIndex < 0 ? "" : history[_quickHistoryIndex];
-        _quickFilling = false;
-        QuickAddress.CaretIndex = QuickAddress.Text.Length;
-    }
-
-    private void OnQuickHistory(object sender, RoutedEventArgs e)
-    {
-        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = QuickHistoryButton };
-        var history = AppPreferences.Instance.QuickConnectHistory;
-
-        if (history.Count == 0)
-        {
-            menu.Items.Add(new MenuItem
-            {
-                Header = new TextBlock { Text = "还没有连接历史" },
-                Style = (Style)FindResource("MenuItemDark"),
-                IsEnabled = false,
-            });
-        }
-        else
-        {
-            foreach (var entry in history)
-            {
-                var item = new MenuItem
-                {
-                    Header = new TextBlock { Text = entry },
-                    Style = (Style)FindResource("MenuItemDark"),
-                };
-                var captured = entry;
-                item.Click += (_, _) =>
-                {
-                    _quickFilling = true;
-                    QuickAddress.Text = captured;
-                    _quickFilling = false;
-                    QuickAddress.Focus();
-                    QuickAddress.CaretIndex = QuickAddress.Text.Length;
-                };
-                menu.Items.Add(item);
-            }
-        }
-
-        menu.IsOpen = true;
-    }
-
-    /// <summary>
-    /// 回车直连:解析成临时设备(不落盘)走 ConnectDevice ——
-    /// 密码提示/记住那套逻辑原样复用。解析失败不弹窗,
-    /// 描边变红 + ToolTip 说原因,敲下一个字就恢复。
-    /// </summary>
-    private void QuickConnect()
-    {
-        var text = QuickAddress.Text.Trim();
-        if (!TryParseQuickAddress(out var record))
-            return;
-
-        ConnectDevice(record);
-
-        var prefs = AppPreferences.Instance;
-        prefs.AddQuickHistory(text);
-        prefs.Save();
-        _quickHistoryIndex = -1;
-        QuickAddress.SelectAll();
-    }
-
-    /// <summary>「存为主机」:当前地址预填进新建设备对话框,接上保存并连接那条路。</summary>
-    private void OnQuickSave(object sender, RoutedEventArgs e)
-    {
-        if (!TryParseQuickAddress(out var record))
-            return;
-
-        NewDeviceFrom(record);
-    }
-
-    /// <summary>
-    /// 解析 + 连接前置校验(RDP 必须带用户名),失败不弹窗 ——
-    /// 描边变红 + ToolTip 说原因,敲下一个字就恢复。回车直连和存为主机共用。
-    /// </summary>
-    private bool TryParseQuickAddress(out DeviceRecord record)
-    {
-        var parsed = QuickConnectParser.Parse(QuickAddress.Text, _quickProtocol, out var error);
-        var problem = parsed is null ? error : QuickConnectParser.ConnectError(parsed);
-        if (parsed is null || problem is not null)
-        {
-            QuickAddress.BorderBrush = (Brush)FindResource("DangerBrush");
-            QuickAddress.ToolTip = problem;
-            record = new DeviceRecord();
-            return false;
-        }
-
-        record = parsed;
-        return true;
-    }
-
-    /// <summary>Ctrl+K 的落点:聚焦地址框并全选,敲新地址直接覆盖。</summary>
-    private void FocusQuickAddress()
-    {
-        QuickAddress.Focus();
-        QuickAddress.SelectAll();
-    }
-
     /// <summary>
     /// 手动开/关当前会话底部的文件面板。
     ///
@@ -1435,7 +1224,7 @@ public partial class MainWindow : Window
         Bind("view.sftp", () => ShowTool(SessionTree.ToolKind.Sftp));
         Bind("app.agent", () => OnToggleAgent(this, new RoutedEventArgs()));
         Bind("app.settings", OpenSettingsDialog);
-        Bind("connect.quick", FocusQuickAddress);
+        Bind("connect.quick", ConnectManual);
 
         // 终端的几个:把用户改过的键位交给终端自己。
         var terminalShortcuts = BuildTerminalShortcuts(prefs);
@@ -1627,7 +1416,7 @@ public partial class MainWindow : Window
     /// <summary>
     /// 本机 shell 送回来的命令:ssh / telnet / rdp / vnc / com 各开一种会话标签,
     /// 全部复用应用自己的协议栈 —— 一个 CLI 操作所有协议,不依赖系统有没有装客户端。
-    /// 密码弹窗/记住那套跟快速连接栏同一条路(ConnectDevice)。
+    /// 密码弹窗/记住那套跟手动连接同一条路(ConnectDevice)。
     /// </summary>
     private string OnShellCommand(string line)
     {
@@ -1984,7 +1773,7 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// 当场问密码。勾了「记住」且设备在清单里,就加密落盘 ——
-    /// 下次连接不再问。临时设备(快速连接栏直连、不在清单里)不落盘,
+    /// 下次连接不再问。临时设备(shell 里 ssh 一条直连、不在清单里)不落盘,
     /// 不然「临时连一下」会静悄悄变成一台永久主机。
     /// </summary>
     private bool AskPassword(DeviceRecord device, out string password)
@@ -2103,7 +1892,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 预填一台新设备进对话框(快速连接栏「存为主机」/ 按分组新建)。
+    /// 预填一台新设备进对话框(树上「在此分组新建」:把分组带上)。
     /// asNew 让标题保持「新建设备」—— 预填不是编辑。
     /// </summary>
     private void NewDeviceFrom(DeviceRecord prefill)

@@ -174,65 +174,27 @@
             <chrome:MenuBar x:Name="MenuBarHost" Margin="6,0,0,0" />
         </Border>
 
-        <!-- 第 2 行:工具栏。左边高频动作(纯图标 + ToolTip),右边快速连接栏。 -->
+        <!--
+            第 2 行:工具栏。高频动作(纯图标 + ToolTip),内容由 BuildToolBar 填。
+
+            【★ 快速连接栏撤了】
+            原来右端挂着「协议下拉 + 地址框 + 历史 ▾ + 存为主机」一整条。
+            连一台没保存的机器本来就有三条路(这条、左树、菜单),用户得先猜哪条才是真的;
+            而且地址框宽度写死 232,窗口一窄就把左边的工具按钮挤没了。
+            现在统一走菜单「手动连接主机…」——Ctrl+K 落到同一个对话框。
+        -->
         <Border Grid.Row="2" Background="{DynamicResource ToolbarBrush}"
                 BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <StackPanel x:Name="ToolBarHost" Grid.Column="0" Orientation="Horizontal"
-                            VerticalAlignment="Center" Margin="6,0" />
-
-                <!--
-                    【★ 快速连接栏】Xshell 式:敲 user@host:port 回车即连,不用先建主机。
-                    它和文件菜单里「手动连接主机…」的分工:这里是轻量入口(地址 + 协议),
-                    代理/私钥那些完整参数仍走手动连接对话框。临时连接不落盘,
-                    想存下来点右边的「存为主机」。
-                -->
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
-                            Margin="0,0,8,0">
-                    <Button x:Name="QuickProtoButton" Style="{StaticResource OutlineButton}"
-                            Height="24" MinWidth="64" Click="OnQuickProto"
-                            ToolTip="快速连接协议"
-                            AutomationProperties.Name="快速连接协议" />
-
-                    <Grid Width="232" Margin="6,0,0,0">
-                        <TextBox x:Name="QuickAddress" Style="{StaticResource FieldBox}"
-                                 Height="24" Padding="8,2" FontSize="12"
-                                 KeyDown="OnQuickAddressKeyDown"
-                                 TextChanged="OnQuickAddressTextChanged"
-                                 GotFocus="OnQuickAddressFocus" LostFocus="OnQuickAddressFocus"
-                                 AutomationProperties.Name="快速连接地址" />
-                        <!-- 占位文字:聚焦或有内容时让位,免得光标压在字上。 -->
-                        <TextBlock x:Name="QuickHint" Text="user@host:port 或 IP,回车直连"
-                                   FontSize="11.5" Margin="9,0,0,0" VerticalAlignment="Center"
-                                   Foreground="{DynamicResource TextFaintBrush}" IsHitTestVisible="False" />
-                    </Grid>
-
-                    <Button x:Name="QuickHistoryButton" Style="{StaticResource OutlineButton}"
-                            Height="24" Width="26" Margin="4,0,0,0" Content="▾"
-                            Click="OnQuickHistory" ToolTip="连接历史"
-                            AutomationProperties.Name="连接历史" />
-                    <Button Style="{StaticResource OutlineButton}" Height="24" Margin="4,0,0,0"
-                            Content="存为主机" Click="OnQuickSave"
-                            ToolTip="把当前地址预填进新建设备对话框"
-                            AutomationProperties.Name="存为主机" />
-                </StackPanel>
-            </Grid>
+            <StackPanel x:Name="ToolBarHost" Orientation="Horizontal"
+                        VerticalAlignment="Center" Margin="6,0" />
         </Border>
 
         <!--
             第 3 行:主区:左栏 + 中间内容 + 右侧助手。
 
-            【★ 快捷连接条撤了】
-            原来第 3 行是一条「输地址 + 历史 + 连接」的快捷条。
-            它跟左树的主机组是同一件事 —— 主机统一从左边选,
-            顶上再摆一个输地址的框,用户会问「这两边哪边才是真的」,
-            而且真要连一台没存的机器,菜单里本来就有「手动连接主机…」。
-            所以整行拿掉,把这一行的高度还给内容区。
+            【★ 这里原来也有一条快捷连接条,连同工具栏那条一起撤了】
+            本行曾摆过「输地址 + 历史 + 连接」。主机统一从左边选,
+            真要连一台没存的机器走菜单「手动连接主机…」,高度还给内容区。
         -->
         <Grid Grid.Row="3">
             <!--
