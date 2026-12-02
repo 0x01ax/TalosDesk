@@ -16,6 +16,23 @@ public enum HostProtocol
     Rdp,
 }
 
+/// <summary>
+/// 监控能采到多深。按协议定死,不靠「连上去试试看」——
+/// 只有 SSH 有 exec 通道能读 /proc;Telnet 只能确认端口通;
+/// 远程桌面与串口没有可读的系统指标,压根不进采集队列。
+/// </summary>
+public enum MonitorScope
+{
+    /// <summary>延迟 + 负载 + 内存 + 根分区(走 SSH exec)。</summary>
+    Metrics,
+
+    /// <summary>只有 TCP 建连耗时,说明在不在线;系统指标拿不到。</summary>
+    Reachability,
+
+    /// <summary>不参与监控采集,列表里也不出现。</summary>
+    None,
+}
+
 /// <summary>一台可连的设备。</summary>
 public sealed class DeviceRecord
 {
@@ -98,6 +115,18 @@ public sealed class DeviceRecord
     /// <summary>密码与指纹校验只对网络协议有意义;串口就是一根线。</summary>
     [JsonIgnore]
     public bool UsesPassword => Protocol != HostProtocol.Serial;
+
+    /// <summary>
+    /// 监控采样的深度。RDP/VNC 上去采负载是没有意义的,VNC 也不给 SSH 通道;
+    /// 串口的 Host 是 COM3,连「延迟」这个概念都没有,所以这两类一律 None。
+    /// </summary>
+    [JsonIgnore]
+    public MonitorScope MonitorScope => Protocol switch
+    {
+        HostProtocol.Ssh => Hosts.MonitorScope.Metrics,
+        HostProtocol.Telnet => Hosts.MonitorScope.Reachability,
+        _ => Hosts.MonitorScope.None,
+    };
 
     /// <summary>卡片头像上的那个字母:没名字就取主机名首字母。</summary>
     [JsonIgnore]

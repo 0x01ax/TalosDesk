@@ -27,10 +27,21 @@ public partial class VaultView
             return;
         }
 
-        PageHost.Children.Add(BuildMonitorTable(devices));
+        // 只有 SSH 能读 /proc,Telnet 只能看连通;远程桌面与串口根本没有可采的指标,
+        // 留在表里只会多出几列永远空的“—”。
+        var (collectable, excluded) = MonitorProbe.Split(devices);
+        if (collectable.Count == 0)
+        {
+            RenderPlaceholder("没有可监控的主机",
+                "监控只能采集 SSH 主机的系统指标。现在的设备都是远程桌面或串口,监控对它们不适用。");
+            return;
+        }
+
+        PageHost.Children.Add(BuildMonitorTable(collectable, excluded));
     }
 
-    private FrameworkElement BuildMonitorTable(IReadOnlyList<DeviceRecord> devices)
+    private FrameworkElement BuildMonitorTable(IReadOnlyList<DeviceRecord> devices,
+        IReadOnlyList<DeviceRecord> excluded)
     {
         var stack = new StackPanel();
         stack.Children.Add(BuildMonitorHeader());
@@ -44,7 +55,38 @@ public partial class VaultView
         foreach (var device in devices)
             stack.Children.Add(BuildMonitorRow(device));
 
+        var note = ExcludedNote(excluded);
+        if (note.Length > 0)
+            stack.Children.Add(BuildExcludedNote(note));
+
         return stack;
+    }
+
+    /// <summary>表尾的灰字:被排除的设备按协议报个数,免得让人以为设备凭空少了。</summary>
+    private static string ExcludedNote(IReadOnlyList<DeviceRecord> excluded)
+    {
+        var remote = excluded.Count(d => d.Protocol is HostProtocol.Rdp or HostProtocol.Vnc);
+        var serial = excluded.Count(d => d.Protocol == HostProtocol.Serial);
+
+        var parts = new List<string>();
+        if (remote > 0)
+            parts.Add($"{remote} 台 RDP/VNC");
+        if (serial > 0)
+            parts.Add($"{serial} 台串口");
+
+        return parts.Count == 0 ? "" : $"另有 {string.Join("、", parts)}设备不参与指标采集";
+    }
+
+    private FrameworkElement BuildExcludedNote(string note)
+    {
+        var block = new TextBlock
+        {
+            Text = note,
+            FontSize = 11,
+            Margin = new Thickness(12, 8, 12, 2),
+        };
+        block.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        return block;
     }
 
     private FrameworkElement BuildMonitorHeader()
@@ -98,7 +140,7 @@ public partial class VaultView
 
         var status = new TextBlock
         {
-            Text = sample is null ? "" : string.IsNullOrEmpty(sample.Note) ? "正常" : sample.Note,
+            Text = sample is null ? "" : StatusText(sample, device),
             FontSize = 11,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -122,6 +164,15 @@ public partial class VaultView
         row.ToolTip = "点一下重新采这一台";
         return row;
     }
+
+    /// <summary>
+    /// 状态列说人话:Telnet 只测了端口,写“仅连通”而不是“正常” ——
+    /// 后者会让人以为负载内存都看着呢。
+    /// </summary>
+    private static string StatusText(MonitorSample sample, DeviceRecord device) =>
+        string.IsNullOrEmpty(sample.Note)
+            ? device.MonitorScope == MonitorScope.Reachability ? "仅连通" : "正常"
+            : sample.Note;
 
     private static Grid NewMonitorGrid()
     {
@@ -154,7 +205,7 @@ public partial class VaultView
 
     private async Task CollectOneAsync(DeviceRecord device)
     {
-        if (_monitorBusy)
+        if (_monitorBusy || device.MonitorScope == MonitorScope.None)
             return;
 
         _monitorBusy = true;
@@ -192,16 +243,26 @@ public partial class VaultView
         if (_monitorBusy)
             return;
 
+        // 只采能采的:远程桌面与串口既不做 SSH 也不会给表里添空行。
+        var (collectable, _) = MonitorProbe.Split(DeviceStore.Instance.Devices);
+
         _monitorBusy = true;
         try
         {
             // 串行采:同时连十几台设备对老交换机不友好,而且密码提示也没法并发。
-            foreach (var device in DeviceStore.Instance.Devices.ToList())
+            foreach (var device in collectable)
             {
                 var password = DeviceStore.ReadPassword(device);
-                var sample = await Task.Run(() => MonitorProbe.Collect(device, password,
-                    keyPassphrase: DeviceStore.ReadKeyPassphrase(device)));
-                _samples[device.Id] = sample;
+                try
+                {
+                    _samples[device.Id] = await Task.Run(() => MonitorProbe.Collect(device, password,
+                        keyPassphrase: DeviceStore.ReadKeyPassphrase(device)));
+                }
+                catch (Exception ex)
+                {
+                    // 单台出事(配置怪、底层库抛东西)只算它自己失败,后面几台照采。
+                    _samples[device.Id] = MonitorProbe.Unavailable(device, ex.Message);
+                }
             }
 
             if (CurrentSection == VaultSection.Monitor)
