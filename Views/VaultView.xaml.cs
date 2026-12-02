@@ -152,10 +152,10 @@ public partial class VaultView : UserControl
         {
             AddCountPill(left, ProxyStore.Instance.Proxies.Count);
 
-            // 这个开关管的是「我们自己的出网请求」:拉订阅、测节点延迟。
-            // 设备会话与节点隧道永远自己拨,不受它影响。
+            // 这个开关只管「拉订阅要不要借系统代理」。测延迟与设备/节点拨号
+            // 一律直连,和真实会话同口径,不受它影响。
             var systemProxy = BuildGhostButton(SystemProxyLabel(), ToggleSystemProxy);
-            systemProxy.ToolTip = "拉订阅与测延迟是否经这台机器当前的系统代理出去";
+            systemProxy.ToolTip = "拉订阅是否经这台机器当前的系统代理出去(测延迟与设备会话一律直连)";
             right.Children.Add(systemProxy);
 
             right.Children.Add(BuildGhostButton("导入订阅", AddSubscription));

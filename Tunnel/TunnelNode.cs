@@ -145,8 +145,8 @@ public sealed class TunnelNode
     /// <summary>
     /// 只在这一次拨号里生效:连节点服务器那一跳改走系统 HTTP 代理(CONNECT)。不落盘。
     ///
-    /// 目前只有延迟测试会置上 —— 测的是「顺着我现在上网的路,这条节点还通不通」。
-    /// 设备会话永远自己拨,不读这个字段。
+    /// 产品里没有地方会置上它 —— 测延迟与设备会话都直连,和真实会话同口径;
+    /// 只留给诊断探针复现「经系统代理拨号」时那种被代理链改写目的地的情况。
     /// </summary>
     [JsonIgnore]
     public bool ViaSystemProxy { get; set; }

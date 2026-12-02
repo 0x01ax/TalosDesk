@@ -21,6 +21,29 @@ internal static class VmessProtocol
     private const string SaltHeaderLengthKey = "VMess Header AEAD Key_Length";
     private const string SaltHeaderLengthNonce = "VMess Header AEAD Nonce_Length";
 
+    // 响应头那一层的派生盐。服务端 EncodeResponseHeader 用同一套字符串,
+    // 改一个字客户端就只见「响应头解密失败」。
+    public const string SaltResponseLengthKey = "AEAD Resp Header Len Key";
+    public const string SaltResponseLengthNonce = "AEAD Resp Header Len IV";
+    public const string SaltResponsePayloadKey = "AEAD Resp Header Key";
+    public const string SaltResponsePayloadNonce = "AEAD Resp Header IV";
+
+    /// <summary>
+    /// 用户口令 key(cmdKey)不是「md5(uuid)」—— v2ray / Xray 都在 uuid 后面
+    /// 接了一个固定字符串再 md5。少了这段尾巴,服务端拿它解 authID 会直接
+    /// 对不上 CRC,然后在日志里报一句 user do not exist 就断电。
+    /// </summary>
+    public const string CmdKeySalt = "c48619fe-8f02-49e0-b9e9-edf763e17e21";
+
+    /// <summary>从 16 字节 uuid 算出服务端认的 cmdKey。</summary>
+    public static byte[] CmdKey(byte[] uuidBytes)
+    {
+        var buffer = new byte[uuidBytes.Length + CmdKeySalt.Length];
+        uuidBytes.CopyTo(buffer, 0);
+        Encoding.ASCII.GetBytes(CmdKeySalt).CopyTo(buffer, uuidBytes.Length);
+        return MD5.HashData(buffer);
+    }
+
     /// <summary>把一个明文头封成线上的 AEAD 头。返回值直接写进连接。</summary>
     public static byte[] SealHeader(byte[] cmdKey, ReadOnlySpan<byte> header)
     {
@@ -83,16 +106,58 @@ internal static class VmessProtocol
     }
 
     /// <summary>
-    /// v2ray 的嵌套 HMAC-SHA256:
-    /// KDF(key, p1..pn) = HMAC_pn( ... HMAC_p1( HMAC_"VMess AEAD KDF"(key) ) )
+    /// v2ray 的 KDF,注意它不是「普通 HMAC 链」:
+    /// 每一层的「哈希函数」用的是上一层整个 HMAC(HMAC 套 HMAC),而不是 SHA256;
+    /// 而待派生的 key 只作为**最外层那一次** HMAC 的消息。
+    ///
+    /// 对应 Go 的
+    /// <code>
+    /// c := &hMacCreator{value: "VMess AEAD KDF"}
+    /// for _, v := range path { c = &hMacCreator{value: v, parent: c} }
+    /// h := c.Create(); h.Write(key); return h.Sum(nil)
+    /// </code>
+    /// 写成逐层 <c>HMAC_p(HMAC_prev(key))</c> 算出来完全不同,服务端会直接判认证失败。
     /// </summary>
     public static byte[] Kdf(byte[] key, params byte[][] path)
     {
-        var data = HMACSHA256.HashData(Encoding.ASCII.GetBytes(SaltKdf), key);
-        foreach (var part in path)
-            data = HMACSHA256.HashData(part, data);
-        return data;
+        // 最内层是固定盐 "VMess AEAD KDF" 配 SHA256,再按 path 逐层把上一层整个 HMAC 当哈希函数用。
+        Func<byte[], byte[]> hash = message => HmacWith(SHA256.HashData, Encoding.ASCII.GetBytes(SaltKdf), message);
+
+        foreach (var level in path)
+        {
+            var parent = hash;
+            hash = message => HmacWith(parent, level, message);
+        }
+
+        return hash(key);
     }
+
+    /// <summary>把 HMAC 写成可替哈希函数的形式,才能逐层嵌套。</summary>
+    private static byte[] HmacWith(Func<byte[], byte[]> hash, byte[] key, byte[] message)
+    {
+        const int block = 64; // SHA256 系(HMAC 嵌套后 BlockSize 仍是 64)
+        var padded = new byte[block];
+        if (key.Length > block)
+            hash(key).CopyTo(padded, 0);
+        else
+            key.CopyTo(padded, 0);
+
+        var ipad = new byte[block + message.Length];
+        var opad = new byte[block + 32];
+        for (var i = 0; i < block; i++)
+        {
+            ipad[i] = (byte)(padded[i] ^ 0x36);
+            opad[i] = (byte)(padded[i] ^ 0x5C);
+        }
+        message.CopyTo(ipad, block);
+
+        var inner = hash(ipad);
+        inner.CopyTo(opad, block);
+        return hash(opad);
+    }
+
+    /// <summary>单段盐的写法(响应头派生用),省掉调用处的 ASCII 转换。</summary>
+    public static byte[] KdfText(byte[] key, string salt) => Kdf(key, Encoding.ASCII.GetBytes(salt));
 
     /// <summary>CRC-32/IEEE(0xEDB88320)。框架里没有内置,十几行就够。</summary>
     public static uint Crc32(ReadOnlySpan<byte> data)
@@ -105,6 +170,21 @@ internal static class VmessProtocol
                 crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
         }
         return ~crc;
+    }
+
+    /// <summary>
+    /// FNV-1a/32:VMess 请求头末尾那 4 字节校验。v2ray 服务端会重算一遍,
+    /// 对不上直接当「认证失败」掉线,所以它不是可选项。
+    /// </summary>
+    public static uint Fnv1a32(ReadOnlySpan<byte> data)
+    {
+        var hash = 0x811C9DC5u;
+        foreach (var b in data)
+        {
+            hash ^= b;
+            hash *= 0x01000193u;
+        }
+        return hash;
     }
 
     /// <summary>VMess body 的 nonce:计数(2 字节大端) + IV 的尾部 10 字节。</summary>
