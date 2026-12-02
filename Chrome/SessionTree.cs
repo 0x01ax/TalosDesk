@@ -115,11 +115,6 @@ public partial class SessionTree : UserControl
     /// <summary>搜索框里的关键词,空串表示不过滤。</summary>
     private string _filter = string.Empty;
 
-    /// <summary>折叠时要藏起来的文字(折叠后只剩图标)。</summary>
-    private readonly List<UIElement> _collapsible = new();
-
-    private bool _collapsed;
-
     /// <summary>
     /// 被用户收起的主机组(点分组标题切换)。从偏好加载,
     /// 切换时落盘 —— 重启、树重画都不丢。大小写不敏感,跟分组名同一套比较。
@@ -269,10 +264,8 @@ public partial class SessionTree : UserControl
 
         // 树要重画了,排队中的浮层锚点即将失效,取消掉。
         CancelQueuedPeek();
-        _collapsible.Clear();
         BuildSessionRows();
         BuildHostRows();
-        ApplyCollapsed();
     }
 
     /// <summary>
@@ -288,12 +281,8 @@ public partial class SessionTree : UserControl
         _filter = keyword?.Trim() ?? string.Empty;
 
         CancelQueuedPeek();
-        // 会话行也要重画 —— _collapsible 是整棵树共用的,
-        // 只重画主机组的话,会话那一段的文字在折叠状态下会漏掉恢复。
-        _collapsible.Clear();
         BuildSessionRows();
         BuildHostRows();
-        ApplyCollapsed();
         return _visibleHostCount;
     }
 
@@ -371,7 +360,6 @@ public partial class SessionTree : UserControl
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
-        _collapsible.Add(title);
 
         var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         row.Children.Add(dot);
@@ -402,7 +390,6 @@ public partial class SessionTree : UserControl
                 VerticalAlignment = VerticalAlignment.Center,
                 Foreground = (Brush)FindResource("TextFaintBrush"),
             };
-            _collapsible.Add(badge);
             row.Children.Add(badge);
         }
 
@@ -605,7 +592,6 @@ public partial class SessionTree : UserControl
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
         label.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
-        _collapsible.Add(label);
 
         var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         row.Children.Add(avatar);
@@ -879,7 +865,6 @@ public partial class SessionTree : UserControl
             FontSize = 10.5,
             Foreground = (Brush)FindResource("TextFaintBrush"),
         };
-        _collapsible.Add(text);
 
         var pill = new Border
         {
@@ -1182,35 +1167,11 @@ public partial class SessionTree : UserControl
         return item;
     }
 
-    // ---- 折叠 ----
+    // ---- 树上按钮 ----
 
     /// <summary>树上「+」:新建一个会话。</summary>
     private void OnNewSession(object sender, RoutedEventArgs e) => NewSessionRequested?.Invoke();
 
     /// <summary>树上「+」:新建一台主机。</summary>
     private void OnNewHost(object sender, RoutedEventArgs e) => HostCreateRequested?.Invoke();
-
-    private void OnToggleCollapse(object sender, RoutedEventArgs e)
-    {
-        _collapsed = !_collapsed;
-        ApplyCollapsed();
-        ColumnWidthChanged?.Invoke(_collapsed);
-    }
-
-    /// <summary>折叠状态变了:文字藏掉,只剩图标。</summary>
-    private void ApplyCollapsed()
-    {
-        foreach (var element in _collapsible)
-            element.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;
-
-        // 折叠后:两个组标题和分组标题都藏掉,只留图标。
-        SessionHeader.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;
-        HostHeader.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;
-
-        // 搜索框也藏掉 —— 46px 宽的窄条里放不下一个输入框。
-        SearchRow.Visibility = _collapsed ? Visibility.Collapsed : Visibility.Visible;
-    }
-
-    /// <summary>折叠状态变了 —— 宿主据此改左列宽度。</summary>
-    public event Action<bool>? ColumnWidthChanged;
 }

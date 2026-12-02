@@ -18,7 +18,9 @@
         只剩一个「分组名不含关键词」但里面正好有一台匹配的机器,
         那一台得露出来,不然用户会以为搜索没生效。
 
-        折叠后文字全藏掉,只剩图标,树收窄,内容区变宽。
+        【★ 树自己不再有「收窄成图标条」那一档】
+        那条 46px 窄栏里文字全要藏掉,只剩一列认不出的头像和箭头,还白占一列;
+        整栏收起/展开统一由栏头顶的「«」和工具栏的「左栏」按钮管(见 ApplyLeftLayout)。
     -->
     <Grid>
         <Grid.RowDefinitions>
@@ -28,17 +30,10 @@
         </Grid.RowDefinitions>
 
         <!-- 树自己的标题行 -->
-        <Grid Grid.Row="0" Margin="14,12,10,4">
-            <TextBlock Text="TALOS" FontSize="10.5" FontWeight="SemiBold"
-                       Foreground="{DynamicResource TextFaintBrush}"
-                       VerticalAlignment="Center" />
-            <Button x:Name="CollapseButton" Style="{StaticResource ChromeButton}"
-                    HorizontalAlignment="Right" VerticalAlignment="Center"
-                    Click="OnToggleCollapse" ToolTip="折叠这棵树"
-                    AutomationProperties.Name="折叠树">
-                <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconTree}" Width="13" Height="13" />
-            </Button>
-        </Grid>
+        <TextBlock Grid.Row="0" Text="TALOS" FontSize="10.5" FontWeight="SemiBold"
+                   Margin="14,12,10,4"
+                   Foreground="{DynamicResource TextFaintBrush}"
+                   VerticalAlignment="Center" />
 
         <!--
             搜索框:过滤主机名 / IP / 分组名。

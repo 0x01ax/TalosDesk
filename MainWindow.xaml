@@ -205,7 +205,7 @@
                 树上点哪一项就显示哪个。
             -->
             <Grid.ColumnDefinitions>
-                <ColumnDefinition x:Name="TreeColumn" Width="232" MinWidth="46" />
+                <ColumnDefinition x:Name="TreeColumn" Width="232" />
                 <ColumnDefinition Width="1" />
                 <ColumnDefinition Width="*" MinWidth="320" />
                 <ColumnDefinition x:Name="AgentColumn" Width="0" />
@@ -216,6 +216,7 @@
                 纯图标格认不出、还白占一列。切换器升级成左栏头顶的
                 横向分段标签(会话/工具/传输,图标+文字),放在它所控制的栏的上方;
                 整栏收起后由工具栏常驻的「左栏」按钮再展开(见 BuildToolBar)。
+                左栏只有「展开 232」和「收起 0」两档,不再有 46px 的图标窄条。
             -->
             <Grid Grid.Column="0">
                 <Grid.RowDefinitions>
