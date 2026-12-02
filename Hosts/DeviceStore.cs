@@ -18,8 +18,8 @@ public enum HostProtocol
 
 /// <summary>
 /// 监控能采到多深。这是协议的本事,不是人的选择:
-/// 只有 SSH 有 exec 通道能读 /proc;Telnet/VNC/RDP 只能确认端口通;
-/// 串口连端口都没有,什么都测不到。
+/// 只有 SSH 有 exec 通道能读 /proc;Telnet 只有登录壳,能测端口通;
+/// 远程桌面(VNC/RDP)与串口没有可读的系统指标,一律不采。
 ///
 /// 采不采由 <see cref="DeviceRecord.MonitorOn"/> 决定,两者是两件事。
 /// </summary>
@@ -31,7 +31,7 @@ public enum MonitorScope
     /// <summary>只有 TCP 建连耗时,说明在不在线;系统指标拿不到。</summary>
     Reachability,
 
-    /// <summary>协议上采不到任何东西(串口)。</summary>
+    /// <summary>协议上没有可采的东西(远程桌面、串口)。</summary>
     None,
 }
 
@@ -126,20 +126,27 @@ public sealed class DeviceRecord
     public MonitorScope MonitorScope => Protocol switch
     {
         HostProtocol.Ssh => Hosts.MonitorScope.Metrics,
-        HostProtocol.Serial => Hosts.MonitorScope.None,
-        _ => Hosts.MonitorScope.Reachability,
+        HostProtocol.Telnet => Hosts.MonitorScope.Reachability,
+        _ => Hosts.MonitorScope.None,
     };
 
     /// <summary>
-    /// 这台设备是否纳入监控。null = 没手动设过,按协议默认:
-    /// SSH/Telnet 采,远程桌面与串口不采。监控页上勾一下就能覆盖。
+    /// 这台设备能不能采。不能采的(远程桌面、串口)在监控页上整行不出现,
+    /// 也不进「采集全部」的队列 —— 它们没有命令通道,采了也只有「—」。
+    /// </summary>
+    [JsonIgnore]
+    public bool Monitorable => MonitorScope != Hosts.MonitorScope.None;
+
+    /// <summary>
+    /// 这台设备是否纳入监控。null = 没手动设过,按协议默认(SSH/Telnet 采);
+    /// 能采的机器上勾一下就能覆盖。不能采的机器怎么设都不采。
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? MonitorEnabled { get; set; }
 
-    /// <summary>本轮采不采这台。人定的优先于协议默认;能采多深仍看 <see cref="MonitorScope"/>。</summary>
+    /// <summary>本轮采不采这台:协议上得采得动,而且人没把它移出监控。</summary>
     [JsonIgnore]
-    public bool MonitorOn => MonitorEnabled ?? Protocol is HostProtocol.Ssh or HostProtocol.Telnet;
+    public bool MonitorOn => Monitorable && (MonitorEnabled ?? true);
 
     /// <summary>卡片头像上的那个字母:没名字就取主机名首字母。</summary>
     [JsonIgnore]

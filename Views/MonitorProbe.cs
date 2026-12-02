@@ -20,11 +20,9 @@ public sealed record MonitorSample(
 /// <summary>
 /// 监控采集。
 ///
-/// 采不采由人定(<see cref="DeviceRecord.MonitorOn"/>),能采多深由协议定
-/// (<see cref="DeviceRecord.MonitorScope"/>):
-/// 延迟是客户端自己量的(TCP 建连耗时),不需要登录就有效;
-/// 负载/内存/磁盘要靠 exec 通道读 /proc,只有 SSH 才有;Telnet/VNC/RDP 只测连通;
-/// 串口连端口都没有,什么都采不到。
+/// 只对「采得动且没被移出监控」的设备干活:延迟是客户端自己量的(TCP 建连耗时);
+/// 负载/内存/磁盘要靠 exec 通道读 /proc,只有 SSH 才有;Telnet 只测连通;
+/// 远程桌面与串口没有命令通道,不采也不进队列。
 /// </summary>
 public static class MonitorProbe
 {
@@ -35,26 +33,23 @@ public static class MonitorProbe
         "echo @DISK; df -kP / | tail -1";
 
     /// <summary>
-    /// 这一轮该采哪些:勾了监控、而且协议上采得动的。
+    /// 这一轮该采哪些:没被移出监控、而且协议上采得动的。
     /// 「采集全部」与页面上的可用判断都走这里,不会说岔。
     /// </summary>
     public static List<DeviceRecord> Queue(IEnumerable<DeviceRecord> devices) =>
-        devices.Where(d => d.MonitorOn && d.MonitorScope != MonitorScope.None).ToList();
+        devices.Where(d => d.MonitorOn).ToList();
 
     public static MonitorSample Collect(DeviceRecord device, string? password, int timeoutMs = 12000,
         string? keyPassphrase = null)
     {
+        // 远程桌面/串口与没勾监控的设备,在碰网络之前就收手。
         if (!device.MonitorOn)
             return Unavailable(device, "不采集");
-
-        // 串口的 Host 是 COM3、端口是 0,连 Ping 都不该调 —— 那会抛参数越界。
-        if (device.MonitorScope == MonitorScope.None)
-            return Unavailable(device, "不适用");
 
         var latency = Ping(device.Host, device.Port);
         var latencyText = latency is null ? "—" : $"{latency} ms";
 
-        // Telnet/VNC/RDP 这类只有「通不通」可看:实测端口比尝试开 SSH 有意义,后者只会白等一轮超时。
+        // Telnet 这类只有「通不通」可看:实测端口比尝试开 SSH 有意义,后者只会白等一轮超时。
         if (device.MonitorScope == MonitorScope.Reachability)
             return latency is null
                 ? Unavailable(device, "连不上")

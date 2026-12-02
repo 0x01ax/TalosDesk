@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -20,11 +21,19 @@ public partial class VaultView
     {
         PageHost.Children.Clear();
 
-        var devices = DeviceStore.Instance.Devices;
-        if (devices.Count == 0)
+        var all = DeviceStore.Instance.Devices;
+        if (all.Count == 0)
         {
             RenderPlaceholder("还没有主机",
                 "监控的对象是主机清单里的设备。先去“主机”里加一台。");
+            return;
+        }
+
+        // 只列采得动的:远程桌面与串口没有命令通道,排进来也只能是四列「—」。
+        var devices = all.Where(d => d.Monitorable).ToList();
+        if (devices.Count == 0)
+        {
+            RenderPlaceholder("没有可采集的主机", "监控只采 SSH/Telnet 设备。");
             return;
         }
 
@@ -76,7 +85,8 @@ public partial class VaultView
 
     private FrameworkElement BuildMonitorRow(DeviceRecord device)
     {
-        _samples.TryGetValue(device.Id, out var sample);
+        // 移出监控的机器不挂旧数:旁边写着「不采集」却还摆着上次的延迟,只会让人读错。
+        var sample = device.MonitorOn && _samples.TryGetValue(device.Id, out var cached) ? cached : null;
 
         var name = new TextBlock
         {
@@ -102,30 +112,50 @@ public partial class VaultView
         var grid = NewMonitorGrid();
         grid.Children.Add(titleStack);
 
-        AddMonitorCell(grid, 1, sample?.Latency ?? "—");
-        AddMonitorCell(grid, 2, sample?.Load ?? "—");
-        AddMonitorCell(grid, 3, sample?.Memory ?? "—");
-        AddMonitorCell(grid, 4, sample?.Disk ?? "—");
-        AddMonitorCell(grid, 5, sample is null ? "—" : sample.At.ToString("HH:mm:ss"));
+        var latency = NewMonitorCell(1, "—");
+        var load = NewMonitorCell(2, "—");
+        var memory = NewMonitorCell(3, "—");
+        var disk = NewMonitorCell(4, "—");
+        var at = NewMonitorCell(5, "—");
+        grid.Children.Add(latency);
+        grid.Children.Add(load);
+        grid.Children.Add(memory);
+        grid.Children.Add(disk);
+        grid.Children.Add(at);
 
         var status = new TextBlock
         {
-            Text = StatusText(device, sample),
             FontSize = 11,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
             HorizontalAlignment = HorizontalAlignment.Right,
         };
-        status.SetResourceReference(TextBlock.ForegroundProperty, StatusBrush(device, sample));
         Grid.SetColumn(status, 6);
         grid.Children.Add(status);
 
-        // 行尾那个勾就是这一台的监控开关。串口开了也采不动,所以直接禁掉。
+        void Show(MonitorSample? s)
+        {
+            latency.Text = s?.Latency ?? "—";
+            load.Text = s?.Load ?? "—";
+            memory.Text = s?.Memory ?? "—";
+            disk.Text = s?.Disk ?? "—";
+            at.Text = s is null ? "—" : s.At.ToString("HH:mm:ss");
+        }
+
+        void ShowStatus()
+        {
+            status.Text = StatusText(device, sample);
+            status.SetResourceReference(TextBlock.ForegroundProperty, StatusBrush(device, sample));
+        }
+
+        Show(sample);
+        ShowStatus();
+
+        // 行尾那个勾就是这一台的监控开关:能采的机器全部在这里自由勾选。
         var toggle = new CheckBox
         {
             Style = (Style)FindResource("CheckBoxItem"),
             IsChecked = device.MonitorOn,
-            IsEnabled = device.MonitorScope != MonitorScope.None,
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -137,9 +167,15 @@ public partial class VaultView
             device.MonitorEnabled = toggle.IsChecked == true;
             DeviceStore.Instance.Save();
 
-            // 只改这一行的状态字:整页重画会把滚动位置弹回顶部。
-            status.Text = StatusText(device, sample);
-            status.SetResourceReference(TextBlock.ForegroundProperty, StatusBrush(device, sample));
+            if (!device.MonitorOn)
+            {
+                _samples.Remove(device.Id);
+                sample = null;
+                Show(null);
+            }
+
+            // 只改这一行的呈现:整页重画会把滚动位置弹回顶部。
+            ShowStatus();
         };
         Grid.SetColumn(toggle, 7);
         grid.Children.Add(toggle);
@@ -154,35 +190,19 @@ public partial class VaultView
         };
         row.SetResourceReference(Border.BackgroundProperty, "BgElevBrush");
         row.MouseLeftButtonUp += (_, _) => _ = CollectOneAsync(device);
-        row.ToolTip = "点一下重新采这一台";
         return row;
     }
 
     /// <summary>
-    /// 状态列说人话:没勾监控就是“不采集”,串口是“不适用”;
-    /// Telnet/VNC/RDP 只测了端口,写“仅连通”而不是“正常” ——
-    /// 后者会让人以为负载内存都看着呢。
+    /// 状态列只在真出事时说话:未存密码、连不上、没拿到数据。
+    /// 采集正常、没勾监控都是常态,不占字。
     /// </summary>
-    private static string StatusText(DeviceRecord device, MonitorSample? sample)
-    {
-        if (!device.MonitorOn)
-            return "不采集";
-        if (device.MonitorScope == MonitorScope.None)
-            return "不适用";
-        if (sample is null)
-            return "";
-        if (!string.IsNullOrEmpty(sample.Note))
-            return sample.Note;
-        return device.MonitorScope == MonitorScope.Reachability ? "仅连通" : "正常";
-    }
+    private static string StatusText(DeviceRecord device, MonitorSample? sample) =>
+        device.MonitorOn && !string.IsNullOrEmpty(sample?.Note) ? sample!.Note : "";
 
-    /// <summary>状态列的颜色:没勾、采不动、还没采都归灰,采到了正常才点亮。</summary>
-    private static string StatusBrush(DeviceRecord device, MonitorSample? sample)
-    {
-        if (!device.MonitorOn || device.MonitorScope == MonitorScope.None || sample is null)
-            return "TextFaintBrush";
-        return string.IsNullOrEmpty(sample.Note) ? "OkBrush" : "WarnBrush";
-    }
+    /// <summary>状态列的颜色:只有采集失败才点亮告警色,其余归灰。</summary>
+    private static string StatusBrush(DeviceRecord device, MonitorSample? sample) =>
+        device.MonitorOn && !string.IsNullOrEmpty(sample?.Note) ? "WarnBrush" : "TextFaintBrush";
 
     // ---- 批量设定 ----
 
@@ -196,21 +216,25 @@ public partial class VaultView
 
     private void ShowMonitorBatchMenu(Button anchor)
     {
+        // 表里只剩采得动的机器,批量只需给一个总开关;单台仍用行尾那个勾自由定。
         var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = anchor };
         menu.Items.Add(BuildMenuItem("全部纳入监控", () => SetMonitorOn(_ => true)));
         menu.Items.Add(BuildMenuItem("全部移出监控", () => SetMonitorOn(_ => false)));
-        menu.Items.Add(new Separator());
-        menu.Items.Add(BuildMenuItem("只纳入 SSH", () => SetMonitorOn(d => d.Protocol == HostProtocol.Ssh)));
-        menu.Items.Add(BuildMenuItem("只纳入 SSH 与 Telnet",
-            () => SetMonitorOn(d => d.Protocol is HostProtocol.Ssh or HostProtocol.Telnet)));
         menu.IsOpen = true;
     }
 
-    /// <summary>按谓词重设每台的监控开关。串口开了也采不动,一律不给点亮。</summary>
+    /// <summary>按谓词重设能采设备的监控开关;采不动的协议一律不碰。</summary>
     private void SetMonitorOn(Func<DeviceRecord, bool> want)
     {
         foreach (var device in DeviceStore.Instance.Devices)
-            device.MonitorEnabled = want(device) && device.MonitorScope != MonitorScope.None;
+        {
+            if (!device.Monitorable)
+                continue;
+
+            device.MonitorEnabled = want(device);
+            if (!device.MonitorOn)
+                _samples.Remove(device.Id);
+        }
 
         DeviceStore.Instance.Save();
         if (CurrentSection == VaultSection.Monitor)
@@ -233,6 +257,13 @@ public partial class VaultView
 
     private void AddMonitorCell(Grid grid, int column, string text)
     {
+        var block = NewMonitorCell(column, text);
+        grid.Children.Add(block);
+    }
+
+    /// <summary>造一个格子但不入盘:行内要逐次改字(勾掉监控就抹回「—」),得留住引用。</summary>
+    private TextBlock NewMonitorCell(int column, string text)
+    {
         var block = new TextBlock
         {
             Text = text,
@@ -242,7 +273,7 @@ public partial class VaultView
         };
         block.SetResourceReference(TextBlock.ForegroundProperty, column == 0 ? "TextFaintBrush" : "TextDimBrush");
         Grid.SetColumn(block, column);
-        grid.Children.Add(block);
+        return block;
     }
 
     // ---- 采集 ----
