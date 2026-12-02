@@ -70,9 +70,6 @@ public partial class MainWindow : Window
 
     private bool _agentOpen;
 
-    /// <summary>左栏是不是折叠着(折叠后只剩图标)。</summary>
-    private bool _treeCollapsed;
-
     /// <summary>左栏顶部分段标签现在选的是哪一格。</summary>
     private LeftPane _leftPane = LeftPane.Sessions;
 
@@ -211,12 +208,6 @@ public partial class MainWindow : Window
         Tree.DetachRequested += DetachTab;
         Tree.ReattachRequested += ReattachFromTree;
         Tree.CloseRequested += CloseTab;
-
-        Tree.ColumnWidthChanged += collapsed =>
-        {
-            _treeCollapsed = collapsed;
-            ApplyLeftLayout();
-        };
 
         // 左栏顶部分段标签在 XAML 里直接接线(OnPaneSessions/Tools/Transfers)——
         // 旧的 32px 竖条整列撤了,切换器升级成栏头顶的横向标签。
@@ -502,19 +493,13 @@ public partial class MainWindow : Window
     /// 三种内容都放在同一列里,靠 Visibility 切换。
     /// 换列宽的话,每次切换都要重新量,容易出「上一次的内容还露着一条边」。
     ///
-    /// 【再点当前格 = 把左栏整个收起来】
-    /// 内容区能越宽越好。点已经亮着的那一格,左栏就整个收起来,
-    /// 工具栏「左栏」按钮再展开。跟 Xshell 的行为一致。
+    /// 【★ 再点当前格不再收栏】
+    /// 以前点已经亮着的那一格会把整栏收起来。双击标签时第二下正好落在
+    /// 同一格上 —— 用户只想切过去,栏却没了。收起只走右端的「«」。
     /// </summary>
     private void ShowLeftPane(LeftPane pane)
     {
-        if (_leftPane == pane && !_leftCollapsed)
-        {
-            _leftCollapsed = true;
-            ApplyLeftLayout();
-            return;
-        }
-
+        // 整栏收着时点标签:展开并切到那一格。
         _leftPane = pane;
         _leftCollapsed = false;
         ApplyLeftLayout();
@@ -537,20 +522,15 @@ public partial class MainWindow : Window
             ? Visibility.Visible
             : Visibility.Collapsed;
 
-        // 收起来的时候树也一并折叠 —— 树自己那个折叠按钮管的是树内部,
-        // 这里管的是「整个左栏要不要占地方」,两件事。
-        // 收起时 MinWidth 也得放开,不然 0 会被 MinWidth 撑回 46。
-        TreeColumn.MinWidth = _leftCollapsed ? 0 : 46;
-        TreeColumn.Width = new GridLength(_leftCollapsed ? 0 : (_treeCollapsed ? 46 : 232));
+        // 左栏只有「开着」和「整个收起来」两档。
+        // 以前还有一档 46px 的图标窄条:文字都得藏掉,只剩一列认不出的
+        // 头像和箭头,还白占一列 —— 那一档撤了,收起就是宽度归零。
+        TreeColumn.Width = new GridLength(_leftCollapsed ? 0 : 232);
 
-        // 分段标签选中态;树折到 46px 时标签只留图标(文字摆不下)。
+        // 分段标签选中态。
         PaneSessionsButton.Tag = _leftPane == LeftPane.Sessions && !_leftCollapsed ? "active" : null;
         PaneToolsButton.Tag = _leftPane == LeftPane.Tools && !_leftCollapsed ? "active" : null;
         PaneTransfersButton.Tag = _leftPane == LeftPane.Transfers && !_leftCollapsed ? "active" : null;
-        var narrow = _treeCollapsed && !_leftCollapsed;
-        PaneSessionsLabel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
-        PaneToolsLabel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
-        PaneTransfersLabel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
 
         // 工具栏开关在左栏开着时点亮:一眼能看出是不是收起了。
         if (_leftPaneToggle is not null)
@@ -723,13 +703,6 @@ public partial class MainWindow : Window
         BuildMenuBar();
     }
 
-    /// <summary>折叠/展开左栏。</summary>
-    private void ToggleTreeCollapsed()
-    {
-        _treeCollapsed = !_treeCollapsed;
-        ApplyLeftLayout();
-    }
-
     /// <summary>把当前终端里选中的文字复制出去。</summary>
     private void CopyFromTerminal()
     {
@@ -839,7 +812,7 @@ public partial class MainWindow : Window
                 Header = "查看",
                 Entries = new List<MenuBar.Entry>
                 {
-                    new() { Header = "折叠左栏", Action = ToggleTreeCollapsed },
+                    new() { Header = "收起/展开左栏", Action = ToggleLeftColumn },
                     new() { Header = "" },
                     new() { Header = "显示菜单栏", IsCheckable = true, IsChecked = true },
                     new() { Header = "显示工具栏", IsCheckable = true, IsChecked = true },
