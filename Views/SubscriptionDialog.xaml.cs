@@ -321,7 +321,8 @@ public partial class SubscriptionDialog : Window
         ImportButton.IsEnabled = false;
         Cursor = System.Windows.Input.Cursors.Wait;
 
-        var viaSystemProxy = AppPreferences.Instance.UseSystemProxy;
+        // 测延迟一律直连:和真实会话同口径。借系统代理量到的是两跳,
+        // REALITY 这类协议还会被代理链改写目的地、误报「认证失败」。
         var gate = new SemaphoreSlim(4, 4);
         var done = new Counter();
         var reachable = new Counter();
@@ -335,7 +336,7 @@ public partial class SubscriptionDialog : Window
                 {
                     var result = row.Entry.Node is null
                         ? LatencyResult.Fail("这条不是隧道节点")
-                        : await LatencyProbe.MeasureAsync(row.Entry.Node, viaSystemProxy, CancellationToken.None);
+                        : await LatencyProbe.MeasureAsync(row.Entry.Node, CancellationToken.None);
 
                     if (result.Ok)
                     {

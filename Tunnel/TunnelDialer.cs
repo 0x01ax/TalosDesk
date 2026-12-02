@@ -109,8 +109,9 @@ public static class TunnelDialer
     }
 
     /// <summary>
-    /// 这个节点要不要经系统代理出去:只有延迟测试会置 <see cref="TunnelNode.ViaSystemProxy"/>,
-    /// 而且要探测得出代理、且 PAC 没把节点地址判直连。探测失败就当直连(不能因此测不了延迟)。
+    /// 这个节点要不要经系统代理出去:<see cref="TunnelNode.ViaSystemProxy"/> 只有诊断探针
+    /// (tools/probe-sub)会置上,用来复现「经系统代理拨号」;产品里测延迟与会话拨号一律直连。
+    /// 要探测得出代理、且 PAC 没把节点地址判直连;探测失败就当直连(不能因此连不上)。
     /// </summary>
     private static bool TrySystemProxy(TunnelNode node, out (string Host, int Port) relay)
     {

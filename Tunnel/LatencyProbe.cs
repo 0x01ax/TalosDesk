@@ -25,6 +25,12 @@ public readonly record struct LatencyResult(int Milliseconds, string Error)
 ///
 /// 【为什么不校验证书】这一跳只关心往返,不传输任何数据;开校验会让一堆中间站
 /// 因为证书链不全被误判成「慢」或「不可用」。
+///
+/// 【为什么一律直连,不借系统代理】测延迟量的是「这条节点自己能不能把字节送到目标」,
+/// 而设备会话、节点隧道在生产里永远自己拨 —— 同口径量出来的数才有意义。套在系统代理
+/// 后面量到的是「系统代理 → 节点」两跳,而代理链常按目标地址 / SNI 改写目的地:
+/// REALITY 这类带认证的协议在第二跳上会拿到伪装站点的真实证书,被误判成「认证失败」。
+/// 系统代理开关只留给订阅拉取(见 <see cref="AppPreferences.UseSystemProxy"/>)。
 /// </summary>
 public static class LatencyProbe
 {
@@ -39,7 +45,6 @@ public static class LatencyProbe
 
     public static async Task<LatencyResult> MeasureAsync(
         TunnelNode node,
-        bool viaSystemProxy,
         CancellationToken ct,
         string target = DefaultTarget,
         int targetPort = DefaultTargetPort)
@@ -47,9 +52,6 @@ public static class LatencyProbe
         var unusable = TunnelRules.Unusable(node);
         if (unusable is not null)
             return LatencyResult.Fail(unusable);
-
-        var dial = node.Clone();
-        dial.ViaSystemProxy = viaSystemProxy;
 
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(DefaultTimeout);
@@ -59,7 +61,7 @@ public static class LatencyProbe
 
         try
         {
-            stream = await TunnelRegistry.For(dial).OpenAsync(target, targetPort, budget.Token).ConfigureAwait(false);
+            stream = await TunnelRegistry.For(node).OpenAsync(target, targetPort, budget.Token).ConfigureAwait(false);
 
             // 目标那一层是普通 TLS:证书与 SNI 都按目标站,只求握手跑完。
             var tls = new TunnelNode

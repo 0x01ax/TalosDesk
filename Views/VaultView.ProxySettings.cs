@@ -339,8 +339,8 @@ public partial class VaultView
     }
 
     /// <summary>
-    /// 测一条隧道节点现在有多快。与订阅拉取共用「穿透系统代理」开关:
-    /// 用户开着代理才上得了网的时候,测的应该是同一路。
+    /// 测一条隧道节点现在有多快。一律直连,和真实会话同口径:
+    /// 借系统代理量到的是两跳,代理链还可能按 SNI 改写目的地,把 REALITY 误判成认证失败。
     /// </summary>
     private async void MeasureLatency(ProxyRecord proxy)
     {
@@ -353,7 +353,7 @@ public partial class VaultView
         try
         {
             var result = await LatencyProbe.MeasureAsync(
-                proxy.Node, AppPreferences.Instance.UseSystemProxy, CancellationToken.None);
+                proxy.Node, CancellationToken.None);
 
             _latency[proxy.Id] = result.Ok
                 ? $"延迟 {result.Milliseconds} ms"

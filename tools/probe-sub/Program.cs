@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using TalosDesk;
 using TalosDesk.Hosts;
 using TalosDesk.Ssh;
@@ -325,6 +326,53 @@ if (!string.IsNullOrWhiteSpace(mlkemHelper))
     return CryptographicOperations.FixedTimeEquals(goSecret, ourSecret) ? 0 : 1;
 }
 
+// ---- 已导入节点的直连体检 ----
+// 设 TALOS_PROXIES_FILE=<proxies.json 路径>:读本机代理设置清单,把每条隧道节点
+// 按「测延迟」的直连口径拨一遍。用来分清「节点参数不对」与「跑的是旧版/套了系统代理」。
+var proxiesFile = Environment.GetEnvironmentVariable("TALOS_PROXIES_FILE");
+if (!string.IsNullOrWhiteSpace(proxiesFile))
+{
+    List<ProxyRecord> records;
+    try
+    {
+        records = JsonSerializer.Deserialize<List<ProxyRecord>>(File.ReadAllText(proxiesFile)) ?? new();
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"读代理设置失败: {ex.GetType().Name}: {ex.Message}");
+        return 1;
+    }
+
+    var tunnels = records.Where(r => r.Kind == ProxyKind.Tunnel && r.Node is not null).ToList();
+    // 设 TALOS_PROBE_TARGET=host:port:对每条节点连这个目标并读首行(比如 SSH 的 banner),
+    // 用来分清「节点不转发这个端口」与「目标服务器/SSH 层的问题」。
+    var probeTarget = Environment.GetEnvironmentVariable("TALOS_PROBE_TARGET");
+    var targetParts = probeTarget?.Split(':', 2);
+    var probeHost = targetParts is { Length: 2 } ? targetParts[0] : "www.gstatic.com";
+    var probePort = targetParts is { Length: 2 } && int.TryParse(targetParts[1], out var parsedPort)
+        ? parsedPort
+        : 443;
+
+    Console.WriteLine($"== 代理设置:{records.Count} 条,隧道节点 {tunnels.Count} 条 → {probeHost}:{probePort} ==");
+    var reachable = 0;
+    foreach (var record in tunnels)
+    {
+        var node = record.Node!;
+        var dialRecord = new ProxyRecord { Kind = ProxyKind.Tunnel, Node = node };
+        var result = targetParts is { Length: 2 }
+            ? await ProbeBannerAsync(dialRecord, probeHost, probePort)
+            : await ProbeAsync(dialRecord, probeHost);
+        Console.WriteLine(
+            $"   {(result.Ok ? "OK  " : "FAIL")} {node.ProtocolName,-9} {node.Endpoint,-46} " +
+            $"reality={node.Reality} — {result.Detail}");
+        if (result.Ok)
+            reachable++;
+    }
+
+    Console.WriteLine($"== 汇总:{reachable}/{tunnels.Count} 条直连拨通 ==");
+    return reachable > 0 ? 0 : 1;
+}
+
 var url = Environment.GetEnvironmentVariable("TALOS_SUB_URL");
 var file = Environment.GetEnvironmentVariable("TALOS_SUB_FILE");
 if (string.IsNullOrWhiteSpace(url) && string.IsNullOrWhiteSpace(file))
@@ -481,20 +529,28 @@ Console.WriteLine($"== 汇总:{pass}/{total} 条节点拨通 ==");
 // REALITY 节点单拎出来全量拨一遍:按协议分组时它们会被混在 vless 里,
 // 三条一抽就可能一条都没抽到 —— 而那正是这一轮要验的东西。
 var reality = usable.Where(e => e.Node!.Reality).ToList();
+// 设 TALOS_VIA_SYSTEM_PROXY=1:按「经系统代理拨号」这个旧口径拨一遍 ——
+// 产品里的测延迟已改为一律直连(经代理量的是两跳,REALITY 会被代理链改写目的地),
+// 这个开关只用来复现/验证那个误报。
+// 直连能通而经系统代理不通时,差异只可能出在那一跳。
+// 设 TALOS_REALITY_RELAY=1:改走一个进程内的「直连 CONNECT 中转」——
+// 与系统代理同样是 HTTP CONNECT 管道,但出口不会有第二层代理链。
+var viaSystemProxy = Environment.GetEnvironmentVariable("TALOS_VIA_SYSTEM_PROXY") == "1";
+var viaRelay = Environment.GetEnvironmentVariable("TALOS_REALITY_RELAY") == "1";
+var relay = viaRelay ? LocalConnectRelay.Start() : null;
 Console.WriteLine();
-Console.WriteLine($"== REALITY 节点逐个拨号({reality.Count} 条) ==");
+Console.WriteLine($"== REALITY 节点逐个拨号({reality.Count} 条){(relay is null ? viaSystemProxy ? " · 经系统代理" : "" : " · 经本地 CONNECT 中转")} ==");
 if (reality.Count == 0)
 {
     Console.WriteLine("   这份订阅里没有 REALITY 节点。");
 }
 foreach (var entry in reality)
 {
-    var proxy = new ProxyRecord
-    {
-        Name = entry.Name,
-        Kind = ProxyKind.Tunnel,
-        Node = entry.Node!.Clone(),
-    };
+    var dialNode = entry.Node!.Clone();
+    dialNode.ViaSystemProxy = viaSystemProxy;
+    var proxy = relay is { } r
+        ? new ProxyRecord { Name = entry.Name, Kind = ProxyKind.Http, Host = "127.0.0.1", Port = r.Port }
+        : new ProxyRecord { Name = entry.Name, Kind = ProxyKind.Tunnel, Node = dialNode };
 
     var result = await ProbeAsync(proxy, Target);
     Console.WriteLine($"   {(result.Ok ? "OK  " : "失败")} {entry.Endpoint,-28} {result.Millis,5}ms  {result.Detail}");
@@ -925,6 +981,36 @@ static async Task<bool> ReadExactAsync(Stream s, byte[] buffer)
 /// 凭据只露首尾四位,既能比对又不整条落到屏幕上。
 static string Short(string s) => s.Length <= 8 ? "***" : $"{s[..4]}…{s[^4..]}";
 
+/// 读一个明文服务(如 SSH)的首行。用来验证「节点到底有没有把连接送到这个目标端口」。
+static async Task<(bool Ok, long Millis, string Detail)> ProbeBannerAsync(ProxyRecord? proxy, string host, int port)
+{
+    var watch = Stopwatch.StartNew();
+    try
+    {
+        using var link = ProxyConnector.Connect(host, port, TimeSpan.FromSeconds(20), proxy);
+        var buffer = new byte[512];
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var read = await link.Stream.ReadAsync(buffer.AsMemory(), cts.Token);
+        if (read == 0)
+            return (false, watch.ElapsedMilliseconds, "(连上了,但对方一个字节都没发就关了)");
+
+        var text = Encoding.ASCII.GetString(buffer, 0, read);
+        var first = text.Split('\n')[0].TrimEnd('\r');
+        // 不要求首行是 SSH:443 这类目标回的是 TLS 字节,只要读到东西就说明
+        // 「节点确实把连接送到了目标端口」。
+        var peek = new string(text.Where(c => c is >= ' ' and < (char)127).Take(48).ToArray());
+        return (true, watch.ElapsedMilliseconds,
+            first.StartsWith("SSH-", StringComparison.Ordinal) ? first : $"{read}B | {peek}");
+    }
+    catch (Exception ex)
+    {
+        var reason = ex is OperationCanceledException or TimeoutException
+            ? "超时"
+            : $"{ex.GetType().Name}: {Chain(ex)}";
+        return (false, watch.ElapsedMilliseconds, reason);
+    }
+}
+
 /// 隧道里发一个明文 HTTP 请求(不套内层 TLS)。
 static async Task<(bool Ok, long Millis, string Detail)> ProbePlainAsync(ProxyRecord? proxy, string host, int port)
 {
@@ -1102,4 +1188,113 @@ sealed class TeeStream(Stream inner) : Stream
         inner.WriteAsync(buffer, ct);
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
+}
+
+/// <summary>
+/// 进程内的 HTTP CONNECT 中转:只搬字节,出口永远直连。
+/// 用来分辨「经代理流」与「经代理链」——两者都是 CONNECT,但前者没有第二层跳。
+/// </summary>
+sealed class LocalConnectRelay
+{
+    private readonly TcpListener _listener;
+
+    private LocalConnectRelay(TcpListener listener) => _listener = listener;
+
+    public int Port => ((System.Net.IPEndPoint)_listener.LocalEndpoint).Port;
+
+    public static LocalConnectRelay Start()
+    {
+        var listener = new TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var relay = new LocalConnectRelay(listener);
+        _ = Task.Run(relay.AcceptLoopAsync);
+        return relay;
+    }
+
+    private async Task AcceptLoopAsync()
+    {
+        while (true)
+        {
+            TcpClient client;
+            try
+            {
+                client = await _listener.AcceptTcpClientAsync().ConfigureAwait(false);
+            }
+            catch (Exception) when (!_listener.Server.IsBound)
+            {
+                return;
+            }
+
+            _ = Task.Run(() => ServeAsync(client));
+        }
+    }
+
+    private static async Task ServeAsync(TcpClient client)
+    {
+        TcpClient? upstream = null;
+        try
+        {
+            var stream = client.GetStream();
+            var head = new MemoryStream();
+            var one = new byte[1];
+            while (head.Length < 8192)
+            {
+                if (await stream.ReadAsync(one).ConfigureAwait(false) == 0)
+                    return;
+                head.WriteByte(one[0]);
+                var seen = head.GetBuffer();
+                var n = (int)head.Length;
+                if (n >= 4 && seen[n - 1] == (byte)'\n' && seen[n - 2] == (byte)'\r' && seen[n - 3] == (byte)'\n' && seen[n - 4] == (byte)'\r')
+                    break;
+            }
+
+            var firstLine = Encoding.ASCII.GetString(head.ToArray()).Split("\r\n", 2)[0];
+            var parts = firstLine.Split(' ');
+            var authority = parts.Length >= 2 ? parts[1] : "";
+            var colon = authority.LastIndexOf(':');
+            if (colon <= 0 || !int.TryParse(authority[(colon + 1)..], out var port))
+                return;
+
+            upstream = new TcpClient { NoDelay = true };
+            await upstream.ConnectAsync(authority[..colon], port).ConfigureAwait(false);
+            var up = upstream.GetStream();
+
+            var reply = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection established\r\n\r\n");
+            await stream.WriteAsync(reply).ConfigureAwait(false);
+            await stream.FlushAsync().ConfigureAwait(false);
+
+            var up1 = PumpAsync(stream, up);
+            var down1 = PumpAsync(up, stream);
+            await Task.WhenAny(up1, down1).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 探针的中转只负责搬运,失败就让对端看到断流。
+        }
+        finally
+        {
+            try { client.Dispose(); } catch (Exception) { }
+            try { upstream?.Dispose(); } catch (Exception) { }
+        }
+    }
+
+    private static async Task PumpAsync(Stream from, Stream to)
+    {
+        var buffer = new byte[16 * 1024];
+        try
+        {
+            while (true)
+            {
+                var n = await from.ReadAsync(buffer).ConfigureAwait(false);
+                if (n == 0)
+                    return;
+                await to.WriteAsync(buffer.AsMemory(0, n)).ConfigureAwait(false);
+                await to.FlushAsync().ConfigureAwait(false);
+            }
+        }
+        catch (Exception)
+        {
+            // 任一侧断开就结束。
+        }
+    }
 }
