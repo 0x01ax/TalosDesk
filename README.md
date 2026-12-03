@@ -537,3 +537,14 @@ Net/Remote/Vnc,918 个类型);UI 胶水层与 JSON 序列化类保留原名 —�
   掩码会被踩成随机值 —— 对端解不开就丢包,而「相位位」被掩码盖着,解错还会让对端
   以为我们在做 key update。现在加锁并改用一次性 `EncryptEcb`(自带输出缓冲),
   同一把密钥的加解密与掩码计算互斥。
+
+## 许可
+
+Apache License 2.0,全文见 [LICENSE](LICENSE);版权与第三方声明见 [NOTICE](NOTICE)。
+Copyright 2026 送你一朵小红花。
+
+- 可以自由使用、修改、再分发,包括闭源商用与收费分发。
+- 再分发时附一份 LICENSE 副本;改过的文件要标注改动(Apache-2.0 §4)。
+- 专利授权随许可一并给出(Apache-2.0 §3);不提供担保。
+- 第三方组件(BouncyCastle、PdfPig、CsWin32 等)按各自 MIT / Apache-2.0 使用,
+  清单见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
