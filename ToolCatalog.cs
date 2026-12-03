@@ -24,7 +24,9 @@ public static class ToolCatalog
     public static readonly IReadOnlyList<ToolEntry> All = new[]
     {
         new ToolEntry(SessionTree.ToolKind.Monitor, VaultSection.Monitor, "监控", "IconMonitor"),
+        new ToolEntry(SessionTree.ToolKind.Local, VaultSection.Local, "本机", "IconSystem"),
         new ToolEntry(SessionTree.ToolKind.NetworkDiagnostics, VaultSection.NetworkDiagnostics, "网络诊断", "IconNetwork"),
+        new ToolEntry(SessionTree.ToolKind.NetworkSettings, VaultSection.NetworkSettings, "网络设置", "IconSliders"),
         new ToolEntry(SessionTree.ToolKind.Keys, VaultSection.Keys, "密钥", "IconKey"),
         new ToolEntry(SessionTree.ToolKind.ProxySettings, VaultSection.ProxySettings, "代理设置", "IconProxy"),
         new ToolEntry(SessionTree.ToolKind.PortForwarding, VaultSection.PortForwarding, "端口转发", "IconPort"),
