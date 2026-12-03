@@ -123,6 +123,14 @@ public sealed class LocalProbe
     private long _lastCpuStamp;
     private bool _cpuBaseline;
 
+    // 网卡列表缓存。GetAllNetworkInterfaces 要逐块网卡走一次 IOCTL:装了虚拟网卡、
+    // 隧道与 NDIS 筛选器的机器能到二三十块,实测一次就要两百毫秒 —— 而这一页每秒采一拍,
+    // 不能每秒重枚举一遍。30 秒重建:插拔网卡的延迟最多半分钟,对速率显示够用。
+    private static readonly TimeSpan NicCacheTtl = TimeSpan.FromSeconds(30);
+    private static readonly object NicLock = new();
+    private static List<NetworkInterface>? _nicCache;
+    private static long _nicCacheStamp;
+
     /// <summary>
     /// 开页面时先落一拍基线。不落的话第一秒的 CPU 没有可比的上一次,
     /// 只能显示 0%,看起来像采集坏了。进程 CPU 同理:离开页面再回来,基线作废。
@@ -236,6 +244,9 @@ public sealed class LocalProbe
         foreach (var volume in volumes)
             diskTotal += volume.Total;
 
+        // 网卡只枚举一次:概览上那排 IP 与下面的网卡明细同源,排两遍等于付两次账。
+        var adapters = ReadAdapters();
+
         var uptime = TimeSpan.FromMilliseconds(Environment.TickCount64);
         var bootAt = DateTime.Now - uptime;
         var (onAc, hasBattery, batteryPercent) = ReadPower();
@@ -255,7 +266,7 @@ public sealed class LocalProbe
             memory.Total,
             diskTotal,
             RuntimeInformation.FrameworkDescription,
-            ReadAddresses(),
+            AddressesOf(adapters),
             uptime,
             IsElevated(),
             note,
@@ -275,7 +286,7 @@ public sealed class LocalProbe
             TimeZoneInfo.Local.DisplayName,
             ReadInstalledAt(),
             bootAt,
-            ReadAdapters());
+            adapters);
     }
 
     // ---- 系统版本、硬件型号 ----
@@ -468,39 +479,52 @@ public sealed class LocalProbe
         }
     }
 
-    /// <summary>本机 IPv4 地址,只取前三个非回环、非链路本地地址。</summary>
-    private static IReadOnlyList<string> ReadAddresses()
+    /// <summary>
+    /// 缓存的网卡列表。枚举一次就能问很多遍(地址、速率统计、明细),避免每拍重新走一遍 IOCTL。
+    /// 并发调用只会多枚举一次,不会拿到半个列表。
+    /// </summary>
+    private static IReadOnlyList<NetworkInterface> NetInterfaces()
     {
-        var list = new List<string>();
-        try
+        lock (NicLock)
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            var stamp = Stopwatch.GetTimestamp();
+            if (_nicCache is { } cached && Stopwatch.GetElapsedTime(_nicCacheStamp, stamp) < NicCacheTtl)
+                return cached;
+
+            try
             {
-                if (nic.OperationalStatus != OperationalStatus.Up
-                    || nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                {
-                    continue;
-                }
-
-                foreach (var unit in nic.GetIPProperties().UnicastAddresses)
-                {
-                    if (unit.Address.AddressFamily != AddressFamily.InterNetwork)
-                        continue;
-
-                    var text = unit.Address.ToString();
-                    if (text.StartsWith("169.254.", StringComparison.Ordinal) || list.Contains(text))
-                        continue;
-
-                    list.Add(text);
-                    if (list.Count >= 3)
-                        return list;
-                }
+                _nicCache = NetworkInterface.GetAllNetworkInterfaces().ToList();
             }
+            catch (Exception ex) when (ex is NetworkInformationException
+                or PlatformNotSupportedException or InvalidOperationException)
+            {
+                // 枚举失败就退回上一份缓存:没有网卡数据总比整页报错强。
+                _nicCache ??= new List<NetworkInterface>();
+            }
+
+            _nicCacheStamp = stamp;
+            return _nicCache;
         }
-        catch (Exception ex) when (ex is NetworkInformationException
-            or PlatformNotSupportedException or InvalidOperationException)
+    }
+
+    /// <summary>概览上那一排 IP:只取在用的真网卡,最多三个。</summary>
+    private static IReadOnlyList<string> AddressesOf(IReadOnlyList<AdapterInfo> adapters)
+    {
+        var list = new List<string>(3);
+        foreach (var adapter in adapters)
         {
-            // 网卡枚举在个别虚拟设备上会抛,这里少一行 IP 不影响其他项。
+            if (!adapter.Up)
+                continue;
+
+            foreach (var text in adapter.Addresses.Split(" · ", StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (list.Contains(text))
+                    continue;
+
+                list.Add(text);
+                if (list.Count >= 3)
+                    return list;
+            }
         }
 
         return list;
@@ -512,7 +536,7 @@ public sealed class LocalProbe
         var list = new List<AdapterInfo>();
         try
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            foreach (var nic in NetInterfaces())
             {
                 if (!IsRealAdapter(nic))
                     continue;
@@ -640,7 +664,13 @@ public sealed class LocalProbe
 
     // ---- 实时量 ----
 
-    /// <summary>卷占用。固定盘与可移动盘都算;光驱、未就绪的卷不看。</summary>
+    /// <summary>
+    /// 卷占用。固定盘与可移动盘都算;光驱、未就绪的卷不看。
+    ///
+    /// 【先判类型再问就绪】IsReady 会去摸这块盘:网映盘一旦掉线,这一问能挂上好几秒 ——
+    /// 采集是每秒一拍,挂一次就把整页拖停。DriveType 只查挂载表,不碰远端,先问它。
+    /// 网映盘因此直接跳过:那块的剩余空间也说明不了本机磁盘。
+    /// </summary>
     private static IReadOnlyList<VolumeStat> ReadVolumes()
     {
         var list = new List<VolumeStat>();
@@ -650,17 +680,12 @@ public sealed class LocalProbe
             {
                 try
                 {
+                    if (drive.DriveType is not (DriveType.Fixed or DriveType.Removable))
+                        continue;
                     if (!drive.IsReady)
                         continue;
-                    if (drive.DriveType is not (DriveType.Fixed or DriveType.Removable or DriveType.Network))
-                        continue;
 
-                    var kind = drive.DriveType switch
-                    {
-                        DriveType.Removable => "可移动",
-                        DriveType.Network => "网络",
-                        _ => "",
-                    };
+                    var kind = drive.DriveType == DriveType.Removable ? "可移动" : "";
 
                     list.Add(new VolumeStat(
                         drive.Name.TrimEnd('\\'),
@@ -776,9 +801,11 @@ public sealed class LocalProbe
     {
         long down = 0;
         long up = 0;
-        try
+
+        // 走缓存的网卡列表:统计数只在这一秒里变,枚举结果没必要每秒重来。
+        foreach (var nic in NetInterfaces())
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            try
             {
                 if (nic.OperationalStatus != OperationalStatus.Up
                     || nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
@@ -786,21 +813,14 @@ public sealed class LocalProbe
                     continue;
                 }
 
-                try
-                {
-                    var stats = nic.GetIPStatistics();
-                    down += stats.BytesReceived;
-                    up += stats.BytesSent;
-                }
-                catch (Exception ex) when (ex is NetworkInformationException or InvalidOperationException)
-                {
-                    // 某个网口掉线时统计会失败:跳过它。
-                }
+                var stats = nic.GetIPStatistics();
+                down += stats.BytesReceived;
+                up += stats.BytesSent;
             }
-        }
-        catch (Exception ex) when (ex is NetworkInformationException or PlatformNotSupportedException)
-        {
-            return (0, 0);
+            catch (Exception ex) when (ex is NetworkInformationException or InvalidOperationException)
+            {
+                // 某个网口掉线时统计会失败:跳过它。
+            }
         }
 
         return (down, up);

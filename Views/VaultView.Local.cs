@@ -1,6 +1,8 @@
 using System.Linq;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
@@ -17,14 +19,17 @@ namespace TalosDesk.Views;
 /// 【为什么每秒自己刷】本机指标是「此刻」。只在页面可见时开表,切走就停,
 /// 不留后台线程空转 —— 离开页面后再写控件也一律不认。
 ///
-/// 【版面】从上到下五块:
-/// 1) 概览卡:头像 + 机器名 + 系统/CPU,再一排胶囊(权限、内存、磁盘、开机、IP);
-/// 2) 实时指标:四块等宽磁贴,CPU 带一分钟曲线,内存/提交带占用条;
-/// 3) 硬件与系统:整机型号、主板、BIOS、显卡、屏幕、电源、时区等静态项;
-/// 4) 网络接口:真网卡在前、虚拟网卡在后,带地址/MAC/网关/DNS;
-/// 5) 存储与进程:左卷占用、中进程内存、右进程 CPU,并排才不浪费横向空间。
+/// 【版面】从上到下四块:
+/// 1) 概览卡:头像 + 机器名 + 系统/CPU + 一排胶囊(权限、内存、磁盘、开机、IP),
+///    连同下面四块实时磁贴(CPU 带一分钟曲线,内存/提交带占用条)装在同一张卡里 ——
+///    「这台机器是谁」与「此刻在干什么」本来就是一件事;
+/// 2) 硬件与系统:「设备」与「系统」两组静态项;
+/// 3) 网络接口:真网卡在前、虚拟网卡在后,两列紧凑摘要,全部明细在「网络设置 → 网卡」;
+/// 4) 存储与进程:左卷占用、中进程内存、右进程 CPU,并排才不浪费横向空间。
 ///
 /// 【取不到就空着】每项独立兜底:网卡读不到不影响 CPU,进程列表不全不影响内存。
+///
+/// 【首帧不阻塞】基础信息在后台线程读,读完再补进页面;读的过程中实时磁贴已在跑。
 /// </summary>
 public partial class VaultView
 {
@@ -36,7 +41,15 @@ public partial class VaultView
 
     private DispatcherTimer? _localTimer;
     private bool _localBusy;
+    private bool _localFactsLoading;
     private LocalFacts? _localFacts;
+
+    // 基础信息读不出来时的原因。留着它就不必每次切回本页都重试一遍。
+    private string? _localFactsError;
+
+    // 每秒重画那几块列表时会先比这一次的内容签名:没变就一根手指都不动。
+    private string _volumeSignature = "";
+    private string _procSignature = "";
 
     // 1 秒刷新的那些格子。页面一切走就置空,迟到的采样结果不再往旧控件上写。
     private TextBlock? _cpuValue;
@@ -64,23 +77,119 @@ public partial class VaultView
         ClearLocalRefs();
 
         // 基础信息不会在运行中变,采一次缓住;切走再回来不必重读注册表。
-        _localFacts ??= LocalProbe.ReadFacts();
-        PageHost.Children.Add(BuildLocalHeroCard(_localFacts));
-        PageHost.Children.Add(BuildLocalLiveSection());
-        PageHost.Children.Add(BuildLocalHardwareCard(_localFacts));
-        PageHost.Children.Add(BuildLocalAdapterCard(_localFacts.Adapters));
+        //
+        // 【首次进来必须走后台】读基础信息要枚举网卡,虚拟网卡与 NDIS 筛选器多的
+        // 机器上一次就是两百毫秒;这一读挂在点击事件的调用栈上,用户看到的就是
+        // 「点一下卡一下」。采不到也不空页:上半交代原因,实时磁贴照常跑。
+        PageHost.Children.Add(BuildLocalOverviewCard(_localFacts, _localFactsError));
+
+        // 下面两块不管读到没有都在位:先占住位置画「正在读取」,补读回来再填内容。
+        // 块数恒为四,页面不会在后台读完的那一瞬间跳一下高度。
+        PageHost.Children.Add(BuildLocalHardwareCard(_localFacts, _localFactsError));
+        PageHost.Children.Add(BuildLocalAdapterCard(_localFacts?.Adapters, _localFactsError));
+
         PageHost.Children.Add(BuildLocalDetailSection());
 
         _cpuHistory.Clear();
         _localProbe.Prime();
         DrawCpuGraph();
         StartLocalSampling();
+
+        RequestLocalFacts(reportError: true);
     }
 
-    // ---- 概览 ----
-
-    private FrameworkElement BuildLocalHeroCard(LocalFacts facts)
+    /// <summary>
+    /// 需要基础信息时调这个:已缓存、正在读、已读过并记下失败原因,都不再发起。
+    ///
+    /// 【启动预热也走这里】「本机」是左栏第二项,点它的概率极高,而这一读要枚举网卡,
+    /// 一次就是两百毫秒 —— 等用户点下去再读,首帧只能先摆「正在读取」再跳成内容。
+    /// 启动时趁空闲读掉,点进来就是完整的一页。预热失败不落痕(reportError: false),
+    /// 真正进页面时还会再试一次,到那时才把失败原因写在页上。
+    /// </summary>
+    private void RequestLocalFacts(bool reportError)
     {
+        if (_localFacts is not null || _localFactsError is not null || _localFactsLoading)
+            return;
+
+        _localFactsLoading = true;
+        _ = LoadLocalFactsAsync(reportError);
+    }
+
+    /// <summary>读一遍基础信息,读完把这一页补全。</summary>
+    private async Task LoadLocalFactsAsync(bool reportError)
+    {
+        try
+        {
+            _localFacts = await Task.Run(LocalProbe.ReadFacts);
+        }
+        catch (Exception ex)
+        {
+            if (reportError)
+                _localFactsError = ex.Message;
+        }
+        finally
+        {
+            _localFactsLoading = false;
+        }
+
+        // 只有拿到结果(或拿到失败原因)才重画;静默失败就保持原样,免得来回重试。
+        // 读完时用户可能已经切走了:那就只把数据收下,不碰别人的页面。
+        if ((_localFacts is not null || _localFactsError is not null)
+            && CurrentSection == VaultSection.Local)
+        {
+            RenderLocalPage();
+        }
+    }
+
+    // ---- 概览 + 实时 ----
+
+    /// <summary>
+    /// 第一张卡:上半「这台机器是谁」,下半「此刻在干什么」。
+    ///
+    /// 【为什么合成一张】原来是两张卡加一个小标题,同一件事被切成两段,
+    /// 中间白耗一圈留白与一个卡片间距;合起来第一屏能一路看到硬件信息。
+    /// </summary>
+    private FrameworkElement BuildLocalOverviewCard(LocalFacts? facts, string? error)
+    {
+        var stack = new StackPanel();
+        stack.Children.Add(BuildLocalIdentity(facts, error));
+
+        var divider = new Border { Height = 1, Margin = new Thickness(0, 14, 0, 12) };
+        divider.SetResourceReference(Border.BackgroundProperty, "LineBrush");
+        stack.Children.Add(divider);
+
+        stack.Children.Add(BuildLocalLiveHead());
+        stack.Children.Add(BuildLocalTiles());
+
+        _localNote = new TextBlock
+        {
+            FontSize = 10.5,
+            Margin = new Thickness(2, 8, 0, 0),
+            Visibility = Visibility.Collapsed,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        _localNote.SetResourceReference(TextBlock.ForegroundProperty, "WarnBrush");
+        stack.Children.Add(_localNote);
+
+        return LocalCard(stack);
+    }
+
+    /// <summary>头像 + 机器名 + 系统/CPU + 一排胶囊。基础信息没到手时只留一句交代。</summary>
+    private FrameworkElement BuildLocalIdentity(LocalFacts? facts, string? error)
+    {
+        if (facts is null)
+        {
+            var hint = new TextBlock
+            {
+                Text = error is null ? "正在读取本机信息…" : $"本机信息读取失败:{error}",
+                FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap,
+            };
+            hint.SetResourceReference(TextBlock.ForegroundProperty,
+                error is null ? "TextDimBrush" : "WarnBrush");
+            return hint;
+        }
+
         var avatar = new Border
         {
             Width = 46,
@@ -155,8 +264,7 @@ public partial class VaultView
         texts.Margin = new Thickness(14, 0, 0, 0);
         Grid.SetColumn(texts, 1);
         grid.Children.Add(texts);
-
-        return LocalCard(grid);
+        return grid;
     }
 
     private static string MachineInitial(string machine) =>
@@ -164,15 +272,13 @@ public partial class VaultView
 
     // ---- 实时指标磁贴 ----
 
-    private FrameworkElement BuildLocalLiveSection()
+    /// <summary>实时那行小标题:一个常亮绿点说明这页在自己动,右边的字交代口径。</summary>
+    private FrameworkElement BuildLocalLiveHead()
     {
-        var section = new StackPanel();
-
-        // 小标题:一个常亮绿点说明这页在自己动,右边的字交代口径。
         var head = new StackPanel
         {
             Orientation = Orientation.Horizontal,
-            Margin = new Thickness(2, 8, 0, 8),
+            Margin = new Thickness(2, 0, 0, 8),
         };
         head.Children.Add(new Ellipse
         {
@@ -200,8 +306,11 @@ public partial class VaultView
         };
         note.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
         head.Children.Add(note);
-        section.Children.Add(head);
+        return head;
+    }
 
+    private FrameworkElement BuildLocalTiles()
+    {
         var tiles = new Grid();
         for (var i = 0; i < 4; i++)
             tiles.ColumnDefinitions.Add(new ColumnDefinition());
@@ -210,19 +319,7 @@ public partial class VaultView
         AddTile(tiles, 1, BuildRamTile());
         AddTile(tiles, 2, BuildNetTile());
         AddTile(tiles, 3, BuildCommitTile());
-        section.Children.Add(tiles);
-
-        _localNote = new TextBlock
-        {
-            FontSize = 10.5,
-            Margin = new Thickness(2, 8, 0, 0),
-            Visibility = Visibility.Collapsed,
-            TextWrapping = TextWrapping.Wrap,
-        };
-        _localNote.SetResourceReference(TextBlock.ForegroundProperty, "WarnBrush");
-        section.Children.Add(_localNote);
-
-        return section;
+        return tiles;
     }
 
     private Border BuildCpuTile()
@@ -321,13 +418,14 @@ public partial class VaultView
     {
         var tile = new Border
         {
-            CornerRadius = new CornerRadius(8),
+            CornerRadius = new CornerRadius(7),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(14, 11, 14, 12),
-            MinHeight = 104,
+            Padding = new Thickness(13, 10, 13, 11),
+            MinHeight = 100,
             Child = content,
         };
-        tile.SetResourceReference(Border.BackgroundProperty, "BgElevBrush");
+        // 磁贴嵌在概览卡里,底色要比卡片深一档才能看出边界。
+        tile.SetResourceReference(Border.BackgroundProperty, "BgInsetBrush");
         tile.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
         return tile;
     }
@@ -368,34 +466,64 @@ public partial class VaultView
 
     // ---- 硬件与系统 ----
 
-    private FrameworkElement BuildLocalHardwareCard(LocalFacts facts)
+    /// <summary>
+    /// 硬件与系统分两组:「设备」是这台机器长得什么样,「系统」是装了什么、什么时候装的。
+    /// 一两行不变的小标题比把它们混在一只 WrapPanel 里更好找。
+    /// </summary>
+    private FrameworkElement BuildLocalHardwareCard(LocalFacts? facts, string? error)
     {
         var stack = new StackPanel();
         stack.Children.Add(CardHeader("硬件与系统"));
 
-        var wrap = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
-        AddFact(wrap, "整机型号", Fallback(facts.SystemModel));
-        AddFact(wrap, "主板", Fallback(facts.Board));
-        AddFact(wrap, "BIOS", Fallback(facts.Bios));
-        AddFact(wrap, "显卡", Fallback(facts.Gpu));
-        AddFact(wrap, "处理器", Fallback(facts.Cpu));
-        AddFact(wrap, "核心",
+        if (facts is null)
+        {
+            stack.Children.Add(FactLine(
+                error is null ? "正在读取本机信息…" : "读取失败:" + error,
+                error is null ? "TextFaintBrush" : "WarnBrush"));
+            return LocalCard(stack);
+        }
+
+        stack.Children.Add(GroupCaption("设备"));
+        var device = new WrapPanel { Margin = new Thickness(0, 4, 0, 2) };
+        AddFact(device, "整机型号", Fallback(facts.SystemModel));
+        AddFact(device, "主板", Fallback(facts.Board));
+        AddFact(device, "BIOS", Fallback(facts.Bios));
+        AddFact(device, "显卡", Fallback(facts.Gpu));
+        AddFact(device, "处理器", Fallback(facts.Cpu));
+        AddFact(device, "核心",
             $"{facts.PhysicalCores} 物理 / {facts.Cores} 线程" +
             (facts.CpuMhz > 0 ? $" · {facts.CpuMhz / 1000.0:0.0#} GHz" : ""));
-        AddFact(wrap, "屏幕", facts.ScreenWidth > 0
+        AddFact(device, "屏幕", facts.ScreenWidth > 0
             ? $"{facts.ScreenWidth} × {facts.ScreenHeight} · {facts.Dpi * 100 / 96}%"
             : "—");
-        AddFact(wrap, "电源", PowerText(facts));
-        AddFact(wrap, "系统安装", facts.InstalledAt?.ToString("yyyy-MM-dd") ?? "—");
-        AddFact(wrap, "启动时间", facts.BootAt.ToString("MM-dd HH:mm"));
-        AddFact(wrap, "时区", Fallback(facts.TimeZone));
-        AddFact(wrap, "语言", Fallback(facts.Culture));
-        AddFact(wrap, "架构", Fallback(facts.Arch));
-        AddFact(wrap, "运行库", Fallback(facts.Runtime));
-        AddFact(wrap, "系统目录", Environment.SystemDirectory);
-        stack.Children.Add(wrap);
+        AddFact(device, "电源", PowerText(facts));
+        stack.Children.Add(device);
+
+        stack.Children.Add(GroupCaption("系统"));
+        var system = new WrapPanel { Margin = new Thickness(0, 4, 0, 2) };
+        AddFact(system, "系统安装", facts.InstalledAt?.ToString("yyyy-MM-dd") ?? "—");
+        AddFact(system, "启动时间", facts.BootAt.ToString("MM-dd HH:mm"));
+        AddFact(system, "时区", Fallback(facts.TimeZone));
+        AddFact(system, "语言", Fallback(facts.Culture));
+        AddFact(system, "架构", Fallback(facts.Arch));
+        AddFact(system, "运行库", Fallback(facts.Runtime));
+        AddFact(system, "系统目录", Environment.SystemDirectory);
+        stack.Children.Add(system);
 
         return LocalCard(stack);
+    }
+
+    private static TextBlock GroupCaption(string text)
+    {
+        var caption = new TextBlock
+        {
+            Text = text,
+            FontSize = 10.5,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 10, 0, 0),
+        };
+        caption.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        return caption;
     }
 
     /// <summary>一个字段块:小标题在上、值在下。宽度固定,靠 WrapPanel 自动换行。</summary>
@@ -413,7 +541,7 @@ public partial class VaultView
         };
         text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
 
-        var cell = new StackPanel { Width = 246, Margin = new Thickness(0, 0, 18, 12) };
+        var cell = new StackPanel { Width = 236, Margin = new Thickness(0, 0, 16, 10) };
         cell.Children.Add(caption);
         cell.Children.Add(text);
         wrap.Children.Add(cell);
@@ -432,17 +560,27 @@ public partial class VaultView
 
     // ---- 网络接口 ----
 
-    private FrameworkElement BuildLocalAdapterCard(IReadOnlyList<AdapterInfo> adapters)
+    private FrameworkElement BuildLocalAdapterCard(IReadOnlyList<AdapterInfo>? adapters, string? error)
     {
+        const int shown = 6;
+        var stack = new StackPanel();
+
+        if (adapters is null)
+        {
+            stack.Children.Add(CardHeader("网络接口"));
+            stack.Children.Add(FactLine(
+                error is null ? "正在读取网卡…" : "读取失败:" + error,
+                error is null ? "TextFaintBrush" : "WarnBrush"));
+            return LocalCard(stack);
+        }
+
         // 采集层已把 NDIS 筛选器/协议驱动滤掉,剩下的真实+虚拟网卡通常十几条。
-        // 上限 16 只是兜底:虚拟机开得多的机器可能会更多,截掉的都是排在最后的。
-        const int shown = 16;
+        // 本页只摆摘要:六块足够看清「这台机器从哪儿上网」,全部明细与启停都在网络设置页。
         var visible = adapters.Take(shown).ToList();
         var note = adapters.Count > visible.Count
             ? $"{adapters.Count} 个 · 显示前 {visible.Count}"
             : adapters.Count > 0 ? $"{adapters.Count} 个适配器" : null;
 
-        var stack = new StackPanel();
         stack.Children.Add(CardHeader("网络接口", note));
 
         if (visible.Count == 0)
@@ -451,14 +589,24 @@ public partial class VaultView
             return LocalCard(stack);
         }
 
-        var wrap = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        // 两列均匀铺开。原来每块卡死 520 宽:窗口一窄就一行一块,
+        // 十几块网卡能把整页撑成一米长,而它们的信息量并不值那么多高度。
+        var grid = new UniformGrid { Columns = 2, Margin = new Thickness(0, 6, 0, 0) };
         foreach (var adapter in visible)
-            wrap.Children.Add(BuildAdapterBlock(adapter));
-        stack.Children.Add(wrap);
+            grid.Children.Add(BuildAdapterBlock(adapter));
+        stack.Children.Add(grid);
+
+        if (adapters.Count > visible.Count)
+        {
+            stack.Children.Add(FactLine(
+                $"还有 {adapters.Count - visible.Count} 个未列出，到「网络设置 → 网卡」看全部与启停。",
+                "TextFaintBrush"));
+        }
 
         return LocalCard(stack);
     }
 
+    /// <summary>一块网卡占两行:名称+状态、地址。宽的一律截断,不在卡内绕行。</summary>
     private FrameworkElement BuildAdapterBlock(AdapterInfo adapter)
     {
         var dot = new Ellipse
@@ -483,7 +631,7 @@ public partial class VaultView
             Text = BuildAdapterMeta(adapter),
             FontSize = 10.5,
             Margin = new Thickness(0, 2, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
         };
         meta.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
 
@@ -493,7 +641,7 @@ public partial class VaultView
             FontFamily = (FontFamily)FindResource("MonoFont"),
             FontSize = 10.5,
             Margin = new Thickness(0, 3, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
         };
         detail.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
 
@@ -509,7 +657,7 @@ public partial class VaultView
         Grid.SetColumn(texts, 1);
         row.Children.Add(texts);
 
-        return new StackPanel { Width = 520, Margin = new Thickness(0, 0, 24, 14), Children = { row } };
+        return new Border { Margin = new Thickness(0, 0, 20, 12), Child = row };
     }
 
     private static string BuildAdapterMeta(AdapterInfo adapter)
@@ -654,6 +802,15 @@ public partial class VaultView
         if (_volumeHost is null)
             return;
 
+        // 卷的占用几秒才动一下:内容没变就整块留着,别每秒拆一次控件树。
+        var signature = new StringBuilder(volumes.Count * 24);
+        foreach (var volume in volumes)
+            signature.Append(volume.Label).Append('|').Append(volume.Total).Append('|').Append(volume.Free);
+        var key = signature.ToString();
+        if (key == _volumeSignature)
+            return;
+
+        _volumeSignature = key;
         _volumeHost.Children.Clear();
         if (volumes.Count == 0)
         {
@@ -746,6 +903,19 @@ public partial class VaultView
         if (_procHost is null || _procCpuHost is null)
             return;
 
+        // 主榜每拍都在换名字,但跑安静时也可能连着几拍一样:一样就不重建。
+        var signature = new StringBuilder(count * 8 + topMemory.Count * 24 + topCpu.Count * 24);
+        signature.Append(count).Append('|').Append(threads).Append('|').Append(handles);
+        foreach (var process in topMemory)
+            signature.Append('|').Append(process.Name).Append(',').Append(process.WorkingSet);
+        signature.Append('#');
+        foreach (var process in topCpu)
+            signature.Append('|').Append(process.Name).Append(',').Append(process.Percent);
+        var key = signature.ToString();
+        if (key == _procSignature)
+            return;
+
+        _procSignature = key;
         _procHost.Children.Clear();
         _procCpuHost.Children.Clear();
 
@@ -1057,6 +1227,7 @@ public partial class VaultView
         var bar = new LocalBar();
         bar.Track.ColumnDefinitions.Add(bar.On);
         bar.Track.ColumnDefinitions.Add(bar.Off);
+        bar.BrushKey = "AccentBrush";
         bar.Fill.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
         Grid.SetColumn(bar.Fill, 0);
         bar.Track.Children.Add(bar.Fill);
@@ -1072,6 +1243,12 @@ public partial class VaultView
         var on = Math.Clamp(percent, 0, 100);
         bar.On.Width = new GridLength(Math.Max(on, 0.01), GridUnitType.Star);
         bar.Off.Width = new GridLength(Math.Max(100 - on, 0.01), GridUnitType.Star);
+
+        // 颜色没变就不重新查资源:这一行每秒都要跑,资源引用解析不便宜。
+        if (bar.BrushKey == brush)
+            return;
+
+        bar.BrushKey = brush;
         bar.Fill.SetResourceReference(Border.BackgroundProperty, brush);
     }
 
@@ -1095,6 +1272,10 @@ public partial class VaultView
         _procSummary = null;
         _procHost = null;
         _procCpuHost = null;
+
+        // 控件都换了一批,签名自然作废 —— 不清的话新卡片会以为「内容没变」而不填。
+        _volumeSignature = "";
+        _procSignature = "";
     }
 
     /// <summary>一条指标的底槽 + 填充。两段列宽由 <see cref="SetBar"/> 改。</summary>
@@ -1111,5 +1292,8 @@ public partial class VaultView
         public ColumnDefinition Off { get; } = new();
 
         public Border Fill { get; } = new() { CornerRadius = new CornerRadius(2.5) };
+
+        /// <summary>当前填色用的资源键。颜色没变就不重新查资源。</summary>
+        public string BrushKey { get; set; } = "";
     }
 }

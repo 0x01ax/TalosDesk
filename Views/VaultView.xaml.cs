@@ -6,6 +6,7 @@ using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using TalosDesk.Hosts;
 using TalosDesk.Tunnel;
 using Path = System.Windows.Shapes.Path;
@@ -60,6 +61,10 @@ public partial class VaultView : UserControl
     {
         InitializeComponent();
         Select(VaultSection.Monitor);
+
+        // 「本机」页的基础信息(注册表 + 网卡枚举)先趁空闲在后台读好:
+        // 第一次点进去就是完整的一页,不用先看着「正在读取」。
+        RequestLocalFacts(reportError: false);
 
         // 转发隧道在后台建连/断开,状态回来说不准用户正停在这一页,统一由它重画。
         ForwardRunner.Instance.Changed += OnForwardStateChanged;
@@ -118,6 +123,9 @@ public partial class VaultView : UserControl
                 RenderForwardsPage();
                 break;
         }
+
+        // 上一页滚到一半的位置带不过来:新页面从头看。
+        PageScroll.ScrollToTop();
     }
 
     // ---- 工具栏 ----
@@ -159,7 +167,8 @@ public partial class VaultView : UserControl
         else if (CurrentSection == VaultSection.NetworkSettings)
         {
             // 路由/网卡是外部状态:别处(手动改、其它软件)也可能变,给一个显式重读。
-            right.Children.Add(BuildGhostButton("刷新", RenderNetworkSettingsPage));
+            // 这里必须走 ReloadNetworkSettings —— 它会把三份缓存一起作废,直接重画只是拿旧数据再画一遍。
+            right.Children.Add(BuildGhostButton("刷新", ReloadNetworkSettings));
         }
         else if (CurrentSection == VaultSection.PortForwarding)
         {
@@ -357,6 +366,48 @@ public partial class VaultView : UserControl
     }
 
     // ---- 通用页面件 ----
+
+    // 页面顶部的一句回执:亮几秒自己退场,不长期占着版面。
+    private TextBlock? _pageFlash;
+    private DispatcherTimer? _pageFlashTimer;
+
+    /// <summary>在页面最上方闪一条操作回执:成功/中性 3 秒,失败 8 秒,到点自己消失。</summary>
+    private void ShowPageFlash(string text, bool? ok)
+    {
+        HidePageFlash();
+
+        _pageFlash = new TextBlock
+        {
+            Text = text,
+            FontSize = 11,
+            Margin = new Thickness(2, 0, 0, 10),
+            TextWrapping = TextWrapping.Wrap,
+        };
+        _pageFlash.SetResourceReference(TextBlock.ForegroundProperty,
+            ok switch { true => "OkBrush", false => "DangerBrush", null => "TextDimBrush" });
+        PageHost.Children.Insert(0, _pageFlash);
+
+        if (_pageFlashTimer is null)
+        {
+            _pageFlashTimer = new DispatcherTimer(DispatcherPriority.Background);
+            _pageFlashTimer.Tick += (_, _) => HidePageFlash();
+        }
+
+        _pageFlashTimer.Stop();
+        _pageFlashTimer.Interval = TimeSpan.FromSeconds(ok == false ? 8 : 3);
+        _pageFlashTimer.Start();
+    }
+
+    private void HidePageFlash()
+    {
+        _pageFlashTimer?.Stop();
+        if (_pageFlash is null)
+            return;
+
+        // 页面重画时回执已经跟着摘掉了,Remove 一次不存在的子项没有副作用。
+        PageHost.Children.Remove(_pageFlash);
+        _pageFlash = null;
+    }
 
     private void RenderPlaceholder(string title, string detail)
     {

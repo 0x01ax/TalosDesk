@@ -52,7 +52,12 @@ public sealed record SystemProxyState(bool Enabled, string Server, string Bypass
 /// <summary>一条外部命令的执行结果。失败时 Output 里是原样回显,便于把 netsh 的话直接贴给用户。</summary>
 public readonly record struct CommandResult(bool Ok, string Output)
 {
+    /// <summary>用户在那张系统授权框上点了「否」。它不是失败,页面应当中性回显。</summary>
+    public bool Canceled { get; init; }
+
     public static CommandResult Fail(string message) => new(false, message);
+
+    public static CommandResult Denied() => new(false, "已取消管理员授权") { Canceled = true };
 
     /// <summary>取回显里第一行非空内容,弹提示时不至于糊一屏。</summary>
     public string Summary()
@@ -78,7 +83,8 @@ public readonly record struct CommandResult(bool Ok, string Output)
 /// 人话错误 —— 失败时直接把那一句贴给用户,比翻译 NTSTATUS 强。
 ///
 /// 【写操作需要管理员】路由增删、网卡启停、改地址/ DNS 都要提权。
-/// 未提权时页面把按钮置灰并说明原因,不弹 UAC、不偷偷重启应用。
+/// 未提权时按钮照常可点,点下去由 ElevatedNet 起一次管理员助手执行这一批命令:
+/// 用户在 UAC 框上确认即可,主进程与会话都不重启。
 ///
 /// 【系统代理是例外】它就在 HKCU 里,普通权限即可写;改完调 InternetSetOption
 /// 通知 WinINET 重新读取,浏览器与大多数程序立刻生效。
@@ -167,17 +173,18 @@ public static class HostNetwork
             .ToList();
     }
 
-    /// <summary>加一条路由。mask 传点分或前缀长度都认。</summary>
-    public static CommandResult AddRoute(string destination, string mask, string gateway, int metric, bool persistent)
+    /// <summary>加一条路由。mask 传点分或前缀长度都认。未提权时会请求一次管理员授权。</summary>
+    public static Task<CommandResult> AddRouteAsync(string destination, string mask, string gateway, int metric,
+        bool persistent)
     {
         if (!IsIPv4(destination))
-            return CommandResult.Fail("目的地址不是合法的 IPv4");
+            return Task.FromResult(CommandResult.Fail("目的地址不是合法的 IPv4"));
         if (!TryNormalizeMask(mask, out var normalizedMask))
-            return CommandResult.Fail("掩码要写 255.255.255.0 这样的点分,或 0~32 的前缀长度");
+            return Task.FromResult(CommandResult.Fail("掩码要写 255.255.255.0 这样的点分,或 0~32 的前缀长度"));
         if (!IsIPv4(gateway))
-            return CommandResult.Fail("网关不是合法的 IPv4");
+            return Task.FromResult(CommandResult.Fail("网关不是合法的 IPv4"));
         if (metric is < 1 or > 9999)
-            return CommandResult.Fail("跃点数应在 1~9999 之间");
+            return Task.FromResult(CommandResult.Fail("跃点数应在 1~9999 之间"));
 
         var args = new List<string>();
         if (persistent)
@@ -187,19 +194,19 @@ public static class HostNetwork
             "add", destination.Trim(), "mask", normalizedMask, gateway.Trim(),
             "metric", metric.ToString(CultureInfo.InvariantCulture),
         });
-        return Run("route", args.ToArray());
+        return ElevatedNet.RunAsync(new[] { new ElevCommand("route", args.ToArray()) });
     }
 
     /// <summary>删一条路由。直连路由由系统维护,这里直接拒绝并说明原因。</summary>
-    public static CommandResult DeleteRoute(RouteRow route)
+    public static Task<CommandResult> DeleteRouteAsync(RouteRow route)
     {
         if (route.OnLink)
-            return CommandResult.Fail("直连路由由系统按网卡地址维护,删掉也会自动加回来");
+            return Task.FromResult(CommandResult.Fail("直连路由由系统按网卡地址维护,删掉也会自动加回来"));
 
         var args = new List<string> { "delete", route.Destination, "mask", route.Mask };
         if (route.Gateway.Length > 0)
             args.Add(route.Gateway);
-        return Run("route", args.ToArray());
+        return ElevatedNet.RunAsync(new[] { new ElevCommand("route", args.ToArray()) });
     }
 
     // ---- 网卡 ----
@@ -289,28 +296,35 @@ public static class HostNetwork
     }
 
     /// <summary>启用 / 禁用一块网卡。禁用会立刻断开这块卡上的连接。</summary>
-    public static CommandResult SetAdapterEnabled(string name, bool enable) =>
-        Run("netsh", "interface", "set", "interface", $"name={name}", enable ? "admin=enable" : "admin=disable");
+    public static Task<CommandResult> SetAdapterEnabledAsync(string name, bool enable) =>
+        ElevatedNet.RunAsync(new[]
+        {
+            new ElevCommand("netsh", new[]
+            {
+                "interface", "set", "interface", $"name={name}", enable ? "admin=enable" : "admin=disable",
+            }),
+        });
 
-    /// <summary>地址与 DNS 都改回自动获取。</summary>
-    public static CommandResult SetDhcp(string name)
-    {
-        var address = Run("netsh", "interface", "ipv4", "set", "address", $"name={name}", "source=dhcp");
-        if (!address.Ok)
-            return address;
-
-        return Run("netsh", "interface", "ipv4", "set", "dnsservers", $"name={name}", "source=dhcp");
-    }
+    /// <summary>地址与 DNS 都改回自动获取。两条命令一次授权、按顺序跑,前一条失败就不动 DNS。</summary>
+    public static Task<CommandResult> SetDhcpAsync(string name) =>
+        ElevatedNet.RunAsync(new[]
+        {
+            new ElevCommand("netsh", new[] { "interface", "ipv4", "set", "address", $"name={name}", "source=dhcp" }),
+            new ElevCommand("netsh", new[]
+            {
+                "interface", "ipv4", "set", "dnsservers", $"name={name}", "source=dhcp",
+            }),
+        });
 
     /// <summary>改静态地址。网关留空表示只配地址不配默认网关。</summary>
-    public static CommandResult SetStaticAddress(string name, string ipv4, string mask, string gateway)
+    public static Task<CommandResult> SetStaticAddressAsync(string name, string ipv4, string mask, string gateway)
     {
         if (!IsIPv4(ipv4))
-            return CommandResult.Fail("地址不是合法的 IPv4");
+            return Task.FromResult(CommandResult.Fail("地址不是合法的 IPv4"));
         if (!TryNormalizeMask(mask, out var normalizedMask))
-            return CommandResult.Fail("掩码要写 255.255.255.0 这样的点分,或 0~32 的前缀长度");
+            return Task.FromResult(CommandResult.Fail("掩码要写 255.255.255.0 这样的点分,或 0~32 的前缀长度"));
         if (gateway.Length > 0 && !IsIPv4(gateway))
-            return CommandResult.Fail("网关不是合法的 IPv4");
+            return Task.FromResult(CommandResult.Fail("网关不是合法的 IPv4"));
 
         var args = new List<string>
         {
@@ -323,14 +337,22 @@ public static class HostNetwork
             args.Add("gwmetric=1");
         }
 
-        return Run("netsh", args.ToArray());
+        return ElevatedNet.RunAsync(new[] { new ElevCommand("netsh", args.ToArray()) });
     }
 
-    /// <summary>改 DNS。servers 给空数组 = 回到自动获取。</summary>
-    public static CommandResult SetDns(string name, IReadOnlyList<string> servers)
+    /// <summary>改 DNS。servers 给空数组 = 回到自动获取。多条 DNS 也是一次授权、按序执行。</summary>
+    public static async Task<CommandResult> SetDnsAsync(string name, IReadOnlyList<string> servers)
     {
         if (servers.Count == 0)
-            return Run("netsh", "interface", "ipv4", "set", "dnsservers", $"name={name}", "source=dhcp");
+        {
+            return await ElevatedNet.RunAsync(new[]
+            {
+                new ElevCommand("netsh", new[]
+                {
+                    "interface", "ipv4", "set", "dnsservers", $"name={name}", "source=dhcp",
+                }),
+            });
+        }
 
         foreach (var server in servers)
         {
@@ -338,20 +360,25 @@ public static class HostNetwork
                 return CommandResult.Fail($"DNS「{server}」不是合法的 IPv4");
         }
 
-        var primary = Run("netsh", "interface", "ipv4", "set", "dnsservers",
-            $"name={name}", "source=static", $"address={servers[0].Trim()}", "register=primary");
-        if (!primary.Ok)
-            return primary;
-
+        var commands = new List<ElevCommand>
+        {
+            new("netsh", new[]
+            {
+                "interface", "ipv4", "set", "dnsservers", $"name={name}",
+                "source=static", $"address={servers[0].Trim()}", "register=primary",
+            }),
+        };
         for (var i = 1; i < servers.Count; i++)
         {
-            var extra = Run("netsh", "interface", "ipv4", "add", "dnsservers",
-                $"name={name}", $"address={servers[i].Trim()}", $"index={i + 1}");
-            if (!extra.Ok)
-                return extra;
+            commands.Add(new ElevCommand("netsh", new[]
+            {
+                "interface", "ipv4", "add", "dnsservers", $"name={name}",
+                $"address={servers[i].Trim()}", $"index={i + 1}",
+            }));
         }
 
-        return new CommandResult(true, "DNS 已更新");
+        var result = await ElevatedNet.RunAsync(commands);
+        return result.Ok ? new CommandResult(true, "DNS 已更新") : result;
     }
 
     // ---- 系统代理 ----
@@ -562,8 +589,9 @@ public static class HostNetwork
     /// <summary>
     /// 跑一条系统命令。stdout / stderr 异步读,避免管道写满后双方互等;
     /// 15 秒还没退出就当它卡住,杀掉并按失败返回。
+    /// 管理员助手(ElevatedNet)也走这里,提权前后是同一套超时与代码页解码。
     /// </summary>
-    private static CommandResult Run(string file, params string[] args)
+    internal static CommandResult Run(string file, params string[] args)
     {
         try
         {

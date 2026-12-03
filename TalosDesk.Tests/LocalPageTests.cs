@@ -43,8 +43,9 @@ public class LocalPageTests
         view.ShowSection(VaultSection.Local);
         Assert.Equal(VaultSection.Local, view.CurrentSection);
 
-        // 概览 / 实时指标 / 硬件与系统 / 网络接口 / 存储与进程:五块都得上,不能因为某项采不到而整页空掉。
-        Assert.Equal(5, view.PageHost.Children.Count);
+        // 概览(含实时指标) / 硬件与系统 / 网络接口 / 存储与进程:四块都得上,不能因为某项采不到而整页空掉。
+        // 基础信息是后台读的,首帧只有概览卡与实时指标,块数不随读取快慢变。
+        Assert.Equal(4, view.PageHost.Children.Count);
 
         // 切走 = 停表。这里不跑消息泵,只要不抛就说明停止路径没踩到空引用。
         view.ShowSection(VaultSection.Logs);
