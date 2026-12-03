@@ -22,7 +22,15 @@ namespace TalosDesk.Views;
 public enum VaultSection
 {
     Monitor,
+
+    /// <summary>本机:这台机器自己的基础信息与实时指标(数据源是系统 API,不是 SSH)。</summary>
+    Local,
+
     NetworkDiagnostics,
+
+    /// <summary>网络设置:路由、网卡启停与地址、系统代理。写操作需要管理员(系统代理除外)。</summary>
+    NetworkSettings,
+
     Keys,
     ProxySettings,
     PortForwarding,
@@ -72,6 +80,9 @@ public partial class VaultView : UserControl
 
     private void Select(VaultSection section)
     {
+        // 本机页开着 1 秒的采样表:切页先停,免得走了之后还在后台采、还在写已经摘掉的控件。
+        StopLocalSampling();
+
         CurrentSection = section;
 
         BuildToolbar();
@@ -88,8 +99,14 @@ public partial class VaultView : UserControl
             case VaultSection.Monitor:
                 RenderMonitorPage();
                 break;
+            case VaultSection.Local:
+                RenderLocalPage();
+                break;
             case VaultSection.NetworkDiagnostics:
                 PageHost.Children.Add(new NetworkDiagnosticsView());
+                break;
+            case VaultSection.NetworkSettings:
+                RenderNetworkSettingsPage();
                 break;
             case VaultSection.Keys:
                 RenderKeysPage();
@@ -138,6 +155,11 @@ public partial class VaultView : UserControl
         {
             AddCountPill(left, KeyStore.Instance.Keys.Count);
             right.Children.Add(BuildPrimaryButton("登记私钥", "IconKey", AddKey));
+        }
+        else if (CurrentSection == VaultSection.NetworkSettings)
+        {
+            // 路由/网卡是外部状态:别处(手动改、其它软件)也可能变,给一个显式重读。
+            right.Children.Add(BuildGhostButton("刷新", RenderNetworkSettingsPage));
         }
         else if (CurrentSection == VaultSection.PortForwarding)
         {

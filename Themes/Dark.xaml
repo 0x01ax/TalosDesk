@@ -352,6 +352,8 @@
     <!-- 图标用几何画,不引图标库。统一 16x16 线框,描边 1.3,和文字同色系。 -->
     <Geometry x:Key="IconHosts">M2,3.5 H14 V7 H2 Z M2,9 H14 V12.5 H2 Z</Geometry>
     <Geometry x:Key="IconMonitor">M2,13 A7,7 0 1 1 14,13 M8,13 L11,6.5 M8,13 L5.2,7.6</Geometry>
+    <!-- 本机:一块屏幕 + 底座。和监控(仪表盘)区分开,那个是看远端,这个是看自己。 -->
+    <Geometry x:Key="IconSystem">M2,3 H14 V10.5 H2 Z M5.5,13 H10.5 M8,10.5 V13</Geometry>
     <Geometry x:Key="IconKey">M5.5,8 A2.5,2.5 0 1 0 5.5,3 A2.5,2.5 0 1 0 5.5,8 M8,5.5 H14 M11.5,5.5 V8 M13.5,5.5 V7.4</Geometry>
     <!-- 键盘轮廓 + 三键:工具栏「远程按键」下拉的图标(发 CAD 等组合键)。 -->
     <Geometry x:Key="IconCad">M2,4.5 H14 V11.5 H2 Z M4.5,7 H5.5 M7.5,7 H8.5 M10.5,7 H11.5 M5,9.5 H11</Geometry>
