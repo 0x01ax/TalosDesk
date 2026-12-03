@@ -35,6 +35,75 @@ public class PingProbeTests
     private static PingSample NoReply() =>
         new(Target, IPStatus.TimedOut, 0, 0, PingProbe.PayloadBytes);
 
+    /// <summary>同步收账的进度实现:Progress&lt;T&gt; 会往消息泵上抛,单测里等不到。</summary>
+    private sealed class ListProgress : IProgress<PingSample>
+    {
+        public List<PingSample> Items { get; } = new();
+
+        public void Report(PingSample value) => Items.Add(value);
+    }
+
+    [Fact]
+    public async Task ZeroCountKeepsPingingUntilCancelled()
+    {
+        using var cts = new CancellationTokenSource();
+        var progress = new ListProgress();
+        var sends = 0;
+
+        // 0 = 一直 ping:第三包投完后模拟用户点「取消」,已经收到的包必须留在结果里。
+        var result = await PingProbe.RunAsync(
+            "example.test", PingProbe.UnlimitedCount, NetworkProbe.DefaultTimeoutMs, cts.Token,
+            Resolver,
+            (_, _, _) =>
+            {
+                sends++;
+                if (sends == 3)
+                    cts.Cancel();
+                return Task.FromResult(Reply(10));
+            },
+            unlimitedInterval: TimeSpan.Zero,
+            progress: progress);
+
+        Assert.Equal(PingProbeStatus.Succeeded, result.Status);
+        Assert.Equal(3, result.Count);
+        Assert.Equal(3, result.Received);
+        Assert.Equal(0, result.Lost);
+        Assert.Equal(3, progress.Items.Count);
+        Assert.Contains("数据包: 已发送 = 3,已接收 = 3,丢失 = 0 (0% 丢失)", result.RawText());
+    }
+
+    [Fact]
+    public async Task UnlimitedCancelledOnFirstPacketSendsNothing()
+    {
+        using var cts = new CancellationTokenSource();
+
+        var result = await PingProbe.RunAsync(
+            "example.test", PingProbe.UnlimitedCount, NetworkProbe.DefaultTimeoutMs, cts.Token,
+            Resolver,
+            async (_, _, ct) =>
+            {
+                await Task.Yield();
+                cts.Cancel();
+                throw new OperationCanceledException(ct);
+            },
+            unlimitedInterval: TimeSpan.Zero);
+
+        Assert.Empty(result.Samples);
+        Assert.Equal(0, result.Count);
+        Assert.Contains("还没有发出数据包", result.RawText());
+    }
+
+    [Fact]
+    public async Task CountAboveLimitIsClampedToMax()
+    {
+        var result = await PingProbe.RunAsync(
+            "example.test", PingProbe.MaxCount + 1, NetworkProbe.DefaultTimeoutMs, CancellationToken.None,
+            Resolver, Scripted(() => Reply(1)));
+
+        Assert.Equal(PingProbe.MaxCount, result.Count);
+        Assert.Equal(PingProbe.MaxCount, result.Samples.Count);
+    }
+
     [Fact]
     public async Task FullRepliesPrintEchoAndStatistics()
     {

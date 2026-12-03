@@ -19,22 +19,33 @@ public static class PingProbe
     // 和 Windows ping -l 的上限一致:65500 字节 ICMP 载荷 + 28 字节 IP/ICMP 头仍在 65535 以内。
     public const int MaxPayloadBytes = 65500;
 
-    private const int MaxCount = 10;
+    /// <summary>次数上限:再往上就不是探针,是压测了。</summary>
+    public const int MaxCount = 9999;
+
+    /// <summary>次数填 0 = 不限次数:一直 ping,直到用户点「取消」。</summary>
+    public const int UnlimitedCount = 0;
+
+    /// <summary>一直 ping 时两包之间的间隔:和系统 ping -t 一样每秒一包,不刷屏也不打满链路。</summary>
+    public const int UnlimitedIntervalMs = 1000;
 
     // Windows ping 的载荷是 32 个字母 a,这里照着来,报文长度才对得上。
     private const byte PayloadByte = 0x61;
 
     /// <param name="payloadBytes">每包载荷字节数,默认和 Windows ping 一样 32。</param>
+    /// <param name="progress">逐包回报:填 0 一直 ping 时靠它把每一包即时写进结果卡。</param>
     public static Task<PingProbeResult> RunAsync(
         string host,
         int count = DefaultCount,
         int timeoutMs = NetworkProbe.DefaultTimeoutMs,
         int payloadBytes = PayloadBytes,
-        CancellationToken ct = default) =>
+        CancellationToken ct = default,
+        IProgress<PingSample>? progress = null) =>
         RunAsync(host, count, timeoutMs, ct, Dns.GetHostAddressesAsync,
-            (address, timeout, token) => SendPingAsync(address, timeout, payloadBytes, token), payloadBytes);
+            (address, timeout, token) => SendPingAsync(address, timeout, payloadBytes, token),
+            payloadBytes, progress: progress);
 
     /// <summary>可注入解析器与发包器:单测不碰真实网络。载荷大小放在最后,默认就是 32。</summary>
+    /// <param name="unlimitedInterval">一直 ping 的包间隔;单测传零,免得真等一秒。</param>
     internal static async Task<PingProbeResult> RunAsync(
         string host,
         int count,
@@ -42,19 +53,28 @@ public static class PingProbe
         CancellationToken ct,
         Func<string, CancellationToken, Task<IPAddress[]>> resolver,
         Func<IPAddress, int, CancellationToken, Task<PingSample>> sampler,
-        int payloadBytes = PayloadBytes)
+        int payloadBytes = PayloadBytes,
+        TimeSpan? unlimitedInterval = null,
+        IProgress<PingSample>? progress = null)
     {
         var normalizedHost = NetworkProbe.NormalizeHost(host);
         ArgumentNullException.ThrowIfNull(resolver);
         ArgumentNullException.ThrowIfNull(sampler);
 
-        count = Math.Clamp(count, 1, MaxCount);
+        var unlimited = count == UnlimitedCount;
+        if (!unlimited)
+            count = Math.Clamp(count, 1, MaxCount);
+
+        var interval = unlimitedInterval ?? TimeSpan.FromMilliseconds(UnlimitedIntervalMs);
         payloadBytes = Math.Clamp(payloadBytes, 0, MaxPayloadBytes);
         var perPacketTimeout = Math.Clamp(timeoutMs, NetworkProbe.MinTimeoutMs, NetworkProbe.MaxTimeoutMs);
         var started = Stopwatch.StartNew();
 
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(perPacketTimeout * count + 500);
+
+        // 一直 ping 没有总时长:只有用户点取消才停,别给它设一个跑完的期限。
+        if (!unlimited)
+            budget.CancelAfter(perPacketTimeout * count + 500);
 
         DnsProbeResult dns;
         try
@@ -86,30 +106,57 @@ public static class PingProbe
         var target = dns.Addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
                      ?? dns.Addresses[0];
 
-        var samples = new List<PingSample>(count);
-        for (var i = 0; i < count; i++)
+        var samples = new List<PingSample>();
+        while (unlimited || samples.Count < count)
         {
+            // 一直 ping 按系统 ping 的节奏一秒一包;睡觉期间被取消就直接收尾,
+            // 已经收到的包不丢 —— 那正是用户点取消后要看的东西。
+            if (unlimited && samples.Count > 0)
+            {
+                try
+                {
+                    await Task.Delay(interval, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+
+            var token = unlimited ? ct : budget.Token;
             try
             {
-                samples.Add(await sampler(target, perPacketTimeout, budget.Token).ConfigureAwait(false));
+                samples.Add(await sampler(target, perPacketTimeout, token).ConfigureAwait(false));
+                progress?.Report(samples[^1]);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                throw;
+                if (!unlimited)
+                    throw;
+
+                // 一直 ping 的取消是正常收尾,不是失败。
+                break;
             }
             catch (OperationCanceledException)
             {
-                samples.Add(new PingSample(target, IPStatus.TimedOut, 0, 0, payloadBytes, "等待回包超时。"));
+                var timeoutSample = new PingSample(target, IPStatus.TimedOut, 0, 0, payloadBytes, "等待回包超时。");
+                samples.Add(timeoutSample);
+                progress?.Report(timeoutSample);
                 break;
             }
             catch (Exception ex)
             {
-                samples.Add(new PingSample(target, IPStatus.Unknown, 0, 0, payloadBytes, ex.Message));
+                var failed = new PingSample(target, IPStatus.Unknown, 0, 0, payloadBytes, ex.Message);
+                samples.Add(failed);
+                progress?.Report(failed);
                 break;
             }
         }
 
         started.Stop();
+
+        // 一直 ping 的「次数」就是实际发出去的包数:统计与丢包百分比都得按它算。
+        var sent = unlimited ? samples.Count : count;
 
         var received = samples.Count(s => s.Status == IPStatus.Success);
         var status = received == 0
@@ -121,7 +168,7 @@ public static class PingProbe
                 : PingProbeStatus.Succeeded;
 
         return new PingProbeResult(
-            normalizedHost, count, payloadBytes, dns.IsIpLiteral, target, samples, status, null,
+            normalizedHost, sent, payloadBytes, dns.IsIpLiteral, target, samples, status, null,
             started.ElapsedMilliseconds);
     }
 
@@ -157,6 +204,29 @@ public static class PingProbe
             ? new PingSample(address, reply.Status, reply.RoundtripTime, reply.Options?.Ttl ?? 0, payloadBytes)
             : new PingSample(address, reply.Status, 0, 0, payloadBytes);
     }
+
+    /// <summary>系统 ping 的开场白:主机名带方括号地址,直接写 IP 就不带。逐包回显也用它。</summary>
+    public static string Heading(string host, IPAddress? target, int payloadBytes)
+    {
+        var address = target?.ToString() ?? host;
+        return string.Equals(host, address, StringComparison.OrdinalIgnoreCase)
+            ? $"正在 Ping {address} 具有 {payloadBytes} 字节的数据:"
+            : $"正在 Ping {host} [{address}] 具有 {payloadBytes} 字节的数据:";
+    }
+
+    /// <summary>单包回显:一直 ping 时每回一包就调它拼一行。</summary>
+    public static string Describe(PingSample sample) => sample.Status switch
+    {
+        IPStatus.Success when sample.RoundtripMilliseconds < 1 =>
+            $"来自 {sample.Address} 的回复: 字节={sample.Bytes} 时间<1ms TTL={sample.Ttl}",
+        IPStatus.Success =>
+            $"来自 {sample.Address} 的回复: 字节={sample.Bytes} 时间={sample.RoundtripMilliseconds}ms TTL={sample.Ttl}",
+        IPStatus.TimedOut => "请求超时。",
+        IPStatus.DestinationHostUnreachable => "无法访问目标主机。",
+        IPStatus.DestinationNetworkUnreachable => "无法访问目标网络。",
+        IPStatus.TtlExpired => "TTL 在传输中过期。",
+        _ => $"失败:{sample.Status}{(string.IsNullOrWhiteSpace(sample.Error) ? "" : $"({sample.Error})")}"
+    };
 }
 
 public enum PingProbeStatus
@@ -177,7 +247,10 @@ public sealed record PingSample(
     long RoundtripMilliseconds,
     int Ttl,
     int Bytes,
-    string? Error = null);
+    string? Error = null)
+{
+    public bool IsSuccess => Status == IPStatus.Success;
+}
 
 public sealed record PingProbeResult(
     string Host,
@@ -215,19 +288,21 @@ public sealed record PingProbeResult(
     {
         if (Samples.Count == 0)
         {
-            return Status is PingProbeStatus.DnsFailed or PingProbeStatus.TimedOut
-                ? $"Ping 请求找不到主机 {Host}。请检查该名称,然后重试。"
+            if (Status is PingProbeStatus.DnsFailed or PingProbeStatus.TimedOut)
+                return $"Ping 请求找不到主机 {Host}。请检查该名称,然后重试。";
+
+            // 一直 ping 刚开跑就被取消:一个包也没发出去。
+            return string.IsNullOrWhiteSpace(Error)
+                ? $"Ping {Host} 还没有发出数据包。"
                 : $"Ping {Host} 失败:{Error}";
         }
 
         var target = Target?.ToString() ?? Host;
-        var heading = IsIpLiteral || string.Equals(Host, target, StringComparison.OrdinalIgnoreCase)
-            ? $"正在 Ping {target} 具有 {PayloadBytes} 字节的数据:"
-            : $"正在 Ping {Host} [{target}] 具有 {PayloadBytes} 字节的数据:";
+        var heading = PingProbe.Heading(Host, Target, PayloadBytes);
 
         var lines = new List<string> { heading };
         foreach (var sample in Samples)
-            lines.Add(Describe(sample));
+            lines.Add(PingProbe.Describe(sample));
 
         if (Received > 0)
         {
@@ -267,18 +342,5 @@ public sealed record PingProbeResult(
         PingProbeStatus.Succeeded => ProbeTone.Ok,
         PingProbeStatus.PartialLoss or PingProbeStatus.NoResponse => ProbeTone.Warn,
         _ => ProbeTone.Danger,
-    };
-
-    private static string Describe(PingSample sample) => sample.Status switch
-    {
-        IPStatus.Success when sample.RoundtripMilliseconds < 1 =>
-            $"来自 {sample.Address} 的回复: 字节={sample.Bytes} 时间<1ms TTL={sample.Ttl}",
-        IPStatus.Success =>
-            $"来自 {sample.Address} 的回复: 字节={sample.Bytes} 时间={sample.RoundtripMilliseconds}ms TTL={sample.Ttl}",
-        IPStatus.TimedOut => "请求超时。",
-        IPStatus.DestinationHostUnreachable => "无法访问目标主机。",
-        IPStatus.DestinationNetworkUnreachable => "无法访问目标网络。",
-        IPStatus.TtlExpired => "TTL 在传输中过期。",
-        _ => $"失败:{sample.Status}{(string.IsNullOrWhiteSpace(sample.Error) ? "" : $"({sample.Error})")}"
     };
 }

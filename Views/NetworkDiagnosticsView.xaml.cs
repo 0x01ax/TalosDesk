@@ -37,6 +37,11 @@ public partial class NetworkDiagnosticsView : UserControl
     private string _lastReport = "";
     private FontFamily? _monoFamily;
 
+    // 一直 ping 的逐包回显:已写入原始输出的包数与收到的包数。
+    private int _livePingSent;
+    private int _livePingReceived;
+    private bool _livePingActive;
+
     public NetworkDiagnosticsView()
     {
         InitializeComponent();
@@ -210,17 +215,32 @@ public partial class NetworkDiagnosticsView : UserControl
     private async Task RunPingAsync()
     {
         var host = HostBox.Text.Trim();
-        if (!TryReadNumber(CountBox, "次数", 1, 10, out var count))
+        if (!TryReadNumber(CountBox, "次数", PingProbe.UnlimitedCount, PingProbe.MaxCount, out var count,
+                "0 表示一直 ping,点「取消」才停。"))
             return;
         if (!TryReadNumber(PingSizeBox, "包大小", 0, PingProbe.MaxPayloadBytes, out var payloadBytes))
             return;
         if (!TryReadNumber(PingTimeoutBox, "每包超时", NetworkProbe.MinTimeoutMs, NetworkProbe.MaxTimeoutMs, out var timeoutMs))
             return;
 
+        // 0 = 不限次数。它只能靠「取消」收尾,所以要让结果卡一边跑一边写。
+        var unlimited = count == PingProbe.UnlimitedCount;
+        // 次数上限已经到 9999,跑满要好几个小时 —— 不管有限无限都一包一行地写。
+        _livePingActive = true;
+
         await RunProbeAsync($"Ping {host}", async ct =>
         {
+            var progress = new Progress<PingSample>(
+                sample => AppendPingSample(host, payloadBytes, sample, unlimited));
+
             var result = await PingProbe
-                .RunAsync(host, count, timeoutMs, payloadBytes, ct).ConfigureAwait(true);
+                .RunAsync(host, count, timeoutMs, payloadBytes, ct, progress).ConfigureAwait(true);
+
+            if (unlimited && result.Samples.Count == 0)
+            {
+                return new ProbeReport($"Ping {result.Host}", "0 发送", "",
+                    "一个包还没发出去就取消了。", ProbeTone.Warn);
+            }
 
             var next = new List<ProbeStep>();
             if (result.Received == 0)
@@ -240,7 +260,35 @@ public partial class NetworkDiagnosticsView : UserControl
             return new ProbeReport(
                 $"Ping {result.Host}", result.Meta(), result.RawText(), result.Analysis(), result.Tone(),
                 null, next);
-        }).ConfigureAwait(true);
+        }, keepOnCancel: unlimited).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// 边 ping 边写回显:不等整轮跑完,回来一包写一行,右上角跟着报已发送/已接收。
+    /// 开头的「正在 Ping …」只在第一包时补一次;面板由隐藏转显示时这行就是开头。
+    /// </summary>
+    private void AppendPingSample(string host, int payloadBytes, PingSample sample, bool unlimited)
+    {
+        // 输入改过、页面重画过之后迟到的回报直接丢掉,别往清空过的面板里补。
+        if (!_livePingActive)
+            return;
+
+        if (RawPanel.Visibility != Visibility.Visible)
+        {
+            RawText.Text = PingProbe.Heading(host, sample.Address, payloadBytes) + Environment.NewLine;
+            RawPanel.Visibility = Visibility.Visible;
+        }
+
+        RawText.AppendText(PingProbe.Describe(sample) + Environment.NewLine);
+        RawText.ScrollToEnd();
+
+        _livePingSent++;
+        if (sample.IsSuccess)
+            _livePingReceived++;
+
+        ResultMeta.Text = unlimited
+            ? $"一直 Ping · 已发送 {_livePingSent} · 已接收 {_livePingReceived}"
+            : $"{_livePingSent} 发送 / {_livePingReceived} 接收";
     }
 
     private async Task RunTracepathAsync()
@@ -399,7 +447,12 @@ public partial class NetworkDiagnosticsView : UserControl
         }).ConfigureAwait(true);
     }
 
-    private async Task RunProbeAsync(string runningTitle, Func<CancellationToken, Task<ProbeReport>> probe)
+    /// <param name="keepOnCancel">
+    /// 点「取消」时仍然展示已经跑出来的报告。一直 ping 只能靠取消收尾 ——
+    /// 把攒下的回包丢掉只留一句「已作废」,等于白跑一场。
+    /// </param>
+    private async Task RunProbeAsync(string runningTitle, Func<CancellationToken, Task<ProbeReport>> probe,
+        bool keepOnCancel = false)
     {
         if (_probeRunning)
             return;
@@ -432,7 +485,11 @@ public partial class NetworkDiagnosticsView : UserControl
         try
         {
             var report = await probe(cts.Token).ConfigureAwait(true);
-            if (cts.IsCancellationRequested || !ReferenceEquals(_probeCts, cts))
+            if (!ReferenceEquals(_probeCts, cts))
+                return;
+
+            // 改输入、换类型、离开页面时结果已经清掉了,别再把旧报告补回来。
+            if (cts.IsCancellationRequested && !(keepOnCancel && _cancelRequested))
                 return;
 
             ShowReport(report);
@@ -454,6 +511,7 @@ public partial class NetworkDiagnosticsView : UserControl
             {
                 _probeCts = null;
                 _probeRunning = false;
+                _livePingActive = false;
                 UpdateButtons();
             }
             cts.Dispose();
@@ -461,12 +519,12 @@ public partial class NetworkDiagnosticsView : UserControl
     }
 
     /// <summary>参数框里的数字:越界就把话说清楚,而不是悄悄夹取。</summary>
-    private bool TryReadNumber(TextBox box, string what, int min, int max, out int value)
+    private bool TryReadNumber(TextBox box, string what, int min, int max, out int value, string hint = "")
     {
         if (int.TryParse(box.Text.Trim(), out value) && value >= min && value <= max)
             return true;
 
-        ShowError($"{what}要填 {min}-{max} 之间的数字。");
+        ShowError($"{what}要填 {min}-{max} 之间的数字。{hint}");
         return false;
     }
 
@@ -515,6 +573,8 @@ public partial class NetworkDiagnosticsView : UserControl
         SetStatusTone(null);
         ShowHops(null);
         ShowRaw("");
+        _livePingSent = 0;
+        _livePingReceived = 0;
         ResultText.Text = "";
         ShowNextSteps(null);
         _lastReport = "";
@@ -765,6 +825,7 @@ public partial class NetworkDiagnosticsView : UserControl
         ResultText.Text = "";
         ResultTitle.Text = "";
         ResultMeta.Text = "";
+        _livePingActive = false;
         CopyButton.Content = "复制报告";
         CopyButton.IsEnabled = false;
         ShowHops(null);

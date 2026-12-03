@@ -22,10 +22,27 @@
         </Border>
 
         <Grid Grid.Row="1">
-            <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled">
-                <StackPanel x:Name="PageHost" Margin="18,16,18,24" />
-            </ScrollViewer>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!--
+                二级功能点标签条(路由/网卡/系统代理…)挂在滚动区外面:
+                正文滚到底,这排标题也钉在上头不动。没有二级分段的页面把它收起来,不占高度。
+            -->
+            <StackPanel x:Name="PageTabsHost" Grid.Row="0" Margin="18,14,18,0"
+                        Visibility="Collapsed" />
+
+            <Grid Grid.Row="1">
+                <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="PageHost" Margin="18,16,18,24" />
+                </ScrollViewer>
+
+                <!-- 自带内层滚动的整页(诊断页):铺满内容槽,标签条在它自己顶部固定 -->
+                <Grid x:Name="PageFillHost" Visibility="Collapsed" />
+            </Grid>
         </Grid>
     </Grid>
 </UserControl>

@@ -92,6 +92,9 @@ public partial class VaultView : UserControl
 
         BuildToolbar();
 
+        // 二级分段与整页宿主都归当前页所有:换页先收干净,不带进下一页。
+        ClearPageTabs();
+        ClearFillPage();
         PageHost.Children.Clear();
         switch (section)
         {
@@ -108,7 +111,8 @@ public partial class VaultView : UserControl
                 RenderLocalPage();
                 break;
             case VaultSection.NetworkDiagnostics:
-                PageHost.Children.Add(new NetworkDiagnosticsView());
+                // 这一页自己滚:类型标签与「开始测试」钉在顶上,结果再长也不推走它们。
+                ShowFillPage(new NetworkDiagnosticsView());
                 break;
             case VaultSection.NetworkSettings:
                 RenderNetworkSettingsPage();
@@ -126,6 +130,46 @@ public partial class VaultView : UserControl
 
         // 上一页滚到一半的位置带不过来:新页面从头看。
         PageScroll.ScrollToTop();
+    }
+
+    // ---- 二级功能点标签条 ----
+
+    /// <summary>
+    /// 把当前页的二级分段(路由/网卡/系统代理…)挂到滚动区上方:正文滚到底,标题不动。
+    /// 标签条已经占掉页顶的留白,正文与它之间只留 8 就够。
+    /// </summary>
+    private void ShowPageTabs(UIElement tabs)
+    {
+        PageTabsHost.Children.Clear();
+        PageTabsHost.Children.Add(tabs);
+        PageTabsHost.Visibility = Visibility.Visible;
+        PageHost.Margin = new Thickness(18, 0, 18, 24);
+    }
+
+    private void ClearPageTabs()
+    {
+        PageTabsHost.Children.Clear();
+        PageTabsHost.Visibility = Visibility.Collapsed;
+        PageHost.Margin = new Thickness(18, 16, 18, 24);
+    }
+
+    /// <summary>
+    /// 整页自带内层滚动的页面:铺满内容槽,外层滚动收起来 ——
+    /// 两层滚动套在一起时,滚轮归谁、滚到头会不会接上都不好说。
+    /// </summary>
+    private void ShowFillPage(UIElement page)
+    {
+        PageFillHost.Children.Clear();
+        PageFillHost.Children.Add(page);
+        PageFillHost.Visibility = Visibility.Visible;
+        PageScroll.Visibility = Visibility.Collapsed;
+    }
+
+    private void ClearFillPage()
+    {
+        PageFillHost.Children.Clear();
+        PageFillHost.Visibility = Visibility.Collapsed;
+        PageScroll.Visibility = Visibility.Visible;
     }
 
     // ---- 工具栏 ----
