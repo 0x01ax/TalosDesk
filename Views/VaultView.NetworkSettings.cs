@@ -62,7 +62,8 @@ public partial class VaultView
     {
         PageHost.Children.Clear();
 
-        PageHost.Children.Add(BuildNetworkTabs());
+        // 分段标签钉在滚动区上方:路由表再长,三个标题也不跟着滚走。
+        ShowPageTabs(BuildNetworkTabs());
 
         _networkFlash = new TextBlock
         {

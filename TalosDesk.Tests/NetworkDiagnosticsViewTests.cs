@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using TalosDesk.Hosts;
+using TalosDesk.Net;
 using TalosDesk.Views;
 using Xunit;
 
@@ -98,7 +99,29 @@ public class NetworkDiagnosticsViewTests
 
         view.ShowSection(VaultSection.NetworkDiagnostics);
 
-        Assert.IsType<NetworkDiagnosticsView>(Assert.Single(view.PageHost.Children));
+        // 这一页自带内层滚动:整页进铺满槽、外层滚动让开,类型标签才不会跟着结果滚走。
+        Assert.IsType<NetworkDiagnosticsView>(Assert.Single(view.PageFillHost.Children));
+        Assert.Equal(Visibility.Collapsed, view.PageScroll.Visibility);
+    });
+
+    [Fact]
+    public void NetworkSettingsTabsSitOutsideTheScrollingBody() => OnUi(() =>
+    {
+        EnsureTheme();
+        var view = new VaultView();
+
+        view.ShowSection(VaultSection.NetworkSettings);
+
+        // 三段标签挂在滚动区上方的固定槽里,正文怎么滚它们都不动。
+        var tabs = Assert.IsType<StackPanel>(Assert.Single(view.PageTabsHost.Children));
+        Assert.Equal(3, tabs.Children.Count);
+        Assert.Equal("路由", ((Button)tabs.Children[0]).Content);
+        Assert.Equal("系统代理", ((Button)tabs.Children[2]).Content);
+
+        // 换到没有二级分段的页:标签槽收起来,外层滚动还回来。
+        view.ShowSection(VaultSection.Logs);
+        Assert.Equal(Visibility.Collapsed, view.PageTabsHost.Visibility);
+        Assert.Equal(Visibility.Visible, view.PageScroll.Visibility);
     });
 
     [Fact]
@@ -135,7 +158,8 @@ public class NetworkDiagnosticsViewTests
     {
         var view = Make();
         view.HostBox.Text = "192.0.2.7";
-        view.CountBox.Text = "0";
+        // 0 现在代表「一直 ping」,越界得用超过上限的数来验。
+        view.CountBox.Text = (PingProbe.MaxCount + 1).ToString();
 
         view.StartButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
