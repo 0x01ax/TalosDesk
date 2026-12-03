@@ -20,6 +20,8 @@ tools/**/*.cmd
 !tools/build-single.ps1
 !tools/make-setup.ps1
 !tools/capture-window.ps1
+# 发行清洁断言被 build.ps1 / build-single.ps1 调用,必须入库,否则别人 clone 后打包就报找不到脚本。
+!tools/check-release-clean.ps1
 tools/artifacts/
 tools/**/bin/
 tools/**/obj/
@@ -56,6 +58,9 @@ tools/**/*.exe
 tools/**/*.bin
 !tools/**/TestData/**/*.bin
 tools/raw-probe-out.txt
+
+# 抓包/证书/rdp 配置属取证产物,含测试环境信息,不入库
+tools/rdp_ref/
 
 # ---- 编辑器 / OS ----
 .idea/

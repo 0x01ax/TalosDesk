@@ -86,6 +86,9 @@ New-Item -ItemType Directory -Path $out | Out-Null
 Copy-Item (Join-Path $publish '*') $out -Force
 Remove-Item (Join-Path $out 'TalosDesk.pdb') -Force -ErrorAction SilentlyContinue
 
+# 发行物清洁门禁:参考源码与第三方客户端不许随包走(理由见 tools\check-release-clean.ps1)。
+& (Join-Path $PSScriptRoot 'check-release-clean.ps1') -Dir $out
+
 if ($NoZip) {
     Write-Host "== 跳过压缩(-NoZip,开发阶段直接跑目录里的 exe)" -ForegroundColor DarkGray
     Write-Host "完成: $out" -ForegroundColor Green

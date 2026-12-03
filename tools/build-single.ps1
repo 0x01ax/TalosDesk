@@ -64,6 +64,9 @@ if ($LASTEXITCODE -ne 0) { throw 'dotnet publish 失败' }
 # pdb 是混淆前的旧符号,带着误导排错,去掉。
 Remove-Item (Join-Path $single 'TalosDesk.pdb') -Force -ErrorAction SilentlyContinue
 
+# 发行物清洁门禁:参考源码与第三方客户端不许随包走(理由见 tools\check-release-clean.ps1)。
+& (Join-Path $PSScriptRoot 'check-release-clean.ps1') -Dir $single
+
 $dest = Join-Path $desk "artifacts\TalosDesk-$Version-single.exe"
 Copy-Item (Join-Path $single 'TalosDesk.exe') $dest -Force
 $size = (Get-Item $dest).Length / 1MB
