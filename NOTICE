@@ -1,0 +1,12 @@
+Talos Desk
+Copyright 2026 送你一朵小红花
+
+本产品包含第三方代码,各自按原许可使用。完整清单与许可全文见
+THIRD-PARTY-NOTICES.md。其中需要随分发保留的归属声明:
+
+- 本地私钥 bcrypt_pbkdf 实现移植自 OpenBSD(ISC, Copyright (c) 2013 Ted Unangst);
+  Blowfish 的 P 数组与 S 盒转写自 OpenBSD 的 2 条款 BSD 实现
+  (Copyright (c) 1997-2002 Niels Provos)。声明置于
+  Ssh/BCryptPbkdf.cs 与 Ssh/BCryptPbkdf.Constants.cs 文件头。
+- tools/ 下的参考对照源码(Go 标准库、OpenSSH、UMAC 参考实现、IETF RFC)
+  只用于实现对照,不参与编译,也不随安装包分发。

@@ -11,6 +11,9 @@
     <AssemblyName>TalosDesk</AssemblyName>
     <RootNamespace>TalosDesk</RootNamespace>
     <ApplicationIcon>Assets\TalosDesk.ico</ApplicationIcon>
+    <!-- 许可:Apache-2.0。全文见根目录 LICENSE,版权与第三方声明见 NOTICE 与 THIRD-PARTY-NOTICES.md。 -->
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <Copyright>Copyright 2026 送你一朵小红花</Copyright>
     <!-- 警告即错误:没门禁的话警告只会越积越多,等想看的时候已经淹没在里面了。 -->
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
