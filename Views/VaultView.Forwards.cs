@@ -160,12 +160,13 @@ public partial class VaultView
                 return;
 
             // 规则改完不会自动换隧道:旧连接还按旧参数在跑,必须让用户主动停一下。
-            if (ForwardRunner.Instance.Status(rule.Id).State
-                is ForwardState.Running or ForwardState.Starting or ForwardState.Reconnecting)
-                ShowMessage("规则已保存。当前隧道仍按旧参数运行,先停再启动才会生效。",
-                    "需要重启转发", MessageBoxImage.Information);
+            var running = ForwardRunner.Instance.Status(rule.Id).State
+                is ForwardState.Running or ForwardState.Starting or ForwardState.Reconnecting;
 
             RefreshForwards();
+
+            if (running)
+                ShowPageFlash("规则已保存。当前隧道仍按旧参数运行,先停再启动才会生效。", null);
         }));
 
         actions.Children.Add(BuildGhostButton("删除", () => DeleteForward(rule)));
@@ -270,19 +271,6 @@ public partial class VaultView
         ForwardRunner.Instance.Stop(rule.Id);
         ForwardStore.Instance.Remove(rule);
         RefreshForwards();
-    }
-
-    /// <summary>
-    /// 页面在被挂到窗口之前也可能弹提示(理论上不会),这时不能走带 owner 的重载 ——
-    /// owner 为 null 会让 MessageBox 直接抛。
-    /// </summary>
-    private void ShowMessage(string text, string title, MessageBoxImage icon)
-    {
-        var owner = Window.GetWindow(this);
-        if (owner is null)
-            MessageBox.Show(text, title, MessageBoxButton.OK, icon);
-        else
-            MessageBox.Show(owner, text, title, MessageBoxButton.OK, icon);
     }
 
     /// <summary>规则清单变了(增删改)之后重画,同时把工具栏上的计数刷新掉。</summary>

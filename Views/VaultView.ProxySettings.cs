@@ -335,7 +335,7 @@ public partial class VaultView
         var message = $"新增 {result.Added} 条代理设置";
         if (result.Updated > 0)
             message += $",更新 {result.Updated} 条";
-        MessageBox.Show(owner, message + "。", "订阅导入", MessageBoxButton.OK, MessageBoxImage.Information);
+        ShowPageFlash(message + "。", true);
     }
 
     private void EditSubscription(SubscriptionSource source)
@@ -368,26 +368,29 @@ public partial class VaultView
     /// <summary>手动刷一次。结果由 <see cref="SubscriptionSync.Changed"/> 回来重画,不在这里阻塞等。</summary>
     private async void RefreshSubscription(SubscriptionSource source)
     {
-        var owner = Window.GetWindow(this);
         Cursor = Cursors.Wait;
+        string? flash = null;
+        bool? flashOk = null;
         try
         {
             var result = await SubscriptionSync.RefreshAsync(source, CancellationToken.None);
             if (source.LastError.Length > 0)
             {
-                MessageBox.Show(owner, $"刷新失败:{source.LastError}", "订阅刷新",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                flash = $"刷新失败:{source.LastError}";
+                flashOk = false;
             }
             else if (result.Touched == 0 && result.Skipped == 0)
             {
-                MessageBox.Show(owner, $"订阅没有变化。\n{source.LastSummary}", "订阅刷新",
-                    MessageBoxButton.OK, MessageBoxImage.Information);
+                flash = $"订阅没有变化。{source.LastSummary}";
+                flashOk = null;
             }
         }
         finally
         {
             Cursor = null;
             RefreshProxySettings();
+            if (flash is not null)
+                ShowPageFlash(flash, flashOk);
         }
     }
 

@@ -1,5 +1,6 @@
 using System;
 using System.Windows;
+using TalosDesk.Sys;
 using TalosDesk.Terminal;
 
 namespace TalosDesk;
@@ -21,6 +22,11 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // 管理员助手分支:应答已经落盘,不需要 WPF 的任何收尾。
+        // 用 Environment.Exit 直接走人 —— 这里调 Shutdown 的话,基类还会继续处理 StartupUri。
+        if (ElevatedNet.TryRunFromArgs(e.Args))
+            Environment.Exit(0);
 
         // 日志是队列 + 后台批量写的(见 AppLog)。进程真要倒下时得把队列里剩下的行抢出来,
         // 否则崩溃现场恰好是“最后 250 毫秒”——也就是最想看的那段。
