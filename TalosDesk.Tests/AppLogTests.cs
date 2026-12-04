@@ -80,13 +80,17 @@ public class AppLogTests
         var path = TempLogPath();
         AppLog.Redirect(path);
 
-        // 一次写满一个上限:落盘后应立即轮转 —— 当前文件让位,.1 里是刚写的完整内容。
+        // 先撑过上限,再写下一批 —— 轮转发生在「写入之前」,
+        // 所以撑大文件的那批留在 .1 里,后面这行留在新文件里(不能反过来)。
         AppLog.Write(new string('x', 9 * 1024 * 1024));
+        AppLog.Flush();
+        AppLog.Write("触发轮转");
         AppLog.Flush();
 
         Assert.True(File.Exists(path + ".1"), "超过上限的日志应归档成 .1");
         Assert.True(new FileInfo(path + ".1").Length >= 8L * 1024 * 1024);
-        Assert.False(File.Exists(path), "轮转后当前文件应已让位,下次写入重新开一个新文件");
+        Assert.DoesNotContain("触发轮转", ReadLog(path + ".1"));
+        Assert.Contains("触发轮转", ReadLog(path));
     }
 
     [Fact]

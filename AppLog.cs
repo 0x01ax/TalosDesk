@@ -218,12 +218,18 @@ internal static class AppLog
         {
             try
             {
+                // 先轮转再写:启动后的第一行(版本/进程号)是排查入口,
+                // 不能因为顺带触发了轮转就被丢在要丢弃的旧文件里。
                 var writer = _writer ??= Open(_path);
+                if (_written >= MaxLogBytes)
+                {
+                    RotateLocked();
+                    writer = _writer = Open(_path);
+                }
+
                 writer.Write(text);
                 writer.Flush();
                 _written = writer.BaseStream.Position;
-                if (_written >= MaxLogBytes)
-                    RotateLocked();
                 return;
             }
             catch
