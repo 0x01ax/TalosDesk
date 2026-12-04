@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Windows.Input;
 using TalosDesk.Remote;
 using Xunit;
 
@@ -16,7 +17,11 @@ public class KeyboardGrabTests
     private const int VkR = 0x52;
     private const int VkT = 0x54;
     private const int VkA = 0x41;
+    private const int VkC = 0x43;
     private const int VkD = 0x44;
+    private const int VkF = 0x46;
+    private const int VkL = 0x4C;
+    private const int VkV = 0x56;
     private const int VkLWin = 0x5B;
 
     // 物理键盘的修饰键是左右区分的码(低层钩子实际收到的),不是通用码。
@@ -243,6 +248,38 @@ public class KeyboardGrabTests
         Assert.Contains((VkD, (byte)(2 | 4)), set);
         Assert.Contains((0xBC, (byte)1), set);
         Assert.DoesNotContain((VkT, (byte)1), set);
+    }
+
+    [Fact]
+    public void RemotePaneForwardsEveryAppShortcut()
+    {
+        // 【用户主诉回归 + 远端优先】焦点在远程桌面上时本应用快捷键一个都不直通:
+        // Ctrl+C/V/L/F 与 Ctrl+T/W/K 这些组合全部发给远端(远端优先,本地动作不触发)。
+        KeyboardGrab.RefreshPassthrough();
+
+        Assert.Empty(KeyboardGrab.BuildRemotePassthrough());
+        Assert.False(KeyboardGrab.IsPassthrough(VkC, 1));   // term.copy   Ctrl+C
+        Assert.False(KeyboardGrab.IsPassthrough(VkV, 1));   // term.paste  Ctrl+V
+        Assert.False(KeyboardGrab.IsPassthrough(VkL, 1));   // term.clear  Ctrl+L
+        Assert.False(KeyboardGrab.IsPassthrough(VkF, 1));   // pane.search Ctrl+F
+        Assert.False(KeyboardGrab.IsPassthrough(VkT, 1));   // tab.new     Ctrl+T
+        // 钩子失效走 WPF 兜底时也是同一份空集合。
+        Assert.False(KeyboardGrab.IsPassthrough(Key.C, ModifierKeys.Control));
+    }
+
+    [Fact]
+    public void CtrlCCtrlVReachRemoteWhenNotPassthrough()
+    {
+        // 物理 Ctrl(0xA2)+C/V:不在直通集合里就得整组发给远端,Ctrl 先补发、两边抬起都吞。
+        var (state, log) = NewState();
+        var passthrough = KeyboardGrab.BuildPassthrough([]);
+
+        Assert.True(KeyboardGrab.ProcessKey(state, VkLCtrlPhysical, 0x1D, false, up: false, passthrough));
+        Assert.True(KeyboardGrab.ProcessKey(state, VkC, 0x2E, false, up: false, passthrough));
+        Assert.True(KeyboardGrab.ProcessKey(state, VkC, 0x2E, false, up: true, passthrough));
+        Assert.True(KeyboardGrab.ProcessKey(state, VkLCtrlPhysical, 0x1D, false, up: true, passthrough));
+
+        Assert.Equal([(true, KsCtrlL), (true, 0x63), (false, 0x63), (false, KsCtrlL)], log);
     }
 
     [Fact]

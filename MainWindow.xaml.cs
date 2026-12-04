@@ -91,6 +91,9 @@ public partial class MainWindow : Window
     /// <summary>本机剪贴板 ↔ 远端会话的桥。整个应用一个,挂在主窗口句柄上。</summary>
     private HostClipboard? _clipboard;
 
+    /// <summary>最近一次拿到键盘焦点的远程窗格(独立窗口里的也算)。本机剪贴板变了优先给它。</summary>
+    private RemotePane? _lastRemoteFocus;
+
     /// <summary>本机 shell 的命令桥:shell 里装的 telnet 把命令送回这里开标签。</summary>
     private ShellBridge? _shellBridge;
 
@@ -330,10 +333,10 @@ public partial class MainWindow : Window
         base.OnSourceInitialized(e);
         DarkTitleBar.Apply(this);
 
-        // 剪贴板桥要窗口句柄,只能在这之后建。它只把内容交给「当前那一格远程会话」,
+        // 剪贴板桥要窗口句柄,只能在这之后建。它只把内容交给「正在用的那一格远程会话」,
         // 终端标签、SFTP 标签一概不碰远端剪贴板。
         _clipboard = new HostClipboard(this);
-        _clipboard.LocalChanged += snap => _active?.Remote?.SendLocalClipboard(snap);
+        _clipboard.LocalChanged += snap => ClipboardTarget()?.SendLocalClipboard(snap);
         Closed += (_, _) => _clipboard?.Dispose();
 
         // shell 命令桥。handler 在管道线程上被调,marshal 回 UI 线程再碰标签。
@@ -1408,6 +1411,12 @@ public partial class MainWindow : Window
         if (_shortcutMap is null || e.Handled)
             return;
 
+        // 【远端优先】焦点在远程桌面上时键归远端,本应用快捷键一律不触发。
+        // 钩子活着且闸门成立时这些键本来就到不了这里;钩子失效/闸门不成立走 WPF 兜底时,
+        // 这里再抢一次就会把 Ctrl+T 之类留在本地、远端一个字节都收不到。
+        if (KeyboardGrab.AnyAttached)
+            return;
+
         // 只按修饰键不算(用户可能只是按着 Ctrl 想按字母)。
         if (e.Key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift
             or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin)
@@ -1580,6 +1589,43 @@ public partial class MainWindow : Window
         return _tabs.Count > before ? "ok" : "err 连接未建立(已取消或参数不足)";
     }
 
+    /// <summary>
+    /// 本机剪贴板变了该交给哪个远程窗格。
+    ///
+    /// 【为什么不能只看 _active】分离到独立窗口的会话永远不是主窗口的「当前标签」
+    /// (DetachTab 会把 _active 让位给还留在主窗口的那个),照 _active 派发就等于
+    /// 独立窗口里的远程会话一个字节都收不到 —— 用户主诉的「单独窗口里剪贴板直接不可用」。
+    /// 所以先看键盘焦点落在哪个远程窗格上,都没有再退到最近一次拿过焦点的那个。
+    /// </summary>
+    private RemotePane? ClipboardTarget()
+    {
+        foreach (var tab in _tabs)
+        {
+            if (tab.Remote is { } remote && remote.IsVisible && remote.IsKeyboardFocusWithin)
+                return remote;
+        }
+
+        if (_lastRemoteFocus is { IsAlive: true } last)
+            return last;
+
+        return _active?.Remote;
+    }
+
+    /// <summary>
+    /// 远程窗格拿到键盘焦点时,把本机剪贴板现成的内容报给它一次。
+    ///
+    /// 剪贴板监听只报「变更」:用户先在别处复制、再点进远程窗格时,那次复制发生在
+    /// 窗格还没焦点的时候,远端那边就一直停在旧内容上(独立窗口尤其明显)。
+    /// 内容和已经报过的一样时协议层自己会认掉,不会重复发格式表。
+    /// </summary>
+    private void PushLocalClipboard(RemotePane pane)
+    {
+        if (_clipboard is not { } bridge || !pane.IsAlive)
+            return;
+
+        pane.SendLocalClipboard(bridge.CurrentSnapshot());
+    }
+
     private void AddTab(SessionTab tab)
     {
         tab.PaneExited += OnPaneExited;
@@ -1595,6 +1641,13 @@ public partial class MainWindow : Window
         {
             remote.ClipboardFromRemote += (_, text) => _clipboard?.WriteFromRemote(text);
             remote.ClipboardFilesFromRemote += (_, files) => _clipboard?.WriteFromRemoteFiles(files);
+            // 点进这个远程窗格:它就是本机剪贴板的目标(独立窗口里的也算),
+            // 顺手把本机现成的内容报给它一次。
+            remote.Activated += pane =>
+            {
+                _lastRemoteFocus = pane;
+                PushLocalClipboard(pane);
+            };
             // 连上就把本机现成的内容交出去。时机不用挑:协议层在服务端那句就绪通知之前
             // 只记不发,就绪之后才把格式表报出去(初始化第 5 步,少这一步服务端两个方向都不推)。
             if (_clipboard is { } bridge)

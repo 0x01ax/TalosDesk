@@ -13,8 +13,11 @@ namespace TalosDesk.Remote;
 /// 只发给远端 —— Win+R、Alt+Tab 这类系统组合键在 WPF 层面拦不住(壳比我们先看到),
 /// 不吞就会出现「本机和远端一起反应」。
 ///
-/// 【★ 本应用的快捷键仍然留在本地】快捷键目录里那套(含用户改过的键位)走直通:
-/// 钩子放行,本地照旧新建标签/分屏;远端一个字节都收不到。
+/// 【★ 远端优先:远程窗格里本应用快捷键一个都不直通】快捷键目录里那套(含用户改过的键位)
+/// 在远程桌面上全部发给远端:钩子吞掉、本地不触发。远端里 Ctrl+C/Ctrl+V/Ctrl+T/Ctrl+W
+/// 这些组合比本地动作常用得多,留在本地就等于远端一个字节都收不到
+/// (用户主诉的「RDP 里 Ctrl+C/V 没用、只能右键粘贴」就是被直通吞掉的)。
+/// 要用本地动作就点界面,或者把焦点移出远程窗格。
 ///
 /// 【修饰键延迟转发】修饰键按下时本地直接吞掉、只记进 Pending(壳看不到 Win 按下,
 /// 就不可能弹开始菜单),等第一个非修饰键落下才决定去向:
@@ -85,6 +88,12 @@ internal static class KeyboardGrab
 
     /// <summary>钩子是否正接管这个窗格:接管时 WPF 层的 KeyDown/KeyUp 不再转发,只走钩子。</summary>
     internal static bool IsAttached(RemotePane pane) => ReferenceEquals(_target, pane);
+
+    /// <summary>
+    /// 现在有没有远程窗格握着键盘焦点(钩子已接管)。
+    /// 窗口级快捷键据此让路:焦点在远程桌面上时键归远端,本地动作不触发。
+    /// </summary>
+    internal static bool AnyAttached => _target is not null;
 
     /// <summary>
     /// 心跳断了就重装一次钩子(句柄可能已被 Windows 静默作废,非空但不再回调)。
@@ -180,9 +189,14 @@ internal static class KeyboardGrab
     }
 
     /// <summary>快捷键被改过之后重建直通集合(设置页保存/恢复默认都会通知)。</summary>
-    internal static void RefreshPassthrough() =>
-        _passthrough = BuildPassthrough(ShortcutCatalog.All
-            .Select(a => AppPreferences.Instance.GetShortcut(a.Id, a.DefaultGesture)));
+    internal static void RefreshPassthrough() => _passthrough = BuildRemotePassthrough();
+
+    /// <summary>
+    /// 远程窗格的直通集合:**一律空** —— 焦点在远程桌面上时所有键都归远端。
+    /// 钩子活着且闸门成立时这些键到不了本地;钩子失效走 WPF 兜底时
+    /// <see cref="IsPassthrough(Key, ModifierKeys)"/> 也一律判否,照样发给远端。
+    /// </summary>
+    internal static HashSet<(int Vk, byte Mods)> BuildRemotePassthrough() => [];
 
     /// <summary>这个 (虚拟键, 修饰掩码) 是不是本应用快捷键(直通本地、不发远端)。
     /// 钩子失效走 WPF 兜底时靠它区分:直通键留给本地,其余才转发远端。</summary>
