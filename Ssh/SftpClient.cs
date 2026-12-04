@@ -528,8 +528,18 @@ public sealed class SftpClient : IDisposable
         var count = reader.UInt32();
         if (count == 0)
             throw new SshException("REALPATH 没有返回路径");
-        // REALPATH 回来的是完整路径,不能再和入参 "." 拼一遍,否则起始目录成了 ".//root"。
-        return ReadEntry(reader, "", allowRootName: true).FullPath;
+
+        // REALPATH 回来的是一条**完整路径**,不是 READDIR 里那种单个条目名。
+        // OpenSSH 的 sftp-server 对 "." 直接回用户家目录("/root"),里面必然带分隔符 ——
+        // 拿 ValidateEntryName 校验它就会被当成「名字里有路径分隔符」拒掉,
+        // 表现是起始目录取不到、整台机器的文件面板都打不开。所以这里按路径校验。
+        // 同理也不能再和入参 "." 拼一遍,否则起始目录成了 ".//root"。
+        var name = reader.Text();
+        reader.Text();   // longname(像 ls -l 那一行),同 ReadEntry:界面自己拼,不用它
+        ReadAttributes(reader);
+        if (name.Length == 0 || name[0] != '/')
+            throw new SshException($"REALPATH 返回的不是绝对路径: {name}");
+        return SafePath.CanonicalRemotePath(name, allowRoot: true);
     }
 
     /// <summary>列目录。顺序按名字排,目录在前。</summary>
@@ -1571,23 +1581,20 @@ public sealed class SftpClient : IDisposable
         writer.Raw(raw);
     }
 
-    /// <summary>NAME 包里的一条:文件名、长格式、属性。</summary>
-    private static SftpEntry ReadEntry(SshReader reader, string basePath, bool allowRootName = false)
+    /// <summary>READDIR 包里的一条:条目名、长格式、属性。只用于相对条目名,完整路径走 RealPathCore。</summary>
+    private static SftpEntry ReadEntry(SshReader reader, string basePath)
     {
         var name = reader.Text();
-        if (!allowRootName || name != "/")
-            SafePath.ValidateEntryName(name);
+        SafePath.ValidateEntryName(name);
         reader.Text();   // longname(像 ls -l 那一行),界面自己拼,不用它
         var attributes = ReadAttributes(reader);
 
         var mode = attributes.Permissions ?? 0;
         var directory = (mode & 0xF000) == 0x4000;
         var symlink = (mode & 0xF000) == 0xA000;
-        var fullPath = allowRootName && name == "/"
-            ? name
-            : basePath.Length == 0 || basePath.EndsWith('/')
-                ? basePath + name
-                : basePath + "/" + name;
+        var fullPath = basePath.Length == 0 || basePath.EndsWith('/')
+            ? basePath + name
+            : basePath + "/" + name;
         if (basePath.Length == 0 && fullPath[0] != '/')
             fullPath = "/" + fullPath;
 

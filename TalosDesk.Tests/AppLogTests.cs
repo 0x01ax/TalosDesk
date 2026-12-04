@@ -75,6 +75,21 @@ public class AppLogTests
     }
 
     [Fact]
+    public void OversizedLogIsRotatedToArchive()
+    {
+        var path = TempLogPath();
+        AppLog.Redirect(path);
+
+        // 一次写满一个上限:落盘后应立即轮转 —— 当前文件让位,.1 里是刚写的完整内容。
+        AppLog.Write(new string('x', 9 * 1024 * 1024));
+        AppLog.Flush();
+
+        Assert.True(File.Exists(path + ".1"), "超过上限的日志应归档成 .1");
+        Assert.True(new FileInfo(path + ".1").Length >= 8L * 1024 * 1024);
+        Assert.False(File.Exists(path), "轮转后当前文件应已让位,下次写入重新开一个新文件");
+    }
+
+    [Fact]
     public void ConcurrentWritesLoseNothing()
     {
         var path = TempLogPath();

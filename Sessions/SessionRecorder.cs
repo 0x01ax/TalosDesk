@@ -24,6 +24,9 @@ public sealed class SessionRecorder : IDisposable
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "TalosDesk", "session-logs");
 
+    /// <summary>默认目录最多留这么多份会话日志,再多的按最后写入时间淘汰最旧的。</summary>
+    private const int MaxDefaultFiles = 50;
+
     /// <summary>默认文件名:「标题-时间.log」。外壳的保存对话框拿它预填。</summary>
     public static string DefaultFileName(string title) =>
         $"{Sanitize(title)}-{DateTime.Now:yyyyMMdd-HHmmss}.log";
@@ -32,8 +35,11 @@ public sealed class SessionRecorder : IDisposable
     public string Start(string title, string? dir = null)
     {
         Stop();
+        var useDefaultDir = dir is null;
         dir ??= DefaultDirectory;
         Directory.CreateDirectory(dir);
+        if (useDefaultDir)
+            PruneOldest(dir);
 
         // 同一秒内同名标题再开录:后缀让路,不截断上一份。
         var name = DefaultFileName(title);
@@ -88,6 +94,33 @@ public sealed class SessionRecorder : IDisposable
         try { _writer?.Dispose(); } catch { }
         _writer = null;
         FilePath = null;
+    }
+
+    /// <summary>
+    /// 淘汰默认目录里最旧的会话日志。只清理默认目录 ——
+    /// 用户自己指定目录去录的,那是他的归档,不能替他删。
+    /// internal 是给测试留的缝,让它能在临时目录上验证。
+    /// </summary>
+    internal static void PruneOldest(string dir)
+    {
+        try
+        {
+            var files = new DirectoryInfo(dir).GetFiles("*.log");
+            if (files.Length <= MaxDefaultFiles)
+                return;
+
+            foreach (var file in files.OrderByDescending(f => f.LastWriteTimeUtc).Skip(MaxDefaultFiles))
+            {
+                try { file.Delete(); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception ex)
+        {
+            // 清理失败不能拖累录制,记一笔就走。
+            AppLog.Write($"会话日志清理失败: {ex.Message}");
+        }
     }
 
     public void Dispose() => Stop();

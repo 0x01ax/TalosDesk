@@ -37,6 +37,16 @@ public partial class App : Application
             AppLog.Flush();
         };
 
+        // UI 线程上的异常默认是致命的:界面里那些 async void 事件处理器只要有一个抛了,
+        // 进程就没了 —— 而此时可能正跑着隧道、终端和远程桌面。记下来并让窗口活下去,
+        // 单个面板的失误不该把整个会话一起带走。
+        DispatcherUnhandledException += (_, args) =>
+        {
+            AppLog.Write($"UI 线程未处理异常: {args.Exception}");
+            AppLog.Flush();
+            args.Handled = true;
+        };
+
         RdpVerify = ParseRdpVerify(e.Args);
         OpenSettings = Array.IndexOf(e.Args, "--settings") >= 0;
 

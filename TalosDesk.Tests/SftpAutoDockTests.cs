@@ -245,7 +245,7 @@ internal sealed class StubSftp : IDisposable
         bool renameFailure = false, bool noLstat = false, bool noPosixRename = false,
         bool noLink = false, int? readFailureAfter = null, bool maliciousNames = false,
         bool fakeSymlink = false, bool noHash = false, int? writeFailureAfter = null,
-        bool hashUnsupported = false, [CallerFilePath] string sourceFile = "")
+        bool hashUnsupported = false, string? realpathHome = null, [CallerFilePath] string sourceFile = "")
     {
         ParamikoIntegration.EnsureAvailable();
         var script = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(sourceFile)!, "..", "tools", "stub_sftp_server.py"));
@@ -311,6 +311,11 @@ internal sealed class StubSftp : IDisposable
             }
             if (hashUnsupported)
                 startInfo.ArgumentList.Add("--hash-unsupported");
+            if (!string.IsNullOrEmpty(realpathHome))
+            {
+                startInfo.ArgumentList.Add("--realpath-home");
+                startInfo.ArgumentList.Add(realpathHome);
+            }
 
             process = Process.Start(startInfo)!;
         }

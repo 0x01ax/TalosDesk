@@ -137,4 +137,25 @@ public class SessionLogTests
         Assert.StartsWith("admin@host_22-", name);
         Assert.Matches(@"-\d{8}-\d{6}\.log$", name);
     }
+
+    [Fact]
+    public void PruneOldestKeepsTheNewestFilesOnly()
+    {
+        var dir = TempDir();
+        // 造 55 份、写入时间逐份加一秒:谁该被留是确定的,不靠文件名猜。
+        var baseTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        for (var i = 0; i < 55; i++)
+        {
+            var path = Path.Combine(dir, $"old-{i:D2}.log");
+            File.WriteAllText(path, "x");
+            File.SetLastWriteTimeUtc(path, baseTime.AddSeconds(i));
+        }
+
+        SessionRecorder.PruneOldest(dir);
+
+        var kept = new DirectoryInfo(dir).GetFiles("*.log").Select(f => f.Name).OrderBy(n => n).ToArray();
+        Assert.Equal(50, kept.Length);
+        Assert.DoesNotContain("old-00.log", kept);
+        Assert.Contains("old-54.log", kept);
+    }
 }

@@ -49,18 +49,34 @@ class StubFileHandle(paramiko.SFTPHandle):
 class StubSftpInterface(paramiko.SFTPServerInterface):
     """把 SFTP 的虚拟路径映射到 --root 指定的真实目录上。"""
 
-    def __init__(self, server, root, malicious_names=False, fake_symlink=False):
+    def __init__(self, server, root, malicious_names=False, fake_symlink=False,
+                 realpath_home=None):
         super().__init__(server)
         self.root = os.path.abspath(root)
         self.malicious_names = malicious_names
         self.fake_symlink = fake_symlink
+        # 模拟 OpenSSH 的 sftp-server:对 REALPATH "." 回的是家目录绝对路径(如 /root)。
+        # 留空则维持 paramiko 默认行为(回 "/")。
+        self.realpath_home = realpath_home or ""
 
     # ---- 路径 ----
+
+    def _strip_home(self, path):
+        """把家目录前缀折回桩根目录,让 /root/xxx 落到 --root 之下。"""
+        home = self.realpath_home
+        if not home:
+            return path
+        if path == home:
+            return "/"
+        if path.startswith(home + "/"):
+            return path[len(home):]
+        return path
 
     def _real(self, path):
         """把客户端给的路径落到 root 之下,顺手挡住 ../ 逃逸。"""
         if not path or path == ".":
             path = "/"
+        path = self._strip_home(path)
         path = path.replace("\\", "/")
         if not path.startswith("/"):
             path = "/" + path
@@ -78,6 +94,8 @@ class StubSftpInterface(paramiko.SFTPServerInterface):
         return os.path.join(self.root, *parts)
 
     def canonicalize(self, path):
+        if self.realpath_home and path in ("", ".", "./"):
+            return self.realpath_home
         return "/" + "/".join(
             p for p in self._real(path)[len(self.root):].replace("\\", "/").split("/") if p
         )
@@ -373,7 +391,7 @@ def serve(host, port, root, no_sftp, ready, require_key=False,
           rename_failure=False, no_lstat=False, no_posix_rename=False,
           no_link=False, read_failure_after=None, malicious_names=False,
           fake_symlink=False, no_hash=False, write_failure_after=None,
-          hash_unsupported=False):
+          hash_unsupported=False, realpath_home=""):
     host_key = (paramiko.RSAKey.from_private_key_file(host_key_path)
                 if host_key_path else paramiko.RSAKey.generate(2048))
 
@@ -398,7 +416,7 @@ def serve(host, port, root, no_sftp, ready, require_key=False,
             args=(client, host_key, root, no_sftp, require_key, extended_data,
                   readdir_failure, rename_failure, no_lstat, no_posix_rename,
                   no_link, read_failure_after, malicious_names, fake_symlink,
-                  no_hash, write_failure_after, hash_unsupported),
+                  no_hash, write_failure_after, hash_unsupported, realpath_home),
             daemon=True,
         ).start()
 
@@ -407,7 +425,8 @@ def handle(client, host_key, root, no_sftp, require_key=False,
             extended_data=False, readdir_failure=False, rename_failure=False,
             no_lstat=False, no_posix_rename=False, no_link=False,
             read_failure_after=None, malicious_names=False, fake_symlink=False,
-            no_hash=False, write_failure_after=None, hash_unsupported=False):
+            no_hash=False, write_failure_after=None, hash_unsupported=False,
+            realpath_home=""):
     try:
         transport = paramiko.Transport(client)
         transport.add_server_key(host_key)
@@ -422,7 +441,7 @@ def handle(client, host_key, root, no_sftp, require_key=False,
                 no_posix_rename=no_posix_rename, no_link=no_link,
                 read_failure_after=read_failure_after,
                 write_failure_after=write_failure_after, no_hash=no_hash,
-                hash_unsupported=hash_unsupported,
+                hash_unsupported=hash_unsupported, realpath_home=realpath_home,
             )
 
         transport.start_server(server=StubServer(require_key))
@@ -468,6 +487,8 @@ def main():
     parser.add_argument("--no-hash", action="store_true", help="不声明 check-file/SHA256 扩展")
     parser.add_argument("--write-failure-after", type=int, default=None, help="成功写入 N 块后注入失败")
     parser.add_argument("--hash-unsupported", action="store_true", help="声明 check-file 但实际返回不支持")
+    parser.add_argument("--realpath-home", default="",
+                        help="模拟 OpenSSH:REALPATH '.' 回这个家目录绝对路径(如 /root)")
     args = parser.parse_args()
 
     root = os.path.abspath(args.root)
@@ -479,6 +500,7 @@ def main():
         args.rename_failure, args.no_lstat, args.no_posix_rename, args.no_link,
         args.read_failure_after, args.malicious_names, args.fake_symlink,
         args.no_hash, args.write_failure_after, args.hash_unsupported,
+        args.realpath_home,
     )
 
 

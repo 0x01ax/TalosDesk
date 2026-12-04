@@ -30,6 +30,21 @@ public class SftpProtocolTests
     }
 
     [ParamikoFact]
+    public void RealPathReturningAbsoluteHomeIsAccepted()
+    {
+        // OpenSSH 的 sftp-server 对 REALPATH "." 回的是家目录绝对路径("/root"),
+        // 不是 READDIR 里那种单个条目名。这里钉住:起始目录要原样收下,
+        // 而且拿它列目录也得能用 —— 否则整台机器的文件面板都打不开。
+        using var stub = StubSftp.Start(realpathHome: "/root");
+        stub.WriteFile("in-home.txt", "absolute-home-is-fine");
+        using var client = Open(stub);
+
+        Assert.Equal("/root", client.Home);
+        var entry = Assert.Single(client.ListDirectory(client.Home), e => e.Name == "in-home.txt");
+        Assert.Equal("absolute-home-is-fine".Length, entry.Size);
+    }
+
+    [ParamikoFact]
     public void ExtendedDataDoesNotCorruptSftpStream()
     {
         using var stub = StubSftp.Start(extendedData: true);

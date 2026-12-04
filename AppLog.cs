@@ -28,6 +28,13 @@ internal static class AppLog
     /// <summary>队列上限。超过说明盘写不动了,丢新行比把内存吃光好 —— 但要记下丢了多少。</summary>
     private const int MaxPendingLines = 4096;
 
+    /// <summary>
+    /// 单个日志文件的上限。超过就归档成 .1,只保留最近一份。
+    /// 以前只追加不轮转,本项目自己的 desktop.log 曾经长到 200MB ——
+    /// 日志是排查现场用的,不该变成磁盘占用。
+    /// </summary>
+    private const long MaxLogBytes = 8L * 1024 * 1024;
+
     private static readonly object QueueLock = new();
     private static readonly object IoLock = new();
     private static readonly Queue<string> Pending = new();
@@ -37,6 +44,9 @@ internal static class AppLog
     private static StreamWriter? _writer;
     private static Thread? _pump;
     private static int _dropped;
+
+    /// <summary>当前文件已有多少字节(持 IoLock 写)。轮转判定只靠它,不再回查磁盘。</summary>
+    private static long _written;
 
     /// <summary>Pump 已取走一批但还没落盘(QueueLock 保护)。
     /// Flush/Redirect 必须等它写完:不然「Flush 后一定落盘」不成立,
@@ -211,6 +221,9 @@ internal static class AppLog
                 var writer = _writer ??= Open(_path);
                 writer.Write(text);
                 writer.Flush();
+                _written = writer.BaseStream.Position;
+                if (_written >= MaxLogBytes)
+                    RotateLocked();
                 return;
             }
             catch
@@ -228,8 +241,42 @@ internal static class AppLog
         }
     }
 
-    private static StreamWriter Open(string path) =>
-        new(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite));
+    /// <summary>把当前文件挪成 .1 并准备新建(调用方持 IoLock)。
+    /// 挪不动就保持原文件继续追加,下一批再试:日志不能因为归档失败而断掉。</summary>
+    private static void RotateLocked()
+    {
+        var size = _written;
+        try { _writer?.Dispose(); } catch { }
+        _writer = null;
+        _written = 0;
+
+        // 旧版遗留的巨型文件直接丢掉:挪成 .1 只是让那份磁盘占用换个名字继续堆着。
+        if (size > MaxLogBytes * 4)
+        {
+            try { File.Delete(_path); } catch { }
+            return;
+        }
+
+        var archive = _path + ".1";
+        try
+        {
+            if (File.Exists(archive))
+                File.Delete(archive);
+            File.Move(_path, archive);
+        }
+        catch
+        {
+            // 挪不动(句柄被占、磁盘满):保持原样继续写。
+        }
+    }
+
+    private static StreamWriter Open(string path)
+    {
+        // FileMode.Append 打开时就停在末尾,Position 直接就是现有长度 —— 不用再查一次文件。
+        var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+        _written = stream.Position;
+        return new StreamWriter(stream);
+    }
 
     /// <summary>
     /// 以读写共享读日志。追加句柄是常驻的,而 File.ReadLines/ReadAllText 默认
