@@ -237,6 +237,12 @@ public sealed class RdpClient : IRemoteSession
     private int _lastY = -1;
     private int _lastButtons;
 
+    /// <summary>
+    /// 不足一格的滚轮余量。触摸板/高精度滚轮给的是零碎增量(几十单位),
+    /// 攒够 120 才算一格 —— 否则一格会被切成好几次各发一格,滚起来发飘。
+    /// </summary>
+    private int _wheelRemainder;
+
     public event Action<RemoteFrame>? Frame;
     public event Action<string>? Status;
     public event Action<int>? Closed;
@@ -2754,20 +2760,32 @@ public sealed class RdpClient : IRemoteSession
 
     public void SendWheel(int x, int y, int buttons, int delta)
     {
-        if (!_alive)
+        if (!_alive || delta == 0)
             return;
 
-        // 一格 = WHEEL_DELTA(120)。触摸板那种小增量按符号兜底成至少一格。
-        var notches = delta / 120;
+        // 一格 = WHEEL_DELTA(120)。零碎增量先攒着,凑满一格才发。
+        // 反向时丢掉上一方向的零头,不然往回滚的第一格会被它抵掉。
+        if (_wheelRemainder != 0 && Math.Sign(_wheelRemainder) != Math.Sign(delta))
+            _wheelRemainder = 0;
+
+        var total = _wheelRemainder + delta;
+        var notches = total / 120;
+        _wheelRemainder = total - notches * 120;
         if (notches == 0)
-            notches = delta > 0 ? 1 : -1;
+            return;
+
+        var px = (ushort)Math.Clamp(x, 0, _frame.Width - 1);
+        var py = (ushort)Math.Clamp(y, 0, _frame.Height - 1);
 
         try
         {
-            SendRaw(RdpInput.BuildFastPathWheel(
-                notches,
-                (ushort)Math.Clamp(x, 0, _frame.Width - 1),
-                (ushort)Math.Clamp(y, 0, _frame.Height - 1)));
+            // 一条 PDU 里的滚轮事件最多带 2 格(9 位补码上限),格数多就排成多条 PDU。
+            while (notches != 0)
+            {
+                var step = Math.Clamp(notches, -RdpInput.MaxNotchesPerPdu, RdpInput.MaxNotchesPerPdu);
+                SendRaw(RdpInput.BuildFastPathWheel(step, px, py));
+                notches -= step;
+            }
         }
         catch (Exception ex)
         {

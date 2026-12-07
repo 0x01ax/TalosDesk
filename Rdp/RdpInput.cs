@@ -14,10 +14,14 @@ public static class RdpKeyboard
 /// <summary>TS_POINTER_EVENT 的 pointerFlags(MS-RDPBCGR 2.2.8.1.1.3.1.4)。</summary>
 public static class RdpPointer
 {
-    /// <summary>滚轮一格,配合 <see cref="WheelNegative"/> 表示方向。</summary>
+    /// <summary>竖向滚轮事件。旋转量在低 9 位(<see cref="WheelRotationMask"/>),单位是 120。</summary>
     public const ushort Wheel = 0x0200;
 
+    /// <summary>负向符号位,同时也是 9 位补码的最高位:负值的旋转量要写成 <c>0x200 - 单位数</c>。</summary>
     public const ushort WheelNegative = 0x0100;
+
+    /// <summary>旋转量字段(9 位),单位是 120(WHEEL_DELTA),负数按两补码存。</summary>
+    public const ushort WheelRotationMask = 0x01FF;
 
     /// <summary>横向滚轮,同样配合 <see cref="WheelNegative"/>。</summary>
     public const ushort HWheel = 0x0400;
@@ -42,6 +46,18 @@ public static class RdpPointer
 public static class RdpInput
 {
     private const byte PduType2Input = 0x1C;
+
+    /// <summary>一格滚轮在线上占的旋转单位数,和本机 WHEEL_DELTA 同值。</summary>
+    public const int WheelNotchUnits = 120;
+
+    /// <summary>9 位两补码的表示范围是 +255 / -256,所以一条滚轮事件最多带 2 格(240 单位)。</summary>
+    private const int MaxNotchesPerEvent = 2;
+
+    /// <summary>
+    /// 一条 FastPath 输入 PDU 最多 15 个事件,即一次能带走 <see cref="MaxNotchesPerEvent"/> × 15 格。
+    /// 再多要由调用方拆成多条 PDU。
+    /// </summary>
+    public const int MaxNotchesPerPdu = MaxNotchesPerEvent * 15;
 
     private const ushort InputEventSync = 0x0000;
     private const ushort InputEventScancode = 0x0004;
@@ -134,16 +150,15 @@ public static class RdpInput
         return BuildInputPdu(clientChannel, shareId, down, up);
     }
 
-    /// <summary>滚轮,notches 为正向上、为负向下。</summary>
+    /// <summary>滚轮(慢路径),notches 为正向上、为负向下。</summary>
     public static byte[] BuildWheel(ushort clientChannel, uint shareId, int notches, ushort x, ushort y)
     {
-        // 一次 PDU 只带一个方向的量,超出 255 格的极端情况直接钳住。
-        var amount = (ushort)Math.Clamp(Math.Abs(notches), 1, 255);
-        var flags = (ushort)(RdpPointer.Wheel | amount);
-        if (notches < 0)
-            flags |= RdpPointer.WheelNegative;
+        // 慢路径这里只装一条事件,9 位补码装不下第 3 格,直接钳住。
+        var clamped = Math.Clamp(notches, -MaxNotchesPerEvent, MaxNotchesPerEvent);
+        if (clamped == 0)
+            throw new RdpException("滚轮格数不能为 0");
 
-        return BuildMouse(clientChannel, shareId, flags, x, y);
+        return BuildMouse(clientChannel, shareId, WheelFlags(clamped), x, y);
     }
 
     /// <summary>
@@ -307,18 +322,42 @@ public static class RdpInput
         BuildFastPathInput(SyncEvent(numLock, capsLock, scrollLock));
 
     /// <summary>
-    /// 一条 FastPath 滚轮事件。滚轮量和按键状态挤在同一个 pointerFlags 里:
-    /// 低 9 位是格数(1~255),<see cref="RdpPointer.Wheel"/> 表示「这是滚轮」,
-    /// <see cref="RdpPointer.WheelNegative"/> 表示向下。notches 为正向上。
+    /// 一条 FastPath 滚轮。notches 为正向上、为负向下。
+    /// 一条事件最多带 <see cref="MaxNotchesPerEvent"/> 格,格数多就拆成多条事件塞进同一条 PDU。
+    /// 超过 <see cref="MaxNotchesPerPdu"/> 的部分直接钳住,调用方自己按这个上限分批。
     /// </summary>
     public static byte[] BuildFastPathWheel(int notches, ushort x, ushort y)
     {
-        var amount = (ushort)Math.Clamp(Math.Abs(notches), 1, 255);
-        var flags = (ushort)(RdpPointer.Wheel | amount);
-        if (notches < 0)
-            flags |= RdpPointer.WheelNegative;
+        var left = Math.Abs(Math.Clamp(notches, -MaxNotchesPerPdu, MaxNotchesPerPdu));
+        if (left == 0)
+            throw new RdpException("滚轮格数不能为 0");
 
-        return BuildFastPathMouse(flags, x, y);
+        var sign = notches > 0 ? 1 : -1;
+        var events = new List<byte[]>();
+        while (left > 0)
+        {
+            var step = Math.Min(left, MaxNotchesPerEvent);
+            events.Add(MouseEvent(WheelFlags(sign * step), x, y));
+            left -= step;
+        }
+
+        return BuildFastPathInput(events.ToArray());
+    }
+
+    /// <summary>
+    /// 滚轮的 pointerFlags。旋转量字段的单位是 120(WHEEL_DELTA),不是「格数」,
+    /// 负值还必须写成 9 位两补码(<c>0x200 - 单位数</c>),服务端会把它符号扩展后注入。
+    ///
+    /// 只填格数是这条路上最隐蔽的错:向上 1 格成了 +1 单位(1/120 格)几乎不动,
+    /// 向下 1 格却成了 -255 单位(约 2 格),两个方向的速度相差 255 倍。
+    /// 对照实现:FreeRDP <c>xf_button_flags</c> 里是 <c>PTR_FLAGS_WHEEL | 0x78</c> 与
+    /// <c>PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | (0x100 - 0x78)</c>。
+    /// </summary>
+    private static ushort WheelFlags(int notches)
+    {
+        var units = Math.Abs(notches) * WheelNotchUnits;
+        var rotation = notches > 0 ? units : 0x200 - units;
+        return (ushort)(RdpPointer.Wheel | rotation);
     }
 
     private static ushort ButtonFlag(int button) => button switch
