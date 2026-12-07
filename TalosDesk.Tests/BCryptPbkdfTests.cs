@@ -28,6 +28,9 @@ public class BCryptPbkdfTests
     [InlineData("password", "salt", 1, 4, "5b")]
     [InlineData("password", "salt", 64, 4,
         "5ba4bfc60c7ac272931458407f4c1c4936ea356c55125c5a279b791d65bf9842d49d7e1b572a9052715ebfa9421e7e949d8f8f19be3284732af1ba28341dd9bf")]
+    // 65 字节 = 3 块(stride=3、amt=22、最后一块只取 21 字节),把多块并行的交错放置也钉住
+    [InlineData("password", "salt", 65, 4,
+        "5ba4e7bfc6120c7a55c2723b9314b85840067f4cb91c499436ea92356c3055121b5c5a17279bfe791dad65bfeb984202d49ddd7e1b98572aef9052f3715e1abfa9")]
     [InlineData("密码", "0123456789abcdef", 48, 16,
         "57580715a6049957f34c0090e8e296a1ebe5c62c01808b195f873b4bf09fb7181b8bf90bd3b5620b52cf022afa718057")]
     public void DeriveMatchesKnownVectors(string password, string salt, int keylen, int rounds, string expectedHex)
