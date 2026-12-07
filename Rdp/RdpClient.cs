@@ -2710,6 +2710,47 @@ public sealed class RdpClient : IRemoteSession
     }
 
     /// <summary>
+    /// 注入通道的文本(远控软件的 KEYEVENTF_UNICODE、屏幕键盘、语音输入)。
+    /// 这些字符没有扫描码,只能走 FastPath 的 Unicode 事件:服务端按字符直接注入,
+    /// 不经过键盘布局 —— 中文、表情这类才进得去。
+    ///
+    /// 一个 UTF-16 码元一件 down+up;代理对(表情)是两个码元,服务端自己拼。
+    /// 事件成对切 PDU:一条 FastPath 输入最多 15 件,按 14 件一组切,
+    /// 保证 down/up 不会被拆到两条 PDU 的边界上。
+    /// </summary>
+    public void SendText(string text)
+    {
+        if (!_alive || string.IsNullOrEmpty(text))
+            return;
+
+        try
+        {
+            var events = new List<byte[]>(RdpInput.MaxEventsPerFastPathInput);
+            foreach (var ch in text)
+            {
+                // 控制字符(\r\n\t)不走文本通道:它们该由键位事件(Enter/Tab)送。
+                if (char.IsControl(ch))
+                    continue;
+
+                events.Add(RdpInput.UnicodeEvent(ch, down: true));
+                events.Add(RdpInput.UnicodeEvent(ch, down: false));
+                if (events.Count >= RdpInput.MaxEventsPerFastPathInput - 1)
+                {
+                    SendRaw(RdpInput.BuildFastPathInput(events.ToArray()));
+                    events.Clear();
+                }
+            }
+
+            if (events.Count > 0)
+                SendRaw(RdpInput.BuildFastPathInput(events.ToArray()));
+        }
+        catch (Exception ex)
+        {
+            _log($"RDP 发送文本失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>
     /// 鼠标:窗格给的是 X11 掩码(1 左 / 2 中 / 4 右),RDP 那边是独立的按键位。
     /// 这里按状态差分出事件序列,一条 PDU 里带多个事件,省往返。
     ///

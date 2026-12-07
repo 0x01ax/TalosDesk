@@ -718,6 +718,7 @@ public sealed class RemotePane : Grid, IDisposable
 
         KeyDown += OnKeyDown;
         KeyUp += OnKeyUp;
+        TextInput += OnTextInput;
         MouseMove += OnMouseMove;
         MouseLeftButtonDown += (_, e) => Press(e.ChangedButton);
         MouseLeftButtonUp += (_, e) => Release(e.ChangedButton);
@@ -2208,7 +2209,8 @@ public sealed class RemotePane : Grid, IDisposable
         // 直通的本地快捷键还会把幽灵修饰键漏给远端。只标 Handled 挡 WPF 默认行为。
         if (KeyboardGrab.IsAttached(this))
         {
-            // 钩子活着且闸门成立:这一键已被钩子吞掉/直通处理,WPF 不碰。
+            // 钩子活着且闸门成立:这一键(物理键和远控软件注入的键都一样)
+            // 已被钩子吞掉/直通处理,WPF 不碰。
             // 闸门不成立(鼠标在窗外)时钩子只放行,键落到这里就得自己转发。
             if (KeyboardGrab.HookAlive && KeyboardGrab.InScope())
             {
@@ -2398,6 +2400,27 @@ public sealed class RemotePane : Grid, IDisposable
 
         _session?.SendKey(false, keysym);
         _downKeys.Remove(keysym);
+        e.Handled = true;
+    }
+
+    /// <summary>
+    /// 注入通道的文本上屏:远控软件(SendInput 的 KEYEVENTF_UNICODE)、屏幕键盘、
+    /// 语音输入送来的字符在低层钩子里是 VK_PACKET,换不出键位 keysym,只能落成
+    /// 本地 WM_CHAR;这里把整串字符交给远端(中文/表情只能走这条路)。
+    ///
+    /// 【只补钩子放行的那一份】判据和 OnKeyDown 里「这一键已被钩子处理」是同一个式子:
+    /// 闸门成立时钩子把这一键放行 = 它没转发过,文本这条路必须补上;
+    /// 钩子死了或闸门不成立时击键走 WPF 兜底、已按 keysym 发过,这里再发就是双份。
+    /// 物理可打印键根本到不了这里 —— 它们在钩子里就被吞了,不生成 WM_CHAR。
+    /// </summary>
+    private void OnTextInput(object sender, TextCompositionEventArgs e)
+    {
+        if (_session is null || !IsAlive || string.IsNullOrEmpty(e.Text))
+            return;
+        if (!KeyboardGrab.IsAttached(this) || !KeyboardGrab.HookAlive || !KeyboardGrab.InScope())
+            return;
+
+        _session.SendText(e.Text);
         e.Handled = true;
     }
 

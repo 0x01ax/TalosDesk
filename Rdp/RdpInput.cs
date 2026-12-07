@@ -192,6 +192,12 @@ public static class RdpInput
     private const byte EventCodeMouse = 0x1;
     private const byte EventCodeSync = 0x3;
 
+    /// <summary>注入文本用的 Unicode 输入事件(MS-RDPBCGR 2.2.8.1.2.2)。</summary>
+    private const byte EventCodeUnicode = 0x4;
+
+    /// <summary>一条 FastPath 输入 PDU 最多带的事件数。</summary>
+    public const int MaxEventsPerFastPathInput = 15;
+
     /// <summary>键抬起。注意:FastPath 用「抬起的位」表示抬起,和慢路径的 KBD_FLAGS_RELEASE 不是一回事。</summary>
     private const byte KbdFastpathRelease = 0x01;
 
@@ -213,6 +219,21 @@ public static class RdpInput
         // PS/2 扫描码是单字节,高位只会是 0xE0/0xE1 那种前缀,靠 extended 位表达,不进 keyCode。
         return [(byte)(EventCodeScancode << 5 | flags), (byte)scanCode];
     }
+
+    /// <summary>
+    /// 单条 FastPath Unicode 事件(3 字节):eventHeader + UTF-16 码元。
+    ///
+    /// 注入通道的字符(远控软件的 KEYEVENTF_UNICODE、屏幕键盘、语音输入)没有键位,
+    /// 扫描码事件发不出去;服务端收到这条直接按字符注入,不经过键盘布局 ——
+    /// 中文、表情这类才进得去。事件长度仍由 eventCode 决定(扫描码 2 字节、
+    /// 鼠标 7 字节、同步 1 字节同一套口径)。
+    /// </summary>
+    public static byte[] UnicodeEvent(char codeUnit, bool down) =>
+    [
+        (byte)(EventCodeUnicode << 5 | (down ? 0 : KbdFastpathRelease)),
+        (byte)codeUnit,
+        (byte)(codeUnit >> 8),
+    ];
 
     /// <summary>单条 FastPath 鼠标事件(7 字节):eventHeader + pointerFlags + x + y。</summary>
     public static byte[] MouseEvent(ushort flags, ushort x, ushort y) =>
@@ -251,8 +272,8 @@ public static class RdpInput
     /// </summary>
     public static byte[] BuildFastPathInput(params byte[][] events)
     {
-        if (events.Length is < 1 or > 15)
-            throw new RdpException($"一条 FastPath 输入 PDU 只能带 1~15 个事件,收到 {events.Length}");
+        if (events.Length is < 1 or > MaxEventsPerFastPathInput)
+            throw new RdpException($"一条 FastPath 输入 PDU 只能带 1~{MaxEventsPerFastPathInput} 个事件,收到 {events.Length}");
 
         var body = new RdpWriter();
         foreach (var ev in events)

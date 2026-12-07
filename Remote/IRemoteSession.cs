@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace TalosDesk.Remote;
 
 /// <summary>
@@ -31,6 +33,24 @@ public interface IRemoteSession : IDisposable
 
     /// <summary>keysym 是 X11 的键码,按下与抬起都要发。</summary>
     void SendKey(bool down, int keysym);
+
+    /// <summary>
+    /// 整串文本(注入通道来的:远控软件的 KEYEVENTF_UNICODE、屏幕键盘、语音输入)。
+    /// 这类击键在低层钩子里是 VK_PACKET,换不出键位 keysym,只能按字符送。
+    /// 缺省实现逐码点发 Unicode keysym,VNC 直接用;
+    /// RDP 覆盖成 Unicode 输入事件 —— 那边不经过键盘布局,中文才进得去。
+    /// </summary>
+    void SendText(string text)
+    {
+        foreach (var rune in text.EnumerateRunes())
+        {
+            var keysym = KeyMap.FromChar(rune.Value);
+            if (keysym == 0)
+                continue;
+            SendKey(true, keysym);
+            SendKey(false, keysym);
+        }
+    }
 
     /// <summary>buttons 是 X11 掩码:1 左、2 中、4 右,按下抬起都发。</summary>
     void SendPointer(int x, int y, int buttons);

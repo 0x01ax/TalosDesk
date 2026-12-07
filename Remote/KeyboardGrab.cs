@@ -29,6 +29,12 @@ namespace TalosDesk.Remote;
 /// 【本地修饰键状态】物理修饰键按下被吞后 WPF 看不到,窗口级快捷键与
 /// Shift+右键菜单改查 <see cref="HeldModifiers"/> 补上,不依赖注入平衡。
 ///
+/// 【注入击键照样管】手机远控本机(UU 远程、ToDesk 这类)时,手机上的按键是
+/// SendInput 注进本机会话的,带 LLKHF_INJECTED 标志。这类键绝不能放行:
+/// 钩子放行、WPF 又按「钩子活着 + 闸门成立」认定这一键已被钩子处理 ——
+/// 两头都不转发,远程桌面的键盘就整体失灵。mstsc 没这毛病,因为 RDP 的键由
+/// 内核输入栈注入,不带这个标志。排障要退回老口径就 TALOS_KBD_SKIP_INJECTED=1。
+///
 /// 【余额随时对账】只有闸门成立(本程序前台 + 鼠标在窗口内 + 焦点在窗格上)才记账;
 /// 闸门拒绝的击键原样放行,并按物理状态清一遍账本(见 ResyncModifiers) ——
 /// 不然用户在窗外按下的 Ctrl 会变成永久的幽灵修饰键,把普通字母误认成直通快捷键。
@@ -62,10 +68,10 @@ internal static class KeyboardGrab
     /// <summary>委托实例必须留着强引用,被 GC 了钩子回调就是野指针。</summary>
     private static readonly HOOKPROC _proc = OnHook;
 
-    // 取证开关:TALOS_KBD_TRACE=1 逐键落日志;TALOS_KBD_ALLOW_INJECTED=1 连注入击键
-    // 也走托管(自动化自测用,真实用户击键不带注入标志,默认不受影响)。
+    // 取证开关:TALOS_KBD_TRACE=1 逐键落日志;TALOS_KBD_SKIP_INJECTED=1 让注入击键
+    // 退回「一律放行」的老口径(排障/自测专用,默认不跳过)。
     private static readonly bool _trace = Environment.GetEnvironmentVariable("TALOS_KBD_TRACE") == "1";
-    private static readonly bool _allowInjected = Environment.GetEnvironmentVariable("TALOS_KBD_ALLOW_INJECTED") == "1";
+    private static readonly bool _skipInjected = Environment.GetEnvironmentVariable("TALOS_KBD_SKIP_INJECTED") == "1";
 
     private static HHOOK _hook;
     private static RemotePane? _target;
@@ -267,13 +273,22 @@ internal static class KeyboardGrab
 
         var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
 
-        // 自己注入的(自动化脚本/UIA)别吞,不然测试和辅助功能全瞎。
-        if ((info.flags & KBDLLHOOKSTRUCT_FLAGS.LLKHF_INJECTED) != 0 && !_allowInjected)
+        var injected = (info.flags & KBDLLHOOKSTRUCT_FLAGS.LLKHF_INJECTED) != 0;
+
+        // 【注入击键也归托管】手机远控软件注进来的键一旦放行就两头落空:
+        // 钩子不转发,WPF 那边看「钩子活着 + 闸门成立」又认定已被钩子处理,
+        // 于是既不进远端也不给本地 —— 手机远控本机时远程窗格键盘整体失灵。
+        // 默认对注入键一视同仁,只有在排障时开 TALOS_KBD_SKIP_INJECTED=1 才放行。
+        if (injected && _skipInjected)
         {
             if (_trace)
                 AppLog.Write($"kbd 注入跳过 vk={info.vkCode}");
             return PInvoke.CallNextHookEx(_hook, nCode, wParam, lParam);
         }
+
+        // VK_PACKET(0xE7)的 Unicode 注入换不出 keysym(ProcessKey 会放行),
+        // 落到本地 WM_CHAR,由 RemotePane.OnTextInput 按字符发给远端 ——
+        // 中文/表情没有键位,只能走这条。
 
         // 托管闸门:只有「本程序在前台 且 鼠标在窗口内」才吞键。WPF 的逻辑焦点
         // 在窗口失活后仍挂在远程窗格上,不闸的话切到别的应用打字会被全系统吞掉。
@@ -303,7 +318,7 @@ internal static class KeyboardGrab
             _passthrough);
 
         if (_trace)
-            AppLog.Write($"kbd vk={info.vkCode} up={(info.flags & KBDLLHOOKSTRUCT_FLAGS.LLKHF_UP) != 0} swallow={swallow} mods={ModsMask(_state.Pending)} fwd={_state.IsForwarded(KeysymFromHook((int)info.vkCode, (int)info.scanCode, (info.flags & KBDLLHOOKSTRUCT_FLAGS.LLKHF_EXTENDED) != 0))}");
+            AppLog.Write($"kbd vk={info.vkCode} inj={injected} up={(info.flags & KBDLLHOOKSTRUCT_FLAGS.LLKHF_UP) != 0} swallow={swallow} mods={ModsMask(_state.Pending)} fwd={_state.IsForwarded(KeysymFromHook((int)info.vkCode, (int)info.scanCode, (info.flags & KBDLLHOOKSTRUCT_FLAGS.LLKHF_EXTENDED) != 0))}");
 
         return swallow ? new LRESULT(1) : PInvoke.CallNextHookEx(_hook, nCode, wParam, lParam);
     }
