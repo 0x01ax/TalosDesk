@@ -457,5 +457,23 @@ public sealed class ShellBridge : IDisposable
             Write-Host '  com <COM口> [波特率]'
             Write-Host '  只敲协议名(ssh/telnet/rdp/vnc/com)弹窗填连接参数'
         }
+        # 彩色提示符:用户@主机 青色、路径 蓝色、> 用默认前景色。
+        #
+        # 为什么用 Write-Host 分段上色、prompt 只返回一个空格:
+        # PSReadLine 拿返回串的字符数算光标位置。把 ANSI 转义塞进返回值,
+        # 它会把这些不可见字节也当成占位字符,命令行一长光标就飘、退格也错位。
+        # 颜色交给 Write-Host 直接写控制台,返回值只留光标前的那一个空格。
+        #
+        # 家目录显示成 ~:跟 Linux 提示符一个口径,长路径不至于把一行挤满。
+        function global:prompt {
+            $path = $PWD.Path
+            if ($env:USERPROFILE -and $path.StartsWith($env:USERPROFILE, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $path = '~' + $path.Substring($env:USERPROFILE.Length)
+            }
+            Write-Host "$env:USERNAME@$env:COMPUTERNAME" -NoNewline -ForegroundColor Cyan
+            Write-Host ":$path" -NoNewline -ForegroundColor Blue
+            Write-Host '>' -NoNewline
+            ' '
+        }
         """;
 }

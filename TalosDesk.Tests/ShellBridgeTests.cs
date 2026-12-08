@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Text;
@@ -91,6 +92,57 @@ public class ShellBridgeTests
             var text = File.ReadAllText(path);
             Assert.Contains("function telnet", text);
             Assert.Contains(ShellBridge.PipeName, text);
+            // 彩色提示符:颜色靠 Write-Host 输出,不塞进返回值。
+            Assert.Contains("function global:prompt", text);
+            Assert.Contains("-ForegroundColor Cyan", text);
+            Assert.Contains("-ForegroundColor Blue", text);
+        }
+        finally
+        {
+            TempClean.Delete(dir);
+        }
+    }
+
+    /// <summary>
+    /// 提示符两件事得同时成立:脚本能被 PowerShell 解析并定义 prompt;
+    /// 把 prompt 的返回值拿来用只有一个空格 —— 颜色和光标位置在这里分家。
+    /// 真跑一个 powershell.exe,不靠猜。
+    /// </summary>
+    [Fact]
+    public void ProfilePromptPaintsButReturnsJustOneSpace()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "talos-shell-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(dir, "shell-profile.ps1");
+        try
+        {
+            ShellBridge.EnsureProfile(path);
+
+            var psi = new ProcessStartInfo("powershell.exe")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-ExecutionPolicy");
+            psi.ArgumentList.Add("Bypass");
+            psi.ArgumentList.Add("-Command");
+            psi.ArgumentList.Add(
+                "$err=$null; "
+                + "[void][System.Management.Automation.Language.Parser]::ParseFile('" + path + "',[ref]$null,[ref]$err); "
+                + "if ($err) { 'PARSE:' + $err[0].Message; exit 2 }; "
+                + ". '" + path + "'; $p = prompt; 'RET=[' + $p + ']'");
+
+            using var proc = Process.Start(psi)!;
+            var stdout = proc.StandardOutput.ReadToEnd();
+            var stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit(20000);
+
+            Assert.True(proc.HasExited, "powershell 没在 20 秒内退出");
+            Assert.Equal(0, proc.ExitCode);
+            Assert.Contains("RET=[ ]", stdout);
+            Assert.Equal("", stderr.Trim());
         }
         finally
         {
