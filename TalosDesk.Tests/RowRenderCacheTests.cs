@@ -68,6 +68,23 @@ public class RowRenderCacheTests
     }
 
     [Fact]
+    public void AttributeChangeForcesRender()
+    {
+        var cache = new RowRenderCache();
+        cache.Resize(1);
+
+        var plain = new[] { new Cell('a'), new Cell('b') };
+        cache.Store(0, 0, plain);
+
+        // 字符与颜色都没变,只有粗体/下划线开了 —— 字形和装饰线都得重画。
+        var styled = new[]
+        {
+            new Cell('a', flags: CellFlags.Bold), new Cell('b', flags: CellFlags.Underline),
+        };
+        Assert.True(cache.NeedsRender(0, 0, styled));
+    }
+
+    [Fact]
     public void StoreReusesTheSnapshotBuffer()
     {
         var cache = new RowRenderCache();

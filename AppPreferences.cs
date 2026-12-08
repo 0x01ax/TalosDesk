@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using System.Windows.Input;
 using TalosDesk.Sessions;
 using TalosDesk.Ssh;
+using TalosDesk.Terminal;
 
 namespace TalosDesk;
 
@@ -28,6 +29,12 @@ public sealed class AppPreferences
 
     /// <summary>终端字号(逻辑像素)。</summary>
     public double TerminalFontSize { get; set; } = 13;
+
+    /// <summary>
+    /// 终端配色方案 id,见 <see cref="TerminalColorScheme"/>。
+    /// 默认 "auto":跟应用主题走;选了具体方案就自带底色,不再跟主题变。
+    /// </summary>
+    public string TerminalScheme { get; set; } = TerminalColorScheme.FollowThemeId;
 
     /// <summary>配色主题 id,见 <see cref="ThemePalette"/>。</summary>
     public string Theme { get; set; } = "dark";
@@ -277,6 +284,8 @@ public sealed class AppPreferences
             prefs.TerminalFontSize = 13;
         if (!ThemePalette.IsKnown(prefs.Theme))
             prefs.Theme = "dark";
+        if (!TerminalColorScheme.IsKnown(prefs.TerminalScheme))
+            prefs.TerminalScheme = TerminalColorScheme.FollowThemeId;
         prefs.Shortcuts ??= new Dictionary<string, string>();
         prefs.SftpUnsupported ??= new List<string>();
         prefs.SftpUnsupportedEndpoints ??= new List<SftpCapabilityCacheEntry>();

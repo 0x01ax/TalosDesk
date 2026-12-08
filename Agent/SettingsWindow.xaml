@@ -68,6 +68,47 @@
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
 
+                <TextBlock Text="终端配色" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
+                <ItemsControl x:Name="SchemeList">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Cursor="Hand" Margin="0,0,0,8"
+                                    Background="{DynamicResource BgInsetBrush}"
+                                    BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                                    CornerRadius="8" Padding="12,10">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <!-- 16 色小样叠在方案自己的底色上:冷暖、对比一眼看得出来。 -->
+                                    <Border Grid.Column="0" CornerRadius="5" Padding="4,6"
+                                            Background="{Binding Bg}" VerticalAlignment="Center">
+                                        <ItemsControl ItemsSource="{Binding Swatches}">
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <StackPanel Orientation="Horizontal" />
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border Width="8" Height="18" Margin="1,0"
+                                                            CornerRadius="1" Background="{Binding}" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </Border>
+
+                                    <TextBlock Grid.Column="1" Margin="14,0,0,0" VerticalAlignment="Center"
+                                               Text="{Binding Name}" FontSize="13" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextBrush}" />
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
                 <TextBlock Text="终端字体" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
                 <ComboBox x:Name="FontFamilyBox" Style="{StaticResource FieldCombo}"
                           ItemContainerStyle="{StaticResource FieldComboItem}"

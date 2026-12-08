@@ -26,6 +26,9 @@ public sealed class TerminalControl : FrameworkElement
     private readonly Dictionary<uint, SolidColorBrush> _brushes = new(64);
 
     private Typeface _typeface;
+    private Typeface _typefaceBold;
+    private Typeface _typefaceItalic;
+    private Typeface _typefaceBoldItalic;
     private double _fontSize = 13;
     private double _cellWidth = 8;
     private double _cellHeight = 17;
@@ -87,6 +90,9 @@ public sealed class TerminalControl : FrameworkElement
         TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
 
         _typeface = BuildTypeface(MonoFont);
+        _typefaceBold = BuildTypeface(MonoFont, FontWeights.Bold);
+        _typefaceItalic = BuildTypeface(MonoFont, style: FontStyles.Italic);
+        _typefaceBoldItalic = BuildTypeface(MonoFont, FontWeights.Bold, FontStyles.Italic);
         _screen = new VtScreen(80, 24);
 
         // 对端查询(CPR/DA/颜色/DECRQSS)的应答直接上线:vim 启动会连发一串,
@@ -277,6 +283,9 @@ public sealed class TerminalControl : FrameworkElement
         if (d is not TerminalControl term)
             return;
         term._typeface = BuildTypeface(term.MonoFont);
+        term._typefaceBold = BuildTypeface(term.MonoFont, FontWeights.Bold);
+        term._typefaceItalic = BuildTypeface(term.MonoFont, style: FontStyles.Italic);
+        term._typefaceBoldItalic = BuildTypeface(term.MonoFont, FontWeights.Bold, FontStyles.Italic);
         term._metricsReady = false;
         term.UpdateGrid();
         term.InvalidateAllRows();
@@ -303,8 +312,9 @@ public sealed class TerminalControl : FrameworkElement
         }
     }
 
-    private static Typeface BuildTypeface(FontFamily family) =>
-        new(family, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+    private static Typeface BuildTypeface(FontFamily family,
+        FontWeight? weight = null, FontStyle? style = null) =>
+        new(family, style ?? FontStyles.Normal, weight ?? FontWeights.Normal, FontStretches.Normal);
 
     /// <summary>
     /// 16 色的 ANSI 调色板(下标 → RGB)。
@@ -336,12 +346,12 @@ public sealed class TerminalControl : FrameworkElement
     };
 
     /// <summary>换成另一套 ANSI 调色板,并让整屏重画。</summary>
-    public void SetAnsiPalette(uint[] palette)
+    public void SetAnsiPalette(ReadOnlySpan<uint> palette)
     {
         if (palette.Length < 16)
             return;
 
-        _ansiPalette = palette;
+        _ansiPalette = palette[..16].ToArray();
         InvalidateAllRows();
     }
 
@@ -557,9 +567,7 @@ public sealed class TerminalControl : FrameworkElement
         {
             var cell = x < row.Length ? row[x] : Cell.Blank;
             var has = cell.Inverse || cell.Bg != 0;
-            var color = cell.Inverse
-                ? (cell.Fg != 0 ? ResolveColor(cell.Fg) : defFg)
-                : ResolveColor(cell.Bg);
+            var color = ColorsOf(cell, defFg, defBg).Bg;
             if (has && color == defBg)
                 has = false;
 
@@ -586,18 +594,20 @@ public sealed class TerminalControl : FrameworkElement
                 new Rect(runStart * _cellWidth, top, (cols - runStart) * _cellWidth, _cellHeight));
         }
 
-        // 再画字:同色连续段拼成一个 FormattedText,宽字符单独画。
+        // 再画字:同色、同字形(粗/斜)的连续段拼成一个 FormattedText,宽字符单独画。
         var sb = new StringBuilder(96);
         var textStart = 0;
         var textColor = defFg;
+        var textFace = _typeface;
         var pending = false;
+        var hasDecoration = false;
 
         void Flush(int endX)
         {
             if (pending && sb.Length > 0)
             {
                 var ft = new FormattedText(sb.ToString(), CultureInfo.CurrentUICulture,
-                    FlowDirection.LeftToRight, _typeface, _fontSize, BrushOf(textColor), dpi);
+                    FlowDirection.LeftToRight, textFace, _fontSize, BrushOf(textColor), dpi);
                 dc.DrawText(ft, new Point(textStart * _cellWidth, top));
             }
             sb.Clear();
@@ -610,15 +620,18 @@ public sealed class TerminalControl : FrameworkElement
             if (cell.IsContinuation)
                 continue;
 
+            // 下划线/删除线不参与字形分段,整行扫完统一补画。
+            if ((cell.Flags & (CellFlags.Underline | CellFlags.Strike)) != 0)
+                hasDecoration = true;
+
             if (cell.Ch == ' ')
             {
                 Flush(x);
                 continue;
             }
 
-            var color = cell.Inverse
-                ? (cell.Bg != 0 ? ResolveColor(cell.Bg) : defBg)
-                : (cell.Fg != 0 ? ResolveColor(cell.Fg) : defFg);
+            var color = ColorsOf(cell, defFg, defBg).Fg;
+            var face = TypefaceFor(cell.Flags);
 
             var wide = x + 1 < row.Length && row[x + 1].IsContinuation;
             if (wide)
@@ -626,18 +639,19 @@ public sealed class TerminalControl : FrameworkElement
                 // 中日韩字符在等宽字体里的实际宽度不一定正好两格,单独定位更稳。
                 Flush(x);
                 var glyph = new FormattedText(cell.Ch.ToString(), CultureInfo.CurrentUICulture,
-                    FlowDirection.LeftToRight, _typeface, _fontSize, BrushOf(color), dpi);
+                    FlowDirection.LeftToRight, face, _fontSize, BrushOf(color), dpi);
                 dc.DrawText(glyph, new Point(x * _cellWidth, top));
                 continue;
             }
 
-            if (pending && color != textColor)
+            if (pending && (color != textColor || !ReferenceEquals(face, textFace)))
                 Flush(x);
 
             if (!pending)
             {
                 pending = true;
                 textColor = color;
+                textFace = face;
                 textStart = x;
             }
 
@@ -645,6 +659,111 @@ public sealed class TerminalControl : FrameworkElement
         }
 
         Flush(cols);
+
+        if (hasDecoration)
+            DrawDecorations(dc, row, top, cols, defFg, defBg);
+    }
+
+    /// <summary>按粗/斜选字形。粗体同时还有「8 色提亮」的颜色含义,在 <see cref="ColorsOf"/> 里叠加。</summary>
+    private Typeface TypefaceFor(CellFlags flags)
+    {
+        var bold = (flags & CellFlags.Bold) != 0;
+        var italic = (flags & CellFlags.Italic) != 0;
+        if (bold)
+            return italic ? _typefaceBoldItalic : _typefaceBold;
+        return italic ? _typefaceItalic : _typeface;
+    }
+
+    /// <summary>
+    /// 算出一格最终的前景/背景。
+    ///
+    /// 顺序有讲究:先解调色板色(粗体把 0-7 提亮成 8-15),再叠暗色/隐藏,
+    /// 最后才做反显 —— 反显是「交换结果」,不是改颜色本身。
+    /// </summary>
+    private (Color Fg, Color Bg) ColorsOf(in Cell cell, Color defFg, Color defBg)
+    {
+        var fg = cell.Fg == 0 ? defFg : ResolveColor(cell.Fg);
+        var bg = cell.Bg == 0 ? defBg : ResolveColor(cell.Bg);
+
+        // 传统终端约定:粗体把 8 基础色提亮一档。只对调色板下标生效,
+        // 256 色与真彩已经是精确色,不该再动。
+        if (cell.Fg != 0 && VtScreen.IsAnsiColor(cell.Fg)
+            && (cell.Flags & CellFlags.Bold) != 0)
+        {
+            var index = VtScreen.AnsiIndex(cell.Fg);
+            if (index < 8)
+                fg = ColorOf(_ansiPalette[index + 8]);
+        }
+
+        if ((cell.Flags & CellFlags.Dim) != 0)
+            fg = Blend(fg, bg, 0.45);
+        if ((cell.Flags & CellFlags.Conceal) != 0)
+            fg = bg;
+
+        return cell.Inverse ? (bg, fg) : (fg, bg);
+    }
+
+    /// <summary>把前景往背景上退一点,做到 dim(2)的效果。</summary>
+    private static Color Blend(Color from, Color to, double amount) => Color.FromRgb(
+        (byte)(from.R + (to.R - from.R) * amount),
+        (byte)(from.G + (to.G - from.G) * amount),
+        (byte)(from.B + (to.B - from.B) * amount));
+
+    /// <summary>
+    /// 补画下划线与删除线。
+    ///
+    /// 不参与字形分段:字距已经被网格钉死,这里只把「连续同属性」合并成线段,
+    /// 免得一行几十个格子各画一条线。
+    /// </summary>
+    private void DrawDecorations(DrawingContext dc, ReadOnlySpan<Cell> row, double top,
+        int cols, Color defFg, Color defBg)
+    {
+        var start = -1;
+        var runFlags = CellFlags.None;
+        var runColor = defFg;
+
+        for (var x = 0; x < cols; x++)
+        {
+            var cell = x < row.Length ? row[x] : Cell.Blank;
+            var flags = cell.Flags & (CellFlags.Underline | CellFlags.Strike);
+            var color = flags == CellFlags.None ? default : ColorsOf(cell, defFg, defBg).Fg;
+
+            if (start >= 0 && (flags != runFlags || color != runColor))
+            {
+                DrawDecorationRun(dc, start, x, top, runFlags, runColor);
+                start = -1;
+            }
+
+            if (flags != CellFlags.None && start < 0)
+            {
+                start = x;
+                runFlags = flags;
+                runColor = color;
+            }
+        }
+
+        if (start >= 0)
+            DrawDecorationRun(dc, start, cols, top, runFlags, runColor);
+    }
+
+    private void DrawDecorationRun(DrawingContext dc, int from, int to, double top,
+        CellFlags flags, Color color)
+    {
+        var pen = new Pen(BrushOf(color), 1);
+        var x0 = from * _cellWidth;
+        var x1 = to * _cellWidth;
+
+        if ((flags & CellFlags.Underline) != 0)
+        {
+            var y = Math.Round(top + _cellHeight - 2) + 0.5;
+            dc.DrawLine(pen, new Point(x0, y), new Point(x1, y));
+        }
+
+        if ((flags & CellFlags.Strike) != 0)
+        {
+            var y = Math.Round(top + _cellHeight * 0.55) + 0.5;
+            dc.DrawLine(pen, new Point(x0, y), new Point(x1, y));
+        }
     }
 
     private void DrawSelection(DrawingContext dc, int top, int cols, int rows)

@@ -39,6 +39,9 @@ public partial class SettingsWindow : Window
     private bool _loading = true;
     private string _recordingActionId = "";
 
+    /// <summary>终端配色卡片。改主题时要重刷「跟随主题」那一项的色样。</summary>
+    private List<SchemeItem> _schemeItems = new();
+
     /// <summary>标题栏上的三个页签。建在代码里(见 <see cref="BuildTabStrip"/>)。</summary>
     private Button _tabAppearanceButton = null!;
     private Button _tabShortcutsButton = null!;
@@ -76,6 +79,7 @@ public partial class SettingsWindow : Window
         LoadModelPage();
 
         BuildThemeList();
+        BuildSchemeList();
         BuildFontList();
         BuildShortcutList();
         BuildTabStrip();
@@ -623,6 +627,30 @@ public partial class SettingsWindow : Window
         ApplyTheme(item.Palette);
     }
 
+    // ---- 终端配色 ----
+
+    /// <summary>建配色列表。色样是快照,主题改了会重刷「跟随主题」那一项。</summary>
+    private void BuildSchemeList()
+    {
+        _schemeItems = TerminalColorScheme.All.Select(s => new SchemeItem(s)).ToList();
+        SchemeList.ItemsSource = _schemeItems;
+        SchemeList.PreviewMouseLeftButtonDown += OnSchemeClicked;
+    }
+
+    private void OnSchemeClicked(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (_loading)
+            return;
+
+        var item = FindAncestorData<SchemeItem>(e.OriginalSource as DependencyObject);
+        if (item is null)
+            return;
+
+        // 偏好改了就通知主窗口重画终端 —— 已开的会话不重建,颜色当场变。
+        _prefs.TerminalScheme = item.Scheme.Id;
+        AppearanceChanged?.Invoke();
+    }
+
     private void BuildFontList()
     {
         FontFamilyBox.ItemsSource = TerminalAppearance.FontFamilies.Select(f => new FontItem(f)).ToList();
@@ -656,6 +684,10 @@ public partial class SettingsWindow : Window
         // 终端的 ANSI 调色板也跟着换 —— 否则浅色主题下 ANSI 白字还是白的,看不见。
         foreach (var item in ThemeList.Items.OfType<ThemeItem>())
             item.Selected = item.Palette.Id == palette.Id;
+
+        // 「跟随主题」那项的色样是照当前主题算的,得重算一遍。
+        foreach (var item in _schemeItems)
+            item.Refresh();
 
         AppearanceChanged?.Invoke();
         UpdateFontPreview();
@@ -874,6 +906,7 @@ public partial class SettingsWindow : Window
     {
         _prefs.TerminalFontFamily = "";
         _prefs.TerminalFontSize = 13;
+        _prefs.TerminalScheme = TerminalColorScheme.FollowThemeId;
         _prefs.Theme = "dark";
         _prefs.Shortcuts.Clear();
 
@@ -932,6 +965,7 @@ public partial class SettingsWindow : Window
     {
         _prefs.TerminalFontFamily = _snapshot.TerminalFontFamily;
         _prefs.TerminalFontSize = _snapshot.TerminalFontSize;
+        _prefs.TerminalScheme = _snapshot.TerminalScheme;
         _prefs.Theme = _snapshot.Theme;
 
         _prefs.Shortcuts.Clear();
@@ -950,6 +984,7 @@ public partial class SettingsWindow : Window
     {
         TerminalFontFamily = source.TerminalFontFamily,
         TerminalFontSize = source.TerminalFontSize,
+        TerminalScheme = source.TerminalScheme,
         Theme = source.Theme,
         Shortcuts = new Dictionary<string, string>(source.Shortcuts),
     };
@@ -998,6 +1033,74 @@ public partial class SettingsWindow : Window
         public Brush Bg { get; init; } = Brushes.Black;
         public Brush Accent { get; init; } = Brushes.Blue;
         public Brush Text { get; init; } = Brushes.White;
+    }
+
+    /// <summary>
+    /// 终端配色卡片。
+    ///
+    /// 色样是算好的画刷快照(不是绑到主题资源上的),因为卡片要展示的是
+    /// 「这套配色长什么样」,与当前窗口主题无关 —— 只有「跟随主题」那项会重算。
+    /// </summary>
+    private sealed class SchemeItem : System.ComponentModel.INotifyPropertyChanged
+    {
+        public TerminalColorScheme Scheme { get; }
+        public string Name => Scheme.Name;
+
+        private Brush _bg = Brushes.Black;
+        private List<Brush> _swatches = new();
+
+        public Brush Bg
+        {
+            get => _bg;
+            private set
+            {
+                _bg = value;
+                PropertyChanged?.Invoke(this, new(nameof(Bg)));
+            }
+        }
+
+        public List<Brush> Swatches
+        {
+            get => _swatches;
+            private set
+            {
+                _swatches = value;
+                PropertyChanged?.Invoke(this, new(nameof(Swatches)));
+            }
+        }
+
+        public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
+
+        public SchemeItem(TerminalColorScheme scheme)
+        {
+            Scheme = scheme;
+            Refresh();
+        }
+
+        /// <summary>重算色样。固定方案只算一次,「跟随主题」要跟着主题变。</summary>
+        public void Refresh()
+        {
+            if (Scheme.FollowsTheme)
+            {
+                var theme = ThemeController.Current;
+                Bg = Frozen(theme.ColorOf("TermBgBrush") ?? Colors.Black);
+                Swatches = TerminalAppearance.AnsiPaletteFor(theme).Select(Frozen).ToList();
+                return;
+            }
+
+            Bg = Frozen(Scheme.Background);
+            Swatches = Scheme.Ansi.ToArray().Select(Frozen).ToList();
+        }
+
+        private static Brush Frozen(uint rgb) =>
+            Frozen(Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
+
+        private static Brush Frozen(Color color)
+        {
+            var brush = new SolidColorBrush(color);
+            brush.Freeze();
+            return brush;
+        }
     }
 
     /// <summary>字体下拉里的一项。</summary>

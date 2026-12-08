@@ -3,6 +3,27 @@ using System.Text;
 namespace TalosDesk.Terminal;
 
 /// <summary>
+/// 一格的字体属性(位标志)。
+///
+/// 【为什么要单独存,而不是解析时就烘进颜色】
+/// 粗体在传统终端里还有一层含义:把 8 基础色提亮一档。
+/// 但如果解析时就把颜色改成亮色,<c>\x1b[1;31m</c> 和 <c>\x1b[31;1m</c>
+/// 会得到不同结果,<c>\x1b[22m</c> 关掉粗体后颜色也变不回来。
+/// 所以颜色永远存原始下标,粗体单独记一位,渲染时再合起来算。
+/// </summary>
+[Flags]
+public enum CellFlags : byte
+{
+    None = 0,
+    Bold = 1 << 0,
+    Dim = 1 << 1,
+    Italic = 1 << 2,
+    Underline = 1 << 3,
+    Strike = 1 << 4,
+    Conceal = 1 << 5,
+}
+
+/// <summary>
 /// 一格屏幕。颜色 0 表示「跟随主题默认」,渲染层据此换成主题色。
 /// <see cref="Ch"/> 为 '\0' 表示这是宽字符的后半格,不画。
 /// </summary>
@@ -12,13 +33,15 @@ public readonly struct Cell
     public readonly uint Fg;
     public readonly uint Bg;
     public readonly bool Inverse;
+    public readonly CellFlags Flags;
 
-    public Cell(char ch, uint fg = 0, uint bg = 0, bool inverse = false)
+    public Cell(char ch, uint fg = 0, uint bg = 0, bool inverse = false, CellFlags flags = CellFlags.None)
     {
         Ch = ch;
         Fg = fg;
         Bg = bg;
         Inverse = inverse;
+        Flags = flags;
     }
 
     public static readonly Cell Blank = new(' ');
@@ -93,7 +116,7 @@ public sealed class VtScreen
 
     private uint _fg;
     private uint _bg;
-    private bool _bold;
+    private CellFlags _flags;
     private bool _inverse;
 
     private readonly List<Cell[]> _history = new(MaxHistory);
@@ -657,7 +680,7 @@ public sealed class VtScreen
     {
         _fg = 0;
         _bg = 0;
-        _bold = false;
+        _flags = CellFlags.None;
         _inverse = false;
     }
 
@@ -689,21 +712,56 @@ public sealed class VtScreen
                 case 0:
                     ResetAttributes();
                     break;
+                // 1-9 是「开」,22-29 是对应的「关」。成对处理,漏一个就会出现
+                // 「颜色关不掉」这种看起来像花屏的 bug。
                 case 1:
-                    _bold = true;
+                    _flags |= CellFlags.Bold;
                     break;
-                case 22:
-                    _bold = false;
+                case 2:
+                    _flags |= CellFlags.Dim;
+                    break;
+                case 3:
+                    _flags |= CellFlags.Italic;
+                    break;
+                case 4:
+                case 21: // 双下划线按单下划线画
+                    _flags |= CellFlags.Underline;
+                    break;
+                case 5:
+                case 6: // 闪烁:终端里一律不闪,当普通文字
                     break;
                 case 7:
                     _inverse = true;
                     break;
+                case 8:
+                    _flags |= CellFlags.Conceal;
+                    break;
+                case 9:
+                    _flags |= CellFlags.Strike;
+                    break;
+                case 22:
+                    _flags &= ~(CellFlags.Bold | CellFlags.Dim);
+                    break;
+                case 23:
+                    _flags &= ~CellFlags.Italic;
+                    break;
+                case 24:
+                    _flags &= ~CellFlags.Underline;
+                    break;
+                case 25:
+                    break;
                 case 27:
                     _inverse = false;
                     break;
+                case 28:
+                    _flags &= ~CellFlags.Conceal;
+                    break;
+                case 29:
+                    _flags &= ~CellFlags.Strike;
+                    break;
                 case >= 30 and <= 37:
-                    // 粗体把 8 色提亮一档,这是传统终端的约定。
-                    _fg = AnsiColor((_bold ? 8 : 0) + (code - 30));
+                    // 只存基础下标;粗体提亮在渲染时叠加,和 SGR 的先后顺序无关。
+                    _fg = AnsiColor(code - 30);
                     break;
                 case 39:
                     _fg = 0;
@@ -790,7 +848,7 @@ public sealed class VtScreen
             LineFeed();
         }
 
-        _cells[_y * _cols + _x] = new Cell(c, _fg, _bg, _inverse);
+        _cells[_y * _cols + _x] = new Cell(c, _fg, _bg, _inverse, _flags);
         if (width == 2 && _x + 1 < _cols)
             _cells[_y * _cols + _x + 1] = Cell.Continuation;
 

@@ -4,7 +4,7 @@ using TalosDesk.Terminal;
 namespace TalosDesk;
 
 /// <summary>
-/// 终端的外观设置:字体、字号、ANSI 调色板。
+/// 终端的外观设置:字体、字号、配色方案。
 ///
 /// 【为什么单独一个类】<see cref="TerminalControl"/> 只管「怎么画」,
 /// 不该知道偏好存在哪、主题有几套。把「偏好 → 控件」这段映射收在这里,
@@ -33,7 +33,12 @@ public static class TerminalAppearance
     /// <summary>
     /// 把偏好应用到一块终端。
     ///
-    /// 幂等:重复调��不会出问题,设置页每改一次就调一次。
+    /// 幂等:重复调不会出问题,设置页每改一次就调一次。
+    ///
+    /// 【★ 跟随主题与固定配色走两条路】
+    /// 「跟随主题」时用 <c>DynamicResource</c>:换主题时窗口一重解析,颜色自己就变了。
+    /// 选了具体方案时才写死画刷 —— 那套配色自带底色,本来就不该再跟着主题跑。
+    /// 两条路都要重新设一遍:之前写死的本地值只有换成资源引用才解得开。
     /// </summary>
     public static void Apply(TerminalControl terminal, AppPreferences? prefs = null)
     {
@@ -47,14 +52,38 @@ public static class TerminalAppearance
 
         terminal.TerminalFontSize = prefs.TerminalFontSize;
 
-        terminal.SetAnsiPalette(AnsiPaletteFor(ThemeController.Current));
+        var scheme = TerminalColorScheme.ById(prefs.TerminalScheme);
+        if (scheme.FollowsTheme)
+        {
+            terminal.SetResourceReference(TerminalControl.BackgroundProperty, "TermBgBrush");
+            terminal.SetResourceReference(TerminalControl.ForegroundProperty, "TextBrush");
+            terminal.SetResourceReference(TerminalControl.CursorBrushProperty, "TermCursorBrush");
+            terminal.SetResourceReference(TerminalControl.SelectionBrushProperty, "TermSelectionBrush");
+            terminal.SetAnsiPalette(AnsiPaletteFor(ThemeController.Current));
+            return;
+        }
+
+        terminal.Background = BrushOf(scheme.Background);
+        terminal.Foreground = BrushOf(scheme.Foreground);
+        terminal.CursorBrush = BrushOf(scheme.Cursor);
+        // 选区与主题里的那支一样带透明度:底下的字要透得出来。
+        terminal.SelectionBrush = BrushOf(scheme.Selection, 0x48);
+        terminal.SetAnsiPalette(scheme.Ansi);
     }
 
-    /// <summary>按当前主题挑一套 ANSI 调色板。</summary>
+    /// <summary>按当前主题挑一套 ANSI 调色板(只在「跟随主题」时用)。</summary>
     public static uint[] AnsiPaletteFor(ThemePalette palette) => palette.Id switch
     {
         "light" => TerminalControl.BuildLightAnsiPalette(),
         "contrast" => TerminalControl.BuildContrastAnsiPalette(),
         _ => TerminalControl.BuildDefaultAnsiPalette(),
     };
+
+    private static SolidColorBrush BrushOf(uint rgb, byte alpha = 0xFF)
+    {
+        var brush = new SolidColorBrush(Color.FromArgb(
+            alpha, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
+        brush.Freeze();
+        return brush;
+    }
 }

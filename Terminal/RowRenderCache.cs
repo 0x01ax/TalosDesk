@@ -79,7 +79,8 @@ internal sealed class RowRenderCache
         {
             var a = row[i];
             var b = snapshot[i];
-            if (a.Ch != b.Ch || a.Fg != b.Fg || a.Bg != b.Bg || a.Inverse != b.Inverse)
+            if (a.Ch != b.Ch || a.Fg != b.Fg || a.Bg != b.Bg || a.Inverse != b.Inverse
+                || a.Flags != b.Flags)
                 return false;
         }
 
