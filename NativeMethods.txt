@@ -71,6 +71,19 @@ Windows.Win32.UI.WindowsAndMessaging.GetForegroundWindow
 Windows.Win32.UI.WindowsAndMessaging.GetWindowRect
 Windows.Win32.UI.WindowsAndMessaging.GetCursorPos
 
+// ---- 托盘图标(主窗口收起到状态栏) ----
+// 主窗口 Hide() 之后只剩这一枚图标,点它把窗口叫回来。
+// 消息走主窗口自己的窗口过程:窗口只是隐藏了,句柄还在,不必另建隐藏窗口。
+Windows.Win32.UI.Shell.Shell_NotifyIcon
+Windows.Win32.UI.Shell.NOTIFYICONDATAW
+Windows.Win32.UI.Shell.NOTIFY_ICON_MESSAGE
+Windows.Win32.UI.Shell.NOTIFY_ICON_DATA_FLAGS
+// 图标直接取 exe 自己的(ApplicationIcon 内嵌的那枚),不再另存一份图片。
+Windows.Win32.UI.Shell.ExtractIconEx
+Windows.Win32.UI.WindowsAndMessaging.DestroyIcon
+// explorer.exe 重启会广播 TaskbarCreated,收到要重新登记图标。
+Windows.Win32.UI.WindowsAndMessaging.RegisterWindowMessage
+
 // ---- VNC 字符烘进(keysym 带大小写) ----
 // 远端 IME/服务端会吞 Shift/CapsLock(Shift+字母出不来大写),VNC 路径改成
 // 用本地键盘布局直接算出这一击的最终字符,把大小写烘进 keysym 发出去。

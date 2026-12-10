@@ -1,4 +1,5 @@
-﻿using System.IO;
+﻿using System.ComponentModel;
+using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -14,6 +15,7 @@ using TalosDesk.Net;
 using TalosDesk.Rdp;
 using TalosDesk.Remote;
 using TalosDesk.Sessions;
+using TalosDesk.Sys;
 using TalosDesk.Terminal;
 using TalosDesk.Theming;
 using TalosDesk.Tunnel;
@@ -90,6 +92,21 @@ public partial class MainWindow : Window
 
     /// <summary>本机剪贴板 ↔ 远端会话的桥。整个应用一个,挂在主窗口句柄上。</summary>
     private HostClipboard? _clipboard;
+
+    /// <summary>状态栏图标:主窗口收起来之后,点它把窗口叫回来。</summary>
+    private TrayIcon? _tray;
+
+    /// <summary>
+    /// 这次关闭是真的要退出。
+    ///
+    /// 点 × / Alt+F4 / 任务栏关闭都会走 Closing,可它们的意思是「我想关这个窗」,
+    /// 不一定是「我要拆掉所有会话」。只有这里为 true(菜单里的退出、
+    /// 关机注销)才放行真正的关闭流程,其余一律先问一句。
+    /// </summary>
+    private bool _exiting;
+
+    /// <summary>关闭确认框正开着:反复按 Alt+F4 不该叠出第二个框。</summary>
+    private bool _askingClose;
 
     /// <summary>最近一次拿到键盘焦点的远程窗格(独立窗口里的也算)。本机剪贴板变了优先给它。</summary>
     private RemotePane? _lastRemoteFocus;
@@ -343,6 +360,19 @@ public partial class MainWindow : Window
         _shellBridge = new ShellBridge(line => (string)Dispatcher.Invoke(() => OnShellCommand(line)));
         Closed += (_, _) => _shellBridge?.Dispose();
         Closed += (_, _) => KeyboardGrab.Uninstall();
+
+        // 状态栏图标:图标登记在主窗口句柄上,所以只能等句柄建好再挂。
+        // 平时不显示,只有「收起到托盘」之后才挂出来(见 HideToTray)。
+        _tray = new TrayIcon(this, RestoreFromTray);
+
+        // 图标挂在 Closed 上摘:Closing 会被下面的关闭确认拦下来,
+        // 在这里摘的话「取消」之后窗口还在、图标却没了。
+        Closed += (_, _) => _tray?.Dispose();
+        Closing += OnClosing;
+
+        // 关机、注销是系统来收摊,不是用户在想关窗 —— 别拿对话框卡住它。
+        if (Application.Current is { } app)
+            app.SessionEnding += (_, _) => _exiting = true;
     }
 
     // ---- 窗口按钮 ----
@@ -357,6 +387,94 @@ public partial class MainWindow : Window
         WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
 
     private void OnCloseWindow(object sender, RoutedEventArgs e) => Close();
+
+    /// <summary>
+    /// 关窗前的分岔口:退出,还是收进状态栏图标?
+    ///
+    /// 【为什么拦在 Closing 里,不写在 × 按钮上】
+    /// 点 ×、Alt+F4、任务栏右键「关闭窗口」最后都走到 Closing。
+    /// 拦在这里,三种关法得到同一个问题;写在按钮上,另外两种就会
+    /// 一声不响地把会话全关了。
+    ///
+    /// 【为什么先取消这次关闭,再弹框】
+    /// 关窗流程里直接开模态框等于嵌两层消息循环,分离窗口、
+    /// SFTP 探活、隧道回调都可能在这期间钻进来。先把这次关闭撤掉,
+    /// 等消息走完再问,顺序清楚。
+    /// </summary>
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        // 菜单里的退出、关机注销已经明确表态了,不再问第二遍。
+        if (_exiting)
+            return;
+
+        e.Cancel = true;
+        Dispatcher.BeginInvoke(AskCloseChoice);
+    }
+
+    /// <summary>弹一次「退出 / 收起到状态栏图标」,然后照选择去做。</summary>
+    private void AskCloseChoice()
+    {
+        if (_askingClose)
+            return;
+
+        _askingClose = true;
+        try
+        {
+            switch (ClosePrompt.Ask(this))
+            {
+                case CloseChoice.Exit:
+                    Quit();
+                    break;
+
+                case CloseChoice.Tray:
+                    HideToTray();
+                    break;
+            }
+        }
+        finally
+        {
+            _askingClose = false;
+        }
+    }
+
+    /// <summary>真的退出:放行关闭流程,后面照旧走 Closed 里的收尾。</summary>
+    private void Quit()
+    {
+        _exiting = true;
+        Close();
+    }
+
+    /// <summary>
+    /// 把主窗口收进状态栏图标。
+    ///
+    /// 【为什么要收】
+    /// 会话分离到独立窗口之后,主窗口往往只是「留着后面还要用」——
+    /// 让它继续占着任务栏和桌面,反而把独立出来的那个窗口压得分不清。
+    /// 收起来之后桌面上只剩独立窗口,主窗口在托盘里等着。
+    ///
+    /// 【不是退出】
+    /// 隐藏的是窗口,不是进程:SSH 会话、隧道、终端缓冲全都还在跑。
+    ///
+    /// 唯一的入口是点 × 之后那个确认框 —— 收起是这个问题的答案,
+    /// 不该再在菜单里摆第二遍。
+    /// </summary>
+    private void HideToTray()
+    {
+        _tray?.Show();
+        Hide();
+    }
+
+    /// <summary>从状态栏图标把主窗口叫回来:摘掉图标、显示、带到前面。</summary>
+    private void RestoreFromTray()
+    {
+        _tray?.Hide();
+
+        Show();
+        if (WindowState == WindowState.Minimized)
+            WindowState = WindowState.Normal;
+
+        Activate();
+    }
 
     /// <summary>最大化/还原的图标跟着状态换,提示文字一起改。</summary>
     private void UpdateWindowStateVisual()
@@ -794,7 +912,7 @@ public partial class MainWindow : Window
                     new() { Header = "分离当前会话到独立窗口", Action = DetachActiveTab },
                     new() { Header = "关闭当前标签", Action = CloseActiveTab },
                     new() { Header = "" },
-                    new() { Header = "退出", Action = Close },
+                    new() { Header = "退出", Action = Quit },
                 },
             },
             new()
@@ -2446,6 +2564,11 @@ public partial class MainWindow : Window
 
         if (!_tabs.Contains(tab))
             return;
+
+        // 主窗口可能正收在托盘里(用户是从独立窗口点的「收回主窗口」)——
+        // 小窗一关、画面搬回来,主窗口不露出来的话用户等于什么都没看见。
+        if (!IsVisible)
+            RestoreFromTray();
 
         ActivateTab(tab);
 
