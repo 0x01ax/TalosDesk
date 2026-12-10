@@ -572,17 +572,17 @@ public partial class MainWindow : Window
         AppLog.Write($"[导入] 新增 {imported} 台主机");
     }
 
-    /// <summary>工具栏的「连接」:连当前选中的主机;没选中就走快速连接。</summary>
-    private void ConnectFromToolbar()
-    {
-        if (_active is { } tab && tab.Panes.Count > 0)
-        {
-            Notify("当前会话已经在连着", tab.Title, ToastKind.Info);
-            return;
-        }
-
-        ConnectManual();
-    }
+    /// <summary>
+    /// 工具栏的「连接」:打开快速连接(对话框顶部就是已保存的主机,点一下就开新标签)。
+    ///
+    /// 【以前这个按钮为什么等于没点】
+    /// 原来是「当前标签已经有窗格 → 提示一句已经在连着,不再往下走」。可启动就会开一个
+    /// 本机 PowerShell,它也是一个窗格 —— 于是这个按钮永远停在「当前会话已经在连着」,
+    /// 一次也到不了快速连接。本机 shell 不是远端会话,本来就不该算「连着」;
+    /// 而且想连第二台时,手上那条连接也犯不着先断掉。
+    /// 所以这里不再设闸:一个连接入口,点了就要能到。
+    /// </summary>
+    private void ConnectFromToolbar() => ConnectManual();
 
     /// <summary>工具栏的「断开」:关掉当前会话。</summary>
     private void DisconnectActiveTab()
@@ -2737,11 +2737,12 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 标签条末尾那个「+」:直接开一个本机 PowerShell。
+    /// 标签条末尾那个「+」:单击直接开一个本机 PowerShell,右键菜单里放快速连接。
     ///
-    /// 以前这里弹菜单让人选 PowerShell / 命令提示符,而本机会话本来就只有 PowerShell 一种
+    /// 以前这里是单击弹菜单让人选 PowerShell / 命令提示符,而本机会话本来就只有 PowerShell 一种
     /// (启动时开的也是它)—— 多一次点击,只是为了让用户确认一件没有第二种答案的事。
-    /// 想连别的机器,工具栏「连接」和左树都还在。
+    /// 但「+」右侧那点地方以前也是习惯上的入口,右键留一个快速连接,不必让想连机器的人
+    /// 再去别处找。
     /// </summary>
     private Button BuildAddButton()
     {
@@ -2752,11 +2753,16 @@ public partial class MainWindow : Window
             Margin = new Thickness(4, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Height = 24,
-            ToolTip = "新建会话",
+            ToolTip = "新建会话(右键快速连接)",
         };
         ((TextBlock)add.Content).SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
 
         add.Click += (_, _) => NewTab("powershell");
+
+        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = add };
+        menu.Items.Add(BuildMenuEntry("快速连接…", ConnectManual));
+        menu.Items.Add(BuildMenuEntry("新建主机…", NewHost));
+        add.ContextMenu = menu;
 
         return add;
     }
