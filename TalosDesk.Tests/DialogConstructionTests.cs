@@ -63,6 +63,18 @@ public class DialogConstructionTests
     });
 
     [Fact]
+    public void ManualConnectDialogStartsOnTheListNotTheForm() => OnUi(() =>
+    {
+        EnsureTheme();
+        var dialog = new ManualConnectDialog();
+
+        Assert.Equal("快速连接", dialog.Title);
+        // 一次只露一种:进门先给主机清单,填地址那一套收着。
+        Assert.Equal(Visibility.Collapsed, dialog.FormPanel.Visibility);
+        dialog.Close();
+    });
+
+    [Fact]
     public void ModelParamsDialogFillsSavedOverridesOnly() => OnUi(() =>
     {
         EnsureTheme();
