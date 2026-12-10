@@ -299,14 +299,9 @@
                         <TextBlock Text="没有会话" FontSize="13" FontWeight="SemiBold"
                                    HorizontalAlignment="Center" Foreground="{DynamicResource TextDimBrush}"
                                    Margin="0,14,0,0" />
-                        <TextBlock Text="从左边的树里双击一台主机,或者先在本机开一个。" FontSize="11.5"
-                                   HorizontalAlignment="Center" Foreground="{DynamicResource TextFaintBrush}"
-                                   Margin="0,6,0,0" />
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
                             <Button Style="{StaticResource PrimaryButton}" Click="OnLocalPowerShell"
                                     Content="本机 PowerShell" Padding="14,7" />
-                            <Button Style="{StaticResource OutlineButton}" Click="OnManualConnect"
-                                    Content="连接未保存的主机" Padding="14,6" Margin="8,0,0,0" />
                         </StackPanel>
                     </StackPanel>
                 </Grid>

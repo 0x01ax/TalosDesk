@@ -800,10 +800,8 @@ public partial class MainWindow : Window
                 Header = "文件",
                 Entries = new List<MenuBar.Entry>
                 {
-                    new() { Header = "新建会话", Action = () => NewTab("powershell") },
                     new() { Header = "新建主机…", Action = NewHost },
                     new() { Header = "导入主机…", Action = ImportHosts },
-                    new() { Header = "快速连接…", Action = ConnectManual },
                     new() { Header = "" },
                     new() { Header = "分离当前会话到独立窗口", Action = DetachActiveTab },
                     new() { Header = "关闭当前标签", Action = CloseActiveTab },
@@ -908,9 +906,8 @@ public partial class MainWindow : Window
         _leftPaneToggle = AddToolButton("IconSidebar", "左栏", ToggleLeftColumn);
         AddToolSeparator();
 
-        // 新建会话不弹菜单:本机会话只有 PowerShell 一种(启动时开的也是它),
-        // 想连别的机器走「连接」或左树,不必先在一个只有两项的菜单里再选一次。
-        AddToolButton("IconNewDoc", "新建会话", () => NewTab("powershell"));
+        // 新建会话不在工具栏摆按钮:标签条右端那个「+」就是它,
+        // 同一件事摆两处只会让人猜哪个才是真的。
         AddToolButton("IconPlus", "新建主机", NewHost);
 
         AddToolSeparator();
@@ -2171,8 +2168,6 @@ public partial class MainWindow : Window
         })
         { Protocol = "rdp" };
 
-    private void OnManualConnect(object sender, RoutedEventArgs e) => ConnectManual();
-
     private void EditDevice(DeviceRecord? device)
     {
         var dialog = new DeviceDialog(device) { Owner = this };
@@ -2737,12 +2732,11 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 标签条末尾那个「+」:单击直接开一个本机 PowerShell,右键菜单里放快速连接。
+    /// 标签条末尾那个「+」:点一下开一个本机 PowerShell,只有这一件事。
     ///
-    /// 以前这里是单击弹菜单让人选 PowerShell / 命令提示符,而本机会话本来就只有 PowerShell 一种
+    /// 以前这里弹菜单让人选 PowerShell / 命令提示符,而本机会话本来就只有 PowerShell 一种
     /// (启动时开的也是它)—— 多一次点击,只是为了让用户确认一件没有第二种答案的事。
-    /// 但「+」右侧那点地方以前也是习惯上的入口,右键留一个快速连接,不必让想连机器的人
-    /// 再去别处找。
+    /// 现在也不挂右键菜单:想连机器走工具栏「连接」,它一按就把快速连接弹出来。
     /// </summary>
     private Button BuildAddButton()
     {
@@ -2753,16 +2747,11 @@ public partial class MainWindow : Window
             Margin = new Thickness(4, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Height = 24,
-            ToolTip = "新建会话(右键快速连接)",
+            ToolTip = "新建会话",
         };
         ((TextBlock)add.Content).SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
 
         add.Click += (_, _) => NewTab("powershell");
-
-        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = add };
-        menu.Items.Add(BuildMenuEntry("快速连接…", ConnectManual));
-        menu.Items.Add(BuildMenuEntry("新建主机…", NewHost));
-        add.ContextMenu = menu;
 
         return add;
     }
