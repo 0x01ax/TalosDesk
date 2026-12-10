@@ -572,17 +572,6 @@ public partial class MainWindow : Window
         AppLog.Write($"[导入] 新增 {imported} 台主机");
     }
 
-    /// <summary>菜单里的「新建会话」:给一个菜单,选开什么。</summary>
-    private void NewTabFromMenu()
-    {
-        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = MenuBarHost };
-        menu.Items.Add(BuildMenuEntry("本机 PowerShell", () => NewTab("powershell")));
-        menu.Items.Add(BuildMenuEntry("本机命令提示符", () => NewTab("cmd")));
-        menu.Items.Add(new Separator());
-        menu.Items.Add(BuildMenuEntry("快速连接…", ConnectManual));
-        menu.IsOpen = true;
-    }
-
     /// <summary>工具栏的「连接」:连当前选中的主机;没选中就走快速连接。</summary>
     private void ConnectFromToolbar()
     {
@@ -811,7 +800,7 @@ public partial class MainWindow : Window
                 Header = "文件",
                 Entries = new List<MenuBar.Entry>
                 {
-                    new() { Header = "新建会话", Action = () => NewTab("powershell"), Hint = "本机 PowerShell" },
+                    new() { Header = "新建会话", Action = () => NewTab("powershell") },
                     new() { Header = "新建主机…", Action = NewHost },
                     new() { Header = "导入主机…", Action = ImportHosts },
                     new() { Header = "快速连接…", Action = ConnectManual },
@@ -919,7 +908,9 @@ public partial class MainWindow : Window
         _leftPaneToggle = AddToolButton("IconSidebar", "左栏", ToggleLeftColumn);
         AddToolSeparator();
 
-        AddToolButton("IconNewDoc", "新建会话", NewTabFromMenu);
+        // 新建会话不弹菜单:本机会话只有 PowerShell 一种(启动时开的也是它),
+        // 想连别的机器走「连接」或左树,不必先在一个只有两项的菜单里再选一次。
+        AddToolButton("IconNewDoc", "新建会话", () => NewTab("powershell"));
         AddToolButton("IconPlus", "新建主机", NewHost);
 
         AddToolSeparator();
@@ -1577,8 +1568,6 @@ public partial class MainWindow : Window
     // ---- 会话 ----
 
     private void OnLocalPowerShell(object sender, RoutedEventArgs e) => NewTab("powershell");
-
-    private void OnLocalCmd(object sender, RoutedEventArgs e) => NewTab("cmd");
 
     /// <summary>左右分屏:把当前标签所在的组劈成两块,新块空着。</summary>
     private void OnSplit(object sender, RoutedEventArgs e) => SplitWorkspace(GroupDirection.Horizontal);
@@ -2747,7 +2736,13 @@ public partial class MainWindow : Window
             tab.IsSplit = multi;
     }
 
-    /// <summary>标签条末尾那个「+」:菜单里选要开什么。</summary>
+    /// <summary>
+    /// 标签条末尾那个「+」:直接开一个本机 PowerShell。
+    ///
+    /// 以前这里弹菜单让人选 PowerShell / 命令提示符,而本机会话本来就只有 PowerShell 一种
+    /// (启动时开的也是它)—— 多一次点击,只是为了让用户确认一件没有第二种答案的事。
+    /// 想连别的机器,工具栏「连接」和左树都还在。
+    /// </summary>
     private Button BuildAddButton()
     {
         var add = new Button
@@ -2761,12 +2756,7 @@ public partial class MainWindow : Window
         };
         ((TextBlock)add.Content).SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
 
-        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = add };
-        menu.Items.Add(BuildMenuEntry("本机 PowerShell", () => NewTab("powershell")));
-        menu.Items.Add(BuildMenuEntry("本机命令提示符", () => NewTab("cmd")));
-        menu.Items.Add(new Separator());
-        menu.Items.Add(BuildMenuEntry("快速连接…", ConnectManual));
-        add.Click += (_, _) => menu.IsOpen = true;
+        add.Click += (_, _) => NewTab("powershell");
 
         return add;
     }
