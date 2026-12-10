@@ -294,4 +294,141 @@ public class VtScreenTests
         Assert.False(screen.MouseDrag);
         Assert.False(screen.MouseSgr);
     }
+
+    // ---- SGR:颜色不能因为一条认不出的参数就整条丢掉 ----
+
+    /// <summary>取第 0 行第 0 格的前景色。</summary>
+    private static uint Fg(VtScreen screen) => screen.RowAt(0)[0].Fg;
+
+    [Fact]
+    public void UnknownSgrParameterLeavesCurrentAttributesAlone()
+    {
+        var screen = NewScreen();
+        // 先上红色,再来一条我们不认识的参数(53 上划线),最后写字。
+        Feed(screen, "\u001b[31m\u001b[53mX");
+
+        Assert.True(VtScreen.IsAnsiColor(Fg(screen)));
+        Assert.Equal(1, VtScreen.AnsiIndex(Fg(screen)));
+    }
+
+    [Fact]
+    public void NonNumericSgrParameterIsIgnoredInsteadOfResetting()
+    {
+        var screen = NewScreen();
+        // 垃圾参数(有些设备/中间件会拼出这种)不能让前面的颜色归零。
+        // 「3>」不是数字,按 ECMA-48 属于未知参数,只跳过。
+        Feed(screen, "\u001b[32m\u001b[3>mY");
+
+        Assert.Equal(2, VtScreen.AnsiIndex(Fg(screen)));
+    }
+
+    [Fact]
+    public void ColonSubParameter256ColorIsUnderstood()
+    {
+        var screen = NewScreen();
+        Feed(screen, "\u001b[38:5:196mX");
+
+        Assert.False(VtScreen.IsAnsiColor(Fg(screen)));
+        Assert.Equal(0xFF0000u, Fg(screen));
+    }
+
+    [Fact]
+    public void ColonSubParameterTrueColorWithColorSpaceIsUnderstood()
+    {
+        var screen = NewScreen();
+        // kitty/wezterm 发的写法:38:2::r:g:b,冒号之间空一格是色彩空间占位。
+        Feed(screen, "\u001b[38:2::18:52:86mX");
+
+        Assert.Equal(0x123456u, Fg(screen));
+    }
+
+    [Fact]
+    public void ColonUnderlineStyleStillTurnsUnderlineOn()
+    {
+        var screen = NewScreen();
+        Feed(screen, "\u001b[4:3mX");
+
+        Assert.True(screen.RowAt(0)[0].Flags.HasFlag(CellFlags.Underline));
+    }
+
+    // ---- OSC 7(当前目录):文件面板靠它跟随 shell ----
+
+    /// <summary>收一次 OSC 7 报出来的目录。</summary>
+    private static string CollectDirectory(VtScreen screen, string input)
+    {
+        var last = "";
+        void Handler(string path) => last = path;
+
+        screen.WorkingDirectory += Handler;
+        Feed(screen, input);
+        screen.WorkingDirectory -= Handler;
+        return last;
+    }
+
+    [Fact]
+    public void Osc7ReportsWorkingDirectory()
+    {
+        var screen = NewScreen();
+
+        Assert.Equal("/home/dev", CollectDirectory(screen, "\u001b]7;file://host/home/dev\a"));
+    }
+
+    [Fact]
+    public void Osc7AcceptsEmptyHostAndStringTerminator()
+    {
+        var screen = NewScreen();
+
+        // 空主机名(本机)和 ST 结尾都是规范里合法的写法,两种都得认。
+        Assert.Equal("/etc", CollectDirectory(screen, "\u001b]7;file:///etc\u001b\\"));
+    }
+
+    [Fact]
+    public void Osc7DecodesPercentEscapes()
+    {
+        var screen = NewScreen();
+
+        // shell 报的是 URI:中文、空格都会转义,还原出来才是真目录名。
+        Assert.Equal("/tmp/a b/项目", CollectDirectory(screen, "\u001b]7;file://h/tmp/a%20b/%E9%A1%B9%E7%9B%AE\a"));
+    }
+
+    [Fact]
+    public void Osc7NormalizesTrailingSlash()
+    {
+        var screen = NewScreen();
+
+        // 尾斜杠要去掉:面板拿它和当前路径比字符串,不然同一个目录会被当成新目录反复刷新。
+        Assert.Equal("/var/log", CollectDirectory(screen, "\u001b]7;file://h/var/log/\a"));
+        Assert.Equal("/", CollectDirectory(screen, "\u001b]7;file://h/\a"));
+    }
+
+    [Fact]
+    public void Osc7IgnoresNonFileSchemes()
+    {
+        var screen = NewScreen();
+
+        // 别的 scheme 不是文件路径,拿来列目录只会失败 —— 当作没收到。
+        Assert.Equal("", CollectDirectory(screen, "\u001b]7;http://host/etc\a"));
+    }
+
+    [Fact]
+    public void Osc7KeepsLongPathsIntact()
+    {
+        var screen = NewScreen();
+
+        // 以前 OSC 缓冲封在 256 字符:长路径会被截断,截断后的路径必然列不出来。
+        var deep = "/" + string.Join("/", Enumerable.Repeat("segment", 60));
+
+        Assert.Equal(deep, CollectDirectory(screen, $"\u001b]7;file://h{deep}\a"));
+    }
+
+    [Fact]
+    public void Osc7DoesNotDisturbTheScreen()
+    {
+        var screen = NewScreen();
+        screen.WorkingDirectory += _ => { };
+        Feed(screen, "\u001b]7;file://h/tmp\aok");
+
+        // 目录是给外面看的信息,屏幕上不该留下任何痕迹。
+        Assert.Equal("ok", screen.RowText(0));
+    }
 }

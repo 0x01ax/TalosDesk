@@ -170,7 +170,11 @@ public static class HostTools
         if (args.TryGetProperty("user", out var u))
             record.User = u.GetString()?.Trim() ?? "";
         if (args.TryGetProperty("group", out var g))
+        {
             record.Group = g.GetString()?.Trim() ?? "";
+            // 助手明确指定的分组算人工决定,识别器以后不许再挪它。
+            record.GroupAuto = false;
+        }
         if (args.TryGetProperty("note", out var note))
             record.Note = note.GetString() ?? "";
         if (args.TryGetProperty("key_path", out var kp))

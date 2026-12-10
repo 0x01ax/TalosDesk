@@ -190,6 +190,16 @@ public sealed class VtScreen
     public event Action<string>? TextWritten;
     private StringBuilder? _capture;
 
+    /// <summary>
+    /// shell 报了它自己的工作目录(OSC 7)。文件面板据此跟着 <c>cd</c> 走。
+    ///
+    /// 【谁会报】
+    /// 这是对端的事:bash 要看 PROMPT_COMMAND、zsh 靠 chpwd 钩子、部分 tmux/sshd 会替它转发。
+    /// 不报就什么都不发生 —— 屏幕照旧,面板停在原地,不会为了这个往用户 shell 里塞东西
+    /// (那种注入会在终端上显示出来,等于每次开窗都打扰一次)。
+    /// </summary>
+    public event Action<string>? WorkingDirectory;
+
     /// <summary>OSC 10/11 颜色查询的应答值(RGB),宿主按当前主题填。</summary>
     public uint DefaultForeground { get; set; } = 0xD7DAE0;
     public uint DefaultBackground { get; set; } = 0x282C34;
@@ -478,7 +488,9 @@ public sealed class VtScreen
             return;
         }
 
-        if (_osc.Length < 256)
+        // 上限按 URI 放宽:窗口标题很短,但 OSC 7 带着整条路径,
+        // 256 会把长目录截断,截断后的路径拿去列目录必然失败。
+        if (_osc.Length < 2048)
             _osc.Append(c);
     }
 
@@ -486,6 +498,15 @@ public sealed class VtScreen
     {
         var payload = _osc.ToString();
         _osc.Clear();
+
+        // OSC 7 是「当前目录」,和下面那串颜色查询毫无关系 —— 先分流,
+        // 免得它的 "7;" 前缀被当成未知参数白白丢掉。
+        if (payload.StartsWith("7;", StringComparison.Ordinal))
+        {
+            if (FileUriPath(payload[2..]) is { } directory)
+                WorkingDirectory?.Invoke(directory);
+            return;
+        }
 
         var semi = payload.IndexOf(';');
         if (semi <= 0 || semi == payload.Length - 1 || payload[(semi + 1)..] != "?")
@@ -502,6 +523,46 @@ public sealed class VtScreen
             return;
 
         Reply?.Invoke($"\x1b]{payload[..semi]};rgb:{(value >> 16) & 0xFF:x4}/{(value >> 8) & 0xFF:x4}/{value & 0xFF:x4}\x07");
+    }
+
+    /// <summary>
+    /// OSC 7 的 <c>file://host/path</c> → 远端绝对路径。
+    ///
+    /// 【只认 file 方案】规范允许别的 scheme,但那不是文件路径,
+    /// 拿去列目录只会得到一串失败 —— 不如当作没收到。
+    ///
+    /// 【要还原 %xx】shell 报的是转义过的 URI,真实目录名里可能有空格、中文。
+    ///
+    /// 【要统一尾斜杠】面板拿这个值跟「当前路径」比对去重,
+    /// 带不带尾斜杠得是同一个字符串,否则同一个目录会被当成新目录反复刷新。
+    /// </summary>
+    private static string? FileUriPath(string uri)
+    {
+        const string Scheme = "file://";
+        if (!uri.StartsWith(Scheme, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        // file://host/path:host 可以是空的(本机),第一个 '/' 之后才是路径。
+        var rest = uri[Scheme.Length..];
+        var slash = rest.IndexOf('/');
+        if (slash < 0)
+            return null;
+
+        string path;
+        try
+        {
+            path = Uri.UnescapeDataString(rest[slash..]);
+        }
+        catch (UriFormatException)
+        {
+            return null;
+        }
+
+        if (path.Length == 0 || path[0] != '/')
+            return null;
+
+        path = path.TrimEnd('/');
+        return path.Length == 0 ? "/" : path;
     }
 
     /// <summary>DCS 只服务 DECRQSS(␛P$q …␛\):vim 用它问光标形状/边距。</summary>
@@ -652,7 +713,7 @@ public sealed class VtScreen
                 ScrollDown();
                 break;
             case 'm':
-                ApplySgr(parts);
+                ApplySgr(raw);
                 break;
             case 'n': // 设备状态查询:5=状态 OK,6=光标位置报告(CPR)
                 if (!isPrivate && Arg(0, 0) == 6)
@@ -684,26 +745,61 @@ public sealed class VtScreen
         _inverse = false;
     }
 
-    private void ApplySgr(string[] parts)
+    /// <summary>
+    /// SGR(CSI … m)。两种写法都要认:
+    ///   · 分号形式 38;5;196 —— 最常见的
+    ///   · 冒号子参数 38:5:196、38:2::r:g:b、4:3 —— kitty/vim/新版 coreutils 会发
+    ///
+    /// 【认不出的参数只跳过,不能整条重置】
+    /// 以前解析失败一律当成 0(重置),于是一台机器只要有一条我们不认识的 SGR,
+    /// 前面的颜色就被抹掉,看起来像「这个系统上颜色全丢了」—— Ubuntu 上尤其明显。
+    /// 按 ECMA-48,未知参数本来就该忽略。
+    /// </summary>
+    private void ApplySgr(string raw)
     {
-        if (parts.Length == 0)
+        if (raw.Length == 0)
         {
             ResetAttributes();
             return;
         }
 
-        for (var i = 0; i < parts.Length; i++)
+        var groups = raw.Split(';');
+        for (var i = 0; i < groups.Length; i++)
         {
-            var code = parts[i].Length == 0 ? 0 : (int.TryParse(parts[i], out var v) ? v : 0);
+            var sub = groups[i].Split(':');
+            // 空参数按 0 算(CSI m 与 CSI 0 m 等价);非数字一律跳过。
+            var code = sub[0].Length == 0 ? 0 : (int.TryParse(sub[0], out var v) ? v : -1);
+            if (code < 0)
+                continue;
 
-            if (code == 38 || code == 48)
+            if (code is 38 or 48)
             {
-                if (!TryExtendedColor(parts, ref i, out var color))
+                uint color;
+                if (sub.Length > 1)
+                {
+                    if (!TryColonColor(sub, out color))
+                        continue;
+                }
+                else if (!TryExtendedColor(groups, ref i, out color))
+                {
                     break;
+                }
+
                 if (code == 38)
                     _fg = color;
                 else
                     _bg = color;
+                continue;
+            }
+
+            // 4:3 是「弯线下划线」;子参数样式的我们不画,但下划线本身得开。
+            if (code == 4 && sub.Length > 1)
+            {
+                var style = sub[1].Length == 0 ? 1 : (int.TryParse(sub[1], out var s) ? s : 1);
+                if (style == 0)
+                    _flags &= ~CellFlags.Underline;
+                else
+                    _flags |= CellFlags.Underline;
                 continue;
             }
 
@@ -780,6 +876,38 @@ public sealed class VtScreen
                     break;
             }
         }
+    }
+
+    /// <summary>
+    /// 冒号写法的扩展色:「38:5:n」与「38:2:r:g:b」。
+    /// 真彩还有「38:2::r:g:b」这种带色彩空间占位的写法(sub[2] 为空),两种都认。
+    /// </summary>
+    private static bool TryColonColor(string[] sub, out uint color)
+    {
+        color = 0;
+        if (sub.Length < 2 || !int.TryParse(sub[1], out var mode))
+            return false;
+
+        if (mode == 5)
+        {
+            if (sub.Length < 3 || !int.TryParse(sub[2], out var n))
+                return false;
+            color = Palette256(n);
+            return true;
+        }
+
+        if (mode != 2 || sub.Length < 4)
+            return false;
+
+        var start = sub[2].Length == 0 ? 3 : 2;
+        if (sub.Length < start + 3
+            || !int.TryParse(sub[start], out var r)
+            || !int.TryParse(sub[start + 1], out var g)
+            || !int.TryParse(sub[start + 2], out var b))
+            return false;
+
+        color = Rgb(r, g, b);
+        return true;
     }
 
     /// <summary>38;5;n(256 色)与 38;2;r;g;b(真彩)。</summary>

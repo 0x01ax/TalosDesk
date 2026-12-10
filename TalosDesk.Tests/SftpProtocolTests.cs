@@ -130,7 +130,11 @@ public class SftpProtocolTests
         using var stub = StubSftp.Start(maliciousNames: true);
         using var client = Open(stub);
 
-        Assert.Throws<ArgumentException>(() => client.ListDirectory("/"));
+        // READDIR 里混进带分隔符的条目(桩里是 "../escape.txt"):整个列目录失败关闭。
+        // 现在远端名按 POSIX 规则校验,所以抛的是协议层的 SshException,
+        // 不是本机命名规则那条 ArgumentException —— "." ".." 已经不再触发它了。
+        var error = Assert.Throws<SshException>(() => client.ListDirectory("/"));
+        Assert.Contains("条目名含路径分隔符", error.Message, StringComparison.Ordinal);
     }
 
     [ParamikoFact]
@@ -364,6 +368,53 @@ public class SftpProtocolTests
     [InlineData("/a\0b")]
     public void UnsafeRemotePathsFailClosed(string path) =>
         Assert.Throws<ArgumentException>(() => SafePath.ValidateRemotePath(path));
+
+    // ---- 远端名字按 POSIX 规则,不套本机 Windows 那一套 ----
+    //
+    // 【为什么钉这一组】READDIR 一定会回 "." 和 "..",Linux 上还允许
+    // backup:2026、report?、CON 这类名字。以前 ReadEntry 拿 ValidateEntryName
+    // 校验,遇到 "." 就抛「不安全的文件或目录名」,整个远端目录都列不出来。
+
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    [InlineData("backup:2026")]
+    [InlineData("report?")]
+    [InlineData("star*")]
+    [InlineData("CON")]
+    [InlineData("trail.")]
+    [InlineData("trail ")]
+    [InlineData("中文名字")]
+    public void RemoteEntryNamesFollowPosixRulesOnly(string name) =>
+        SafePath.ValidateRemoteEntryName(name);
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("a/b")]
+    [InlineData("a\\b")]
+    [InlineData("a\0b")]
+    public void RemoteEntryNamesStillRejectSeparators(string name) =>
+        Assert.Throws<SshException>(() => SafePath.ValidateRemoteEntryName(name));
+
+    [Fact]
+    public void RemotePathsAllowPosixNamesButRefuseDotSegments()
+    {
+        // 远端路径里带冒号/问号的目录名是正经名字,不该被本机规则拦掉。
+        Assert.Equal("/data/backup:2026", SafePath.ValidateRemotePath("/data/backup:2026"));
+
+        // 但 "." 与 ".." 作为路径段仍然要拒 —— 那是越界的手法,不是名字。
+        Assert.Throws<ArgumentException>(() => SafePath.ValidateRemotePath("/data/../etc"));
+        Assert.Throws<ArgumentException>(() => SafePath.ValidateRemotePath("/data/."));
+    }
+
+    [Fact]
+    public void LocalLandingStillEnforcesWindowsRulesAndSaysWhy()
+    {
+        Assert.Equal("ok.txt", SafePath.ToLocalName("ok.txt"));
+
+        var error = Assert.Throws<IOException>(() => SafePath.ToLocalName("CON"));
+        Assert.Contains("本机不接受这个文件名", error.Message, StringComparison.Ordinal);
+    }
 
     [Fact]
     public void RootCannotBeUsedAsFileTarget() =>

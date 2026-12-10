@@ -149,6 +149,16 @@ public sealed class TerminalControl : FrameworkElement
         remove => _screen.TextWritten -= value;
     }
 
+    /// <summary>
+    /// shell 报了当前目录(OSC 7),VtScreen 原样转发。没人订阅就没有任何开销。
+    /// 触发在 UI 线程上(输出是经 Dispatcher 上屏的)。
+    /// </summary>
+    public event Action<string>? WorkingDirectory
+    {
+        add => _screen.WorkingDirectory += value;
+        remove => _screen.WorkingDirectory -= value;
+    }
+
     protected override int VisualChildrenCount => _visuals.Count;
 
     protected override Visual GetVisualChild(int index) => _visuals[index];

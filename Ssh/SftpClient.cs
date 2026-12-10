@@ -1585,7 +1585,15 @@ public sealed class SftpClient : IDisposable
     private static SftpEntry ReadEntry(SshReader reader, string basePath)
     {
         var name = reader.Text();
-        SafePath.ValidateEntryName(name);
+        // 【★ 远端名只按远端规则校验,不能套本机 Windows 那一套】
+        //
+        // READDIR 会把 "." 和 ".." 一起送回来(由 ListDirectoryCore 过滤),
+        // 远端还可能有 backup:2026、report?、CON 这类名字 —— 这些在本机非法,
+        // 在 Linux 上却是正经文件名。以前在这里调 ValidateEntryName,
+        // 结果只要目录里出现 "." 或 ".."(几乎每个服务端都会给),
+        // 整个目录就列不出来,界面报「不安全的文件或目录名」。
+        // 本机写入时的文件名规则另在 CombineLocal/EnsureLocalTarget 里守。
+        SafePath.ValidateRemoteEntryName(name);
         reader.Text();   // longname(像 ls -l 那一行),界面自己拼,不用它
         var attributes = ReadAttributes(reader);
 
@@ -1685,6 +1693,49 @@ internal static class SafePath
             throw new ArgumentException($"文件或目录名是 Windows 保留名: {name}", nameof(name));
     }
 
+    /// <summary>
+    /// 远端名字落到本机时要过的最后一道:按 Windows 规则校验,
+    /// 不过就明说「本机不接受这个名字」—— 不能让人以为是远端坏了。
+    /// </summary>
+    public static string ToLocalName(string remoteName)
+    {
+        try
+        {
+            ValidateEntryName(remoteName);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new IOException($"本机不接受这个文件名: {remoteName}({ex.Message})");
+        }
+
+        return remoteName;
+    }
+
+    /// <summary>
+    /// 校验一个**远端**名字(POSIX 规则):只拦会让路径失去意义的字符。
+    ///
+    /// Why 不套 <see cref="ValidateEntryName"/>:冒号、问号、星号、结尾的点、
+    /// CON 这类名字在 Linux 上完全合法,拿 Windows 的规则去拦它们,
+    /// 结果是「远端有这么一个文件,整个目录就打不开」。本机落盘时另按 Windows 规则校验。
+    /// </summary>
+    public static void ValidateRemoteEntryName(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+            throw new SshException("READDIR 条目名为空");
+        if (name.Contains('/') || name.Contains('\\') || name.Contains('\0'))
+            throw new SshException($"READDIR 条目名含路径分隔符: {name}");
+        if (name.Any(char.IsControl))
+            throw new SshException($"READDIR 条目名含控制字符: {name}");
+    }
+
+    /// <summary>远端路径里的一段:"." 与 ".." 仍拒绝,其余按远端规则放行。</summary>
+    private static void ValidateRemoteSegment(string segment)
+    {
+        ValidateRemoteEntryName(segment);
+        if (segment is "." or "..")
+            throw new ArgumentException($"不安全的文件或目录名: {segment}", "name");
+    }
+
     /// <summary>校验远端绝对路径,并逐段拒绝可被本机误解释的名称。</summary>
     public static string ValidateRemotePath(string path, bool allowRoot = false)
     {
@@ -1697,7 +1748,7 @@ internal static class SafePath
         foreach (var segment in segments)
         {
             if (segment.Length > 0)
-                ValidateEntryName(segment);
+                ValidateRemoteSegment(segment);
         }
 
         if (!allowRoot && segments.All(string.IsNullOrEmpty))
@@ -1719,7 +1770,9 @@ internal static class SafePath
     public static string CombineRemote(string directory, string name)
     {
         ValidateRemotePath(directory, allowRoot: true);
-        ValidateEntryName(name);
+        // 新建目录/重命名也是写给远端的,按远端规则放行 —— 在 Linux 上建一个
+        // 带冒号的目录是正经需求,不该被本机的命名规则挡住。
+        ValidateRemoteSegment(name);
         return directory.EndsWith('/') ? directory + name : directory + "/" + name;
     }
 

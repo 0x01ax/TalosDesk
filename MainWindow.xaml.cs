@@ -559,6 +559,19 @@ public partial class MainWindow : Window
     /// </summary>
     private void NewHost() => EditDevice(null);
 
+    /// <summary>
+    /// 导入本机其它客户端(PuTTY / MobaXterm / Xshell / OpenSSH)里的会话。
+    /// 导进来的主机和手填的一样:连上之后照样会被识别、归组。
+    /// </summary>
+    private void ImportHosts()
+    {
+        if (!ImportHostsDialog.TryAsk(this, out var imported) || imported == 0)
+            return;
+
+        RefreshHosts();
+        AppLog.Write($"[导入] 新增 {imported} 台主机");
+    }
+
     /// <summary>菜单里的「新建会话」:给一个菜单,选开什么。</summary>
     private void NewTabFromMenu()
     {
@@ -566,11 +579,11 @@ public partial class MainWindow : Window
         menu.Items.Add(BuildMenuEntry("本机 PowerShell", () => NewTab("powershell")));
         menu.Items.Add(BuildMenuEntry("本机命令提示符", () => NewTab("cmd")));
         menu.Items.Add(new Separator());
-        menu.Items.Add(BuildMenuEntry("手动连接主机…", ConnectManual));
+        menu.Items.Add(BuildMenuEntry("快速连接…", ConnectManual));
         menu.IsOpen = true;
     }
 
-    /// <summary>工具栏的「连接」:连当前选中的主机;没选中就走手动连接。</summary>
+    /// <summary>工具栏的「连接」:连当前选中的主机;没选中就走快速连接。</summary>
     private void ConnectFromToolbar()
     {
         if (_active is { } tab && tab.Panes.Count > 0)
@@ -800,7 +813,8 @@ public partial class MainWindow : Window
                 {
                     new() { Header = "新建会话", Action = () => NewTab("powershell"), Hint = "本机 PowerShell" },
                     new() { Header = "新建主机…", Action = NewHost },
-                    new() { Header = "手动连接主机…", Action = ConnectManual },
+                    new() { Header = "导入主机…", Action = ImportHosts },
+                    new() { Header = "快速连接…", Action = ConnectManual },
                     new() { Header = "" },
                     new() { Header = "分离当前会话到独立窗口", Action = DetachActiveTab },
                     new() { Header = "关闭当前标签", Action = CloseActiveTab },
@@ -975,8 +989,53 @@ public partial class MainWindow : Window
             AppPreferences.Instance.Save();
 
         CancelSftpProbe(tab);
-        _ = ReopenFilePane(tab, new Views.SessionFilePane(), options);
+        _ = ReopenFilePane(tab, CreateFilePane(tab), options);
     }
+
+    /// <summary>
+    /// 新建一个文件面板,顺手把它跟终端的「反向联动」接上。
+    ///
+    /// 【为什么只在新建时订阅】
+    /// 面板会被 ReopenFilePane 反复复用(收起再展开、断开再连)。
+    /// 复用的时候再订一次,右键「在终端中打开」就会一次打两遍 cd。
+    /// </summary>
+    private Views.SessionFilePane CreateFilePane(SessionTab tab)
+    {
+        var pane = new Views.SessionFilePane();
+        pane.RevealInShell += path => RevealRemoteDirectory(tab, path);
+        return pane;
+    }
+
+    /// <summary>
+    /// shell 换了目录(OSC 7):让文件面板跟过去。
+    ///
+    /// 【面板收着也跟】
+    /// 用户下次展开时看到的就是当前目录,省掉一次手动点。
+    /// 代价只是一次列目录 —— 不跟的代价是每次都多点几下。
+    /// </summary>
+    private void OnShellDirectoryChanged(SessionTab tab, string path)
+    {
+        if (tab.FilePane is Views.SessionFilePane pane)
+            pane.FollowRemote(path);
+    }
+
+    /// <summary>
+    /// 面板右键「在终端中打开此目录」:把 cd 打进这个会话。
+    ///
+    /// 【这一条会不会打扰用户】
+    /// 不会 —— 是用户点的,命令当然会显示在屏幕上,这正是他要的。
+    /// 和「偷偷往用户 shell 里注入 PROMPT_COMMAND」是两回事。
+    /// </summary>
+    private static void RevealRemoteDirectory(SessionTab tab, string path)
+    {
+        if (tab.ActivePane is not { IsConnected: true } pane)
+            return;
+
+        pane.Send($"cd {QuoteShellPath(path)}\r");
+    }
+
+    /// <summary>单引号最省事:远端 shell 里出现单引号就拆开再转义。</summary>
+    private static string QuoteShellPath(string path) => "'" + path.Replace("'", "'\\''") + "'";
 
     private async Task ReopenFilePane(SessionTab tab, Views.SessionFilePane pane, SshOptions? options = null)
     {
@@ -1030,6 +1089,9 @@ public partial class MainWindow : Window
             return;
         }
 
+        // shell 早就报过它在哪了(OSC 7)。面板一上来就对齐,
+        // 不用先停在 SFTP 家目录、干等用户下一次回车。
+        pane.FollowRemote(tab.LastWorkingDirectory);
         tab.ExpandFilePane();
     }
 
@@ -1562,7 +1624,7 @@ public partial class MainWindow : Window
     /// <summary>
     /// 本机 shell 送回来的命令:ssh / telnet / rdp / vnc / com 各开一种会话标签,
     /// 全部复用应用自己的协议栈 —— 一个 CLI 操作所有协议,不依赖系统有没有装客户端。
-    /// 密码弹窗/记住那套跟手动连接同一条路(ConnectDevice)。
+    /// 密码弹窗/记住那套跟快速连接同一条路(ConnectDevice)。
     /// </summary>
     private string OnShellCommand(string line)
     {
@@ -1570,7 +1632,7 @@ public partial class MainWindow : Window
         if (device is null)
         {
             // 裸命令(只敲 ssh/telnet/rdp/vnc/com):空 error 是弹窗暗号 ——
-            // 开手动连接对话框并预置协议,地址/账号/密码在弹窗里填。
+            // 开快速连接对话框并预置协议,地址/账号/密码在弹窗里填。
             if (error.Length == 0 && ShellBridge.BareProtocol(line) is { } preset)
             {
                 var opened = _tabs.Count;
@@ -1687,6 +1749,9 @@ public partial class MainWindow : Window
         // 【SSH 连上 → 自动展开文件面板】
         tab.SshConnected += OnSshConnected;
         tab.SshDisconnected += OnSshDisconnected;
+
+        // shell 报目录(OSC 7)→ 文件面板跟着 cd 走。
+        tab.WorkingDirectoryChanged += OnShellDirectoryChanged;
 
         // 放进工作区。
         //
@@ -1847,7 +1912,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var pane = new Views.SessionFilePane();
+        var pane = CreateFilePane(tab);
         tab.AttachFilePane(pane, new GridLength(220));
         if (!ReferenceEquals(tab.FilePane, pane))
         {
@@ -1879,6 +1944,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        pane.FollowRemote(tab.LastWorkingDirectory);
         tab.ExpandFilePane();
     }
 
@@ -1895,7 +1961,9 @@ public partial class MainWindow : Window
         // 串口和 Telnet 没有认证环节,也不碰密码存储,拿参数直接开。
         if (device.Protocol == HostProtocol.Serial)
         {
-            AddTab(new SessionTab(title, () => TerminalPane.Serial(device.Host, device.BaudRate, title)));
+            var serial = new SessionTab(title, () => TerminalPane.Serial(device.Host, device.BaudRate, title));
+            AddTab(serial);
+            WatchFingerprint(serial, device);
             DeviceStore.Instance.Touch(device);
             RefreshHosts();
             return true;
@@ -1903,8 +1971,10 @@ public partial class MainWindow : Window
 
         if (device.Protocol == HostProtocol.Telnet)
         {
-            AddTab(new SessionTab(title,
-                () => TerminalPane.Telnet(device.Host, device.Port, title, ProxyStore.Instance.Find(device.ProxyId))));
+            var telnet = new SessionTab(title,
+                () => TerminalPane.Telnet(device.Host, device.Port, title, ProxyStore.Instance.Find(device.ProxyId)));
+            AddTab(telnet);
+            WatchFingerprint(telnet, device);
             DeviceStore.Instance.Touch(device);
             RefreshHosts();
             return true;
@@ -1951,7 +2021,9 @@ public partial class MainWindow : Window
             && !PasswordPrompt.TryAskKeyPassphrase(this, device, out keyPassphrase))
             return false;
 
-        AddTab(new SessionTab(title, () => TerminalPane.Ssh(device, title, password ?? "", keyPassphrase)));
+        var sshTab = new SessionTab(title, () => TerminalPane.Ssh(device, title, password ?? "", keyPassphrase));
+        AddTab(sshTab);
+        WatchFingerprint(sshTab, device);
 
         DeviceStore.Instance.Touch(device);
         RefreshHosts();
@@ -1960,6 +2032,66 @@ public partial class MainWindow : Window
 
     private static string? FirstNonEmpty(string? first, string? second) =>
         !string.IsNullOrEmpty(first) ? first : second;
+
+    // ---- 设备识别(对用户无感) ----
+
+    /// <summary>
+    /// 连上之后静默认一次这台是什么设备,认出来就归进对应分组。
+    ///
+    /// 【两条线索,各有各的用】
+    /// 会话前段输出(横幅/提示符):Telnet、串口、SSH 都有,但只认得出厂商;
+    /// exec 探测(仅 SSH):一次拿到发行版与版本,但网络设备根本不开 exec。
+    /// 两条都试,先认出来的算数;exec 的结论更细,后到也会覆盖。
+    ///
+    /// 【什么时候不做】
+    /// 临时设备(不在清单里)没有可整理的东西;已经认过的也不再认 ——
+    /// 类型不会因为再连一次而改变,反复扫只会多开一条连接。
+    ///
+    /// 【认错的风险怎么控】
+    /// 结论只写进自动归属的字段,用户自己拖过的分组一律不动(见 <see cref="DeviceFingerprint.Apply"/>);
+    /// 认不出来就什么都不写,不猜。
+    /// </summary>
+    private void WatchFingerprint(SessionTab tab, DeviceRecord device)
+    {
+        if (!DeviceStore.Instance.Devices.Any(d => d.Id == device.Id))
+            return;
+
+        if (device.Kind != DeviceKind.Unknown && device.KindHint.Length > 0)
+            return;
+
+        foreach (var pane in tab.Panes)
+        {
+            pane.Observed += (_, text) =>
+            {
+                // 已经认出来了就不拿横幅去推翻 exec 的结论。
+                if (device.Kind != DeviceKind.Unknown)
+                    return;
+                OfferFingerprint(device, DeviceFingerprint.FromText(text));
+            };
+        }
+
+        if (tab.Ssh is not { } ssh)
+            return;
+
+        _ = Task.Run(() =>
+        {
+            var guess = DeviceProbe.Run(ssh);
+            if (guess.IsEmpty)
+                return;
+            Dispatcher.InvokeAsync(() => OfferFingerprint(device, guess));
+        });
+    }
+
+    /// <summary>识别结论落到清单:真变了才存盘、才重画树 —— 老机器连一次不会动界面。</summary>
+    private void OfferFingerprint(DeviceRecord device, DeviceGuess guess)
+    {
+        if (guess.IsEmpty || !DeviceFingerprint.Apply(device, guess))
+            return;
+
+        DeviceStore.Instance.Upsert(device);
+        RefreshHosts();
+        AppLog.Write($"[识别] {device.Target}:{device.Port} → {device.DetectedLabel}(分组 {device.Group})");
+    }
 
     /// <summary>
     /// 当场问密码。勾了「记住」且设备在清单里,就加密落盘 ——
@@ -1990,8 +2122,8 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 连一台没存过的设备:参数只用于当前会话。勾了「保存到主机清单」才落盘,
-    /// 落盘之后工作区那边也能看到。
+    /// 快速连接:上面点一台已保存的主机就直接连;下面现填的一台连上之后
+    /// 自动进主机清单 —— 和「新建主机」分工不同,这里不再有临时设备。
     /// </summary>
     private void ConnectManual() => ConnectManual(HostProtocol.Ssh);
 
@@ -2000,33 +2132,10 @@ public partial class MainWindow : Window
         if (!ManualConnectDialog.TryAsk(this, preset, out var dialog))
             return;
 
-        var title = dialog.Protocol is HostProtocol.Serial or HostProtocol.Vnc
-            ? dialog.Host
-            : $"{dialog.User}@{dialog.Host}";
-
-        SessionTab tab = dialog.Protocol switch
-        {
-            HostProtocol.Serial => new SessionTab(title,
-                () => TerminalPane.Serial(dialog.Host, dialog.BaudRate, title)),
-            HostProtocol.Telnet => new SessionTab(title,
-                () => TerminalPane.Telnet(dialog.Host, dialog.Port, title)),
-            HostProtocol.Vnc => new SessionTab(title,
-                MakeVncPane(title, $"{dialog.Host}:{dialog.Port}", dialog.Host, dialog.Port, dialog.Password)),
-            HostProtocol.Rdp => new SessionTab(title,
-                MakeRdpPane(title, $"{dialog.Host}:{dialog.Port}", dialog.Host, dialog.Port, dialog.User, dialog.Password)),
-            _ => new SessionTab(title,
-                () => TerminalPane.Ssh(
-                    SshOptions.FromQuick(dialog.Host, dialog.Port, dialog.User, dialog.Password) with
-                    {
-                        KeyPath = string.IsNullOrWhiteSpace(dialog.KeyPath) ? null : dialog.KeyPath,
-                        KeyPassphrase = dialog.KeyPassphrase,
-                    },
-                    title)),
-        };
-
-        AddTab(tab);
-        dialog.SaveIfRequested();
-        RefreshHosts();
+        // 两点都走同一个连接中枢:已保存的那台原样去连(清单里那一条不动),
+        // 新填的这台先落盘再连,下次就能在清单里点一下直接进。
+        var device = dialog.SelectedDevice ?? dialog.Save();
+        ConnectDevice(device);
     }
 
     /// <summary>
@@ -2656,7 +2765,7 @@ public partial class MainWindow : Window
         menu.Items.Add(BuildMenuEntry("本机 PowerShell", () => NewTab("powershell")));
         menu.Items.Add(BuildMenuEntry("本机命令提示符", () => NewTab("cmd")));
         menu.Items.Add(new Separator());
-        menu.Items.Add(BuildMenuEntry("手动连接主机…", ConnectManual));
+        menu.Items.Add(BuildMenuEntry("快速连接…", ConnectManual));
         add.Click += (_, _) => menu.IsOpen = true;
 
         return add;

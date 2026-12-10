@@ -36,8 +36,6 @@ public partial class SftpView : UserControl, IDisposable
     private sealed record RemoteDragPayload(string FullPath, string Name, bool IsDirectory, long Size);
 
     private DeviceRecord? _device;
-    private SshConnectOptions? _manual;
-    private string _manualLabel = "";
     private SftpClient? _client;
     private SftpClientContext? _clientContext;
     private CancellationTokenSource? _lifetime;
@@ -70,7 +68,7 @@ public partial class SftpView : UserControl, IDisposable
         InitializeComponent();
         _lifetime = new CancellationTokenSource();
         LoadLocal();
-        RenderRemotePlaceholder("还没有连接。点上面的主机选择器:选一台已保存的,或者手动输入一台。");
+        RenderRemotePlaceholder("还没有连接。点上面的主机选择器:选一台已保存的,或者快速连接一台。");
     }
 
     private Window? Owner => Window.GetWindow(this);
@@ -102,10 +100,11 @@ public partial class SftpView : UserControl, IDisposable
         if (devices.Count > 0)
             menu.Items.Add(new Separator());
 
-        // 最后一贯是「手动输入」:清单里没有、不想存、只想马上拿个文件,都走这条路。
+        // 最后一条是「快速连接」:清单里没有的机器现填一台,
+        // 连上之后照样进主机清单,下次不用再填。
         var manual = new MenuItem
         {
-            Header = "手动输入主机…",
+            Header = "快速连接…",
             Style = (Style)FindResource("MenuItemDark"),
         };
         manual.Click += (_, _) => AskManual();
@@ -114,47 +113,38 @@ public partial class SftpView : UserControl, IDisposable
         menu.IsOpen = true;
     }
 
-    /// <summary>填一份不落盘的连接参数。勾了保存才写进主机清单。</summary>
+    /// <summary>
+    /// 快速连接:上面点一台已保存的主机就直接选中;下面现填的一台先落盘,
+    /// 再按常规设备去连 —— 这里和终端那边共用同一张单子,不再有「只连一次」的参数。
+    /// </summary>
     private void AskManual()
     {
         if (Owner is null || !ManualConnectDialog.TryAsk(Owner, out var dialog))
             return;
 
-        if (dialog.Protocol != HostProtocol.Ssh)
+        var device = dialog.SelectedDevice;
+        if (device is null)
+        {
+            if (dialog.Protocol != HostProtocol.Ssh)
+            {
+                SetStatus("SFTP 只能连 SSH —— Telnet 和串口没有文件服务");
+                return;
+            }
+
+            device = dialog.Save();
+        }
+        else if (device.Protocol != HostProtocol.Ssh)
         {
             SetStatus("SFTP 只能连 SSH —— Telnet 和串口没有文件服务");
             return;
         }
 
-        _device = null;
-        _manualLabel = $"{dialog.User}@{dialog.Host}:{dialog.Port}";
-        _manual = new SshConnectOptions
-        {
-            Host = dialog.Host,
-            Port = dialog.Port,
-            User = dialog.User,
-            Password = dialog.Password,
-            KeyPath = string.IsNullOrWhiteSpace(dialog.KeyPath) ? null : dialog.KeyPath,
-            KeyPassphrase = dialog.KeyPassphrase,
-            HostKeyAcceptor = HostKeyPrompt.Confirm,
-            VerifyHostKey = true,
-            KnownFingerprint = KnownHosts.Get(dialog.Host, dialog.Port),
-        };
-
-        if (_client is not null || _connectionCts is not null)
-            Disconnect();
-
-        HostPickerText.Text = _manualLabel;
-        SetStatus("可以连接了");
-
-        dialog.SaveIfRequested();
+        SelectDevice(device);
     }
 
     private void SelectDevice(DeviceRecord device)
     {
         _device = device;
-        _manual = null;
-        _manualLabel = "";
         HostPickerText.Text = DisplayName(device);
         if (_client is not null || _connectionCts is not null)
             Disconnect();
@@ -171,48 +161,38 @@ public partial class SftpView : UserControl, IDisposable
         if (_disposed || _client is not null || _connectionCts is not null)
             return;
 
-        SshConnectOptions options;
-        string label;
-
-        if (_manual is not null)
+        var device = _device;
+        if (device is null)
         {
-            options = _manual;
-            label = _manualLabel;
-        }
-        else if (_device is not null)
-        {
-            var device = _device;
-            var hasKey = !string.IsNullOrWhiteSpace(device.KeyPath);
-            var password = DeviceStore.ReadPassword(device);
-            if ((string.IsNullOrWhiteSpace(device.User) || (!hasKey && string.IsNullOrEmpty(password)))
-                && !PasswordPrompt.TryAsk(Owner!, device, out password))
-                return;
-
-            var keyPassphrase = DeviceStore.ReadKeyPassphrase(device);
-            if (hasKey && string.IsNullOrEmpty(keyPassphrase)
-                && !PasswordPrompt.TryAskKeyPassphrase(Owner!, device, out keyPassphrase))
-                return;
-
-            options = new SshConnectOptions
-            {
-                Host = device.Host,
-                Port = device.Port,
-                User = device.User,
-                Password = password ?? "",
-                KeyPath = string.IsNullOrWhiteSpace(device.KeyPath) ? null : device.KeyPath,
-                KeyPassphrase = keyPassphrase,
-                HostKeyAcceptor = HostKeyPrompt.Confirm,
-                VerifyHostKey = device.VerifyHostKey,
-                KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
-                Proxy = ProxyStore.Instance.Find(device.ProxyId),
-            };
-            label = DisplayName(device);
-        }
-        else
-        {
-            SetStatus("先选一台主机,或者手动输入一台");
+            SetStatus("先选一台主机,或者快速连接一台");
             return;
         }
+
+        var hasKey = !string.IsNullOrWhiteSpace(device.KeyPath);
+        var password = DeviceStore.ReadPassword(device);
+        if ((string.IsNullOrWhiteSpace(device.User) || (!hasKey && string.IsNullOrEmpty(password)))
+            && !PasswordPrompt.TryAsk(Owner!, device, out password))
+            return;
+
+        var keyPassphrase = DeviceStore.ReadKeyPassphrase(device);
+        if (hasKey && string.IsNullOrEmpty(keyPassphrase)
+            && !PasswordPrompt.TryAskKeyPassphrase(Owner!, device, out keyPassphrase))
+            return;
+
+        var options = new SshConnectOptions
+        {
+            Host = device.Host,
+            Port = device.Port,
+            User = device.User,
+            Password = password ?? "",
+            KeyPath = string.IsNullOrWhiteSpace(device.KeyPath) ? null : device.KeyPath,
+            KeyPassphrase = keyPassphrase,
+            HostKeyAcceptor = HostKeyPrompt.Confirm,
+            VerifyHostKey = device.VerifyHostKey,
+            KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
+            Proxy = ProxyStore.Instance.Find(device.ProxyId),
+        };
+        var label = DisplayName(device);
 
         var token = BeginConnection();
         var source = _connectionCts;
@@ -1259,7 +1239,7 @@ public partial class SftpView : UserControl, IDisposable
                 return false;
             try
             {
-                SafePath.ValidateEntryName(entry.Name);
+                SafePath.ToLocalName(entry.Name);
                 var info = await Task.Run(() => context.Client.LStat(entry.FullPath, context.Token), context.Token)
                     ?? throw new IOException($"远端条目不存在: {entry.FullPath}");
                 if (info.IsSymbolicLink)

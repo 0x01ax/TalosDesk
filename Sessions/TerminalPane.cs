@@ -78,6 +78,36 @@ public sealed class TerminalPane : Grid, IDisposable
     /// <summary>SSH 已认证连接断开时触发。</summary>
     public event Action<TerminalPane>? Disconnected;
 
+    // ---- 前段输出观察 ----
+    //
+    // 设备识别只认「已经上了屏的字」:交换机的厂商横幅只出现在登录前后,
+    // 串口控制台要等设备自己吐日志。所以这里把会话前几十 KB 原样留一份,
+    // 分几段报出去,外面按规则表认牌子。不上屏、不改输出,纯粹旁听。
+
+    private const int ObserveChunk = 8 * 1024;
+    private const int ObserveLimit = 64 * 1024;
+
+    private readonly StringBuilder _observed = new();
+    private int _observeNext = ObserveChunk;
+
+    /// <summary>
+    /// 会话前段的原始输出(每攒够 8 KB 报一次,最多 64 KB)。
+    ///
+    /// 只给设备识别用:认得出就归组,认不出什么都不做。
+    /// 订阅方在 UI 线程收到回调。
+    /// </summary>
+    public event Action<TerminalPane, string>? Observed;
+
+    /// <summary>
+    /// shell 报了当前目录(OSC 7),每次收到就转一次。
+    ///
+    /// 【为什么这里不做去重】
+    /// 提示符每重画一次都可能重报同一个目录。去重是订阅方的事
+    /// (面板只认「新目录」),在窗格这一层滤掉的话,
+    /// 就分不清「重报」和「用户真的又 cd 回来了」。
+    /// </summary>
+    public event Action<TerminalPane, string>? WorkingDirectoryChanged;
+
     /// <summary>这个窗格是不是已经连上了(SSH 认证通过)。</summary>
     public bool IsConnected { get; private set; }
 
@@ -136,6 +166,9 @@ public sealed class TerminalPane : Grid, IDisposable
         Terminal.GridResized += OnGridResized;
         Terminal.GotKeyboardFocus += (_, _) => Activated?.Invoke(this);
         Terminal.SearchRequested += ShowSearch;
+
+        // shell 报目录 → 转给文件面板(谁订阅谁处理,窗格自己不碰界面)。
+        Terminal.WorkingDirectory += path => WorkingDirectoryChanged?.Invoke(this, path);
 
         Children.Add(Terminal);
 
@@ -441,6 +474,7 @@ public sealed class TerminalPane : Grid, IDisposable
             if (!ReferenceEquals(_session, sess))
                 return;
             LastOutputUtc = DateTime.UtcNow;
+            Observe(bytes);
             Terminal.Feed(bytes);
         });
         sess.Exited += code => Dispatcher.InvokeAsync(() =>
@@ -502,6 +536,27 @@ public sealed class TerminalPane : Grid, IDisposable
 
         AppLog.Write($"会话启动 {Title} ({Subtitle}) pid={sess.ProcessId} {cols}x{rows}");
         return true;
+    }
+
+    /// <summary>
+    /// 攒前段输出并分段报给订阅方。
+    ///
+    /// 【为什么一直攒,不管有没有人订阅】
+    /// 订阅是在窗格建好之后才挂上的,而串口/交换机的横幅可能来得极快。
+    /// 先攒着,等订阅方来了下一段就能报出完整前文,不会漏掉开头的牌子。
+    /// 攒到 64 KB 就封顶:这是识别用的旁听,不是会话日志。
+    /// </summary>
+    private void Observe(byte[] bytes)
+    {
+        if (IsLocal || _observed.Length >= ObserveLimit)
+            return;
+
+        _observed.Append(Encoding.UTF8.GetString(bytes));
+        if (_observed.Length < _observeNext || Observed is null)
+            return;
+
+        _observeNext = _observed.Length + ObserveChunk;
+        Observed.Invoke(this, _observed.ToString());
     }
 
     private static ITerminalSession CreateLocalSession(string kind, int cols, int rows)

@@ -73,7 +73,8 @@ public sealed record SshOptions
     };
 
     /// <summary>
-    /// 临时主机(不在清单里)的连接参数。手动连接对话框用这个。
+    /// 裸连接参数:不经过主机清单的调用方(真机测试等)用这个。
+    /// 界面上的「快速连接」已经改成先落盘、再按 <see cref="FromDevice"/> 去连。
     /// </summary>
     public static SshOptions FromQuick(string host, int port, string user, string password) => new()
     {

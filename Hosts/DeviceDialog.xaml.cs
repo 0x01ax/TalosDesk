@@ -264,6 +264,10 @@ public partial class DeviceDialog : Window
         }
 
         Record.Name = NameBox.Text.Trim();
+        // 换了地址或协议,等于换了一台机器:旧的识别结论(类型/线索)不再作数,
+        // 留着会把新机器错归到旧机器的分组里。连上之后会重新认。
+        if (Record.Host != host || Record.Protocol != _protocol)
+            DeviceFingerprint.Reset(Record);
         Record.Host = host;
         Record.Protocol = _protocol;
         Record.Port = port;

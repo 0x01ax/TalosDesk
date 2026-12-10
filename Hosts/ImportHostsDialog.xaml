@@ -1,0 +1,78 @@
+<Window x:Class="TalosDesk.Hosts.ImportHostsDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:chrome="clr-namespace:TalosDesk.Chrome"
+        Title="导入主机" Width="620" Height="560"
+        Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        Background="{DynamicResource BgBrush}"
+        FontFamily="{StaticResource UiFont}">
+
+    <!--
+        导入主机:把本机已有客户端里的会话挑几台加进清单。
+
+        【为什么不是「一键全导入」】
+        别人的配置里混着跳板别名、通配块、早已下线的测试机。
+        全导进来,用户得先花半小时删垃圾 —— 那还不如自己重敲。
+        所以这里是「扫出来 → 勾几台 → 导入」,默认勾「清单里还没有的」。
+    -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <chrome:ChromeBar Grid.Row="0" ShowMaximize="False" />
+
+        <Grid Grid.Row="1" Margin="20,16,20,16">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <TextBlock x:Name="SummaryText" FontSize="11.5" TextWrapping="Wrap"
+                       Foreground="{DynamicResource TextFaintBrush}" />
+
+            <Border Grid.Row="1" Margin="0,10,0,0" CornerRadius="6" BorderThickness="1"
+                    Background="{DynamicResource BgInsetBrush}"
+                    BorderBrush="{DynamicResource LineBrush}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="ListHost" Margin="8,6,8,6" />
+                </ScrollViewer>
+            </Border>
+
+            <Grid Grid.Row="2" Margin="0,12,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <TextBox x:Name="PasteBox" Style="{StaticResource FieldBox}" Height="56"
+                         AcceptsReturn="True" TextWrapping="Wrap"
+                         VerticalScrollBarVisibility="Auto"
+                         VerticalContentAlignment="Top" />
+
+                <Button Grid.Column="1" Style="{StaticResource OutlineButton}" Content="解析"
+                        Width="64" Margin="8,0,0,0" VerticalAlignment="Stretch"
+                        Click="OnParsePaste" />
+            </Grid>
+
+            <Grid Grid.Row="3" Margin="0,14,0,0">
+                <TextBlock x:Name="SelectedText" FontSize="11.5" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextFaintBrush}" />
+
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button Style="{StaticResource DialogButton}" Content="全选"
+                            Click="OnSelectAll" Margin="0,0,6,0" />
+                    <Button Style="{StaticResource DialogButton}" Content="取消"
+                            Click="OnCancel" Margin="0,0,6,0" />
+                    <Button x:Name="ImportButton" Style="{StaticResource PrimaryButton}" Content="导入"
+                            Click="OnImport" />
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Grid>
+</Window>

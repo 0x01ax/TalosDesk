@@ -70,6 +70,28 @@ public sealed class SessionTab
     /// <summary>SSH 已认证连接断开;文件面板必须在此时释放。</summary>
     public event Action<SessionTab>? SshDisconnected;
 
+    /// <summary>
+    /// shell 报了当前目录(OSC 7),参数是远端绝对路径。
+    ///
+    /// 【为什么挂在标签上】
+    /// 文件面板也挂在标签上:谁跟着谁走由标签统一记账,
+    /// 面板重挂/收起时订阅不用重来一遍。
+    ///
+    /// 只认第一个窗格 —— 文件面板只有一份,分屏出来的另一条 shell
+    /// 各报各的目录,一起喂过来只是互相打架。
+    /// </summary>
+    public event Action<SessionTab, string>? WorkingDirectoryChanged;
+
+    /// <summary>
+    /// shell 最近一次报的目录(OSC 7),没报过就是空串。
+    ///
+    /// 【为什么要留一份】
+    /// 文件面板出现得比 shell 晚一步 —— SFTP 能力探测要时间。等它连上,
+    /// 用户可能早 cd 到别处了。面板拿这个值直接对齐,不用干等下一次提示符
+    /// (那要等用户敲一次回车)。
+    /// </summary>
+    public string LastWorkingDirectory { get; private set; } = "";
+
     /// <summary>每次 SSH 认证成功递增,重连后会重新自动挂载文件面板。</summary>
     public int ConnectionGeneration => Volatile.Read(ref _connectionGeneration);
 
@@ -96,6 +118,8 @@ public sealed class SessionTab
             return;
 
         _lastDisconnectedPaneGeneration = generation;
+        // 断开了,旧的目录不再作数:重连会是一条新 shell,老老实实重新报。
+        LastWorkingDirectory = "";
         DetachFilePane();
         SshDisconnected?.Invoke(this);
     }
@@ -177,6 +201,16 @@ public sealed class SessionTab
             if (_terminal.IsConnected)
                 RaiseSshConnected(_terminal);
         }
+
+        // 【shell 报目录 → 标签转出去】
+        //
+        // 挂在标签上而不是面板上:面板会随连接断开而撤、随重连而重挂,
+        // 而这条订阅从头到尾只该有一份。
+        _terminal.WorkingDirectoryChanged += (_, path) =>
+        {
+            LastWorkingDirectory = path;
+            WorkingDirectoryChanged?.Invoke(this, path);
+        };
 
         InitRoot();
         _paneHost.Children.Add(_terminal);

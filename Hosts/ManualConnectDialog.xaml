@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:chrome="clr-namespace:TalosDesk.Chrome"
-        Title="手动连接" Width="430" SizeToContent="Height"
+        Title="快速连接" Width="430" SizeToContent="Height"
         Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         ShowInTaskbar="False"
@@ -10,11 +10,12 @@
         FontFamily="{StaticResource UiFont}">
 
     <!--
-        临时连一台没存过的设备:填完就直接用,默认不落盘。
-        协议三选一,字段跟着变:串口只要口名和波特率,网络协议要地址端口。
-        SSH 支持账户密码或私钥;私钥口令与账户密码分开,默认不保存。
+        快速连接:连一台「已经有的」或「现填的」主机。
 
-        单层外壳:自绘标题栏 + 内容。
+        【和新建主机的分工】
+        新建主机(DeviceDialog)是攒家底:名字、分组、代理、监控都配齐。
+        这里是随手连:上面一列已保存的主机点一下就连;下面照旧填地址,
+        连上之后自动存进主机清单 —— 不再有「临时连接」这种连完就消失的东西。
     -->
     <Grid>
         <Grid.RowDefinitions>
@@ -24,112 +25,119 @@
 
         <chrome:ChromeBar Grid.Row="0" ShowMaximize="False" />
 
-        <StackPanel Grid.Row="1" Margin="20,18,20,16">
-            <TextBlock Text="临时连接" FontSize="13" FontWeight="SemiBold"
-                       Foreground="{DynamicResource TextBrush}" />
-            <TextBlock Text="不用先保存成主机,填完就直连。"
-                       FontSize="11.5" Margin="0,5,0,0"
-                       Foreground="{DynamicResource TextFaintBrush}" />
-
-            <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
-                <Button x:Name="ProtoSsh" Style="{StaticResource ViewTab}" Content="SSH"
-                        Click="OnPickSsh" Tag="active" />
-                <Button x:Name="ProtoTelnet" Style="{StaticResource ViewTab}" Content="Telnet"
-                        Click="OnPickTelnet" Margin="4,0,0,0" />
-                <Button x:Name="ProtoSerial" Style="{StaticResource ViewTab}" Content="串口"
-                        Click="OnPickSerial" Margin="4,0,0,0" />
-                <Button x:Name="ProtoVnc" Style="{StaticResource ViewTab}" Content="VNC"
-                        Click="OnPickVnc" Margin="4,0,0,0" />
-                <Button x:Name="ProtoRdp" Style="{StaticResource ViewTab}" Content="RDP"
-                        Click="OnPickRdp" Margin="4,0,0,0" />
-            </StackPanel>
-
-            <Grid Margin="0,14,0,0">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="88" />
-                </Grid.ColumnDefinitions>
-
-                <StackPanel>
-                    <TextBlock x:Name="HostLabel" Text="主机 / IP" FontSize="11" Margin="0,0,0,6"
-                               Foreground="{DynamicResource TextFaintBrush}" />
-                    <TextBox x:Name="HostBox" Style="{StaticResource FieldBox}" TextChanged="OnProbeInputChanged" />
-                </StackPanel>
-
-                <StackPanel x:Name="PortPanel" Grid.Column="1" Margin="8,0,0,0">
-                    <TextBlock Text="端口" FontSize="11" Margin="0,0,0,6"
-                               Foreground="{DynamicResource TextFaintBrush}" />
-                    <TextBox x:Name="PortBox" Style="{StaticResource FieldBox}" Text="22" TextChanged="OnProbeInputChanged" />
-                </StackPanel>
-
-                <StackPanel x:Name="BaudPanel" Grid.Column="1" Margin="8,0,0,0"
-                            Visibility="Collapsed">
-                    <TextBlock Text="波特率" FontSize="11" Margin="0,0,0,6"
-                               Foreground="{DynamicResource TextFaintBrush}" />
-                    <TextBox x:Name="BaudBox" Style="{StaticResource FieldBox}" Text="9600" />
-                </StackPanel>
-            </Grid>
-
-            <StackPanel x:Name="ProbePanel" Margin="0,8,0,0">
-                <StackPanel Orientation="Horizontal">
-                    <Button x:Name="ProbeButton" Style="{StaticResource OutlineButton}" Content="检测"
-                            Width="64" Click="OnProbe" />
-                    <TextBlock Text="DNS / TCP 直连检测" FontSize="11" Margin="8,0,0,0"
-                               VerticalAlignment="Center" Foreground="{DynamicResource TextFaintBrush}" />
-                </StackPanel>
-                <TextBlock x:Name="ProbeResultText" FontSize="11.5" TextWrapping="Wrap"
-                           Margin="0,6,0,0" Visibility="Collapsed" />
-            </StackPanel>
-
-            <!-- 串口模式下把本机能看到的口列出来,点一下填进口名。 -->
-            <WrapPanel x:Name="SerialListPanel" Margin="0,8,0,0" Visibility="Collapsed" />
-
-            <StackPanel x:Name="UserPanel">
-                <TextBlock Text="用户名" FontSize="11" Margin="0,12,0,6"
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" MaxHeight="640">
+            <StackPanel Margin="20,18,20,16">
+                <TextBlock Text="快速连接" FontSize="13" FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextBrush}" />
+                <TextBlock Text="点一台已保存的主机直接连,也可以填一台新的。"
+                           FontSize="11.5" Margin="0,5,0,0"
                            Foreground="{DynamicResource TextFaintBrush}" />
-                <TextBox x:Name="UserBox" Style="{StaticResource FieldBox}" />
-            </StackPanel>
 
-            <StackPanel x:Name="SecretPanel">
-                <TextBlock x:Name="SecretLabel" Text="密码" FontSize="11" Margin="0,12,0,6"
-                           Foreground="{DynamicResource TextFaintBrush}" />
-                <PasswordBox x:Name="SecretInput" Style="{StaticResource SecretBox}" />
-            </StackPanel>
+                <StackPanel x:Name="SavedPanel" Margin="0,12,0,0" Visibility="Collapsed">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="180">
+                        <StackPanel x:Name="SavedList" />
+                    </ScrollViewer>
+                </StackPanel>
 
-            <StackPanel x:Name="KeyPanel" Visibility="Collapsed">
-                <TextBlock Text="私钥(可选)" FontSize="11" Margin="0,12,0,6"
-                           Foreground="{DynamicResource TextFaintBrush}" />
-                <Grid>
+                <Border Height="1" Margin="0,14,0,0" Background="{DynamicResource LineBrush}" />
+
+                <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                    <Button x:Name="ProtoSsh" Style="{StaticResource ViewTab}" Content="SSH"
+                            Click="OnPickSsh" Tag="active" />
+                    <Button x:Name="ProtoTelnet" Style="{StaticResource ViewTab}" Content="Telnet"
+                            Click="OnPickTelnet" Margin="4,0,0,0" />
+                    <Button x:Name="ProtoSerial" Style="{StaticResource ViewTab}" Content="串口"
+                            Click="OnPickSerial" Margin="4,0,0,0" />
+                    <Button x:Name="ProtoVnc" Style="{StaticResource ViewTab}" Content="VNC"
+                            Click="OnPickVnc" Margin="4,0,0,0" />
+                    <Button x:Name="ProtoRdp" Style="{StaticResource ViewTab}" Content="RDP"
+                            Click="OnPickRdp" Margin="4,0,0,0" />
+                </StackPanel>
+
+                <Grid Margin="0,14,0,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="64" />
+                        <ColumnDefinition Width="88" />
                     </Grid.ColumnDefinitions>
-                    <TextBox x:Name="KeyBox" Style="{StaticResource FieldBox}" />
-                    <Button Grid.Column="1" Style="{StaticResource OutlineButton}" Content="浏览"
-                            Margin="8,0,0,0" Click="OnBrowseKey" />
+
+                    <StackPanel>
+                        <TextBlock x:Name="HostLabel" Text="主机 / IP" FontSize="11" Margin="0,0,0,6"
+                                   Foreground="{DynamicResource TextFaintBrush}" />
+                        <TextBox x:Name="HostBox" Style="{StaticResource FieldBox}" TextChanged="OnProbeInputChanged" />
+                    </StackPanel>
+
+                    <StackPanel x:Name="PortPanel" Grid.Column="1" Margin="8,0,0,0">
+                        <TextBlock Text="端口" FontSize="11" Margin="0,0,0,6"
+                                   Foreground="{DynamicResource TextFaintBrush}" />
+                        <TextBox x:Name="PortBox" Style="{StaticResource FieldBox}" Text="22" TextChanged="OnProbeInputChanged" />
+                    </StackPanel>
+
+                    <StackPanel x:Name="BaudPanel" Grid.Column="1" Margin="8,0,0,0"
+                                Visibility="Collapsed">
+                        <TextBlock Text="波特率" FontSize="11" Margin="0,0,0,6"
+                                   Foreground="{DynamicResource TextFaintBrush}" />
+                        <TextBox x:Name="BaudBox" Style="{StaticResource FieldBox}" Text="9600" />
+                    </StackPanel>
                 </Grid>
+
+                <StackPanel x:Name="ProbePanel" Margin="0,8,0,0">
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="ProbeButton" Style="{StaticResource OutlineButton}" Content="检测"
+                                Width="64" Click="OnProbe" />
+                        <TextBlock Text="DNS / TCP 直连检测" FontSize="11" Margin="8,0,0,0"
+                                   VerticalAlignment="Center" Foreground="{DynamicResource TextFaintBrush}" />
+                    </StackPanel>
+                    <TextBlock x:Name="ProbeResultText" FontSize="11.5" TextWrapping="Wrap"
+                               Margin="0,6,0,0" Visibility="Collapsed" />
+                </StackPanel>
+
+                <!-- 串口模式下把本机能看到的口列出来,点一下填进口名。 -->
+                <WrapPanel x:Name="SerialListPanel" Margin="0,8,0,0" Visibility="Collapsed" />
+
+                <StackPanel x:Name="UserPanel">
+                    <TextBlock Text="用户名" FontSize="11" Margin="0,12,0,6"
+                               Foreground="{DynamicResource TextFaintBrush}" />
+                    <TextBox x:Name="UserBox" Style="{StaticResource FieldBox}" />
+                </StackPanel>
+
+                <StackPanel x:Name="SecretPanel">
+                    <TextBlock x:Name="SecretLabel" Text="密码" FontSize="11" Margin="0,12,0,6"
+                               Foreground="{DynamicResource TextFaintBrush}" />
+                    <PasswordBox x:Name="SecretInput" Style="{StaticResource SecretBox}" />
+                </StackPanel>
+
+                <StackPanel x:Name="KeyPanel" Visibility="Collapsed">
+                    <TextBlock Text="私钥(可选)" FontSize="11" Margin="0,12,0,6"
+                               Foreground="{DynamicResource TextFaintBrush}" />
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="64" />
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="KeyBox" Style="{StaticResource FieldBox}" />
+                        <Button Grid.Column="1" Style="{StaticResource OutlineButton}" Content="浏览"
+                                Margin="8,0,0,0" Click="OnBrowseKey" />
+                    </Grid>
+                </StackPanel>
+
+                <StackPanel x:Name="KeyPassphrasePanel" Margin="0,12,0,0">
+                    <TextBlock Text="私钥口令(可选)" FontSize="11" Margin="0,0,0,6"
+                               Foreground="{DynamicResource TextFaintBrush}" />
+                    <PasswordBox x:Name="KeyPassphraseInput" Style="{StaticResource SecretBox}" />
+                    <CheckBox x:Name="RememberKeyPassphraseCheck" Style="{StaticResource CheckBoxItem}"
+                              Content="记住私钥口令(默认不保存)" Margin="0,10,0,0" />
+                </StackPanel>
+
+                <TextBlock x:Name="ErrorText" Foreground="{DynamicResource DangerBrush}"
+                           FontSize="11.5" TextWrapping="Wrap" Margin="0,10,0,0"
+                           Visibility="Collapsed" />
+
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+                    <Button Style="{StaticResource DialogButton}" Content="取消"
+                            Click="OnCancel" Margin="0,0,6,0" />
+                    <Button Style="{StaticResource PrimaryButton}" Content="连接" Click="OnConfirm" />
+                </StackPanel>
             </StackPanel>
-
-            <StackPanel x:Name="KeyPassphrasePanel" Margin="0,12,0,0">
-                <TextBlock Text="私钥口令(可选)" FontSize="11" Margin="0,0,0,6"
-                           Foreground="{DynamicResource TextFaintBrush}" />
-                <PasswordBox x:Name="KeyPassphraseInput" Style="{StaticResource SecretBox}" />
-                <CheckBox x:Name="RememberKeyPassphraseCheck" Style="{StaticResource CheckBoxItem}"
-                          Content="记住私钥口令(默认不保存)" Margin="0,10,0,0" />
-            </StackPanel>
-
-            <CheckBox x:Name="SaveCheck" Style="{StaticResource CheckBoxItem}"
-                      Content="顺便保存到主机清单" Margin="0,14,0,0" />
-
-            <TextBlock x:Name="ErrorText" Foreground="{DynamicResource DangerBrush}"
-                       FontSize="11.5" TextWrapping="Wrap" Margin="0,10,0,0"
-                       Visibility="Collapsed" />
-
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
-                <Button Style="{StaticResource DialogButton}" Content="取消"
-                        Click="OnCancel" Margin="0,0,6,0" />
-                <Button Style="{StaticResource PrimaryButton}" Content="连接" Click="OnConfirm" />
-            </StackPanel>
-        </StackPanel>
+        </ScrollViewer>
     </Grid>
 </Window>

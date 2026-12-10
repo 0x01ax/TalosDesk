@@ -38,6 +38,8 @@ public static class HostGroups
         foreach (var device in devices.Where(d => Same(d.Group, oldName)).ToList())
         {
             device.Group = newName;
+            // 分组被用户改过名:这台从此归人管,识别器不再动它。
+            device.GroupAuto = false;
             moved++;
         }
 
@@ -61,6 +63,8 @@ public static class HostGroups
         foreach (var device in devices.Where(d => Same(d.Group, name)).ToList())
         {
             device.Group = "";
+            // 用户把这个分组删了:是人的决定,识别器不许再把它归回同名分组。
+            device.GroupAuto = false;
             moved++;
         }
 

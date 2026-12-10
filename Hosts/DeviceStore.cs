@@ -80,6 +80,34 @@ public sealed class DeviceRecord
     /// <summary>分组名。空串就归默认分组,树形视图据此建层级。</summary>
     public string Group { get; set; } = "";
 
+    /// <summary>
+    /// 现在这个分组是机器自动归的(而不是用户拖进去的)。
+    ///
+    /// 识别器只整理没人认领的分组:空分组、或上一轮自己归的组。
+    /// 用户一拖一分组,这里就落回 false,机器从此不再动它 ——
+    /// 「无感整理」的底线是不打乱用户自己的文件夹。
+    /// </summary>
+    public bool GroupAuto { get; set; }
+
+    /// <summary>连上之后自己认出来的设备类型。旧配置里没有,默认 Unknown(不归组)。</summary>
+    public DeviceKind Kind { get; set; } = DeviceKind.Unknown;
+
+    /// <summary>识别线索:发行版版本、厂商型号之类,只给人看,不参与连接。</summary>
+    public string KindHint { get; set; } = "";
+
+    /// <summary>最后一次认出来的时刻。null = 从没认过,下次连上会再认一次。</summary>
+    public DateTime? KindDetectedAt { get; set; }
+
+    /// <summary>类型名,列表与浮层用。</summary>
+    [JsonIgnore]
+    public string KindLabel => DeviceFingerprint.KindLabel(Kind);
+
+    /// <summary>「网络设备 · Cisco IOS C2960X」这样的整行线索;还没认出来就是空串。</summary>
+    [JsonIgnore]
+    public string DetectedLabel => Kind == DeviceKind.Unknown
+        ? KindHint
+        : string.IsNullOrWhiteSpace(KindHint) ? KindLabel : $"{KindLabel} · {KindHint}";
+
     /// <summary>连路要经过的代理设置 Id。留空就是直连。</summary>
     public string ProxyId { get; set; } = "";
 
@@ -239,6 +267,8 @@ public sealed class DeviceStore
     public void MoveToGroup(DeviceRecord record, string group)
     {
         record.Group = group ?? "";
+        // 人拖过了:这台从此归人管,识别器不再动它的分组。
+        record.GroupAuto = false;
         Save();
     }
 

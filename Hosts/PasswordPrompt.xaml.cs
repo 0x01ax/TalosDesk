@@ -17,7 +17,7 @@ public partial class PasswordPrompt : Window
     /// <summary>协议要不要用户名:SSH/RDP 是「账号 + 密码」,VNC/Telnet 不是。</summary>
     public bool NeedsUser { get; }
 
-    /// <summary>用户要不要把密码记下来。临时主机路径下恒为 false。</summary>
+    /// <summary>用户要不要把密码记下来。</summary>
     public bool Remember => RememberBox.IsChecked == true;
 
     public PasswordPrompt(DeviceRecord device) : this(device, askKeyPassphrase: false)
@@ -57,24 +57,6 @@ public partial class PasswordPrompt : Window
             else
                 Input.Focus();
         };
-    }
-
-    /// <summary>
-    /// 临时主机(不在清单里)的密码框。
-    ///
-    /// 「手动连接主机…」弹窗用得上 —— 那时没有 DeviceRecord,
-    /// 但弹窗要照常显示「连的是哪台」,不然用户不知道自己在给谁输密码。
-    /// 临时主机无处可存,「记住密码」藏掉。
-    /// </summary>
-    public PasswordPrompt(string target)
-    {
-        InitializeComponent();
-
-        ChromeHost.Apply(this);
-
-        TargetText.Text = target;
-        RememberBox.Visibility = Visibility.Collapsed;
-        Loaded += (_, _) => Input.Focus();
     }
 
     private void OnConfirm(object sender, RoutedEventArgs e)
@@ -130,20 +112,6 @@ public partial class PasswordPrompt : Window
         }
 
         passphrase = string.Empty;
-        return false;
-    }
-
-    /// <summary>临时主机(不在清单里)的密码框。</summary>
-    public static bool TryAsk(Window owner, string target, out string password)
-    {
-        var prompt = new PasswordPrompt(target) { Owner = owner };
-        if (prompt.ShowDialog() == true)
-        {
-            password = prompt.Password;
-            return true;
-        }
-
-        password = string.Empty;
         return false;
     }
 }

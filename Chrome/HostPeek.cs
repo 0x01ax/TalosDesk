@@ -70,6 +70,11 @@ internal static class HostPeek
             : Field("端口", device.Port.ToString(), mono: true));
         panel.Children.Add(Field("用户", string.IsNullOrWhiteSpace(device.User) ? "—" : device.User, mono: true));
         panel.Children.Add(Field("分组", string.IsNullOrWhiteSpace(device.Group) ? HostGroups.Ungrouped : device.Group));
+
+        // 类型是连上之后自己认出来的,没认过就不占一行 —— 宁可少一行,不写「未知」。
+        if (!string.IsNullOrWhiteSpace(device.DetectedLabel))
+            panel.Children.Add(Field("类型", device.DetectedLabel));
+
         panel.Children.Add(Field("密码", device.PasswordCipher is null ? "未保存" : "已保存(DPAPI)"));
         panel.Children.Add(Field("最近连接", device.LastConnectedAt is { } time ? Humanize(time) : "还没连过"));
 

@@ -1,13 +1,20 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using TalosDesk.Chrome;
 using TalosDesk.Net;
 
 namespace TalosDesk.Hosts;
 
 /// <summary>
-/// 临时连接对话框:给 SFTP 这类「用一次就走」的入口用。
-/// 密码只留在内存里,勾了「保存到主机清单」才由调用方去落盘。
+/// 快速连接对话框。
+///
+/// 【两条路,同一个出口】
+/// 上面一列已保存的主机:点一下就直接连(单子交出去,调用方去建会话)。
+/// 下面照旧填地址:连上之后由 <see cref="Save"/> 自动存进主机清单 ——
+/// 没有「临时连接」了,连过的机器下次点一下就能再进。
+///
+/// 密码先留在内存里,落盘只在 Save 里走 DPAPI,和新建主机的凭据同一条路。
 /// </summary>
 public partial class ManualConnectDialog : Window
 {
@@ -23,8 +30,10 @@ public partial class ManualConnectDialog : Window
     public string KeyPath => KeyBox.Text.Trim();
     public string KeyPassphrase => KeyPassphraseInput.Password;
     public bool RememberKeyPassphrase => RememberKeyPassphraseCheck.IsChecked == true;
-    public bool SaveToVault => SaveCheck.IsChecked == true;
     public HostProtocol Protocol => _protocol;
+
+    /// <summary>点了已保存主机的那一条:调用方拿它直接建会话。</summary>
+    public DeviceRecord? SelectedDevice { get; private set; }
 
     public ManualConnectDialog() : this(HostProtocol.Ssh)
     {
@@ -43,7 +52,11 @@ public partial class ManualConnectDialog : Window
 
         _protocol = preset;
         ApplyProtocol();
-        Loaded += (_, _) => HostBox.Focus();
+        Loaded += (_, _) =>
+        {
+            RefreshSaved();
+            HostBox.Focus();
+        };
     }
 
     private void OnPickSsh(object sender, RoutedEventArgs e) => Pick(HostProtocol.Ssh);
@@ -195,6 +208,87 @@ public partial class ManualConnectDialog : Window
         base.OnClosed(e);
     }
 
+    // ---- 已保存的主机 ----
+
+    /// <summary>
+    /// 主机清单里的机器,最近连过的排前面 —— 常去的那几台就在最上面,
+    /// 点一下直接连,不用再回想地址填一遍。
+    /// </summary>
+    private void RefreshSaved()
+    {
+        SavedList.Children.Clear();
+
+        var devices = DeviceStore.Instance.Devices
+            .Where(d => d.Host.Length > 0)
+            .OrderByDescending(d => d.LastConnectedAt ?? DateTime.MinValue)
+            .ThenBy(d => string.IsNullOrWhiteSpace(d.Name) ? d.Host : d.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+
+        if (devices.Count == 0)
+        {
+            SavedPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        foreach (var device in devices)
+            SavedList.Children.Add(BuildSavedRow(device));
+        SavedPanel.Visibility = Visibility.Visible;
+    }
+
+    private Border BuildSavedRow(DeviceRecord device)
+    {
+        var title = new TextBlock
+        {
+            Text = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name,
+            FontSize = 12,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        title.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+
+        var meta = new TextBlock
+        {
+            Text = SavedMeta(device),
+            FontSize = 10.5,
+            Margin = new Thickness(0, 2, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        meta.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+
+        var texts = new StackPanel();
+        texts.Children.Add(title);
+        texts.Children.Add(meta);
+
+        var row = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(9, 6, 9, 6),
+            Margin = new Thickness(0, 0, 0, 3),
+            Cursor = Cursors.Hand,
+            Child = texts,
+        };
+        row.SetResourceReference(Border.BackgroundProperty, "BgInsetBrush");
+        row.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+        // hover 只让描边亮一档:下面还有协议页签,整行翻底色会抢眼。
+        row.MouseEnter += (_, _) => row.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+        row.MouseLeave += (_, _) => row.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+        row.MouseLeftButtonUp += (_, _) => ConnectSaved(device);
+        return row;
+    }
+
+    private static string SavedMeta(DeviceRecord device)
+    {
+        var target = device.Protocol == HostProtocol.Serial ? device.Host : $"{device.Target}:{device.Port}";
+        return $"{device.ProtocolName} · {target}";
+    }
+
+    /// <summary>点了已保存的一行:记录交出去,由调用方走常规的连接中枢。</summary>
+    private void ConnectSaved(DeviceRecord device)
+    {
+        SelectedDevice = device;
+        DialogResult = true;
+    }
+
     /// <summary>本机能看到的串口拼成一行胶囊,点一下填进口名。</summary>
     private void RefreshSerialPorts()
     {
@@ -308,39 +402,54 @@ public partial class ManualConnectDialog : Window
     private void OnCancel(object sender, RoutedEventArgs e) => DialogResult = false;
 
     /// <summary>
-    /// 按勾选项写进主机清单。SFTP 和终端共用这一处,
-    /// 免得两边各写一份「临时添加」的字段配法。
+    /// 把这张单子存进主机清单,并返回落盘后的那条记录。
+    ///
+    /// 【为什么必须存】快速连接不再有「临时」这种东西:连过的机器
+    /// 下次在清单里点一下就能再进,不必重新回想地址和账号。
+    ///
+    /// 【就地更新】同协议、同主机、同端口、同账户的已有记录不另开一条 ——
+    /// 改个密码就连出两台同名机器,清单会越用越脏。已有记录的名字、分组、
+    /// 代理、监控开关都保留,只把这次填的连接参数刷新一遍。
     /// </summary>
-    public void SaveIfRequested()
+    public DeviceRecord Save()
     {
-        if (!SaveToVault)
-            return;
+        var host = Host;
+        var user = _protocol == HostProtocol.Vnc ? "" : User;
+        var existing = DeviceStore.Instance.Devices.FirstOrDefault(d =>
+            d.Protocol == _protocol
+            && string.Equals(d.Host, host, StringComparison.OrdinalIgnoreCase)
+            && d.Port == Port
+            && string.Equals(NormalizedUser(d), user, StringComparison.OrdinalIgnoreCase));
 
-        var record = new DeviceRecord
-        {
-            Name = Host,
-            Host = Host,
-            Port = Port,
-            Protocol = _protocol,
-            BaudRate = BaudRate,
-            User = _protocol == HostProtocol.Vnc ? "" : User,
-            KeyPath = _protocol == HostProtocol.Ssh ? KeyPath : "",
-            Group = "临时添加",
-            RememberPassword = _protocol != HostProtocol.Serial,
-            RememberKeyPassphrase = _protocol == HostProtocol.Ssh && RememberKeyPassphrase,
-            VerifyHostKey = _protocol == HostProtocol.Ssh,
-        };
+        // 新记录先落「快速连接」这一组并标明是机器归的:连上认出类型之后,
+        // 识别器可以把它挪到「服务器 / 网络设备」去,不用用户再动手。
+        var record = existing ?? new DeviceRecord { Name = host, Group = "快速连接", GroupAuto = true };
+        record.Host = host;
+        record.Port = Port;
+        record.Protocol = _protocol;
+        record.BaudRate = BaudRate;
+        record.User = user;
+        record.KeyPath = _protocol == HostProtocol.Ssh ? KeyPath : "";
+        record.RememberPassword = _protocol != HostProtocol.Serial;
+        record.RememberKeyPassphrase = _protocol == HostProtocol.Ssh && RememberKeyPassphrase;
+        record.VerifyHostKey = _protocol == HostProtocol.Ssh;
 
         // 密码得在 Upsert 之前写好:Upsert 内部才落盘。原先先 Upsert 后 WritePassword,
         // 存进去的记录 PasswordCipher 还是空的,重启就丢了这台主机的密码。
-        // 串口没有认证,不必往凭据库里塞一条空密码。
-        if (_protocol != HostProtocol.Serial)
+        // 串口没有认证,不必往凭据库里塞一条空密码;
+        // 已在清单里的机器这次没填密码,也不去动它原来存好的那条。
+        if (_protocol != HostProtocol.Serial && Password.Length > 0)
             DeviceStore.WritePassword(record, Password);
         if (_protocol == HostProtocol.Ssh)
             DeviceStore.WriteKeyPassphrase(record, KeyPassphrase);
 
         DeviceStore.Instance.Upsert(record);
+        return record;
     }
+
+    /// <summary>串口与 VNC 没有账户名,比对身份时两边都归成空串。</summary>
+    private static string NormalizedUser(DeviceRecord device) =>
+        device.Protocol is HostProtocol.Vnc or HostProtocol.Serial ? "" : device.User;
 
     public static bool TryAsk(Window owner, out ManualConnectDialog dialog) =>
         TryAsk(owner, HostProtocol.Ssh, out dialog);
