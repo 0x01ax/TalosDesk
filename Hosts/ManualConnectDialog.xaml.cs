@@ -9,13 +9,13 @@ namespace TalosDesk.Hosts;
 /// <summary>
 /// 快速连接对话框。
 ///
-/// 【一个选择框,不是一张表】
-/// 一进来只在框里列最近连过的几台,打字即时过滤,下拉最多几十行 ——
-/// 主机清单上万台也是这么用。点一台/回车就直接连(单子交出去,调用方去建会话)。
-/// 要连清单外的机器,在框里敲地址回车,或者点「新地址」铺开表单。
-///
-/// 不管走哪条路,连上之后由 <see cref="Save"/> 自动存进主机清单 ——
+/// 【一页两个通道】
+/// 左栏是已保存的主机:打字即时过滤,点一行/回车就直接连(单子交出去,调用方去建会话)。
+/// 右栏是现填一台的表单:填完按连接,连上之后由 <see cref="Save"/> 自动存进主机清单 ——
 /// 没有「临时连接」了,连过的机器下次点一下就能再进。
+///
+/// 两个通道常驻,不分「先选、再点新地址」两步:换念头不用换页。
+/// 主机清单上万台也只是左栏只画几十行,剩下的靠打字缩。
 ///
 /// 密码先留在内存里,落盘只在 Save 里走 DPAPI,和新建主机的凭据同一条路。
 /// </summary>
@@ -56,16 +56,17 @@ public partial class ManualConnectDialog : Window
         _protocol = preset;
         ApplyProtocol();
 
-        // 从 shell 裸命令(rdp / com / vnc ...)开的,是要现填一台:直接铺表单。
-        // 其余情况先给选择框 —— 日常最多的动作是「连一台已经有的」。
+        // 两个通道都在页面上:清单先列出来,焦点按预置协议给到该先去的地方 ——
+        // 从 shell 裸命令(rdp / com / vnc ...)开的是要现填一台,光标就落在地址格;
+        // 平时最多的是「连一台已经有的」,光标给到左栏的框。
         Loaded += (_, _) =>
         {
+            FilterPicker(string.Empty);
             if (_protocol == HostProtocol.Ssh)
-                ShowPicker();
+                PickBox.Focus();
             else
-                ShowForm();
+                HostBox.Focus();
         };
-        Deactivated += (_, _) => PickPopup.IsOpen = false;
     }
 
     private void OnPickSsh(object sender, RoutedEventArgs e) => Pick(HostProtocol.Ssh);
@@ -217,55 +218,26 @@ public partial class ManualConnectDialog : Window
         base.OnClosed(e);
     }
 
-    // ---- 选择框 ----
+    // ---- 已保存主机(左栏) ----
 
-    /// <summary>下拉里最多画几行:清单有上万台也只铺这么多,剩下的靠打字缩。</summary>
+    /// <summary>左栏最多画几行:清单有上万台也只铺这么多,剩下的靠打字缩。</summary>
     private const int PickRowCap = 40;
 
     private readonly List<DeviceRecord> _pickMatches = new();
     private int _pickIndex;
 
-    /// <summary>选择框状态:能打字过滤,右下角是「新地址」。</summary>
-    private void ShowPicker()
+    /// <summary>
+    /// 框里敲的字清单里一台也没有:把这串当地址填进右栏表单,接着补账号密码。
+    /// 不另铺一个空表单 —— 表单本来就在那儿,只差把地址递过去。
+    /// </summary>
+    private void SendToForm(string host)
     {
-        FormPanel.Visibility = Visibility.Collapsed;
-        // 先清字再亮面板:清字那一下框还收着,不会多算一遍。
-        PickBox.Text = "";
-        PickPanel.Visibility = Visibility.Visible;
-        NewAddressButton.Visibility = Visibility.Visible;
-        ConnectButton.Visibility = Visibility.Collapsed;
-        PickBox.Focus();
-        FilterPicker(string.Empty);
-    }
-
-    /// <summary>表单状态:铺开填地址那一套,右下角换成「连接」。</summary>
-    private void ShowForm()
-    {
-        PickPopup.IsOpen = false;
-        PickPanel.Visibility = Visibility.Collapsed;
-        FormPanel.Visibility = Visibility.Visible;
-        NewAddressButton.Visibility = Visibility.Collapsed;
-        ConnectButton.Visibility = Visibility.Visible;
+        HostBox.Text = host;
+        HostBox.CaretIndex = host.Length;
         HostBox.Focus();
     }
 
-    /// <summary>带着一个地址进表单:框里敲了清单里没有的地址,回车就走这里。</summary>
-    private void ShowFormFor(string host)
-    {
-        ShowForm();
-        HostBox.Text = host;
-        HostBox.CaretIndex = host.Length;
-    }
-
-    private void OnNewAddress(object sender, RoutedEventArgs e) => ShowForm();
-
-    private void OnPickTextChanged(object sender, TextChangedEventArgs e)
-    {
-        // 表单状态下框是收着的,不必跟着算。
-        if (PickPanel.Visibility != Visibility.Visible)
-            return;
-        FilterPicker(PickBox.Text);
-    }
+    private void OnPickTextChanged(object sender, TextChangedEventArgs e) => FilterPicker(PickBox.Text);
 
     private void OnPickKeyDown(object sender, KeyEventArgs e)
     {
@@ -284,14 +256,11 @@ public partial class ManualConnectDialog : Window
                 if (_pickMatches.Count > 0)
                     ConnectSaved(_pickMatches[Math.Min(_pickIndex, _pickMatches.Count - 1)]);
                 else if (PickBox.Text.Trim().Length > 0)
-                    ShowFormFor(PickBox.Text.Trim());
+                    SendToForm(PickBox.Text.Trim());
                 break;
             case Key.Escape:
                 e.Handled = true;
-                if (PickPopup.IsOpen)
-                    PickPopup.IsOpen = false;
-                else
-                    DialogResult = false;
+                DialogResult = false;
                 break;
         }
     }
@@ -309,6 +278,9 @@ public partial class ManualConnectDialog : Window
     /// <summary>高亮挪到某一台:一行亮、其余熄,并把它滚进可视区。</summary>
     private void ApplyPickIndex(int index)
     {
+        if (_pickMatches.Count == 0)
+            return;
+
         if (index == _pickIndex && PickRows.Children.Count == _pickMatches.Count)
             return;
 
@@ -324,7 +296,7 @@ public partial class ManualConnectDialog : Window
 
     /// <summary>
     /// 按框里的字筛一遍。空字时列最近连过的那些 —— 常去的那几台就在最上面,
-    /// 回车即连;打字时按名字/地址/分组/协议匹配,下拉里始终只有几十行。
+    /// 回车即连;打字时按名字/地址/分组/协议匹配,左栏里始终只有几十行。
     /// </summary>
     private void FilterPicker(string query)
     {
@@ -332,16 +304,6 @@ public partial class ManualConnectDialog : Window
         _pickMatches.AddRange(MatchDevices(query));
         _pickIndex = 0;
         RebuildPickRows();
-
-        // 一台都匹配不上就把下拉收起来:挂个空壳只是碍眼,框里的字还可以回车去填地址。
-        if (_pickMatches.Count == 0)
-        {
-            PickPopup.IsOpen = false;
-            return;
-        }
-
-        PickFrame.Width = Math.Max(PickBox.ActualWidth, 260);
-        PickPopup.IsOpen = true;
     }
 
     private static IEnumerable<DeviceRecord> MatchDevices(string query)
@@ -365,6 +327,21 @@ public partial class ManualConnectDialog : Window
     private void RebuildPickRows()
     {
         PickRows.Children.Clear();
+
+        // 一台都没有也要有个落点:空白一片会让人以为窗口没画完。
+        if (_pickMatches.Count == 0)
+        {
+            var empty = new TextBlock
+            {
+                Text = "没有匹配的主机",
+                FontSize = 11.5,
+                Margin = new Thickness(8, 8, 8, 8),
+            };
+            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            PickRows.Children.Add(empty);
+            return;
+        }
+
         for (var i = 0; i < _pickMatches.Count; i++)
         {
             var index = i;
@@ -427,7 +404,6 @@ public partial class ManualConnectDialog : Window
     /// <summary>点了/回车了一台:记录交出去,由调用方走常规的连接中枢。</summary>
     private void ConnectSaved(DeviceRecord device)
     {
-        PickPopup.IsOpen = false;
         SelectedDevice = device;
         DialogResult = true;
     }

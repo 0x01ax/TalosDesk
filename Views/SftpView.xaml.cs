@@ -114,7 +114,7 @@ public partial class SftpView : UserControl, IDisposable
     }
 
     /// <summary>
-    /// 快速连接:上面点一台已保存的主机就直接选中;下面现填的一台先落盘,
+    /// 快速连接:左边点一台已保存的主机就直接选中;右边现填的一台先落盘,
     /// 再按常规设备去连 —— 这里和终端那边共用同一张单子,不再有「只连一次」的参数。
     /// </summary>
     private void AskManual()

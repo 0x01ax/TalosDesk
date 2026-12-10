@@ -2131,8 +2131,8 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 快速连接:框里挑一台已保存的直接连;框里敲个清单外的地址回车,
-    /// 或者点「新地址」现填一台 —— 都自动进主机清单,不再有临时设备。
+    /// 快速连接:一页两个通道 —— 左边点一台已保存的直接连;
+    /// 右边现填一台,敲地址回车或按连接都行 —— 都自动进主机清单,不再有临时设备。
     /// </summary>
     private void ConnectManual() => ConnectManual(HostProtocol.Ssh);
 

@@ -63,15 +63,16 @@ public class DialogConstructionTests
     });
 
     [Fact]
-    public void ManualConnectDialogStartsOnThePickerNotTheForm() => OnUi(() =>
+    public void ManualConnectDialogShowsPickerAndFormOnOnePage() => OnUi(() =>
     {
         EnsureTheme();
         var dialog = new ManualConnectDialog();
 
         Assert.Equal("快速连接", dialog.Title);
-        // 一次只露一种:进门是一个选择框,填地址那一套收着。
+        // 一页两个通道:左边已保存主机、右边现填一台,都亮着;不再有「新地址」这种换页按钮。
         Assert.Equal(Visibility.Visible, dialog.PickPanel.Visibility);
-        Assert.Equal(Visibility.Collapsed, dialog.FormPanel.Visibility);
+        Assert.Equal(Visibility.Visible, dialog.FormPanel.Visibility);
+        Assert.Equal(Visibility.Visible, dialog.ConnectButton.Visibility);
         dialog.Close();
     });
 
