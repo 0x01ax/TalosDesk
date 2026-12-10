@@ -10,11 +10,12 @@
         FontFamily="{StaticResource UiFont}">
 
     <!--
-        快速连接:连一台「已经有的」或「现填的」主机。
+        快速连接:一个选择框,挑一台连上;要连清单外的机器才铺表单。
 
-        【一次只露一种】
-        进来先给已保存的主机清单,点一行就开;要新地址才铺开下面的表单。
-        两样东西同时摆出来,人得先在一堆输入框里找自己认识的那台机器。
+        【为什么是一个框而不是一张表】
+        主机清单可能是几十台,也可能上万台 —— 一次性铺出来既摆不下也翻不完。
+        这里只给一个可以打字的框:一进来列最近连过的几台,打字即时缩,
+        下拉里永远只画几十行。
 
         【和新建主机的分工】
         新建主机(DeviceDialog)是攒家底:名字、分组、代理、监控都配齐。
@@ -30,12 +31,38 @@
 
         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" MaxHeight="600">
             <StackPanel Margin="20,16,20,16">
-                <!-- 已保存的主机:清单状态只露这一块。 -->
-                <ScrollViewer x:Name="SavedScroller" VerticalScrollBarVisibility="Auto" MaxHeight="360">
-                    <StackPanel x:Name="SavedList" />
-                </ScrollViewer>
+                <!-- 选择框:输入即过滤,下拉最多几十行。 -->
+                <StackPanel x:Name="PickPanel">
+                    <Grid>
+                        <TextBox x:Name="PickBox" Style="{StaticResource FieldBox}"
+                                 Padding="28,8,26,8" TextChanged="OnPickTextChanged"
+                                 PreviewKeyDown="OnPickKeyDown" />
+                        <Path Style="{StaticResource GlyphFit}" Width="12" Height="12"
+                              HorizontalAlignment="Left" VerticalAlignment="Center" Margin="10,0,0,0"
+                              IsHitTestVisible="False" Fill="Transparent"
+                              Data="{StaticResource IconSearch}"
+                              Stroke="{DynamicResource TextFaintBrush}" />
+                        <Path Style="{StaticResource GlyphFit}" Width="10" Height="10"
+                              HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0"
+                              IsHitTestVisible="False" Fill="Transparent"
+                              Data="{StaticResource IconChevronDown}"
+                              Stroke="{DynamicResource TextFaintBrush}" />
+                    </Grid>
 
-                <!-- 新地址:点了「新地址」才铺开。 -->
+                    <Popup x:Name="PickPopup" PlacementTarget="{Binding ElementName=PickBox}"
+                           Placement="Bottom" StaysOpen="True" AllowsTransparency="True"
+                           PopupAnimation="Fade">
+                        <Border x:Name="PickFrame" Background="{DynamicResource BgElevBrush}"
+                                BorderBrush="{DynamicResource LineStrongBrush}" BorderThickness="1"
+                                CornerRadius="8" Margin="0,3,0,0" MaxHeight="300">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="4">
+                                <StackPanel x:Name="PickRows" />
+                            </ScrollViewer>
+                        </Border>
+                    </Popup>
+                </StackPanel>
+
+                <!-- 新地址:点「新地址」或输入一个清单里没有的地址才铺开。 -->
                 <StackPanel x:Name="FormPanel" Visibility="Collapsed">
                     <Border Height="1" Margin="0,0,0,14" Background="{DynamicResource LineBrush}" />
 

@@ -9,9 +9,12 @@ namespace TalosDesk.Hosts;
 /// <summary>
 /// 快速连接对话框。
 ///
-/// 【两条路,同一个出口】
-/// 上面一列已保存的主机:点一下就直接连(单子交出去,调用方去建会话)。
-/// 下面照旧填地址:连上之后由 <see cref="Save"/> 自动存进主机清单 ——
+/// 【一个选择框,不是一张表】
+/// 一进来只在框里列最近连过的几台,打字即时过滤,下拉最多几十行 ——
+/// 主机清单上万台也是这么用。点一台/回车就直接连(单子交出去,调用方去建会话)。
+/// 要连清单外的机器,在框里敲地址回车,或者点「新地址」铺开表单。
+///
+/// 不管走哪条路,连上之后由 <see cref="Save"/> 自动存进主机清单 ——
 /// 没有「临时连接」了,连过的机器下次点一下就能再进。
 ///
 /// 密码先留在内存里,落盘只在 Save 里走 DPAPI,和新建主机的凭据同一条路。
@@ -52,7 +55,17 @@ public partial class ManualConnectDialog : Window
 
         _protocol = preset;
         ApplyProtocol();
-        Loaded += (_, _) => RefreshSaved();
+
+        // 从 shell 裸命令(rdp / com / vnc ...)开的,是要现填一台:直接铺表单。
+        // 其余情况先给选择框 —— 日常最多的动作是「连一台已经有的」。
+        Loaded += (_, _) =>
+        {
+            if (_protocol == HostProtocol.Ssh)
+                ShowPicker();
+            else
+                ShowForm();
+        };
+        Deactivated += (_, _) => PickPopup.IsOpen = false;
     }
 
     private void OnPickSsh(object sender, RoutedEventArgs e) => Pick(HostProtocol.Ssh);
@@ -204,59 +217,174 @@ public partial class ManualConnectDialog : Window
         base.OnClosed(e);
     }
 
-    // ---- 已保存的主机 ----
+    // ---- 选择框 ----
 
-    /// <summary>
-    /// 主机清单里的机器,最近连过的排前面 —— 常去的那几台就在最上面,
-    /// 点一下直接连,不用再回想地址填一遍。
-    ///
-    /// 【一台都没有就落到表单】
-    /// 没清单可挑的时候,清单状态是一个空窗口;这时直接把填地址那一套亮出来,
-    /// 用户不必先找「新地址」在哪儿。
-    /// </summary>
-    private void RefreshSaved()
-    {
-        SavedList.Children.Clear();
+    /// <summary>下拉里最多画几行:清单有上万台也只铺这么多,剩下的靠打字缩。</summary>
+    private const int PickRowCap = 40;
 
-        var devices = DeviceStore.Instance.Devices
-            .Where(d => d.Host.Length > 0)
-            .OrderByDescending(d => d.LastConnectedAt ?? DateTime.MinValue)
-            .ThenBy(d => string.IsNullOrWhiteSpace(d.Name) ? d.Host : d.Name, StringComparer.CurrentCultureIgnoreCase)
-            .ToList();
+    private readonly List<DeviceRecord> _pickMatches = new();
+    private int _pickIndex;
 
-        if (devices.Count == 0)
-        {
-            ShowForm();
-            return;
-        }
-
-        foreach (var device in devices)
-            SavedList.Children.Add(BuildSavedRow(device));
-        ShowList();
-    }
-
-    /// <summary>清单状态:只露主机清单,右下角是「新地址」。</summary>
-    private void ShowList()
+    /// <summary>选择框状态:能打字过滤,右下角是「新地址」。</summary>
+    private void ShowPicker()
     {
         FormPanel.Visibility = Visibility.Collapsed;
-        SavedScroller.Visibility = Visibility.Visible;
+        // 先清字再亮面板:清字那一下框还收着,不会多算一遍。
+        PickBox.Text = "";
+        PickPanel.Visibility = Visibility.Visible;
         NewAddressButton.Visibility = Visibility.Visible;
         ConnectButton.Visibility = Visibility.Collapsed;
+        PickBox.Focus();
+        FilterPicker(string.Empty);
     }
 
     /// <summary>表单状态:铺开填地址那一套,右下角换成「连接」。</summary>
     private void ShowForm()
     {
-        SavedScroller.Visibility = Visibility.Collapsed;
+        PickPopup.IsOpen = false;
+        PickPanel.Visibility = Visibility.Collapsed;
         FormPanel.Visibility = Visibility.Visible;
         NewAddressButton.Visibility = Visibility.Collapsed;
         ConnectButton.Visibility = Visibility.Visible;
         HostBox.Focus();
     }
 
+    /// <summary>带着一个地址进表单:框里敲了清单里没有的地址,回车就走这里。</summary>
+    private void ShowFormFor(string host)
+    {
+        ShowForm();
+        HostBox.Text = host;
+        HostBox.CaretIndex = host.Length;
+    }
+
     private void OnNewAddress(object sender, RoutedEventArgs e) => ShowForm();
 
-    private Border BuildSavedRow(DeviceRecord device)
+    private void OnPickTextChanged(object sender, TextChangedEventArgs e)
+    {
+        // 表单状态下框是收着的,不必跟着算。
+        if (PickPanel.Visibility != Visibility.Visible)
+            return;
+        FilterPicker(PickBox.Text);
+    }
+
+    private void OnPickKeyDown(object sender, KeyEventArgs e)
+    {
+        switch (e.Key)
+        {
+            case Key.Down:
+                MovePick(1);
+                e.Handled = true;
+                break;
+            case Key.Up:
+                MovePick(-1);
+                e.Handled = true;
+                break;
+            case Key.Enter:
+                e.Handled = true;
+                if (_pickMatches.Count > 0)
+                    ConnectSaved(_pickMatches[Math.Min(_pickIndex, _pickMatches.Count - 1)]);
+                else if (PickBox.Text.Trim().Length > 0)
+                    ShowFormFor(PickBox.Text.Trim());
+                break;
+            case Key.Escape:
+                e.Handled = true;
+                if (PickPopup.IsOpen)
+                    PickPopup.IsOpen = false;
+                else
+                    DialogResult = false;
+                break;
+        }
+    }
+
+    private void MovePick(int delta)
+    {
+        if (_pickMatches.Count == 0)
+            return;
+
+        ApplyPickIndex((_pickIndex + delta + _pickMatches.Count) % _pickMatches.Count);
+    }
+
+    private void MovePickTo(int index) => ApplyPickIndex(index);
+
+    /// <summary>高亮挪到某一台:一行亮、其余熄,并把它滚进可视区。</summary>
+    private void ApplyPickIndex(int index)
+    {
+        if (index == _pickIndex && PickRows.Children.Count == _pickMatches.Count)
+            return;
+
+        _pickIndex = index;
+        for (var i = 0; i < PickRows.Children.Count; i++)
+            if (PickRows.Children[i] is Border row)
+                HighlightPickRow(row, i == _pickIndex);
+
+        if (_pickIndex >= 0 && _pickIndex < PickRows.Children.Count
+            && PickRows.Children[_pickIndex] is Border current)
+            current.BringIntoView();
+    }
+
+    /// <summary>
+    /// 按框里的字筛一遍。空字时列最近连过的那些 —— 常去的那几台就在最上面,
+    /// 回车即连;打字时按名字/地址/分组/协议匹配,下拉里始终只有几十行。
+    /// </summary>
+    private void FilterPicker(string query)
+    {
+        _pickMatches.Clear();
+        _pickMatches.AddRange(MatchDevices(query));
+        _pickIndex = 0;
+        RebuildPickRows();
+
+        // 一台都匹配不上就把下拉收起来:挂个空壳只是碍眼,框里的字还可以回车去填地址。
+        if (_pickMatches.Count == 0)
+        {
+            PickPopup.IsOpen = false;
+            return;
+        }
+
+        PickFrame.Width = Math.Max(PickBox.ActualWidth, 260);
+        PickPopup.IsOpen = true;
+    }
+
+    private static IEnumerable<DeviceRecord> MatchDevices(string query)
+    {
+        var needle = query.Trim();
+        return DeviceStore.Instance.Devices
+            .Where(d => d.Host.Length > 0)
+            .Where(d => needle.Length == 0 || Matches(d, needle))
+            .OrderByDescending(d => d.LastConnectedAt ?? DateTime.MinValue)
+            .ThenBy(d => string.IsNullOrWhiteSpace(d.Name) ? d.Host : d.Name, StringComparer.CurrentCultureIgnoreCase)
+            .Take(PickRowCap);
+    }
+
+    private static bool Matches(DeviceRecord device, string needle) =>
+        Contains(device.Name, needle) || Contains(device.Host, needle) || Contains(device.Target, needle)
+        || Contains(device.Group, needle) || Contains(device.ProtocolName, needle);
+
+    private static bool Contains(string? text, string needle) =>
+        !string.IsNullOrEmpty(text) && text.Contains(needle, StringComparison.CurrentCultureIgnoreCase);
+
+    private void RebuildPickRows()
+    {
+        PickRows.Children.Clear();
+        for (var i = 0; i < _pickMatches.Count; i++)
+        {
+            var index = i;
+            var device = _pickMatches[i];
+            var row = BuildPickRow(device);
+            HighlightPickRow(row, index == _pickIndex);
+            // 鼠标划过等同方向键移一行:高亮只有一处,回车连的就是亮着的那台。
+            row.MouseEnter += (_, _) => MovePickTo(index);
+            row.MouseLeftButtonUp += (_, _) => ConnectSaved(device);
+            PickRows.Children.Add(row);
+        }
+    }
+
+    private static void HighlightPickRow(Border row, bool on)
+    {
+        row.SetResourceReference(Border.BackgroundProperty, on ? "AccentFillBrush" : "BgElevBrush");
+        row.SetResourceReference(Border.BorderBrushProperty, on ? "AccentBrush" : "BgElevBrush");
+    }
+
+    private Border BuildPickRow(DeviceRecord device)
     {
         var title = new TextBlock
         {
@@ -268,7 +396,7 @@ public partial class ManualConnectDialog : Window
 
         var meta = new TextBlock
         {
-            Text = SavedMeta(device),
+            Text = PickMeta(device),
             FontSize = 10.5,
             Margin = new Thickness(0, 2, 0, 0),
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -279,33 +407,27 @@ public partial class ManualConnectDialog : Window
         texts.Children.Add(title);
         texts.Children.Add(meta);
 
-        var row = new Border
+        return new Border
         {
-            CornerRadius = new CornerRadius(6),
+            CornerRadius = new CornerRadius(5),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(9, 6, 9, 6),
-            Margin = new Thickness(0, 0, 0, 3),
+            Padding = new Thickness(8, 5, 8, 5),
+            Margin = new Thickness(2, 1, 2, 1),
             Cursor = Cursors.Hand,
             Child = texts,
         };
-        row.SetResourceReference(Border.BackgroundProperty, "BgInsetBrush");
-        row.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
-        // hover 只让描边亮一档:同一列里还有别的机器,整行翻底色会抢眼。
-        row.MouseEnter += (_, _) => row.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
-        row.MouseLeave += (_, _) => row.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
-        row.MouseLeftButtonUp += (_, _) => ConnectSaved(device);
-        return row;
     }
 
-    private static string SavedMeta(DeviceRecord device)
+    private static string PickMeta(DeviceRecord device)
     {
         var target = device.Protocol == HostProtocol.Serial ? device.Host : $"{device.Target}:{device.Port}";
         return $"{device.ProtocolName} · {target}";
     }
 
-    /// <summary>点了已保存的一行:记录交出去,由调用方走常规的连接中枢。</summary>
+    /// <summary>点了/回车了一台:记录交出去,由调用方走常规的连接中枢。</summary>
     private void ConnectSaved(DeviceRecord device)
     {
+        PickPopup.IsOpen = false;
         SelectedDevice = device;
         DialogResult = true;
     }

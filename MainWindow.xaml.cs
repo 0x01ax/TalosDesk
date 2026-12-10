@@ -79,9 +79,6 @@ public partial class MainWindow : Window
     /// <summary>工具栏常驻的「左栏」开关:整栏收起后唯一的展开入口。</summary>
     private Button? _leftPaneToggle;
 
-    /// <summary>工具栏「连接」:点开是主机列表,列表底下才是「新地址…」的完整对话框。</summary>
-    private Button? _connectButton;
-
     /// <summary>
     /// 远程桌面专用的「远程按键」下拉。有活远程会话时才露出来,
     /// 点开可以选目标会话再发组合键(CAD、Alt+Tab 等)。
@@ -575,61 +572,6 @@ public partial class MainWindow : Window
         AppLog.Write($"[导入] 新增 {imported} 台主机");
     }
 
-    /// <summary>
-    /// 工具栏「连接」:弹出主机列表,点哪台就连哪台;清单里没有的才走「新地址…」的完整对话框。
-    /// </summary>
-    private void ConnectFromToolbar()
-    {
-        if (_connectButton is not { } anchor)
-        {
-            ConnectManual();
-            return;
-        }
-
-        ShowConnectMenu(anchor);
-    }
-
-    /// <summary>
-    /// 「连接」下拉:先给一张主机清单让人挑,不把整套表单一次铺出来。
-    ///
-    /// 【为什么先给清单】
-    /// 要连的基本都是连过的那几台,点一下就进;一次性把协议页签、端口、账号、密码、
-    /// 探测按钮全摊开,人得先在一堆框里找自己认识的那台机器,反而更慢。
-    /// 最近连过的排前面;清单长的只列前十二台,全部的在「新地址…」对话框里。
-    /// </summary>
-    private void ShowConnectMenu(FrameworkElement anchor)
-    {
-        var devices = DeviceStore.Instance.Devices
-            .Where(d => d.Host.Length > 0)
-            .OrderByDescending(d => d.LastConnectedAt ?? DateTime.MinValue)
-            .ThenBy(d => string.IsNullOrWhiteSpace(d.Name) ? d.Host : d.Name, StringComparer.CurrentCultureIgnoreCase)
-            .ToList();
-
-        var menu = new ContextMenu { Style = (Style)FindResource("MenuDark"), PlacementTarget = anchor };
-
-        foreach (var device in devices.Take(12))
-        {
-            var picked = device;
-            menu.Items.Add(BuildMenuEntry(ConnectLabel(picked), () => ConnectDevice(picked)));
-        }
-
-        if (devices.Count > 0)
-            menu.Items.Add(new Separator());
-        menu.Items.Add(BuildMenuEntry(devices.Count > 12 ? "全部主机…" : "新地址…", ConnectManual));
-
-        menu.IsOpen = true;
-    }
-
-    /// <summary>
-    /// 清单里那一行:有名字用名字,再接一个协议 —— 同一台机器常同时存着 SSH 与 RDP,
-    /// 只写地址会分成两行一模一样的分不清。
-    /// </summary>
-    private static string ConnectLabel(DeviceRecord device)
-    {
-        var title = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
-        return $"{title}  ·  {device.ProtocolName}";
-    }
-
     /// <summary>工具栏的「断开」:关掉当前会话。</summary>
     private void DisconnectActiveTab()
     {
@@ -953,8 +895,8 @@ public partial class MainWindow : Window
         AddToolSeparator();
 
         // 连接排在最前、带着下拉箭头:日常最多的动作是「连一台已经有的」,
-        // 攒新主机是偶尔一次。链环 + 小箭头,一眼看得出按下去会弹清单。
-        _connectButton = AddToolButton("IconLink", "连接", ConnectFromToolbar, dropdown: true);
+        // 攒新主机是偶尔一次。按下去弹的是那张可打字过滤的选择框。
+        AddToolButton("IconLink", "连接", ConnectManual, dropdown: true);
         AddToolButton("IconPlus", "新建主机", NewHost);
 
         AddToolSeparator();
@@ -2189,8 +2131,8 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 快速连接:上面点一台已保存的主机就直接连;下面现填的一台连上之后
-    /// 自动进主机清单 —— 和「新建主机」分工不同,这里不再有临时设备。
+    /// 快速连接:框里挑一台已保存的直接连;框里敲个清单外的地址回车,
+    /// 或者点「新地址」现填一台 —— 都自动进主机清单,不再有临时设备。
     /// </summary>
     private void ConnectManual() => ConnectManual(HostProtocol.Ssh);
 
