@@ -52,11 +52,7 @@ public partial class ManualConnectDialog : Window
 
         _protocol = preset;
         ApplyProtocol();
-        Loaded += (_, _) =>
-        {
-            RefreshSaved();
-            HostBox.Focus();
-        };
+        Loaded += (_, _) => RefreshSaved();
     }
 
     private void OnPickSsh(object sender, RoutedEventArgs e) => Pick(HostProtocol.Ssh);
@@ -213,6 +209,10 @@ public partial class ManualConnectDialog : Window
     /// <summary>
     /// 主机清单里的机器,最近连过的排前面 —— 常去的那几台就在最上面,
     /// 点一下直接连,不用再回想地址填一遍。
+    ///
+    /// 【一台都没有就落到表单】
+    /// 没清单可挑的时候,清单状态是一个空窗口;这时直接把填地址那一套亮出来,
+    /// 用户不必先找「新地址」在哪儿。
     /// </summary>
     private void RefreshSaved()
     {
@@ -226,14 +226,35 @@ public partial class ManualConnectDialog : Window
 
         if (devices.Count == 0)
         {
-            SavedPanel.Visibility = Visibility.Collapsed;
+            ShowForm();
             return;
         }
 
         foreach (var device in devices)
             SavedList.Children.Add(BuildSavedRow(device));
-        SavedPanel.Visibility = Visibility.Visible;
+        ShowList();
     }
+
+    /// <summary>清单状态:只露主机清单,右下角是「新地址」。</summary>
+    private void ShowList()
+    {
+        FormPanel.Visibility = Visibility.Collapsed;
+        SavedScroller.Visibility = Visibility.Visible;
+        NewAddressButton.Visibility = Visibility.Visible;
+        ConnectButton.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>表单状态:铺开填地址那一套,右下角换成「连接」。</summary>
+    private void ShowForm()
+    {
+        SavedScroller.Visibility = Visibility.Collapsed;
+        FormPanel.Visibility = Visibility.Visible;
+        NewAddressButton.Visibility = Visibility.Collapsed;
+        ConnectButton.Visibility = Visibility.Visible;
+        HostBox.Focus();
+    }
+
+    private void OnNewAddress(object sender, RoutedEventArgs e) => ShowForm();
 
     private Border BuildSavedRow(DeviceRecord device)
     {
@@ -269,7 +290,7 @@ public partial class ManualConnectDialog : Window
         };
         row.SetResourceReference(Border.BackgroundProperty, "BgInsetBrush");
         row.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
-        // hover 只让描边亮一档:下面还有协议页签,整行翻底色会抢眼。
+        // hover 只让描边亮一档:同一列里还有别的机器,整行翻底色会抢眼。
         row.MouseEnter += (_, _) => row.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
         row.MouseLeave += (_, _) => row.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
         row.MouseLeftButtonUp += (_, _) => ConnectSaved(device);

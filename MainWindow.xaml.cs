@@ -952,13 +952,13 @@ public partial class MainWindow : Window
         _leftPaneToggle = AddToolButton("IconSidebar", "左栏", ToggleLeftColumn);
         AddToolSeparator();
 
-        // 新建会话不在工具栏摆按钮:标签条右端那个「+」就是它,
-        // 同一件事摆两处只会让人猜哪个才是真的。
+        // 连接排在最前、带着下拉箭头:日常最多的动作是「连一台已经有的」,
+        // 攒新主机是偶尔一次。链环 + 小箭头,一眼看得出按下去会弹清单。
+        _connectButton = AddToolButton("IconLink", "连接", ConnectFromToolbar, dropdown: true);
         AddToolButton("IconPlus", "新建主机", NewHost);
 
         AddToolSeparator();
 
-        _connectButton = AddToolButton("IconLink", "连接", ConnectFromToolbar);
         AddToolButton("IconUnlink", "断开", DisconnectActiveTab);
         AddToolButton("IconSplitH", "左右分屏", () => OnSplit(this, new RoutedEventArgs()));
         AddToolButton("IconSplitV", "上下分屏", OnSplitVertical);
@@ -1129,13 +1129,21 @@ public partial class MainWindow : Window
         tab.ExpandFilePane();
     }
 
-    private Button AddToolButton(string iconKey, string label, Action action)
+    /// <summary>
+    /// 加一个工具栏图标按钮。
+    ///
+    /// dropdown 为真时右侧带一个小下箭头、按钮加宽 —— 让「点了会弹出清单」看得出来,
+    /// 不然只有一个链环图标,谁知道按下去是一张主机列表。
+    /// </summary>
+    private Button AddToolButton(string iconKey, string label, Action action, bool dropdown = false)
     {
         var button = new Button
         {
             Style = (Style)FindResource("ToolbarIcon"),
             ToolTip = label,
         };
+        if (dropdown)
+            button.Width = 34;
 
         var icon = new System.Windows.Shapes.Path
         {
@@ -1149,7 +1157,34 @@ public partial class MainWindow : Window
         icon.SetResourceReference(System.Windows.Shapes.Path.DataProperty, iconKey);
         icon.SetBinding(Shape.StrokeProperty,
             new Binding(nameof(Control.Foreground)) { Source = button });
-        button.Content = icon;
+
+        if (!dropdown)
+        {
+            button.Content = icon;
+        }
+        else
+        {
+            var chevron = new System.Windows.Shapes.Path
+            {
+                Style = (Style)FindResource("GlyphFit"),
+                Width = 8,
+                Height = 8,
+                Margin = new Thickness(1, 2, 0, 0),
+                Fill = Brushes.Transparent,
+            };
+            chevron.SetResourceReference(System.Windows.Shapes.Path.DataProperty, "IconChevronDown");
+            chevron.SetBinding(Shape.StrokeProperty,
+                new Binding(nameof(Control.Foreground)) { Source = button });
+
+            var content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            content.Children.Add(icon);
+            content.Children.Add(chevron);
+            button.Content = content;
+        }
 
         AutomationProperties.SetName(button, label);
         button.Click += (_, _) => action();
