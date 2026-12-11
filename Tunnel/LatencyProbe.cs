@@ -20,7 +20,7 @@ public readonly record struct LatencyResult(int Milliseconds, string Error)
 /// 真正的健康度得看端到端:于是这里借节点连一个目标站,把它的 TLS 握手跑完。
 /// 握手能完成 = 节点确实把字节送到了目标、目标确实回了话。
 ///
-/// 【为什么目标用 gstatic】它就是 Clash 们默认的延迟测试目标:握手便宜、域名稳定、
+/// 【为什么目标用 gstatic】它就是主流代理软件默认的延迟测试目标:握手便宜、域名稳定、
 /// 而且在国内直连不可达 —— 所以「通」这件事只可能来自节点。
 ///
 /// 【为什么不校验证书】这一跳只关心往返,不传输任何数据;开校验会让一堆中间站
@@ -34,7 +34,7 @@ public readonly record struct LatencyResult(int Milliseconds, string Error)
 /// </summary>
 public static class LatencyProbe
 {
-    /// <summary>默认目标:和 Clash 一致的 generate_204 域名。</summary>
+    /// <summary>默认目标:和主流代理软件一致的 generate_204 域名。</summary>
     public const string DefaultTarget = "www.gstatic.com";
 
     /// <summary>默认目标端口。</summary>

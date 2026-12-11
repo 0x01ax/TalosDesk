@@ -138,7 +138,7 @@ public static class RdpRdpdr
 
     /// <summary>
     /// protocolMinorVersion 的取值:和客户端自己的 RDP 档次对应。
-    /// 0x000C 是 RDP6.0 那一档,0x000D 是 RDP8/10 那一档(mstsc 报的就是这个)。
+    /// 0x000C 是 RDP6.0 那一档,0x000D 是 RDP8/10 那一档(系统自带远程桌面报的就是这个)。
     /// </summary>
     public const ushort MinorRdp6X = 0x000C;
     public const ushort MinorRdp10X = 0x000D;

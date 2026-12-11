@@ -389,7 +389,7 @@ try
         : SubscriptionParser.Parse(await File.ReadAllTextAsync(file));
 
     if (entries.Count == 0)
-        throw new InvalidOperationException("订阅内容里没认出任何节点(既不是 Clash 配置,也不是分享链接列表)");
+        throw new InvalidOperationException("订阅内容里没认出任何节点(既不是代理配置,也不是分享链接列表)");
 }
 catch (Exception ex)
 {
@@ -656,11 +656,11 @@ catch (Exception ex)
     Console.WriteLine($"   对试失败: {ex.GetType().Name}: {Chain(ex)}");
 }
 
-// 同一份订阅,服务端按 UA 给两种格式:冒充 clash 拿到 Clash 配置,
-// 不冒充拿到 base64 分享链接列表。URI 那条能通而 Clash 那条不通,
-// 就说明问题在我们的 Clash 解析(字段漏了),而不是协议实现。
+// 同一份订阅,服务端按 UA 给两种格式:冒充代理 UA 拿到代理配置,
+// 不冒充拿到 base64 分享链接列表。URI 那条能通而代理配置那条不通,
+// 就说明问题在我们的代理配置解析(字段漏了),而不是协议实现。
 Console.WriteLine();
-Console.WriteLine("== URI 形式的同一个节点重拨(对照 Clash 解析) ==");
+Console.WriteLine("== URI 形式的同一个节点重拨(对照代理配置解析) ==");
 try
 {
     using var http = new HttpClient();
@@ -669,7 +669,7 @@ try
     var uriEntries = SubscriptionParser.Parse(text).Where(e => e.Usable).ToList();
     Console.WriteLine($"   URI 形式解析出 {uriEntries.Count} 条可用");
 
-    // 两种来源（Clash 配置 / 分享链接）应当解析出完全相同的字段。
+    // 两种来源（代理配置 / 分享链接）应当解析出完全相同的字段。
     // 不一致就是某一种解析漏了东西 —— 而不是服务端不认。
     var clashFirst = usable.First(e => e.Node!.Protocol == TunnelProtocol.Vless).Node!;
     var uriFirst = uriEntries.First(e => e.Node!.Protocol == TunnelProtocol.Vless).Node!;

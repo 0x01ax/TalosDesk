@@ -40,7 +40,7 @@ public static class RdpPointer
 /// <summary>
 /// 客户端输入事件(键盘/鼠标),两条路都能走:
 ///   · 慢路径 TS_INPUT_PDU(pduType2 = 0x1C):装在 MCS Send Data Request 里,事件带时间戳,每条约 12 字节;
-///   · FastPath TS_FP_INPUT_PDU:裸发,事件无时间戳,键盘 2 字节/鼠标 7 字节。mstsc 用后者。
+///   · FastPath TS_FP_INPUT_PDU:裸发,事件无时间戳,键盘 2 字节/鼠标 7 字节。系统自带远程桌面用后者。
 /// 参照 MS-RDPBCGR 2.2.8.1。
 /// </summary>
 public static class RdpInput

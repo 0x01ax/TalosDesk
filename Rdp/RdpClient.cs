@@ -425,7 +425,7 @@ public sealed class RdpClient : IRemoteSession
 
         // 能力交换的第一步由客户端开头:通道一开就主动报本端能力集,而不是等服务端那句
         // Monitor Ready(3 ms 前它的能力集刚到,回得再快也已经在人家后面了)。
-        // mstsc 和 FreeRDP 都是这个摆法:客户端 CAPS → 服务端 CAPS → 客户端 CAPS_RESPONSE →
+        // 系统自带远程桌面和 FreeRDP 都是这个摆法:客户端 CAPS → 服务端 CAPS → 客户端 CAPS_RESPONSE →
         // 服务端 Monitor Ready。服务端那两句几乎同时发出,说明它根本没等我们,
         // 那么它的收包状态机多半是在「客户端 CAPS 应当已经在库里」的前提下跑的 ——
         // 我们直到 Monitor Ready 才补第一句,前面那轮就没人认领。
@@ -1289,7 +1289,7 @@ public sealed class RdpClient : IRemoteSession
     /// dwErrorcode 0x00000007 = STATUS_VALID_CLIENT,意思是「你这客户端授权没问题」。
     /// MS-BMPN 3.2.5.2 要求客户端拿同错误码的 CLIENT_FAILURE PDU 把它关掉;我们以前整帧丢弃,
     /// 于是日志里多一条「无法识别的慢路径帧」,服务端那边则多一个可以认为「握手没完成」的理由。
-    /// 剪贴板那路诡异的沉默到现在也没排除掉它,那就先把它补成和 mstsc 一致。
+    /// 剪贴板那路诡异的沉默到现在也没排除掉它,那就先把它补成和系统自带远程桌面一致。
     /// </summary>
     private bool TryHandleLicenseStatus(byte[] rdp)
     {
@@ -1326,7 +1326,7 @@ public sealed class RdpClient : IRemoteSession
     /// 注意**没有**会话 PDU 头 —— 通道载荷就是它自己的协议。
     ///
     /// 声明里带 SHOW_PROTOCOL 的通道(本端是 cliprdr),每一片还得在 CHANNEL_PDU_HEADER 上
-    /// 打 0x10。真 mstsc 就是这么发的(0x13),而 rdpdr/drdynvc 声明里没这一位、发的是 0x03。
+    /// 打 0x10。真实的系统自带远程桌面就是这么发的(0x13),而 rdpdr/drdynvc 声明里没这一位、发的是 0x03。
     /// </summary>
     private void SendChannelData(ushort channel, byte[] payload)
     {
@@ -1391,7 +1391,7 @@ public sealed class RdpClient : IRemoteSession
                 // 初始化序列(MS-RDPECLIP 1.3.2.1)的第 1 步:服务端报能力集。
                 // 这里**只记不发** —— 客户端的能力通告必须等到 Monitor Ready 之后才摆出去(见下面那个分支)。
                 //
-                // 以前在这一步就立刻回了自己的能力集,理由是「mstsc/xfreerdp 都是逐条应答」。那是看错了:
+                // 以前在这一步就立刻回了自己的能力集,理由是「系统自带远程桌面/xfreerdp 都是逐条应答」。那是看错了:
                 // 规范 3.2.5.1.2 写得很清楚 —— 客户端在收到 Monitor Ready 之后才发 CAPS、临时目录、格式表,
                 // 4.1 的注解序列(4.1.3 客户端 CAPS → 4.1.4 临时目录 → 4.1.5 格式表)也是这个顺序。
                 // 抢在 Monitor Ready 之前发能力集,服务端的 rdpclip 读到顺序违例后就再不读这条通道了。
@@ -1540,7 +1540,7 @@ public sealed class RdpClient : IRemoteSession
 
     /// <summary>本端能力通告。一条会话发一次;发不出去也不算错(通道没开就跳过)。</summary>
     /// <param name="ownIntent">
-    /// true = 抢先报(服务端能力集还没到),这时只能按本端自己的意愿摆 —— mstsc 也是这么做的,
+    /// true = 抢先报(服务端能力集还没到),这时只能按本端自己的意愿摆 —— 系统自带远程桌面也是这么做的,
     /// 它发能力集时同样不知道服务端开没开长名。false = 服务端报过了,按协商结果跟随。
     /// </param>
     private void SendClipCapabilities(bool ownIntent = false)

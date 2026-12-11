@@ -7,7 +7,7 @@ namespace TalosDesk.Tests;
 
 /// <summary>
 /// 订阅解析:一份文本 → 节点列表。这里钉住四类真实形状
-/// (分享链接 / base64 包裹 / Clash YAML / 代理池行)与几条「认不出要说明白」的边界。
+/// (分享链接 / base64 包裹 / 代理配置 YAML / 代理池行)与几条「认不出要说明白」的边界。
 ///
 /// 【为什么不用真订阅做夹具】机场的订阅时刻在变,拿一份贴进代码里第二天就过期;
 /// 这里只放最小可复现的片段,真实订阅留给人肉验收。
@@ -184,7 +184,7 @@ public class SubscriptionParserTests
         Assert.True(entry.Node.UseTls);
     }
 
-    // ---- Clash YAML ----
+    // ---- 代理配置 YAML ----
 
     [Fact]
     public void ClashBlockStyleReadsNestedWebSocketOptions()
@@ -245,7 +245,7 @@ public class SubscriptionParserTests
     [Fact]
     public void ClashFlowMapStyleReadsNestedWebSocketOptions()
     {
-        // 真实机场(UA 认成 clash 时)返回的就是这种一行一个节点的 flow map。
+        // 真实机场(UA 认成代理时)返回的就是这种一行一个节点的 flow map。
         // ws-opts 里又嵌了一层 headers:只按逗号切会把 path 和 Host 一起丢掉,
         // WS 请求打到默认路径上被拒 —— 所以这里必须把三层都读出来。
         var yaml = $$"""
@@ -306,7 +306,7 @@ public class SubscriptionParserTests
     [Fact]
     public void ClashSs2022CipherUpgradesProtocol()
     {
-        // Clash 里 SS2022 也写 type: ss,只靠 cipher 的 2022- 前缀区分。
+        // 代理配置里 SS2022 也写 type: ss,只靠 cipher 的 2022- 前缀区分。
         var yaml = """
             proxies:
               - name: "2022"

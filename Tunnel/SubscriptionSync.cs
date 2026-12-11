@@ -169,7 +169,7 @@ public static class SubscriptionSync
         var entries = SubscriptionParser.Parse(text);
         if (entries.Count == 0)
             throw new InvalidOperationException(
-                "订阅内容里没认出任何节点(既不是 Clash 配置,也不是分享链接列表)");
+                "订阅内容里没认出任何节点(既不是代理配置,也不是分享链接列表)");
         return entries;
     }
 

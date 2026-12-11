@@ -8,7 +8,7 @@ namespace TalosDesk.Agent;
 /// 保存过的密码/私钥/代理原样复用,没存过密码就弹应用自己的密码框 —— 凭据不过模型的手。
 ///
 /// 【为什么必须有这个工具】
-/// 没有它时模型想连一台新主机只能退回去 run_command 跑 mstsc/ssh 这类系统客户端,
+/// 没有它时模型想连一台新主机只能退回去 run_command 跑系统远程桌面/ssh 这类客户端,
 /// 连出来的会话不在应用里,后续 remote_* / read_terminal 全都碰不到它。
 /// </summary>
 public static class ConnectTools
@@ -52,7 +52,7 @@ public static class ConnectTools
         new ToolSpec(
             "connect_session",
             "用 TalosDesk 内置客户端发起一个新连接(RDP/SSH/Telnet/VNC/串口)。" +
-            "用户要求连接某台主机时必须用它,不要在终端里跑 mstsc/ssh 等系统客户端。" +
+            "用户要求连接某台主机时必须用它,不要在终端里跑系统远程桌面/ssh 等客户端。" +
             "成功后返回会话 id,可作其它工具的 session 参数。",
             ConnectSchema),
         new ToolSpec(

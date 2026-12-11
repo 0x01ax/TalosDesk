@@ -37,8 +37,8 @@ public sealed record ImportCandidate(DeviceRecord Device, ImportSource Source, s
 ///
 /// 【为什么值得做】
 /// 用户换客户端时最痛的不是功能,是那几十台机器的地址要重敲一遍。
-/// 各家的配置格式都不难读:OpenSSH 是文本,PuTTY 在注册表,
-/// MobaXterm / Xshell 是 ini —— 难的是**别导入垃圾**:
+/// 各家的配置格式都不难读:OpenSSH 是文本,终端软件在注册表,
+/// 主流客户端是 ini —— 难的是**别导入垃圾**:
 /// 通配块、跳板别名、没填主机的空会话,进来了就是一堆删不掉的脏数据。
 /// 所以每个解析器都只收「地址明确、协议明确」的会话。
 ///
@@ -285,13 +285,13 @@ public static class HostImport
     private static bool IsAddressLike(string alias) =>
         !IsPattern(alias) && (alias.Contains('.') || alias.Contains(':') || alias.StartsWith("localhost", StringComparison.OrdinalIgnoreCase));
 
-    // ---- PuTTY ----
+    // ---- 终端软件(注册表) ----
 
     public sealed record PuTTYSession(string Name, string Host, string User, string Port,
         string Protocol, string SerialLine, string SerialSpeed);
 
     /// <summary>
-    /// PuTTY 会话。raw 是「裸 TCP + 终端」,用来连网络设备的控制台口 ——
+    /// 终端软件会话。raw 是「裸 TCP + 终端」,用来连网络设备的控制台口 ——
     /// 我们这边最接近的是 Telnet(只管字节流),所以归到 Telnet。
     /// </summary>
     public static List<ImportCandidate> FromPuTTY(IEnumerable<PuTTYSession> sessions, string origin)
@@ -346,10 +346,10 @@ public static class HostImport
         return results;
     }
 
-    // ---- MobaXterm ----
+    // ---- 主流客户端(Bookmarks) ----
 
     /// <summary>
-    /// MobaXterm 的 [Bookmarks] 段:一行一台,值形如
+    /// 主流客户端的 [Bookmarks] 段:一行一台,值形如
     /// <c>#109#0%host%22%user%...%</c>。#109#0 是 SSH,#98#0 是 Telnet。
     /// 只认这两种 —— 其余类型(#9x)各家版本对不上,猜错了会造出一台连不上的机器。
     /// </summary>
@@ -415,7 +415,7 @@ public static class HostImport
                 Protocol = kind.Value,
             };
 
-            // MobaXterm 自己的目录层级带过来:那是用户自己分的类,直接沿用,不让识别器再挪。
+            // 主流客户端自己的目录层级带过来:那是用户自己分的类,直接沿用,不让识别器再挪。
             if (subRep.Length > 0 && !subRep.Equals("Default", StringComparison.OrdinalIgnoreCase))
                 record.Group = subRep;
 
@@ -425,9 +425,9 @@ public static class HostImport
         return results;
     }
 
-    // ---- Xshell ----
+    // ---- 主流客户端(.xsh) ----
 
-    /// <summary>Xshell 的 .xsh 是 ini:[CONNECTION] 段里 Host/Port/UserName/Protocol。</summary>
+    /// <summary>主流客户端的 .xsh 是 ini:[CONNECTION] 段里 Host/Port/UserName/Protocol。</summary>
     public static List<ImportCandidate> FromXshell(string text, string origin)
     {
         var host = "";
@@ -667,7 +667,7 @@ public static class HostImport
     {
         device.Name = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
 
-        // 来源自己带分组(MobaXterm 的目录)就沿用;没有才按协议粗分。
+        // 来源自己带分组(主流客户端的目录)就沿用;没有才按协议粗分。
         if (string.IsNullOrWhiteSpace(device.Group))
             Classify(device);
 

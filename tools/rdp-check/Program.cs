@@ -159,7 +159,7 @@ internal static class Program
             return PngStats.Run(args[1..]);
 
         // --avcmatch <图A> <图B> [宽度]:逐像素相关性对比 ——
-        // 回答「我们的解码结果和 mstsc 渲染的是不是同一幅画面」。
+        // 回答「我们的解码结果和系统自带远程桌面渲染的是不是同一幅画面」。
         if (args.Length >= 3 && args[0] == "--avcmatch")
             return AvcMatch.Run(args[1], args[2], args.Length >= 4 ? int.Parse(args[3]) : 1460);
 

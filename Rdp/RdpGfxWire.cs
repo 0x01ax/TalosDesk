@@ -212,7 +212,7 @@ public sealed class RdpGfxWire
     /// 不回 ack 则能多撑两帧 —— 两种症状不一样,能互相互证。)
     ///
     /// queueDepth=0 = QUEUE_DEPTH_UNAVAILABLE,即「不报本地还积着多少字节」,
-    /// mstsc 默认也这么回。
+    /// 系统自带远程桌面默认也这么回。
     /// </summary>
     public static byte[] BuildFrameAcknowledge(uint frameId, uint totalFramesDecoded) =>
         new RdpWriter()

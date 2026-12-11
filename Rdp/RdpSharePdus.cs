@@ -127,7 +127,7 @@ public static class RdpSharePdus
             .UInt32(shareId)
             .Byte(0)                     // pad1
             .Byte(1)                     // streamId = STREAM_LOW
-            .UInt16(pduData.Length + 4)  // uncompressedLength(实测 MSTSC 写「数据长 + 4」)
+            .UInt16(pduData.Length + 4)  // uncompressedLength(实测系统自带远程桌面写「数据长 + 4」)
             .Byte(pduType2)
             .Byte(0)                     // compressedType = 不压缩
             .UInt16(0)                   // compressedLength

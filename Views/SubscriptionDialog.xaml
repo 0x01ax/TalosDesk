@@ -52,7 +52,7 @@
                         </Grid.ColumnDefinitions>
 
                         <TextBox x:Name="UrlBox" Style="{StaticResource FieldBox}"
-                                 ToolTip="机场给的 Clash / v2ray 订阅地址" />
+                                 ToolTip="机场给的订阅地址" />
 
                         <Button x:Name="FetchButton" Grid.Column="1" Style="{StaticResource PrimaryButton}"
                                 Content="拉取并预览" Margin="8,0,0,0" Height="32" Click="OnFetch" />

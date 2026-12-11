@@ -126,7 +126,7 @@ public sealed class ThemePalette
             ["BgInsetBrush"] = Color.FromRgb(0x0C, 0x0E, 0x13),
             ["TermBgBrush"] = Color.FromRgb(0x0B, 0x0D, 0x12),
             ["Surface2Brush"] = Color.FromRgb(0x1D, 0x22, 0x2C),
-            // Xshell 式 chrome 的两层:菜单栏 / 工具栏,依次下沉。
+            // 主流客户端式 chrome 的两层:菜单栏 / 工具栏,依次下沉。
             ["MenuBarBrush"] = Color.FromRgb(0x17, 0x1A, 0x21),
             ["ToolbarBrush"] = Color.FromRgb(0x14, 0x17, 0x1E),
             ["RailBrush"] = Color.FromRgb(0x0C, 0x0E, 0x13),

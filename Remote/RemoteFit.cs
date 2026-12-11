@@ -42,7 +42,7 @@ internal static class RemoteFit
         // 远端分辨率要对齐偶数(H.264 的要求),宿主尺寸却常是奇数 ——
         // 于是满屏时总差着 1~2px。为这一两个像素算出 1.0008 这种缩放比,
         // GPU 就得把整幅画面双线性重采样一遍,文字从锐利变「略糊」
-        // (实测:宿主 1195x763 / 远端 1194x762,比 mstsc 糊的根因就在这)。
+        // (实测:宿主 1195x763 / 远端 1194x762,比系统自带远程桌面糊的根因就在这)。
         // 1:1 摆最多裁掉 2px,肉眼不可见;清晰比完整值钱。
         if (Math.Abs(hostWidth - contentWidth) <= 2 && Math.Abs(hostHeight - contentHeight) <= 2)
         {

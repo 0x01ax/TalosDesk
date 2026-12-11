@@ -166,7 +166,7 @@ internal static class PresentProbe
             //
             // 【顺带量端到端延迟】记下每次发指针的时刻,远端画面有响应时
             // 算一下差值。这是「跟手感」最直接的指标 ——
-            // 帧率高但延迟 200ms,手感一样是卡的(ToDesk 那种是 30-60ms)。
+            // 帧率高但延迟 200ms,手感一样是卡的(同类远控那种是 30-60ms)。
             var driver = new Thread(() =>
             {
                 var x = 400;
@@ -211,7 +211,7 @@ internal static class PresentProbe
         };
 
         // 首屏的判定:第一次上屏的时候画面已经覆盖了多少。
-        // mstsc 是等首屏齐了才整块呈现,所以这里期望接近 100%。
+        // 系统自带远程桌面是等首屏齐了才整块呈现,所以这里期望接近 100%。
         var firstPresentMs = -1L;
         var firstPresentCoverage = 0.0;
 
@@ -356,12 +356,12 @@ internal static class PresentProbe
                 Console.WriteLine("   (走的是 H.264 整帧路径,没有 tile —— 贴片数为 0 是正常的)");
 
             // 首屏判定:第一次上屏时画面是不是已经齐了。
-            // 齐了 → 整屏一次呈现,和 mstsc 一个样子;
+            // 齐了 → 整屏一次呈现,和系统自带远程桌面一个样子;
             // 没齐 → 用户看到的是「黑屏上东一块西一块慢慢长满」。
             if (firstPresentMs >= 0)
             {
                 Console.WriteLine($"首屏:第 {firstPresentMs} ms 第一次上屏,当时覆盖 {firstPresentCoverage * 100:F1}%" +
-                                  $"   (越接近 100% 越像 mstsc 的整屏呈现)");
+                                  $"   (越接近 100% 越像系统自带远程桌面的整屏呈现)");
             }
             else
             {
@@ -385,7 +385,7 @@ internal static class PresentProbe
             }
 
             // 端到端延迟:从发出鼠标指令到画面有响应的间隔。
-            // 这是「跟手感」的核心 —— ToDesk/UU 那种是 30-60ms,
+            // 这是「跟手感」的核心 —— 同类远控产品那种是 30-60ms,
             // 超过 100ms 用户就能明显感觉到「拖泥带水」。
             if (latencies.Count > 0)
             {

@@ -332,7 +332,7 @@ public sealed class RemotePane : Grid, IDisposable
     /// 服务端把整屏拆成 64x64 的小块一块块发过来(实测 198.51.100.59 首屏
     /// 是 390 条位图更新、192 个格子,356 次间隔在 5ms 以内 —— 几乎一口气倒完)。
     /// 每来一块就上屏一次,用户看到的就是「黑屏上东一块西一块慢慢长满」。
-    /// mstsc 是等首屏齐了再整块呈现,所以人家连上直接出全屏。
+    /// 系统自带远程桌面是等首屏齐了再整块呈现,所以人家连上直接出全屏。
     ///
     /// 【判据为什么不能只看几何覆盖 —— 这是踩过的坑】
     ///
@@ -440,7 +440,7 @@ public sealed class RemotePane : Grid, IDisposable
     /// <summary>
     /// 首屏等待的兜底计时器。
     ///
-    /// 覆盖没齐的时候,画面是压着不上的(等齐了整屏一次呈现,和 mstsc 一样)。
+    /// 覆盖没齐的时候,画面是压着不上的(等齐了整屏一次呈现,和系统自带远程桌面一样)。
     /// 但「等齐」这个条件不能只靠下一帧来触发 —— 服务端要是发到一半就不发了
     /// (锁屏、分辨率变化、连接抖动),那就永远等不齐,用户盯着黑屏。
     /// 所以另起一个计时器,到点就强制上屏,哪怕只有半屏。
@@ -740,7 +740,7 @@ public sealed class RemotePane : Grid, IDisposable
             UpdateCursorOverlay();
         };
 
-        // Shift+右键 = 远程桌面菜单(和 mstsc 一致)。普通右键要原样发给远端,
+        // Shift+右键 = 远程桌面菜单(和系统自带远程桌面一致)。普通右键要原样发给远端,
         // 所以只拦 Shift 组合,Preview 阶段吃掉事件不让它转成远端点击。
         PreviewMouseRightButtonDown += (_, e) =>
         {
@@ -910,7 +910,7 @@ public sealed class RemotePane : Grid, IDisposable
 
     /// <summary>
     /// 把 Ctrl+Alt+Del 作为扫描码序列发给远端(④)。Windows 服务端把这条物理
-    /// 组合识别为安全注意序列(SAS),等价于 mstsc 菜单里的「发送 Ctrl+Alt+Del」;
+    /// 组合识别为安全注意序列(SAS),等价于系统自带远程桌面菜单里的「发送 Ctrl+Alt+Del」;
     /// 本机的 Ctrl+Alt+Del 是安全序列、应用拦不到也发不出去,只能走这条路。
     /// </summary>
     public void SendCtrlAltDel() => SendKeyCombo(RemoteKeys.CtrlAltDel);
@@ -1012,7 +1012,7 @@ public sealed class RemotePane : Grid, IDisposable
                 }
                 catch (Exception ex) when (attempt <= 2 && IsTransient(ex))
                 {
-                    // 服务端「没顾上」的偶发毛病,断开重连基本就好,和 mstsc 的内置重试一致。
+                    // 服务端「没顾上」的偶发毛病,断开重连基本就好,和系统自带远程桌面的内置重试一致。
                     AppLog.Write($"打开远程会话 {Title} 偶发失败(第 {attempt} 次,自动重试):{ex.Message}");
                     Dispatcher.InvokeAsync(() => _status.Text = $"连接被服务端打断,正在重试(第 {attempt + 1} 次)…");
                     Thread.Sleep(700);
@@ -1368,7 +1368,7 @@ public sealed class RemotePane : Grid, IDisposable
             _coverage.Mark(frame.X, frame.Y,
                 frame.X + frame.Width - 1, frame.Y + frame.Height - 1, tick);
 
-            // 首屏还没画完就先不上屏 —— 等画面静止了再整块呈现,和 mstsc 一个样子。
+            // 首屏还没画完就先不上屏 —— 等画面静止了再整块呈现,和系统自带远程桌面一个样子。
             //
             // 判据是「画面静止」而不是「几何覆盖满」:服务端的纯色占位块会把几何覆盖
             // 提前凑到 100%,那时候画面其实还是一张纯色底 + 内容正在往上爬。
@@ -1974,7 +1974,7 @@ public sealed class RemotePane : Grid, IDisposable
     /// <summary>
     /// 呈现模式:false = 适应窗格(等比缩放),true = 实际像素 1:1。
     ///
-    /// 服务端分辨率改不动时(TightVNC 这类不支持 ExtendedDesktopSize 的),
+    /// 服务端分辨率改不动时(老式 VNC 服务端这类不支持 ExtendedDesktopSize 的),
     /// 缩小呈现必然发糊 —— WPF 最好的 Fant 滤镜也变不出丢掉的像素。
     /// 1:1 让 1 个远端像素落 1 个设备像素,看小字时切过来就是锐的;
     /// 画面比窗格大时中键拖拽平移。
@@ -2451,7 +2451,7 @@ public sealed class RemotePane : Grid, IDisposable
             return;
         }
 
-        // 服务端不单独发光标位置,远端光标就镜像本端鼠标(和 mstsc 同一套逻辑),
+        // 服务端不单独发光标位置,远端光标就镜像本端鼠标(和系统自带远程桌面同一套逻辑),
         // 所以没按键时也要记位置 —— 悬停高亮、光标形状都靠它摆。
         if (!TryMapPoint(e.GetPosition(_host), out var x, out var y))
         {

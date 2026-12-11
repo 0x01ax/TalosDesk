@@ -11,16 +11,16 @@ using TalosDesk.Rdp;
 namespace RdpMitm;
 
 /// <summary>
-/// 降级式 RDP 中间人代理:让 mstsc 的 MCS/cliprdr 报文在代理手里变成明文。
+/// 降级式 RDP 中间人代理:让系统自带远程桌面的 MCS/cliprdr 报文在代理手里变成明文。
 ///
 /// 用法:
 ///   dotnet rdpmitm.dll --listen 127.0.0.1:3390 --target 198.51.100.59:3389 `
 ///                      --user 用户名 --pass 密码 [--log mitm.bin]
-/// 然后 mstsc 连 127.0.0.1:3390,用同一套凭据。
+/// 然后系统自带远程桌面连 127.0.0.1:3390,用同一套凭据。
 ///
 /// 为什么不能直接对 TLS 做中间人:靶机强制 NLA,而 CredSSP 的通道绑定是对服务端
 /// 证书字节算哈希的,只有 .cer(公钥)、没有私钥就冒充不了。所以 NLA 只发生在
-/// 「代理 → 靶机」这一段,「mstsc → 代理」这一段只报 PROTOCOL_SSL(1)。
+/// 「代理 → 靶机」这一段,「系统自带远程桌面 → 代理」这一段只报 PROTOCOL_SSL(1)。
 /// </summary>
 internal static class Program
 {
@@ -50,7 +50,7 @@ internal static class Program
         var (lhost, lport) = SplitEndpoint(listen);
         var (thost, tport) = SplitEndpoint(target);
 
-        // --probe:只问一次靶机的协商结果就退出,不需要 mstsc 配合。用来回答
+        // --probe:只问一次靶机的协商结果就退出,不需要系统自带远程桌面配合。用来回答
         // 「靶机肯不肯收没有 NLA 的 TLS 会话」这个前置问题。
         if (args.Contains("--probe"))
         {
@@ -90,7 +90,7 @@ internal static class Program
 
         var listener = new TcpListener(IPAddress.Parse(lhost), lport);
         listener.Start();
-        Console.WriteLine($"代理已监听 {listen},请在 mstsc 里连 {listen}(用同一套账号密码)。Ctrl+C 结束。");
+        Console.WriteLine($"代理已监听 {listen},请在系统自带远程桌面里连 {listen}(用同一套账号密码)。Ctrl+C 结束。");
 
         while (true)
         {
@@ -106,24 +106,24 @@ internal static class Program
             Console.WriteLine($"来自 {client.Client.RemoteEndPoint} 的连接");
             var down = client.GetStream();
 
-            // ① 读 mstsc 的 X.224 Connect Request,取出它请求的安全层。
+            // ① 读系统自带远程桌面的 X.224 Connect Request,取出它请求的安全层。
             var cr = ReadTpktBytes(down);
             Dump("C-X224-CR", cr);
             var requested = ReadRequestedProtocol(cr);
             _clientRequested = requested;
-            Note($"mstsc 请求安全层 0x{requested:X}");
+            Note($"系统自带远程桌面请求安全层 0x{requested:X}");
 
-            // 降级有两跳,取决于 mstsc 这次请求了什么:
+            // 降级有两跳,取决于系统自带远程桌面这次请求了什么:
             //   · 请求里有 PROTOCOL_SSL(0x01) → 回 selectedProtocol=1,下行用临时自签证书
-            //     做真 TLS。这是 PyRDP 那一脉的正路:NLA 不做了,但 mstsc 当正常连接跑,
+            //     做真 TLS。这是 PyRDP 那一脉的正路:NLA 不做了,但系统自带远程桌面当正常连接跑,
             //     cliprdr 什么都照常发,我们只是能在 TLS 里拿到明文。
-            //   · 否则(credssp 关掉时 mstsc 只报 0x00) → 回 selectedProtocol=0,下行根本不
-            //     进 TLS。实测这条路 mstsc 收到靶机的 MCS Connect Response 后不到一秒就自己
+            //   · 否则(credssp 关掉时系统自带远程桌面只报 0x00) → 回 selectedProtocol=0,下行根本不
+            //     进 TLS。实测这条路系统自带远程桌面收到靶机的 MCS Connect Response 后不到一秒就自己
             //     发 Disconnect Provider Ultimatum 走了,所以只当对比用。
             var selected = (requested & 0x00000001) != 0 ? 0x00000001u
                 : (requested & 0x00000002) != 0 && _forceSsl ? 0x00000001u
                 : 0x00000000u;
-            Note($"mstsc 请求 0x{requested:X},代理选定 0x{selected:X}");
+            Note($"系统自带远程桌面请求 0x{requested:X},代理选定 0x{selected:X}");
 
             // ② 对靶机协商 + TLS(+ 视情况 CredSSP)。RdpConnection 已经把
             //    X.224/TLS/证书捕获都做好了,CredSSP 用产品代码同一条路径。
@@ -157,7 +157,7 @@ internal static class Program
             down.Flush();
             Dump("P-X224-CC", cc);
 
-            // ④ 选了 SSL 就要先把 mstsc 那头的 TLS 撑起来,才能读到里面的裸 PDU。
+            // ④ 选了 SSL 就要先把系统自带远程桌面那头的 TLS 撑起来,才能读到里面的裸 PDU。
             Stream downstream = down;
             if (selected == 0x00000001)
             {
@@ -168,11 +168,11 @@ internal static class Program
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     ClientCertificateRequired = false,
                 });
-                Note($"下行 TLS 已建立({tls.NegotiatedCipherSuite}),等 mstsc 发 MCS Connect Initial");
+                Note($"下行 TLS 已建立({tls.NegotiatedCipherSuite}),等系统自带远程桌面发 MCS Connect Initial");
                 downstream = tls;
             }
 
-            // ⑤ 双向中继。下行是 mstsc 的 TPKT 帧(可TLS 可明文),上行是 CredSSP 后 TLS 里的裸 RDP PDU。
+            // ⑤ 双向中继。下行是系统自带远程桌面的 TPKT 帧(可TLS 可明文),上行是 CredSSP 后 TLS 里的裸 RDP PDU。
             var a = Task.Run(() => Relay(downstream, up.Stream, "C>S"));
             var b = Task.Run(() => Relay(up.Stream, downstream, "S>C"));
             Task.WaitAny(a, b);
@@ -193,13 +193,13 @@ internal static class Program
     /// 原样搬运一个方向,只对「每个方向的第一帧」动手(补协议字段 / 丢 Client Random),
     /// 之后一律按到达的字节直通,不再按帧切开转发。
     ///
-    /// 为什么不能按帧转发:mstsc 的 FastPath **输入**事件(客户端→服务端)头里的
+    /// 为什么不能按帧转发:系统自带远程桌面的 FastPath **输入**事件(客户端→服务端)头里的
     /// 「长度」是**事件个数**,不是字节数(MS-RDPBCGR 2.2.8.1.2.1):低 2 bit 是 action,
     /// 中间 2 bit 是 flags,高 2 bit 是事件个数,而 3 表示「后面另有一个字节给真实个数」。
     /// 只有 FastPath **输出**(服务端→客户端,2.2.9.1.1.1)的那个长度才是字节数。
     /// 用字节长度去切输入事件必然错位,一错位后面整条上行流就全是乱码 —— mitm-12 里
     /// 那条 16071 字节的「帧」和夹在中间的 16 字节乱码就是这么来的。靶机收到乱码之后
-    /// 立刻停发图形(031 秒后再无位图),25 秒后把会话踢掉,mstsc 就弹「正在重新连接」。
+    /// 立刻停发图形(031 秒后再无位图),25 秒后把会话踢掉,系统自带远程桌面就弹「正在重新连接」。
     ///
     /// 所以:转发走原始字节直通(谁来都不改),解析放到只读旁路 <see cref="StreamAnalyzer"/>
     /// 里 —— 它解析错位最多是把日志记乱,绝不会再拖坏会话。
@@ -278,7 +278,7 @@ internal static class Program
     }
 
     /// <summary>
-    /// 首帧改写。上行要补 CS_CORE.serverSelectedProtocol(我们告诉 mstsc 的是 SSL,
+    /// 首帧改写。上行要补 CS_CORE.serverSelectedProtocol(我们告诉系统自带远程桌面的是 SSL,
     /// 靶机那边是按 NLA 建的会话),下行要补 SC_CORE.clientRequestedProtocols。
     /// 返回 null 表示这一帧该丢弃。
     /// </summary>
@@ -287,12 +287,12 @@ internal static class Program
         if (tag != "C>S")
             return PatchClientRequestedProtocols(frame, _clientRequested);
 
-        // 标准安全层下 mstsc 会先交一份 Client Random(MS-RDPBCGR 2.2.1.9.1.2,
+        // 标准安全层下系统自带远程桌面会先交一份 Client Random(MS-RDPBCGR 2.2.1.9.1.2,
         // 结构里带 "rcst" 魔数)要做 RC4 密钥交换。但靶机是按 NLA 建的会话,
         // 它只期待 TLS 里的裸 RDP PDU,这条意外报文会把 MCS 交接直接弄断。
         if (IndexOfClientRandom(frame) >= 0)
         {
-            Note($"丢弃 mstsc 的 Client Random 交块({frame.Length} 字节):上行是 TLS,不需要它");
+            Note($"丢弃系统自带远程桌面的 Client Random 交块({frame.Length} 字节):上行是 TLS,不需要它");
             return null;
         }
         return PatchServerSelectedProtocol(frame, _upstreamSelected);
@@ -380,19 +380,19 @@ internal static class Program
 
     private static uint _upstreamSelected = 0x00000002;
 
-    /// <summary>mstsc 在 X.224 Connect Request 里报的 requestedProtocols,用来回写靶机的 SC_CORE。</summary>
+    /// <summary>系统自带远程桌面在 X.224 Connect Request 里报的 requestedProtocols,用来回写靶机的 SC_CORE。</summary>
     private static uint _clientRequested;
 
     /// <summary>
-    /// 把靶机 MCS Connect Response 里 SC_CORE.clientRequestedProtocols 改回 mstsc
+    /// 把靶机 MCS Connect Response 里 SC_CORE.clientRequestedProtocols 改回系统自带远程桌面
     /// 真正请求过的值(实测 0xB = SSL|HYBRID|HYBRID_EX)。
     ///
-    /// 为什么必须改:mstsc 会拿这个字段和自己发出的 requestedProtocols 对,不一致就在
+    /// 为什么必须改:系统自带远程桌面会拿这个字段和自己发出的 requestedProtocols 对,不一致就在
     /// 收到 Connect Response 后不到 1ms 发 Disconnect Provider Ultimatum 走人,弹
     /// 「发生身份验证错误(代码: 0x609)」。KDE krdp bug 526514 里代理只请求 0x3 时
     /// 踩的是同一个坑(原话:「the Windows client compares it with the 0xb it sent, and it
     /// disconnects with error 0x609 after Erect Domain」)。我们上行请求的是 0x2,
-    /// 靶机回的就是 0x2,而 mstsc 发的是 0xB。
+    /// 靶机回的就是 0x2,而系统自带远程桌面发的是 0xB。
     ///
     /// SC_CORE 块头是 01 0C(客户端那边是 01 C0,不会撞),数据 = version(4) +
     /// clientRequestedProtocols(4)[+ earlyUserAuthResult(4)]。同样用 version 主版本号
@@ -432,36 +432,36 @@ internal static class Program
             Note($"已把 Connect Response 里的 clientRequestedProtocols 从 0x{old:X} 改成 0x{requested:X}(偏移 {at})");
             return patched;
         }
-        Note("Connect Response 里没定位到 clientRequestedProtocols,原样转发(mstsc 大概会 0x609 走人)。");
+        Note("Connect Response 里没定位到 clientRequestedProtocols,原样转发(系统自带远程桌面大概会 0x609 走人)。");
         return frame;
     }
 
     /// <summary>对靶机也只请求 TLS(0x01),即彻底不做 NLA。用来验证靶机肯不肯收非 NLA 会话。</summary>
     private static bool _upSsl;
 
-    /// <summary>强行对 mstsc 报 SSL(即使它只请求了 HYBRID),用来试 mstsc 会不会接受。</summary>
+    /// <summary>强行对系统自带远程桌面报 SSL(即使它只请求了 HYBRID),用来试系统自带远程桌面会不会接受。</summary>
     private static bool _forceSsl;
 
     /// <summary>
-    /// 把 mstsc 的 MCS Connect Initial 里 CS_CORE.serverSelectedProtocol 改成上行
+    /// 把系统自带远程桌面的 MCS Connect Initial 里 CS_CORE.serverSelectedProtocol 改成上行
     /// 靶机真正选中的值(实测 0x02 = HYBRID)。
     ///
-    /// 为什么非改不可:下行我们故意让 mstsc 走标准安全层,它就在 CS_CORE 里回了 0x00;
+    /// 为什么非改不可:下行我们故意让系统自带远程桌面走标准安全层,它就在 CS_CORE 里回了 0x00;
     /// 而靶机是按 NLA 建的会话,它校验这个字段 —— 对不上就在 MCS 交接处直接断连
     /// (产品代码 RdpClient.Handshake 里对同一个坑写了注释)。
     ///
     /// 为什么不能整条换成我们生成的那份:靶机的 MCS Connect Response 只回一串
-    /// channel id,顺序 = 它收到的声明顺序;而 mstsc 是按自己发出的顺序去下标配号的。
-    /// mstsc 摆的是 rdpdr→rdpsnd→cliprdr→drdynvc,我们摆的是 rdpdr→cliprdr→rdpsnd→drdynvc,
-    /// 一替换 mstsc 就把 cliprdr 的数据写到 rdpsnd 的通道号上,后面的报文全乱。
+    /// channel id,顺序 = 它收到的声明顺序;而系统自带远程桌面是按自己发出的顺序去下标配号的。
+    /// 系统自带远程桌面摆的是 rdpdr→rdpsnd→cliprdr→drdynvc,我们摆的是 rdpdr→cliprdr→rdpsnd→drdynvc,
+    /// 一替换系统自带远程桌面就把 cliprdr 的数据写到 rdpsnd 的通道号上,后面的报文全乱。
     /// 所以只改这一位,其余字节原样留着。
     ///
     /// 定位用 spec 固定偏移(MS-RDPBCGR 2.2.1.3.1,相对 CS_CORE 数据起点):
     /// serverSelectedProtocol 在 +208。绝对位置 = 块起点 + 4(块头) + 208 = 块起点 + 212。
-    /// 实测 mstsc 的 CS_CORE 在 132,132+212 = 344 处正是 00 00 00 00;
+    /// 实测系统自带远程桌面的 CS_CORE 在 132,132+212 = 344 处正是 00 00 00 00;
     /// 同帧 272 = 18 00(highColorDepth)、276 = AF 07(earlyCapabilityFlags),
     /// 前面对得上就说明排布没飘。用 version 高字节 0x08 做准入(不校低字节,
-    /// mstsc 是 0x0008000D、我们是 0x00080004)。
+    /// 系统自带远程桌面是 0x0008000D、我们是 0x00080004)。
     /// </summary>
     private static byte[] PatchServerSelectedProtocol(byte[] frame, uint selected)
     {
@@ -478,7 +478,7 @@ internal static class Program
             if (blockLen < 216 || i + blockLen > frame.Length)
                 continue;
             if (frame[i + 4 + 2] != 0x08)
-                continue;                                   // version 主版本号不是 8(mstsc 0x0008000D / 我们 0x00080004),不是 CS_CORE
+                continue;                                   // version 主版本号不是 8(系统自带远程桌面 0x0008000D / 我们 0x00080004),不是 CS_CORE
 
             var at = i + 212;
             var old = (uint)(frame[at] | (frame[at + 1] << 8) | (frame[at + 2] << 16) | (frame[at + 3] << 24));
@@ -612,7 +612,7 @@ internal static class Program
     /// 头照抄 CR 的那 7~11 字节(把 code 0xE0 改成 0xD0),协商数据自己摆:
     /// type=02 + flags=00 + length=08 00 + selectedProtocol。
     /// LI 不用重算,它记的是「LI 之后还剩多少字节」,而 CR 和 CC 的 头+协商数据 一样长。
-    /// 注意别把 CR 的 TPKT 头一起拄进来 —— 那样等于套了两层 TPKT,mstsc 直接 RST。
+    /// 注意别把 CR 的 TPKT 头一起拄进来 —— 那样等于套了两层 TPKT,系统自带远程桌面直接 RST。
     /// </summary>
     private static byte[] BuildNegotiationConfirm(byte[] clientCr, uint selectedProtocol)
     {
@@ -633,7 +633,7 @@ internal static class Program
     private static X509Certificate2? _cert;
 
     /// <summary>
-    /// 一张临时自签证书。mstsc 在 authentication level:i:0 下既不校验信任链、
+    /// 一张临时自签证书。系统自带远程桌面在 authentication level:i:0 下既不校验信任链、
     /// 也因为没有 CredSSP 而不会做公钥绑定,所以内容无所谓,能撑起 TLS 就行。
     /// </summary>
     private static X509Certificate2 EphemeralCertificate()

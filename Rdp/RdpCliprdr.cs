@@ -58,7 +58,7 @@ public static class RdpCliprdr
     /// <summary>
     /// 文件剪贴板必需的两项能力。不开它们,服务端的 rdpclip 根本不会把
     /// FileGroupDescriptorW / FileContents 放进远端格式表 —— 远端复制文件时本机
-    /// 什么都看不着(只剩纯文本能用)。mstsc 和 FreeRDP 都开这两位。
+    /// 什么都看不着(只剩纯文本能用)。系统自带远程桌面和 FreeRDP 都开这两位。
     /// 0x04 = 允许把文件内容流式传过来;0x08 = 只传内容、不传本机看不懂的路径。
     /// 0x10(可锁定)和 0x20(大文件)不开:前者要我们实现锁定语义,后者会把
     /// FILECONTENTS_REQUEST 里的长度/偏移换成 64 位,报文摆法整个变一套。
@@ -185,7 +185,7 @@ public static class RdpCliprdr
     /// 报本机的临时目录(2.2.2.2.3.1)。规范原文:
     ///   wszTempDir (520 bytes): A 520-byte block that contains a null-terminated string ...
     ///   Any space not used in this field SHOULD be filled with null characters.
-    /// 也就是说这是**定长 520 字节的块**(260 个 WCHAR),DataLength 就填 520 —— mstsc 和
+    /// 也就是说这是**定长 520 字节的块**(260 个 WCHAR),DataLength 就填 520 —— 系统自带远程桌面和
     /// FreeRDP 都这么发。上一轮我把它改成「路径+NUL」的精确长度(42 字目录发 86 字节),
     /// 那是照着一份旧版文档读的,反而偏离了现行规范和真客户端的摆法,现在改回来。
     /// padded=false 只留给 A/B 打靶,默认不能再走。
@@ -263,7 +263,7 @@ public static class RdpCliprdr
     /// 用哪种由对端能力集里那一位置决定,不能自己挑。
     ///
     /// 计数字段是误读:早先这里在开头缀了一个 ClipboardFormatCount(4 字节),理由是「rdpclip
-    /// 拿前 4 字节当条数」。2026-11 拿真 mstsc 经代理的报文一对就露馅了 —— 它报四条标准文本
+    /// 拿前 4 字节当条数」。2026-11 拿真实的系统自带远程桌面经代理的报文一对就露馅了 —— 它报四条标准文本
     /// 格式时数据段正好 4x6 = 24 字节(dataLen 0x18),一个字节都不多:
     ///   0D000000 0000 | 10000000 0000 | 01000000 0000 | 07000000 0000
     /// 也就是 UNICODETEXT/LOCALE/TEXT/OEMTEXT 四条。多出来的那 4 字节会把它第一条的 id 读成

@@ -48,7 +48,7 @@ public sealed class VncClient : IRemoteSession
     /// Hextile 的背景/前景色,跨 tile、跨矩形、跨更新持久。
     ///
     /// 协议里这两个颜色只在变化时才发(BackgroundSpecified/ForegroundSpecified),
-    /// 没发就沿用上一次的值 —— TightVNC 系服务端整片纯色桌面只在第一个 tile 报一次
+    /// 没发就沿用上一次的值 —— 部分 VNC 服务端整片纯色桌面只在第一个 tile 报一次
     /// 背景色,后面全省。以前把这俩放在 ReadHextile 的局部变量里,每个矩形清零重来,
     /// 省掉背景色的那些纯色 tile 就全画成黑:壁纸、任务栏整片黑,图标文字却正常。
     /// </summary>

@@ -31,7 +31,7 @@ public sealed class SubscriptionEntry
 
 /// <summary>
 /// 订阅解析:一份文本 → 节点列表。支持四种常见形状:
-///   1. Clash 配置(YAML,可能被 base64 包一层)
+///   1. 代理配置(YAML,可能被 base64 包一层)
 ///   2. 每行一条分享链接(ss:// trojan:// vless:// vmess://)
 ///   3. base64 包裹的分享链接列表(v2ray 订阅常见)
 ///   4. 明文代理池(host:port:user:pass 或 socks5://…)
@@ -362,7 +362,7 @@ public static class SubscriptionParser
         }
     }
 
-    // ---- Clash YAML ----
+    // ---- 代理配置 YAML ----
 
     /// <summary>
     /// 只认 proxies 列表。块状、flow map,以及「短横线单独占一行」三种写法都读,
@@ -555,7 +555,7 @@ public static class SubscriptionParser
 
     /// <summary>
     /// 按逗号切 flow map 的成员。必须跟踪 {} 与 [] 的深度:
-    /// 机场的 Clash 配置常写成 `ws-opts: { path: /djjc/us1, headers: { Host: x } }`,
+    /// 机场的代理配置常写成 `ws-opts: { path: /djjc/us1, headers: { Host: x } }`,
     /// 只按逗号切会把 ws-opts 切成半截、把 headers 提到顶层,path 与 Host 全丢,
     /// 结果 WS 请求打到默认路径上被 403。
     /// </summary>
@@ -650,7 +650,7 @@ public static class SubscriptionParser
                 node.Method = Get("cipher", "method");
                 node.WritePassword(Get("password"));
 
-                // Clash 里 SS2022 也写成 type: ss,靠 cipher 的 2022- 前缀区分。
+                // 代理配置里 SS2022 也写成 type: ss,靠 cipher 的 2022- 前缀区分。
                 // 不升成 SS2022 的话,下面会把它当“不支持的 SS 加密方式”拒掉。
                 if (node.Method.StartsWith("2022-", StringComparison.Ordinal))
                     node.Protocol = TunnelProtocol.Shadowsocks2022;
@@ -685,7 +685,7 @@ public static class SubscriptionParser
                 node.PinSha256 = CertificatePin.Normalize(Get("pinSHA256", "pin-sha256"));
                 if (node.PinSha256.Length == 0)
                 {
-                    // Clash 的 fingerprint 就是同一个值(叶子证书 DER 的 SHA-256)。
+                    // 代理配置里的 fingerprint 就是同一个值(叶子证书 DER 的 SHA-256)。
                     // 有些不规范订阅把它当 uTLS 指纹写(chrome/safari…),
                     // 那种值不合法就直接忽略 —— 不能反过来把本来能用的节点判死。
                     var fingerprint = CertificatePin.Normalize(Get("fingerprint"));

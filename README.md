@@ -2,11 +2,11 @@
 
 Talos Desk 的桌面版,**独立仓库**:WPF / .NET 10。
 它和 Talos Web 版(`talos/` + `ui/`)是两个项目,不共享一行代码,各自的提交、构建与发布互不影响。
-不引 Electron、不套 WebView、不接 Claude Code / Codex,智能体能力由内置模型直接提供。
+不引网页壳、不套内嵌浏览器、不接外部 CLI 智能体,智能体能力由内置模型直接提供。
 
 ## 为什么另起一条线
 
-Netcatty 走的是"终端客户端 + 把外部 CLI 塞进 PTY + 用 MCP 回环把工作区能力喂给它"。那条路要跟着
+另一类产品走的是"终端客户端 + 把外部 CLI 塞进 PTY + 用 MCP 回环把工作区能力喂给它"。那条路要跟着
 各家 CLI 的私有协议与权限语义走,升级一次改一次,而且治理权在外。
 
 Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正的本机会话(ConPTY),
@@ -25,8 +25,8 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
 - 选中复制:鼠标拖选高亮,Ctrl+C 有选区就复制、没选区才是中断
 - SSH 会话:自研传输层(版本交换 / 密钥交换 / 加解密 / 重协商)、口令与 keyboard-interactive 认证、
   主机指纹校验、pty 尺寸跟随窗口变化
-- SSH 认证补充:私钥(OpenSSH 新格式 / PKCS#1 / SEC1 / PKCS#8)、带口令的 PEM 私钥、
-  带口令的 OpenSSH 新格式私钥(bcrypt_pbkdf + aes256-ctr/cbc,自研移植 OpenBSD 实现)、ssh-agent;
+- SSH 认证补充:私钥(SSH 新格式 / PKCS#1 / SEC1 / PKCS#8)、带口令的 PEM 私钥、
+  带口令的 SSH 新格式私钥(bcrypt_pbkdf + aes256-ctr/cbc,自研移植的开源实现)、ssh-agent;
   MAC 支持 umac-128。口令错/缺口令当场报人话,不留到连接时伪装成认证失败
 - SSH 端口转发:自研 `tcpip-forward` / `cancel-tcpip-forward` 与 `direct-tcpip` / `forwarded-tcpip` 通道,
   本地 `-L` 与远端 `-R`、动态端口、撤销后服务端端口确实回收
@@ -52,9 +52,9 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
   - **RDP 这一条线已于 1.0.19 结项**。结项判据(全部实机验过,数据见下面的验收表):
     画面正确(噪点归因清楚)、跟手感达标(端到端延迟中位 8~9ms)、首屏整屏一次呈现、
     解码管线有余量(占用 3~6%)。剩下的两件事**不是客户端能修的**:
-    ① 198.51.100.59 的满屏噪点 = 远端渲染本身(微软自己的 mstsc 同款噪点,
-       我们与 mstsc 逐像素相关 0.977),要治得去查那台机器的显示驱动/混合显卡;
-    ② 「和 mstsc 一样流畅」缺同口径对照 —— 远端 DCOM 被拒(远程 UAC token 过滤),
+    ① 198.51.100.59 的满屏噪点 = 远端渲染本身(系统原厂的远程桌面同款噪点,
+       我们与它逐像素相关 0.977),要治得去查那台机器的显示驱动/混合显卡;
+    ② 「和系统自带远程桌面一样流畅」缺同口径对照 —— 远端 DCOM 被拒(远程 UAC token 过滤),
        没法在远端拉确定性动画源,只能在远端人工开个自绘动画窗口后补测
 - RDP 光标形状:Color / New / Large 三种都解,支持指针缓存(0xB 装填、0xA 引用)与
   形状内反色像素(棋盘黑白),远端换光标形状时实时跟上
@@ -81,7 +81,7 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
   UDP 无连接握手,结果明确区分「有回复」与「无回复(不确定)」,不把无回复误报成端口关闭
 - 端口转发页:规则增删改(方向、监听端口、目标),保存时不占连接,点「启动」才建隧道;
   运行态(本机监听地址、端口占用)由后台的 `ForwardRunner` 回报后重画
-- 转发链路自己会告状:每 30 秒发一次 `keepalive@openssh.com`,90 秒收不到任何回包就判定
+- 转发链路自己会告状:每 30 秒发一次保活请求,90 秒收不到任何回包就判定
   链路已死并主动断开(读循环卡在死连接上时连异常都没有,不自己探就等于永远显示运行中)。
   断开后卡片变「重连中」并按 1/2/4/8/16/30 秒退避重连,最多十次;重连沿用断线前的实际端口,
   `-R` 的固定端口被临时占用时退回让服务端重新分配
@@ -94,19 +94,19 @@ Talos Desk 走另一条:**终端归人,智能体归自己**。窗口里是真正
   传输进度与历史;两侧都能新建目录,右键可重命名与删除。Ctrl/Shift 多选,按钮与拖拽
   都作用于整个选区;目录递归上传/下载;失败行亮出「续传」按钮,重连后从已有长度接着传
   (STAT 比对两边长度:相等即完成,对面更长则从头重来)
-- 智能体:OpenAI 兼容接口直连,三个工具(run_command / read_terminal / list_sessions),
+- 智能体:主流模型兼容接口直连,三个工具(run_command / read_terminal / list_sessions),
   run_command 必须人点「执行」才发到终端;面板在终端视图右侧可开合(368px)。
   接口密钥只在内存里是明文,`settings.json` 里存的是 DPAPI 密文(跟设备口令同一套),
   老版本留下的明文会在读入时自动换成密文
 - 深色主题集中在 `Themes/Dark.xaml`,XAML 里不写十六进制;标题栏跟随深色
 - 测试:`TalosDesk.Tests` 是 xunit 工程,1203 项盖住屏幕网格、终端查找的列号映射、SSH 报文逐字节、
-  私钥解析(含 bcrypt_pbkdf 标准向量与 ssh-keygen 现生成加密钥的端到端)、DPAPI、代理握手与跳板链路(含 RDP/VNC/Telnet 走的那个协议无关入口)、
+  私钥解析(含 bcrypt_pbkdf 标准向量与密钥工具现生成加密钥的端到端)、DPAPI、代理握手与跳板链路(含 RDP/VNC/Telnet 走的那个协议无关入口)、
   连路的拆解顺序、转发探活与退避、RDP 诊断开关的默认值与通道声明位、
   以及三层位图解码(更新解析、未压缩行序与 5/5/5~5/6/5 展开、交错 RLE、RDP 6.0 平面编码)、
   GFX 能力集与绘图命令(CA_PROGRESSIVE、CLEARCODEC、PLANAR、AVC420/AVC444/AVC444v2
   的线格式解析与跨块配对)、光标形状(Color/New/Large 三种与反色像素)、
   日志队列的并发不丢行与后台自落盘、终端逐行重绘的比对边界、模型密钥的落盘形态、
-  会话录制的落盘与重连追加、SFTP 续传的七种长度组合(对着 paramiko 假服务端);
+  会话录制的落盘与重连追加、SFTP 续传的七种长度组合(对着第三方 SSH 库假服务端);
   `tools/test.ps1` 一条命令跑完。
   其中 8 项实机验证(203.0.113.27),靠环境变量开关
 - 打包:`tools/build.ps1` 出免安装目录 + zip,加 `-Setup` 再出安装包 exe
@@ -193,8 +193,8 @@ TalosDesk/
     SshPortForward.cs    端口转发:global request + direct-tcpip / forwarded-tcpip 通道
     HeartbeatWatch.cs    探活的判定规则(一个周期探一次,三个周期没回音就判死) —— 纯函数
     ProxyConnector.cs    连路:直连 / SOCKS5 / HTTP CONNECT / 跳板隧道,统一交回一条 HostLink
-    SshPrivateKey.cs     私钥装载(OpenSSH / PEM 格式,含带口令新格式的解密)
-    BCryptPbkdf.cs(.Constants.cs)  bcrypt_pbkdf 与 Blowfish 常量表(移植自 OpenBSD)
+    SshPrivateKey.cs     私钥装载(SSH / PEM 格式,含带口令新格式的解密)
+    BCryptPbkdf.cs(.Constants.cs)  bcrypt_pbkdf 与 Blowfish 常量表(移植自公开实现)
     SshAgent.cs          ssh-agent 客户端(命名管道)
     Umac.cs              UMAC-128(RFC 4418)
   Terminal/
@@ -213,7 +213,7 @@ TalosDesk/
     RemotePane.cs        图形会话窗格:贴帧、把键鼠转成远端事件
     KeyMap.cs            WPF Key → X11 keysym
   Rdp/
-    RdpClient.cs         自研 RDP 客户端:纯 TLS + 自研 MCS + FastPath,不用系统 mstsc
+    RdpClient.cs         自研 RDP 客户端:纯 TLS + 自研 MCS + FastPath,不用系统自带远程桌面
     RdpConnection.cs     TCP → X.224 → TLS 的第一段链路
     RdpNegotiation.cs    X.224 Connection Request/Confirm 与安全层选择
     RdpMcs.cs            MCS(T.125)连接阶段
@@ -257,7 +257,7 @@ TalosDesk/
     DarkTitleBar.cs      标题栏跟随深色(DWM 属性)
   Agent/
     Settings.cs          模型配置(%APPDATA%\TalosDesk\settings.json);接口密钥只存 DPAPI 密文
-    LlmClient.cs         OpenAI 兼容 /chat/completions,只用 System.Text.Json + HttpClient
+    LlmClient.cs         主流模型兼容 /chat/completions,只用 System.Text.Json + HttpClient
     TerminalTools.cs     工具定义与执行
     AgentPanel.xaml(.cs) 右栏对话与命令审批卡片
     SettingsWindow.xaml(.cs)  模型设置窗口
@@ -268,7 +268,7 @@ TalosDesk/
     shot-terminal-rows.ps1  开本机会话、敲一行算式、截两张图,核对逐行重绘后的首帧与增量更新
     shot-forward-reconnect.ps1  起假 SSH 服务端 → 启动转发 → 杀掉服务端 → 再拉起,截断线与恢复三张图
     shot-forward-live.ps1 同上,但真机在 relay 后面:杀掉 relay 就是真断线,截真机的断线与恢复
-    stub_ssh.py          本机假 SSH 服务端(paramiko),网关可冻结/掐断,给探活和重连做验证
+    stub_ssh.py          本机假 SSH 服务端(第三方 SSH 库),网关可冻结/掐断,给探活和重连做验证
     relay.py             本机 TCP 直通转发,真机演练里那个"能杀掉的中间盒"
     test.ps1             跑单元测试(可选 -Filter / -NoBuild)
     build.ps1            发布 + 组装免安装目录 + 压缩
@@ -310,7 +310,7 @@ artifacts\TalosDesk-1.0.0-win-x64\TalosDesk.exe      # 双击或直接调,开发
 临时设备和代理档通过反射塞进单例、用完拿掉,免得验一次就往真实清单里留垃圾。
 
 转发那三项要一个能冻结、能掐断的对端,靠 `tools/stub_ssh.py` 在本机起假 SSH 服务端起;
-需要 python + paramiko,没装就空转算过(和实机测试一个路子),不把整套测试拖成红的。
+需要 python 与一个第三方 SSH 库,没装就空转算过(和实机测试一个路子),不把整套测试拖成红的。
 
 实机验证默认空转 —— 那几项要真的连一台跳板机,设了开关才跑:
 
@@ -364,7 +364,7 @@ Net/Remote/Vnc,918 个类型);UI 胶水层与 JSON 序列化类保留原名 —�
 这两类改名即坏。混淆映射落 `artifacts/obf-out/Mapping.txt`,排错留档不随包分发。
 防护边界实话:改名抬高反编译阅读成本、单文件 bundle 抬高静态分析成本,
 但不防决心破解(无反调试/防篡改/字符串加密,解包后 IL 仍可读);
-要更强得上商业壳(.NET Reactor / VMProtect 一类)。单文件混淆版同样跑
+要更强得上商业壳(加固 / 虚拟化保护一类)。单文件混淆版同样跑
 `verify-t4.ps1 -Exe artifacts\single\TalosDesk.exe` 全量 44 项验收。
 
 ## 验证记录
@@ -381,11 +381,11 @@ Net/Remote/Vnc,918 个类型);UI 胶水层与 JSON 序列化类保留原名 —�
 | 回滚 | 40 行输出后滚 12 行 | `artifacts/desk-12-scroll.png`,历史行颜色保留 |
 | 选区文本 | 日志打印提取结果 | 首行从第 2 列起,跨 5 行,行尾空白裁掉 |
 | 标签与分屏 | 两个标签 + 左右分屏 | `artifacts/desk-15-tabs2.png`,状态栏 54 × 48 |
-| 模型工具闭环 | 本地假 OpenAI 服务 | `artifacts/desk-17-approval.png` / `desk-18-loop.png` |
+| 模型工具闭环 | 本地假模型服务 | `artifacts/desk-17-approval.png` / `desk-18-loop.png` |
 | 免安装运行 | `DOTNET_ROOT` 指向空目录后启动 | 会话正常,`artifacts/desk-19-portable.png` |
 | 安装包 | 跑 setup.exe 后核对目录/快捷方式/注册表 | 257 个文件、版本 1.0.0、卸载项齐全,`artifacts/desk-20-setup.png` |
 | 卸载 | 跑 uninstall.cmd | 目录、快捷方式、注册表项全部清掉 |
-| 端口转发 -L | 建规则 → 启动 → 用 TcpClient 连本机监听端口 | 读到 `SSH-2.0-OpenSSH_9.9`;点停止后该端口立即 refused |
+| 端口转发 -L | 建规则 → 启动 → 用 TcpClient 连本机监听端口 | 读到 `SSH-2.0-<服务端标识>`;点停止后该端口立即 refused |
 | 端口转发 -R | 启动后在服务器侧 `bash /dev/tcp` 连监听端口 | 收到本机目标服务返回的 `TALOS-R-OK`;停止后 `ss` 无监听、连接 refused |
 | 端口转发 -R 动态端口 | 监听端口填 0 | 服务端分配 37459,运行态显示的是实际端口,同样连通 |
 | 端口转发 -R 失败 | 请求服务端已被占用的 22 端口 | 卡片转「启动失败」并写明原因与处置方向,按钮变「重试」,不卡在启动中 |
@@ -396,22 +396,22 @@ Net/Remote/Vnc,918 个类型);UI 胶水层与 JSON 序列化类保留原名 —�
 | SOCKS5 / HTTP 代理 | 本机起会真转发的 SOCKS5 与 HTTP CONNECT,目标 203.0.113.27:22 | SSH 完整握手并执行命令;代理侧收到的目标就是原样地址 |
 | 跳板链成环 | A 经 B、B 经 A(纯数据,不建连) | 建连前就报“跳板链成环了:又回到了「乙」” |
 | 单元测试 | `tools/test.ps1` | 1203 项全过,16 秒;开 `TALOS_LIVE=1` 连真机时 22 秒。其中 3 项起本机假 SSH 服务端,8 项连 203.0.113.27 |
-| 会话录制 / SFTP 多选续传 / 带口令私钥 | `tools/verify-t4.ps1`:免安装版 + paramiko 假服务端(--require-key) | 44 项全过:默认开录不弹框、落盘「标题-时间.log」;「录制到指定文件…」才弹框,改名 t4-custom.log 落盘无误;状态栏明示文件名;Ctrl/Shift 多选、目录递归、多选拖拽都通;杀服务端断在 6.2MB/12MB → 重连点续传 → SHA256 逐字节一致(`artifacts/t4-verify/`) |
+| 会话录制 / SFTP 多选续传 / 带口令私钥 | `tools/verify-t4.ps1`:免安装版 + 第三方 SSH 库假服务端(--require-key) | 44 项全过:默认开录不弹框、落盘「标题-时间.log」;「录制到指定文件…」才弹框,改名 t4-custom.log 落盘无误;状态栏明示文件名;Ctrl/Shift 多选、目录递归、多选拖拽都通;杀服务端断在 6.2MB/12MB → 重连点续传 → SHA256 逐字节一致(`artifacts/t4-verify/`) |
 | 代理档页面 | 启动免安装目录里的 exe → 点「代理档」→ 新建 | 空状态文案与计数正确(`artifacts/ui-proxy-page.png`);类型切到 SOCKS5 时端口自动变 1080(`ui-proxy-socks.png`) |
 | 终端查找 | `tools/shot-term-search.ps1`:开会话、echo 三行、Ctrl+F 找 hello | 计数 1/6(`artifacts/ui-term-search.png`);按两次 Enter 变 3/12,当前高亮跟着走(`ui-term-search-next.png`) |
 | 转发探活 | 假 SSH 服务端 + 冻结网关(两端不报错、字节不再流动) | 心跳判定成立:3 秒后上报「心跳超时:N 秒没有收到任何数据」 |
 | 断线重连 | `tools/shot-forward-reconnect.ps1`:启动 → 杀服务端 → 再拉起 | 卡片「运行中 本机:62118」→「重连中 第 2 次重连 2 秒后重试 · 目标计算机积极拒绝」→ 回到「运行中」且端口仍是 62118(`artifacts/ui-forward-reconnect-{running,reconnecting,recovered}.png`) |
-| 实机 -L 过字节 | 真机 + `LocalForwardCarriesRealBytes`:本机监听端口连服务端的 22 | 读回 `SSH-2.0-OpenSSH_9.9`,不是本机编出来的字符串 |
+| 实机 -L 过字节 | 真机 + `LocalForwardCarriesRealBytes`:本机监听端口连服务端的 22 | 读回 `SSH-2.0-<服务端标识>`,不是本机编出来的字符串 |
 | 实机 -R 过字节 | 真机 + `RemoteForwardReachesLocalTarget`:动态端口 + 服务端侧 `/dev/tcp` 回连本机 echo | 12 字节 `talos-r-mark` 原样带回,走另一条 exec 连接也成立 |
 | 实机心跳 | 真机 + `SilentLinkIsCaughtByHeartbeat`:本机 SOCKS5 冻结(字节不再流动) | 3 秒后上报「心跳超时:N 秒没有收到任何数据」 |
-| 实机断线重连 | `tools/shot-forward-live.ps1`:真机在 relay 后面,杀 relay → 再拉起 | 卡片「运行中 本机:63340」→「重连中 第 2 次重连 2 秒后重试 · 连不上 127.0.0.1:63339」→ 恢复「运行中」,同一个 63340 上重新读到 `SSH-2.0-OpenSSH_9.9`(`artifacts/ui-forward-live-{running,reconnecting,recovered}.png`) |
+| 实机断线重连 | `tools/shot-forward-live.ps1`:真机在 relay 后面,杀 relay → 再拉起 | 卡片「运行中 本机:63340」→「重连中 第 2 次重连 2 秒后重试 · 连不上 127.0.0.1:63339」→ 恢复「运行中」,同一个 63340 上重新读到 `SSH-2.0-<服务端标识>`(`artifacts/ui-forward-live-{running,reconnecting,recovered}.png`) |
 | AVC444v2 协商 | `rdpcheck --framerate <host> … default`(能力集 8.0 + 10.4 / `AVC_THINCLIENT`) | 服务端确认 `version=0x000A0400 flags=0x00000040`,随后全部走 `codec=AVC444v2`,统计里 `H264=N(失败 0)`、`未知命令=0`、`坏报文=0` |
 | AVC444v2 离线解码 | `rdpcheck -c Release run -- --avcbench <码流目录>` | 21 块全解出(失败 0),整条 `TryDecode` **11.3ms/帧**(1472×864,Release),理论上限 88 fps。分环节:MF 解码 7.0ms、NV12→YUV444 1.0ms、YUV444→BGRA 4.3ms |
 | AVC444v2 实机帧率 | `rdpcheck -c Release run -- --framerate … default`(远端画面持续变化时) | 逐秒帧数随画面变化实时波动;**解码耗时平均 11.5ms/帧 → 管线占用 3~6%**,客户端侧上限 87 fps。判定:管线有余裕,帧率受限于服务端发帧节奏,不是我们解得慢 |
 | 两台物理机解码耗时对照 | 同上,分别对 192.0.2.10 与 198.51.100.59 跑 | **11.6ms vs 11.5ms,几乎完全一致** → 解码在本机进行,远端 CPU 不参与,两台机器的解码能力相同。176.59 曾出现的「占用 77%」是用 **Debug 构建**测出来的假象 |
-| 噪点归因(两台物理机) | `rdpcheck --avcshot …` + `--pngstats` + `--avcmatch` | 192.0.2.10 干净(相邻差 3.36、高梯度 2.8%);198.51.100.59 噪点(11.77、26.9%),但**微软自己的 mstsc 在同一台机上也一样**(13.09、30.5%),我们与 mstsc 的逐像素相关 0.977、噪点图案相关 0.980 → 判定:176.59 的噪点是**远端内容/渲染本身**的,不是我们解码器的锅。关掉 H.264 走 CA_PROGRESSIVE 位图路径,噪点依旧(12.49) |
-| 端到端延迟(跟手感) | `rdpcheck -c Release run -- --present <host> …`(鼠标持续画圆,量「发指令→画面有响应」) | 192.0.2.10 与 198.51.100.59 一致:**最小 0ms、中位 8~9ms、P90 15~16ms、最大 18ms**。参考:ToDesk/UU 那种是 30~60ms |
-| 首屏是否整屏呈现 | 同上(看「第一次上屏时的覆盖率」) | 第一次上屏时覆盖 **100.0%** → 画面是**整块一次呈现**,和 mstsc 一样,不是「黑屏上东一块西一块慢慢长满」 |
+| 噪点归因(两台物理机) | `rdpcheck --avcshot …` + `--pngstats` + `--avcmatch` | 192.0.2.10 干净(相邻差 3.36、高梯度 2.8%);198.51.100.59 噪点(11.77、26.9%),但**系统原厂的远程桌面在同一台机上也一样**(13.09、30.5%),我们与它的逐像素相关 0.977、噪点图案相关 0.980 → 判定:176.59 的噪点是**远端内容/渲染本身**的,不是我们解码器的锅。关掉 H.264 走 CA_PROGRESSIVE 位图路径,噪点依旧(12.49) |
+| 端到端延迟(跟手感) | `rdpcheck -c Release run -- --present <host> …`(鼠标持续画圆,量「发指令→画面有响应」) | 192.0.2.10 与 198.51.100.59 一致:**最小 0ms、中位 8~9ms、P90 15~16ms、最大 18ms**。参考:同类远控产品那种是 30~60ms |
+| 首屏是否整屏呈现 | 同上(看「第一次上屏时的覆盖率」) | 第一次上屏时覆盖 **100.0%** → 画面是**整块一次呈现**,和系统自带远程桌面一样,不是「黑屏上东一块西一块慢慢长满」 |
 
 ## 踩过的坑
 
@@ -427,7 +427,7 @@ Net/Remote/Vnc,918 个类型);UI 胶水层与 JSON 序列化类保留原名 —�
   而 `--present` 的覆盖率统计只订阅 `TileReceived` —— 于是量出「贴片到达 0 次、
   覆盖 0.0%」,看着像首屏残缺,其实是**判据失效**。H.264 路径下一帧就是整幅画面,
   该看 `Frame` 事件。现在探针两个都订阅,并按实际路径选分母,
-  首屏覆盖率随即变成 **100%**(整屏一次呈现,和 mstsc 一致)。
+  首屏覆盖率随即变成 **100%**(整屏一次呈现,和系统自带远程桌面一致)。
   教训:看到「0」先问「这个计数器在这条路径上会被触发吗」。
 
 - **帧率是实时指标,不能拿它当固定值判对错**:服务端按「画面有没有变」决定发不发帧,
@@ -446,7 +446,7 @@ Net/Remote/Vnc,918 个类型);UI 胶水层与 JSON 序列化类保留原名 —�
   以及 `FocusManager.FocusedElement` 兜底。
 - **PowerShell 脚本必须存成 UTF-8 带 BOM**:PS 5.1 会把无 BOM 的 UTF-8 当 ANSI 读,
   中文注释能把多行续行符以后的内容吃掉,编译命令静默失败。
-- **IExpress 在本机用不了**:`/N` 连只含两个文件的最小包都产不出来,自解压安装器只能自己写。
+- **系统自带的安装包打包工具在本机用不了**:`/N` 连只含两个文件的最小包都产不出来,自解压安装器只能自己写。
 - **`%~dp0` 结尾带反斜杠**:直接拼进 `rmdir /S /Q "..."` 会把引号转义掉,
   卸载时目录删不掉,要先 `%DEST:~0,-1%` 去掉尾巴。
 - **UTF-8 无 BOM 的 ps1 会被 PS 5.1 按 GBK 解码**:验证脚本里写中文注释会把引号吃掉,
@@ -503,19 +503,19 @@ Net/Remote/Vnc,918 个类型);UI 胶水层与 JSON 序列化类保留原名 —�
   顺带:Go 的 `Encapsulate()` 返回 **(共享密钥, 密文)**,顺序和别的实现相反。
 - **.NET 10 的 `MLKem` 绑在系统 CNG 上**:Windows 10 / Server 2022 直接
   `PlatformNotSupportedException`。用随机字节冒充公钥能过长度检查,但过不了 FIPS 203 的
-  模数检查 —— Go 写的 REALITY 服务端回 `illegal_parameter`,而 BoringSSL 的伪装站点
+  模数检查 —— Go 写的 REALITY 服务端回 `illegal_parameter`,而另一套 TLS 实现的伪装站点
   直接忽略那个混合组、照样回 ServerHello,两端表现相反。纯托管的 BouncyCastle 哪台机器都一样。
 - **TLS 1.3 的 ECDSA 签名是 ASN.1 DER,而 .NET 的 `ECDsa.VerifyData` 默认按 IEEE P1363
   (r‖s 定长拼接)解**:不显式传 `DSASignatureFormat.Rfc3279DerSequence`,P-256 证书的
   CertificateVerify 永远验不过,报错只有一句「签名校验失败」,看不出是格式问题。
   这个坑只在 ECDSA 证书上出现 —— REALITY 那些站点的证书是 RSA,所以一直没暴露;
   换到自签 ECDSA 的 hysteria2 节点才露头。SSH 那边恰好相反(签名就是 r‖s),两处不能照抄。
-- **Clash 的 `fingerprint` 与 hysteria2 的 `pinSHA256` 是同一个值**:叶子证书 **DER 字节**
+- **订阅里的 `fingerprint` 与 hysteria2 的 `pinSHA256` 是同一个值**:叶子证书 **DER 字节**
   的 SHA-256(openssl x509 -fingerprint -sha256),不是公钥指纹。两条订阅里的 hy2 节点
   全都带 `fingerprint`,以前没解析它,于是「证书链不受信任」成了所有 hy2 节点的共同结局 ——
   以为要等用户补 `insecure`,其实是现成的指纹没用上。语义上两套参考实现不一样:
-  hysteria 把 pin 叠加在 `InsecureSkipVerify` 上(必须同时写 insecure=1),mihomo 的
-  `fingerprint` 则是「叶子证书命中即放行、不做额外校验」。订阅主要是 Clash 格式,这里取后者:
+  一派把 pin 叠加在 `InsecureSkipVerify` 上(必须同时写 insecure=1),另一派的
+  `fingerprint` 则是「叶子证书命中即放行、不做额外校验」。订阅以第二种格式为主,这里取后者:
   pin 命中就不再查 CA 链,安全性不降(钉扎比 CA 链更强)。
 - **对端 key update 可能只换载荷密钥、不换包头保护密钥**:RFC 9001 §6 写的是
   `quic ku` 重派 secret 之后 key/iv/hp 三件套一起换,真机上的 Hysteria2 节点却不是 ——

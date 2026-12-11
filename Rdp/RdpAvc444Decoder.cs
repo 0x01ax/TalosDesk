@@ -24,7 +24,7 @@ namespace TalosDesk.Rdp;
 /// 关键布局全在插图里,文字只有一句「interleaving in the chroma subframe for
 /// B4 and B5 on an 8-line basis」。照文字写必然对不上像素。
 /// 所以这里严格按 FreeRDP 的 `general_YUV420CombineToYUV444`
-/// (libfreerdp/primitives/prim_YUV.c)实现 —— 它是 mstsc 之外的成熟实现,
+/// (libfreerdp/primitives/prim_YUV.c)实现 —— 它是系统自带远程桌面之外的成熟实现,
 /// 布局逐条对齐:
 ///   · B1  = 主视图的 Y 平面 → Y444
 ///   · B2/B3 = 主视图的色度(4:2:0 的 U/V)→ 铺满 U444/V444 的 2×2 块

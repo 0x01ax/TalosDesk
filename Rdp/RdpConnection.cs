@@ -191,7 +191,7 @@ public sealed class RdpConnection : IDisposable
                 // 会话票据,同进程里「连上→关掉→再连同一台」时第二次握手会带上票据
                 // 试图恢复,但 RDP 服务端每条连接都建全新密钥上下文、并不认这份缓存:
                 // 双方密钥流错位,服务端回的 CredSSP Type2 直接解不开,表现为偶发的
-                // "The decryption operation failed"(0x80090304)。mstsc 也是每次全新握手。
+                // "The decryption operation failed"(0x80090304)。系统自带远程桌面也是每次全新握手。
                 AllowTlsResume = false,
             });
         }
@@ -271,7 +271,7 @@ public sealed class RdpConnection : IDisposable
         // 头 + 正文合成一个缓冲一次性写:SslStream 每次 Write 会切成独立 TLS 记录。
         // 若把 4 字节 TPKT 头和正文分两次写,就会发出「一条只有头的记录 + 一条正文记录」,
         // Windows RDS 的 MCS 读取要求每个 TPKT PDU 完整落在单条 TLS 记录里,拆开会导致它
-        // 在解析 Connect Initial 时立即断连。参照 FreeRDP/mstsc:整包一次发。
+        // 在解析 Connect Initial 时立即断连。参照 FreeRDP/系统自带远程桌面:整包一次发。
         var packet = new byte[total];
         packet[0] = 0x03;
         packet[1] = 0x00;

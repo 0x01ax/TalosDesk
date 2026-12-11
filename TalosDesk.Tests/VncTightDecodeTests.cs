@@ -79,7 +79,7 @@ public class VncTightDecodeTests
     [Fact]
     public void TightVncFillRectsStayAlignedAcrossWholeFirstUpdate()
     {
-        // 192.0.2.10 的 TightVNC 首个更新是 13×15=195 个 128×64 Fill。
+        // 192.0.2.10 的 VNC 服务端首个更新是 13×15=195 个 128×64 Fill。
         // 每个矩形恰好 16 字节;0x80 若被误当成 Basic,第二块起就会错位。
         var script = new List<byte> { 0, 0, 0, 195 };
         for (var row = 0; row < 15; row++)

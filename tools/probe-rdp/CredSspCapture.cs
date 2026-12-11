@@ -10,7 +10,7 @@ namespace RdpProbe;
 
 /// <summary>
 /// 金标准采集台:直接驱动系统 credssp.dll(SSPI 的 "CredSSP" 包),
-/// 让它像真实 mstsc 一样,把每一步完整的 TSRequest(不透明令牌)吐出来。
+/// 让它像真实系统自带远程桌面一样,把每一步完整的 TSRequest(不透明令牌)吐出来。
 /// 我们的手拼报文卡在服务端对客户端收尾令牌恒回 SEC_E_INVALID_TOKEN,
 /// 而系统 SSPI 参照(sspi/sspi2)自己在 pubKeyAuth 也过不去 —— 手里没有「已知正确」的
 /// 客户端字节可对拍。这里用 Windows 官方 CredSSP 客户端跑出逐字节的 TSRequest 标本,

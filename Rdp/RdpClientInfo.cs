@@ -83,7 +83,7 @@ public static class RdpClientInfo
     private static byte[] ExtendedInfo(string clientAddress, uint performanceFlags)
     {
         var addressBytes = Unicode(clientAddress);
-        // clientDir 规范上是「客户端 Windows 目录(mstsc.exe 所在路径)」,mstsc 一定会填。
+        // clientDir 规范上是「客户端 Windows 目录(系统远程桌面程序所在路径)」,系统自带远程桌面一定会填。
         // 以前报空串:服务端拿它去拼驱动器映射的卷标路径(\\tsclient\<目录名>),
         // 空串会让拼接结果退化成\\tsclient\,整条剪贴板/重定向初始化走进我们没测过的分支。
         var dirBytes = Unicode(System.IO.Path.GetDirectoryName(Environment.GetFolderPath(
@@ -106,7 +106,7 @@ public static class RdpClientInfo
     }
 
     /// <summary>
-    /// 客户端操作系统的构建号:mstsc 填的就是本机 build。注册表里那个才是真 build
+    /// 客户端操作系统的构建号:系统自带远程桌面填的就是本机 build。注册表里那个才是真 build
     /// (Environment.OSVersion 没清单时会停在 6.2.9200);都拿不到就按 19045 报,
     /// 别报 0 —— 0 会被服务端当远古客户端。
     /// </summary>

@@ -121,7 +121,7 @@ public class RdpChannelTests
     [Fact]
     public void ShowProtocolAddsTheBitToEveryChunk()
     {
-        // 真 mstsc 的 cliprdr 帧 flags 是 0x13(FIRST|LAST|SHOW_PROTOCOL),因为它在 CS_NET 里
+        // 真实的系统自带远程桌面的 cliprdr 帧 flags 是 0x13(FIRST|LAST|SHOW_PROTOCOL),因为它在 CS_NET 里
         // 声明了 CHANNEL_OPTION_SHOW_PROTOCOL。我们声明了却只发 0x03,服务端的 rdpclip 就把
         // 8 字节通道头当正文读、整条丢掉 —— 2026-11 真机对出来的根因。
         var chunks = RdpChannelChunker.Split([0xAA, 0xBB], 1600, showProtocol: true);
@@ -144,7 +144,7 @@ public class RdpChannelTests
     [Fact]
     public void ChannelDeclarationsMatchWhatMstscSends()
     {
-        // 四个值照真 mstsc 的 CS_NET 抄;只有 cliprdr 含 SHOW_PROTOCOL(0x00200000)。
+        // 四个值照真实的系统自带远程桌面的 CS_NET 抄;只有 cliprdr 含 SHOW_PROTOCOL(0x00200000)。
         Assert.Equal(0x80800000u, RdpMcs.DeclaredChannelOptions(RdpMcs.RdpdrChannelName));
         Assert.Equal(0xC0A00000u, RdpMcs.DeclaredChannelOptions(RdpMcs.CliprdrChannelName));
         Assert.Equal(0xC0000000u, RdpMcs.DeclaredChannelOptions("rdpsnd"));
@@ -210,7 +210,7 @@ public class RdpChannelTests
     public void TempDirectoryIsTheSpecFixed520ByteBlock()
     {
         // 规范 2.2.2.2.3.1 的 wszTempDir 是「520-byte block」,没用的位子补 NUL,
-        // 所以 DataLength 恒为 520 —— mstsc/FreeRDP 都这么发。上一轮改成精确长度是改错了。
+        // 所以 DataLength 恒为 520 —— 系统自带远程桌面/FreeRDP 都这么发。上一轮改成精确长度是改错了。
         var pdu = RdpCliprdr.BuildTempDirectory(@"C:\Temp\");
 
         Assert.Equal(0x0006, pdu[0] | (pdu[1] << 8));                      // CB_TEMP_DIRECTORY
@@ -248,7 +248,7 @@ public class RdpChannelTests
 
         // 短格式名的摆法(MS-RDPECLIP 2.2.5.1.2.1):正文**没有条数字段**,就是
         // 每条 [id(4) + 名字(定长 32)] 紧挨着排到 dataLen 用完。
-        // 曾经在开头缀过一个 count(4),2026-11 拿真 mstsc 经代理的报文对出来没有这个字段 ——
+        // 曾经在开头缀过一个 count(4),2026-11 拿真实的系统自带远程桌面经代理的报文对出来没有这个字段 ——
         // 多那 4 字节会让 rdpclip 把第一条的 id(0xD)读成「共 13 条」,整张表错位,两个方向全哑。
         Assert.Equal(new byte[]
         {

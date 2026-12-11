@@ -667,7 +667,7 @@ public sealed class RdpGfxRenderer
     /// 【为什么单独一个解码器】CA_PROGRESSIVE(RemoteFX 渐进)是「每轮量化重发一遍」,
     /// 实测同机只有 9~11 fps —— 因为画面没变的地方服务端也要反复重传。
     /// H.264 是帧间编码,只传变化的部分,同机能到 30fps 以上。
-    /// 这就是 ToDesk 那种手感的技术底座。
+    /// 这就是同类远控那种手感的技术底座。
     ///
     /// 【尺寸从哪来】AVC420 的 destRect 是「包围盒」而不是精确矩形 ——
     /// 规范 2.2.2.1 明确说:当 codecId 是 AVC420/AVC444/AVC444V2 时,

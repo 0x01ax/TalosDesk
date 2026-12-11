@@ -18,7 +18,7 @@ public static class RdpDynamicChannel
     /// <summary>显示器布局通道名。服务端主动发起创建,客户端只能答应或拒绝。</summary>
     public const string DisplayControlChannelName = "Microsoft::Windows::RDS::DisplayControl";
 
-    /// <summary>创建应答里表示「没这个通道」的状态码(和 mstsc 一致)。</summary>
+    /// <summary>创建应答里表示「没这个通道」的状态码(和系统自带远程桌面一致)。</summary>
     public const uint StatusNotFound = 0xC0000225;
 
     /// <summary>建通道:服务端发请求、客户端回应答,两边用同一个命令码,靠谁发的区分。</summary>

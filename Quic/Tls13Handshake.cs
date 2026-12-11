@@ -22,7 +22,7 @@ public sealed class Tls13Options
     public bool AllowInsecure { get; init; }
 
     /// <summary>
-    /// 叶子证书 DER 的 SHA-256(Hysteria2 的 pinSHA256 / Clash 的 fingerprint,
+    /// 叶子证书 DER 的 SHA-256(Hysteria2 的 pinSHA256 / 代理配置里的 fingerprint,
     /// 两者是同一个值:openssl x509 -fingerprint -sha256)。
     /// 非空就必须命中,命中后不再查 CA 链。
     /// </summary>
@@ -437,9 +437,9 @@ public sealed class Tls13Handshake
 
         // 钉扎与链校验的关系(这里与 hysteria 的写法有一处有意的差别):
         // hysteria 把 pin 装在 VerifyPeerCertificate 里、InsecureSkipVerify 另算,
-        // 所以自签服务器必须 insecure=1 + pinSHA256 一起写。而 Clash/mihomo 的
+        // 所以自签服务器必须 insecure=1 + pinSHA256 一起写。而另一派的
         // fingerprint 是「叶子证书指纹命中即放行,不做额外校验」——同一个哈希值,
-        // 两套叠加方式。订阅主要是 Clash 格式,这里取后者:pin 命中就不查链。
+        // 两套叠加方式。订阅主要是代理配置格式,这里取后者:pin 命中就不查链。
         // 安全性不降:钉扎本身就比 CA 链更强,链只是「不知道信哪张时的退而求其次」。
         if (_options.PinnedCertificateSha256 is { Length: > 0 } pin)
         {

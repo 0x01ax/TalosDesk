@@ -560,7 +560,7 @@ public partial class MainWindow : Window
     private void NewHost() => EditDevice(null);
 
     /// <summary>
-    /// 导入本机其它客户端(PuTTY / MobaXterm / Xshell / OpenSSH)里的会话。
+    /// 导入本机其它客户端里的会话。
     /// 导进来的主机和手填的一样:连上之后照样会被识别、归组。
     /// </summary>
     private void ImportHosts()
@@ -761,7 +761,7 @@ public partial class MainWindow : Window
             "关于 TalosDesk", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
-    // ---- Xshell 式外壳:菜单栏 / 工具栏 ----
+    // ---- 主流客户端式外壳:菜单栏 / 工具栏 ----
 
     /// <summary>
     /// 工作区页面的清单:工具种类 ↔ 页面。
@@ -2210,7 +2210,7 @@ public partial class MainWindow : Window
     /// <summary>
     /// 设备对话框的公共后半段:落盘、刷树。
     /// 点了「保存并连接」就紧接着连 —— 刚填的密码直接传过去,
-    /// 不再问第二次(Xshell 式一步到位)。
+    /// 不再问第二次(主流客户端式一步到位)。
     /// </summary>
     private void RunDeviceDialog(DeviceDialog dialog)
     {
@@ -2867,7 +2867,7 @@ public partial class MainWindow : Window
 
         var chip = new Border
         {
-            // Xshell 式直角标签:选中的那个用内容区底色 + 三边描边,
+            // 主流客户端式直角标签:选中的那个用内容区底色 + 三边描边,
             // 像从标签条里「凸」出来接住下面的画面;没选中的平躺透明。
             CornerRadius = new CornerRadius(0),
             Padding = new Thickness(10, 0, 6, 0),
@@ -2907,7 +2907,7 @@ public partial class MainWindow : Window
     /// 让一组能接住拖过来的标签。
     ///
     /// 落点在标签条上就换组;落在显示区上就换组并切过去 ——
-    /// 后者是 Xshell 的习惯:把标签甩到某块屏幕中央,那块屏就显示它。
+    /// 后者是主流客户端的习惯:把标签甩到某块屏幕中央,那块屏就显示它。
     /// </summary>
     private void AttachGroupDrop(TabGroup group)
     {

@@ -15,7 +15,7 @@ namespace TalosDesk.Net;
 /// telnet 只会得到 CommandNotFoundException。应用自己带着完整的 Telnet 协议栈
 /// (TelnetSession),于是给本机 PowerShell 注入一段启动脚本,装上 telnet 命令:
 /// 敲下去通过命名管道把命令送回主窗口,主窗口开一个 Telnet 会话标签 ——
-/// 跟 Xshell 本地提示符敲 telnet 开session 一个手感,也不依赖用户机器的系统功能。
+/// 跟主流客户端本地提示符敲 telnet 开session 一个手感,也不依赖用户机器的系统功能。
 ///
 /// 【为什么是命名管道】
 /// shell 是应用的子进程,子进程跟父窗口说话最轻的就是本地管道:

@@ -34,7 +34,7 @@ public static class RdpMcs
     /// 服务端 Connect Response 只回一串通道号,顺序与这里的声明顺序一致 ——
     /// 所以「名字 → 通道号」靠下标对:StaticChannels 的下标就是 VirtualChannels 的下标。
     ///
-    /// 四个选项值都照真 mstsc 的 CS_NET 抄:rdpdr 0x80800000、cliprdr 0xC0A00000、
+    /// 四个选项值都照真实的系统自带远程桌面的 CS_NET 抄:rdpdr 0x80800000、cliprdr 0xC0A00000、
     /// rdpsnd 0xC0000000、drdynvc 0xC0800000。只有 cliprdr 含 CHANNEL_OPTION_SHOW_PROTOCOL
     /// (0x00200000),它的通道帧 flags 也就只有它带 0x10。
     /// </summary>
@@ -276,7 +276,7 @@ public static class RdpMcs
 
         // 诊断开关(定义在 RdpDiagnostics):抹掉 cliprdr 声明里的某一位再报,用来做逐位 A/B。
         //
-        // SHOW_PROTOCOL(0x00200000):真 mstsc 对 cliprdr 声明了它,而且每一片出站帧都带 0x10;
+        // SHOW_PROTOCOL(0x00200000):真实的系统自带远程桌面对 cliprdr 声明了它,而且每一片出站帧都带 0x10;
         //   它没有声明这一位的 rdpdr/drdynvc 发的就是 0x03。以前这里把它误记成 PERSISTENT。
         // ENCRYPT_RDP(0x40000000):要求这条通道的数据用 RDP 安全层加密。我们走的是
         //   TLS/NLA,所有通道数据都是明文发出去的;而唯一双向可用的 rdpdr 恰好是

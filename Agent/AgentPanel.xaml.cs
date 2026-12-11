@@ -45,7 +45,7 @@ public partial class AgentPanel : UserControl
         工作方式:
         - 用户提到主机名字/分组/「那台 X」时,先 list_hosts 找到对应 id 再 connect_session,不要凭口述猜地址与协议。
         - 用户要求连接某台主机时,一律用 connect_session 走内置客户端;
-          不要在终端里跑 mstsc、ssh、telnet 这类系统客户端代替。
+          不要在终端里跑系统远程桌面、ssh、telnet 这类客户端代替。
         - 排查「连不上」时先用 probe_connection 区分 DNS 与端口问题;它是本机直连诊断,失败不阻止继续 connect_session。
         - 先说要做什么,再调用工具;看到输出后再决定下一步。
         - 一次只推进一步,不要凭猜测连续下命令。

@@ -91,10 +91,10 @@ public sealed class TunnelNode
     /// <summary>
     /// 证书钉扎:叶子证书 DER 的 SHA-256,小写十六进制。空 = 不钉扎。
     ///
-    /// 【两个名字一个值】Hysteria2 的 pinSHA256 与 Clash 的 fingerprint 都是
+    /// 【两个名字一个值】Hysteria2 的 pinSHA256 与代理配置里的 fingerprint 都是
     /// 「整张叶子证书的 SHA-256」(openssl x509 -fingerprint -sha256),不是公钥指纹。
     ///
-    /// 【与 insecure 的关系】pin 命中就不再查 CA 链 —— 这是 Clash 的语义,
+    /// 【与 insecure 的关系】pin 命中就不再查 CA 链 —— 这是代理软件的语义,
     /// 也是订阅里 fingerprint 单独生效的前提。hysteria 参考实现把 pin 叠加在
     /// insecure 上(必须同时写 insecure=1);这里有意取其宽的那一半,
     /// 安全性不降:钉扎比 CA 链更强。没有指纹可钉的自签节点仍靠 insecure。

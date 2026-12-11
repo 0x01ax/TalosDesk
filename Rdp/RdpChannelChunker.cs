@@ -14,7 +14,7 @@ namespace TalosDesk.Rdp;
 /// 广告的能力集定,但我们没广告虚拟通道能力集,它按默认 1600 拆 —— 收的一侧无所谓,
 /// 重组器按 FIRST..LAST 攒,来多大一片都接得住。
 ///
-/// SHOW_PROTOCOL(0x10)这一位是拿真 mstsc 的报文对出来的:它在 CS_NET 里给 cliprdr 声明的是
+/// SHOW_PROTOCOL(0x10)这一位是拿真实的系统自带远程桌面的报文对出来的:它在 CS_NET 里给 cliprdr 声明的是
 /// <c>0xC0A00000</c>(含 CHANNEL_OPTION_SHOW_PROTOCOL 0x00200000),发出来的每一片 cliprdr 帧
 /// 的 flags 都是 <b>0x13</b>(FIRST|LAST|SHOW_PROTOCOL);而 rdpdr/drdynvc 声明里没有这一位,
 /// 它们发出来就是 0x03。我们过去声明了却从不打这一位,结果服务端能写给我们、我们发过去的

@@ -14,7 +14,7 @@ namespace TalosDesk.Tunnel;
 ///
 /// 【为什么要它】Windows 10 的 Schannel 没有可用的 TLS 1.3 客户端,而不少机场的
 /// 伪装站点只谈 TLS 1.3 —— 此时 <see cref="System.Net.Security.SslStream"/> 只会吐
-/// 「要求的函数不受支持」或收到服务端的 ProtocolVersion alert。Clash 们能连,
+/// 「要求的函数不受支持」或收到服务端的 ProtocolVersion alert。主流代理软件能连,
 /// 正是因为它们自带 TLS 实现,不依赖系统栈。
 ///
 /// 【它是唯一路径】隧道层不再碰系统 TLS:Win7/8/10 到 11 跑的是同一套代码,
