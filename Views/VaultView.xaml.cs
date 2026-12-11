@@ -57,6 +57,14 @@ public partial class VaultView : UserControl
     /// 设备清单变了。外部据此重建左树的主机组。
     /// </summary>
     public event Action? HostsChanged;
+
+    /// <summary>
+    /// 页面右上角的「关闭」被点了。
+    ///
+    /// 工具页是整块内容区,关掉之后退到哪里(会话画面)不归视图管 ——
+    /// 这里只把「用户要关这一页」这个意图报出去。
+    /// </summary>
+    public event Action? CloseRequested;
     public VaultView()
     {
         InitializeComponent();
@@ -243,8 +251,47 @@ public partial class VaultView : UserControl
             right.Children.Add(BuildPrimaryButton("新建代理", "IconPlus", AddProxy));
         }
 
+        // 关闭常驻在右端最后一位:日志/密钥这类随手翻开看一眼的页,看完能原地合上。
+        right.Children.Add(BuildCloseButton());
+
         ToolbarHost.Children.Add(left);
         ToolbarHost.Children.Add(right);
+    }
+
+    /// <summary>
+    /// 页面右上角的「关闭」。
+    ///
+    /// 【为什么工具页必须有它】
+    /// 工具页盖满整块内容区,会话随之下沉到看不见的地方 ——
+    /// 没有这个口子,用户只能去左树点一个会话来「绕出去」,
+    /// 看起来就是「这一页打开了关不掉」。
+    /// </summary>
+    private Button BuildCloseButton()
+    {
+        var icon = new Path
+        {
+            Style = (Style)FindResource("GlyphFit"),
+            Width = 12,
+            Height = 12,
+            // Path 的 Fill 默认是黑的,不置空会被填成黑块。
+            Fill = Brushes.Transparent,
+        };
+        icon.SetResourceReference(Path.DataProperty, "IconX");
+
+        var button = new Button
+        {
+            Style = (Style)FindResource("ToolbarIcon"),
+            Content = icon,
+            Margin = new Thickness(8, 0, -4, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        icon.SetBinding(Shape.StrokeProperty,
+            new Binding(nameof(Control.Foreground)) { Source = button });
+
+        button.ToolTip = "关闭";
+        AutomationProperties.SetName(button, "关闭");
+        button.Click += (_, _) => CloseRequested?.Invoke();
+        return button;
     }
 
     private static string SystemProxyLabel() =>

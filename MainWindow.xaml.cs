@@ -218,6 +218,10 @@ public partial class MainWindow : Window
         // 主机的连接、新建、编辑、删除全部由左树发起(见下面 Tree.Host* 的接线)。
         VaultViewHost.HostsChanged += RebuildTree;
 
+        // 工具页右上角的「关闭」:退回去会话画面。
+        // 页眉上的 × 与 Ctrl+W 走同一条(见 CloseCurrent)。
+        VaultViewHost.CloseRequested += ClosePage;
+
         // 左树:点哪项右边的内容区就换什么;双击主机直接连。
         Tree.SelectionChanged += OnTreeSelectionChanged;
         Tree.HostActivated += device => ConnectDevice(device);
@@ -1542,7 +1546,7 @@ public partial class MainWindow : Window
         _shortcutMap = new Dictionary<Key, List<(ModifierKeys Mods, Action Action)>>();
 
         Bind("tab.new", () => NewTab("powershell"));
-        Bind("tab.close", CloseActiveTab);
+        Bind("tab.close", CloseCurrent);
         Bind("tab.next", () => CycleTab(1));
         Bind("tab.prev", () => CycleTab(-1));
         Bind("tab.detach", ToggleDetachActive);
@@ -1682,6 +1686,46 @@ public partial class MainWindow : Window
     {
         if (_active is { } tab)
             CloseTab(tab);
+    }
+
+    /// <summary>
+    /// 「关闭」这一个动作:关的是眼前这一页。
+    ///
+    /// 【为什么先关页】
+    /// 工具页(日志/密钥/…)盖满内容区时,当前标签在屏幕上是看不见的。
+    /// 这时候拿 Ctrl+W 去关那个看不见的会话,是替用户做了一个他没看见的决定 ——
+    /// 关掉的应该是眼前这一页。
+    /// </summary>
+    private void CloseCurrent()
+    {
+        if (_view != AppViewKind.Terminal)
+            ClosePage();
+        else
+            CloseActiveTab();
+    }
+
+    /// <summary>
+    /// 关掉工具页 / 文件传输页:退回会话画面。
+    ///
+    /// 【退到哪一面】
+    /// 回到刚才那个会话 —— 标签一直还在,只是被盖住了;一个会话都没有时
+    /// 才落到空画面,那里有新建入口。
+    /// </summary>
+    private void ClosePage()
+    {
+        var tab = _active is { } active && !_detached.ContainsKey(active)
+            ? active
+            : _tabs.FirstOrDefault(t => !_detached.ContainsKey(t));
+
+        if (tab is not null)
+        {
+            // ActivateTab 自己会切视图,顺带把键盘焦点还给终端 ——
+            // 否则关掉页之后敲字没地方去。
+            ActivateTab(tab);
+            return;
+        }
+
+        ShowView(AppViewKind.Terminal);
     }
 
     /// <summary>在标签之间循环。delta 是方向。</summary>
