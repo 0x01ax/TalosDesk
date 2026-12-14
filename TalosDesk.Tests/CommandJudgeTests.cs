@@ -101,6 +101,23 @@ public class CommandJudgeTests
     public void QueryShapedCommandsHaveNoHardWriteSignal(string command) =>
         Assert.False(ApprovalPolicy.HasHardWriteSignal(command));
 
+    [Theory]
+    [InlineData("du -sh /var/log/* 2>/dev/null | sort -rh | head -8")]
+    [InlineData("systemctl status nginx >/dev/null 2>&1")]
+    [InlineData("some-unknown-tool --run &>/dev/null")]
+    [InlineData("some-unknown-tool 2>&-")]
+    [InlineData("some-unknown-tool 2>nul")]
+    public void DiscardRedirectsAreNotWriteSignals(string command) =>
+        Assert.False(ApprovalPolicy.HasHardWriteSignal(command));
+
+    [Theory]
+    [InlineData("echo x > /tmp/a")]
+    [InlineData("cat a 2> err.log")]
+    [InlineData("cmd &> out.txt")]
+    [InlineData("cmd >")]
+    public void FileRedirectsStayHardWriteSignals(string command) =>
+        Assert.True(ApprovalPolicy.HasHardWriteSignal(command));
+
     // ---- 会话级缓存 ----
 
     [Fact]

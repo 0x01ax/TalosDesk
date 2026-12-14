@@ -20,7 +20,8 @@ public sealed record CommandVerdict(string Class, string Reason)
 /// fail2ban-client status 这类不在名单里的查询不再一律弹确认。
 ///
 /// 安全信封:裁判的「只读」判定只有在本地硬规则(HasHardWriteSignal)
-/// 也认为没有写信号时才生效;带重定向/写开关/危险模式的命令裁判说了也不算。
+/// 也认为没有写信号时才采信;带写重定向/写开关/命令替换的命令裁判照样判,
+/// 但判「只读」不自动放行,回落人工确认;判「可逆写/不可逆」照常按档位走。
 /// 超时/限流/解析失败一律回落人工确认,绝不猜着放行。
 /// </summary>
 public static class CommandJudge

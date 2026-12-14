@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace TalosDesk.Agent;
@@ -268,15 +269,18 @@ public static class ApprovalPolicy
     }
 
     /// <summary>
-    /// 硬写信号「信封」:重定向/命令替换/反引号、任一段的写开关、危险模式。
-    /// 模型裁判的放行只在这个信封内生效 —— 裁判说只读但带硬信号,一律不信。
+    /// 硬写信号「信封」:写文件的重定向、命令替换/反引号、任一段的写开关、危险模式。
+    /// 丢输出的重定向(2&gt;/dev/null、2&gt;&amp;1)不算信号 —— 它们不写任何文件。
+    /// 带硬信号的命令模型裁判照样可以判,但判「只读」不采信(见 AgentPanel.Chat.cs)。
     /// </summary>
     public static bool HasHardWriteSignal(string command)
     {
         var text = command.Trim();
         if (text.Length == 0)
             return true;
-        if (text.Contains('>') || text.Contains('`') || text.Contains("$("))
+        if (text.Contains('`') || text.Contains("$("))
+            return true;
+        if (!RedirectsAreHarmless(text))
             return true;
         if (IsDangerous(text))
             return true;
@@ -286,16 +290,97 @@ public static class ApprovalPolicy
         return false;
     }
 
-    /// <summary>管道/连接分段,剥掉 sudo 前缀(sudo 本身不读不写,看它包的那条)。</summary>
-    private static IEnumerable<string> Segments(string text)
+    /// <summary>
+    /// 扫一遍命令里的 &gt;:全部是丢弃到空设备(/dev/null、NUL)或 fd 复制/关闭
+    /// (2&gt;&amp;1、&gt;&amp;2、2&gt;&amp;-)就算无害;只要有一个重定向到真实文件就返回 false。
+    /// </summary>
+    private static bool RedirectsAreHarmless(string text)
     {
-        foreach (var segment in text.Split(new[] { "&&", "||", ";", "|" }, StringSplitOptions.RemoveEmptyEntries))
+        for (var i = 0; i < text.Length; i++)
         {
-            var part = segment.Trim();
+            if (text[i] != '>')
+                continue;
+            var j = i + 1;
+            // fd 复制/关闭:>&1、2>&1、2>&-。
+            if (j < text.Length && text[j] == '&')
+            {
+                j++;
+                if (j >= text.Length || (text[j] != '-' && !char.IsDigit(text[j])))
+                    return false;
+                while (j < text.Length && char.IsDigit(text[j]))
+                    j++;
+                i = j - 1;
+                continue;
+            }
+            // 追加重定向按同样规则只看目标。
+            if (j < text.Length && text[j] == '>')
+                j++;
+            while (j < text.Length && char.IsWhiteSpace(text[j]))
+                j++;
+            var start = j;
+            while (j < text.Length && !char.IsWhiteSpace(text[j]) && ";|&<>".IndexOf(text[j]) < 0)
+                j++;
+            if (!IsNullSink(text[start..j]))
+                return false;
+            i = j - 1;
+        }
+        return true;
+    }
+
+    private static bool IsNullSink(string target)
+    {
+        var trimmed = target.Trim().Trim('"', '\'');
+        return trimmed.Equals("/dev/null", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("nul", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 管道/连接分段,剥掉 sudo 前缀(sudo 本身不读不写,看它包的那条)。
+    /// 引号里的 | ; &amp;&amp; 是参数不是分隔符(grep -E "^(Storage|SystemMaxUse)" ...),不切。
+    /// </summary>
+    private static List<string> Segments(string text)
+    {
+        var parts = new List<string>();
+        var sb = new StringBuilder();
+        char quote = '\0';
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (quote != '\0')
+            {
+                sb.Append(c);
+                if (c == quote)
+                    quote = '\0';
+                continue;
+            }
+            if (c is '\'' or '"')
+            {
+                quote = c;
+                sb.Append(c);
+                continue;
+            }
+            var isSep = c is ';' or '|' or '\n'
+                || (c == '&' && i + 1 < text.Length && text[i + 1] == '&');
+            if (!isSep)
+            {
+                sb.Append(c);
+                continue;
+            }
+            if (c == '&')
+                i++; // 吃掉 && 的第二个 &
+            Flush();
+        }
+        Flush();
+        return parts;
+
+        void Flush()
+        {
+            var part = sb.ToString().Trim();
+            sb.Clear();
             if (part.StartsWith("sudo ", StringComparison.OrdinalIgnoreCase))
                 part = part["sudo ".Length..].Trim();
             if (part.Length > 0)
-                yield return part;
+                parts.Add(part);
         }
     }
 

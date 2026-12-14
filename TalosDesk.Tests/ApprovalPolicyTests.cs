@@ -192,6 +192,10 @@ public class ApprovalPolicyTests
     // Linux 排查常见的文本管道:每段都只读 stdin/stdout。
     [InlineData("lastb | head -30")]
     [InlineData("lastb | wc -l")]
+    // 丢输出的重定向不算写信号;引号里的竖线是正则不是管道。
+    [InlineData("du -sh /var/log/* 2>/dev/null | sort -rh | head -8; echo ---; ls -lh /var/log/messages* /var/log/secure* 2>/dev/null | head; echo ---; grep -E \"^(Storage|SystemMaxUse|MaxRetentionSec)\" /etc/systemd/journald.conf")]
+    [InlineData("systemctl status nginx 2>/dev/null")]
+    [InlineData("grep -E \"^(error|warn)\" app.log")]
     [InlineData("lastb | awk '{print $1}' | sort | uniq -c | sort -rn | head -10")]
     [InlineData("echo \"=== 失败登录总数 ===\"; lastb | wc -l")]
     [InlineData("cat /var/log/auth.log | grep Failed | awk '{print $11}' | sort | uniq -c")]
@@ -228,6 +232,7 @@ public class ApprovalPolicyTests
     [InlineData("rm file")]
     [InlineData("systemctl restart nginx")]
     [InlineData("ls > out.txt")]
+    [InlineData("ls 2> err.log")]
     [InlineData("cat a >> b")]
     [InlineData("echo `whoami`")]
     [InlineData("echo $(id)")]

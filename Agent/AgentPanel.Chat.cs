@@ -538,26 +538,23 @@ public partial class AgentPanel : UserControl
                             && mode == ApprovalMode.Smart && call.Function.Name == "run_command")
                         {
                             // 白名单认不出的命令交裁判看语义:只读与可逆写放行,只留不可逆给人。
-                            // 带重定向/写开关的命令裁判说了不算(信封原则),仍动人。
-                            if (ApprovalPolicy.HasHardWriteSignal(payload ?? ""))
+                            // 带写重定向/写开关/命令替换的命令本地没法定死,但不再一律动人 ——
+                            // 照样问裁判;只是此时不采信「只读」(信封原则),判只读仍要人确认。
+                            var hard = ApprovalPolicy.HasHardWriteSignal(payload ?? "");
+                            var verdict = await JudgeCachedAsync(payload ?? "", judgeContext, client, ct);
+                            if (verdict is not null && !verdict.IsDestructive && !(hard && verdict.IsReadOnly))
                             {
-                                plan.NeedsHuman = true;
-                                plan.JudgeReason = "含重定向或写开关,无法自动判定";
+                                plan.JudgeNote = (verdict.IsReadOnly ? "只读" : "可逆")
+                                    + (verdict.Reason.Length > 0 ? ": " + verdict.Reason : "");
+                                _grantedThisTurn.Add(key);
                             }
                             else
                             {
-                                var verdict = await JudgeCachedAsync(payload ?? "", judgeContext, client, ct);
-                                if (verdict is not null && !verdict.IsDestructive)
-                                {
-                                    plan.JudgeNote = (verdict.IsReadOnly ? "只读" : "可逆")
-                                        + (verdict.Reason.Length > 0 ? ": " + verdict.Reason : "");
-                                    _grantedThisTurn.Add(key);
-                                }
-                                else
-                                {
-                                    plan.NeedsHuman = true;
-                                    plan.JudgeReason = verdict?.Reason ?? "裁判未返回判定,按人工确认";
-                                }
+                                plan.NeedsHuman = true;
+                                plan.JudgeReason = verdict is null ? "裁判未返回判定,按人工确认"
+                                    : hard && verdict.IsReadOnly ? "含重定向或写开关,模型判只读仍需人工确认"
+                                    : verdict.Reason.Length > 0 ? verdict.Reason
+                                    : "模型判为不可逆操作";
                             }
                         }
                         // 其余:可逆的界面/文件/连接操作。智能与自动档直接放行。
