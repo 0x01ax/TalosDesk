@@ -141,6 +141,26 @@ public sealed class VtScreen
     private int _savedX;
     private int _savedY;
 
+    // ---- 滚动区(DECSTBM ␛[r)----
+    //
+    // vim/less/top 会把上下边界设成「正文区」,让滚屏不碰状态栏。
+    // 不认这条命令时它们照样发,结果就是滚屏把状态栏一起推走,画面看着像花屏。
+    // 默认整屏,所以没设过边界的程序行为与以前完全一致。
+    private int _scrollTop;
+    private int _scrollBottom;
+
+    /// <summary>DECAWM(?7):关掉时写到最后一列不换行,停在原格覆盖。</summary>
+    private bool _autowrap = true;
+
+    // ---- 字符集(␛( 0 = DEC 特殊图形集)----
+    //
+    // ncurses 在 TERM=xterm-256color 下画边框走的是这套「借 ASCII 画线」的老约定:
+    // ␛(0 之后 lqqk 就是 ┌──┐。不认它,apt/dialog/mc 的边框全变成一串字母。
+    private char _charsetSlot;
+    private bool _g0Graphics;
+    private bool _g1Graphics;
+    private bool _shiftOut;
+
     public int Revision { get; private set; }
 
     public int Cols => _cols;
@@ -209,6 +229,7 @@ public sealed class VtScreen
         _cols = Math.Max(2, cols);
         _rows = Math.Max(2, rows);
         _cells = NewGrid(_cols * _rows);
+        _scrollBottom = _rows - 1;
     }
 
     private static Cell[] NewGrid(int count)
@@ -243,6 +264,9 @@ public sealed class VtScreen
         _cells = next;
         _cols = cols;
         _rows = rows;
+        // 尺寸一变,旧边界可能比新屏还高,一律恢复整屏 —— 否则滚屏会写到格子外面。
+        _scrollTop = 0;
+        _scrollBottom = rows - 1;
         _x = Math.Clamp(_x, 0, cols - 1);
         _y = Math.Clamp(_y, 0, rows - 1);
         Revision++;
@@ -260,6 +284,12 @@ public sealed class VtScreen
         MouseAnyMove = false;
         MouseSgr = false;
         CursorShape = 0;
+        _autowrap = true;
+        _scrollTop = 0;
+        _scrollBottom = _rows - 1;
+        _g0Graphics = false;
+        _g1Graphics = false;
+        _shiftOut = false;
         Array.Fill(_cells, Cell.Blank);
         _x = 0;
         _y = 0;
@@ -370,6 +400,7 @@ public sealed class VtScreen
                 }
                 break;
             case State.Charset:
+                ApplyCharset(c);
                 _state = State.Ground;
                 break;
         }
@@ -401,11 +432,19 @@ public sealed class VtScreen
             case '\0':
             case '\x7f':
                 break;
+            case '\x0e': // SO:后续输出走 G1
+                _shiftOut = true;
+                break;
+            case '\x0f': // SI:切回 G0
+                _shiftOut = false;
+                break;
             default:
                 if (c < ' ')
                     break;
-                _capture?.Append(c);
-                Put(c);
+                // 图形字符集把 ASCII 可打印区借去画线:先翻成 Unicode 再落格。
+                var printable = GraphicsChar(c);
+                _capture?.Append(printable);
+                Put(printable);
                 break;
         }
     }
@@ -432,6 +471,9 @@ public sealed class VtScreen
             case '+':
             case '#':
             case '%':
+                // 记下是哪个 G 集被指定:␛( 0 是 G0 换成 DEC 特殊图形集(制表线),
+                // ␛( B 又换回 ASCII。槽位不记下来就分不出这两个。
+                _charsetSlot = c;
                 _state = State.Charset;
                 break;
             case '7':
@@ -454,7 +496,8 @@ public sealed class VtScreen
                 _state = State.Ground;
                 break;
             case 'M':
-                if (_y == 0)
+                // RI:在滚动区顶行再上移就是整区下滚。
+                if (_y == _scrollTop)
                     ScrollDown();
                 else
                     _y--;
@@ -591,7 +634,7 @@ public sealed class VtScreen
             // DECRQSS 的 Pt 带控制序列的中间字符:DECSCUSR 是「SP q」。
             " q" or "q" => $"\x1bP1$r{CursorShape} q\x1b\\",
             "m" => "\x1bP1$r0m\x1b\\",
-            "r" => $"\x1bP1$r1;{_rows}r\x1b\\",
+            "r" => $"\x1bP1$r{_scrollTop + 1};{_scrollBottom + 1}r\x1b\\",
             _ => null,
         };
         if (reply is not null)
@@ -705,6 +748,26 @@ public sealed class VtScreen
                 break;
             case 'M':
                 DeleteLines(Count(0));
+                break;
+            case 'r' when !isPrivate:
+                // DECSTBM:上下滚动边界。不传参就是恢复整屏。光标跟着回左上角。
+                var top = Math.Clamp(Math.Max(1, Arg(0)) - 1, 0, _rows - 2);
+                var bottom = Math.Clamp(Arg(1, _rows) - 1, top + 1, _rows - 1);
+                _scrollTop = top;
+                _scrollBottom = bottom;
+                _x = 0;
+                _y = _scrollTop;
+                break;
+            case 's' when !isPrivate: // SCOSC:与 ␛7 共用同一组存位
+                _savedX = _x;
+                _savedY = _y;
+                break;
+            case 'u' when !isPrivate: // SCORC
+                _x = Math.Clamp(_savedX, 0, _cols - 1);
+                _y = Math.Clamp(_savedY, 0, _rows - 1);
+                break;
+            case 'b': // REP:把上一格字符再重复几次
+                RepeatLastChar(Count(0));
                 break;
             case 'S':
                 ScrollUp();
@@ -971,6 +1034,9 @@ public sealed class VtScreen
         var width = DisplayWidth(c);
         if (width == 2 && _x == _cols - 1)
         {
+            if (!_autowrap)
+                return; // 关掉自动换行时最后一列放不下宽字符:寯可整字丢,也不能凭空多一行
+
             // 宽字符放不下最后一列:先换行,再整字落到下一行,避免半个字。
             _x = 0;
             LineFeed();
@@ -983,8 +1049,16 @@ public sealed class VtScreen
         _x += width;
         if (_x >= _cols)
         {
-            _x = 0;
-            LineFeed();
+            if (_autowrap)
+            {
+                _x = 0;
+                LineFeed();
+            }
+            else
+            {
+                // ?7l:写到最后一列就钉在那里,后面的字覆盖它。
+                _x = _cols - 1;
+            }
         }
     }
 
@@ -1001,21 +1075,107 @@ public sealed class VtScreen
         _ => 1,
     };
 
+    /// <summary>
+    /// ␛( / ␛) 后面的设计符:只有 '0' 是 DEC 特殊图形集,
+    /// 其余(B、A、U 这些)都按普通 ASCII 处理。
+    /// </summary>
+    private void ApplyCharset(char designator)
+    {
+        var graphics = designator == '0';
+        switch (_charsetSlot)
+        {
+            case '(':
+                _g0Graphics = graphics;
+                break;
+            case ')':
+                _g1Graphics = graphics;
+                break;
+        }
+    }
+
+    /// <summary>
+    /// DEC Special Graphics:DEC 把 0x60-0x7E 这一段可打印 ASCII 借去画制表线,
+    /// 所以 ␛(0 之后的 lqqk 在屏上应该是 ┌──┐。
+    /// 表里没有的字符原样返回。
+    /// </summary>
+    private char GraphicsChar(char c)
+    {
+        if (c < '`' || c > '~' || !(_shiftOut ? _g1Graphics : _g0Graphics))
+            return c;
+
+        return c switch
+        {
+            '`' => '◆',
+            'a' => '▒',
+            'f' => '°',
+            'g' => '±',
+            'j' => '┘',
+            'k' => '┐',
+            'l' => '┌',
+            'm' => '└',
+            'n' => '┼',
+            'o' => '⎺',
+            'p' => '⎻',
+            'q' => '─',
+            'r' => '⎼',
+            's' => '⎽',
+            't' => '├',
+            'u' => '┤',
+            'v' => '┴',
+            'w' => '┬',
+            'x' => '│',
+            'y' => '≤',
+            'z' => '≥',
+            '{' => 'π',
+            '|' => '≠',
+            '}' => '£',
+            '~' => '·',
+            _ => c,
+        };
+    }
+
+    /// <summary>CSI Ps b(REP):把上一格字符再重复几次,少数 TUI 用它画横线。</summary>
+    private void RepeatLastChar(int count)
+    {
+        if (_x <= 0 || _y < 0 || _y >= _rows)
+            return;
+
+        var last = _cells[_y * _cols + _x - 1];
+        if (last.IsContinuation)
+            return;
+
+        for (var i = 0; i < count; i++)
+            Put(last.Ch);
+    }
+
     private void LineFeed()
     {
-        if (_y >= _rows - 1)
+        if (_y == _scrollBottom)
+        {
             ScrollUp();
-        else
+            return;
+        }
+
+        // 越出滚动区下边界时不再下移:光标停在屏底,不滚屏。
+        if (_y < _rows - 1)
             _y++;
     }
 
+    /// <summary>
+    /// 滚动区里整体上滚一行。滚动区由 DECSTBM 定,默认整屏。
+    /// 只有整屏滚才进回滚历史:局部滚动区里滚的是 TUI 的半屏,不该污染回滚。
+    /// </summary>
     private void ScrollUp()
     {
         // 备用屏(vim 画面)滚屏不进回滚历史,否则退出后回滚里全是 TUI 碎片。
-        if (!_altScreen)
+        if (!_altScreen && _scrollTop == 0 && _scrollBottom == _rows - 1)
             PushHistory();
-        Array.Copy(_cells, _cols, _cells, 0, _cols * (_rows - 1));
-        Array.Fill(_cells, Cell.Blank, _cols * (_rows - 1), _cols);
+
+        var start = _scrollTop * _cols;
+        var span = (_scrollBottom - _scrollTop) * _cols;
+        if (span > 0)
+            Array.Copy(_cells, start + _cols, _cells, start, span);
+        Array.Fill(_cells, Cell.Blank, _scrollBottom * _cols, _cols);
     }
 
     // ---- 私有模式 ----
@@ -1033,6 +1193,9 @@ public sealed class VtScreen
         {
             case 1: // DECCKM:光标键应用模式
                 ApplicationCursorKeys = on;
+                break;
+            case 7: // DECAWM:自动换行
+                _autowrap = on;
                 break;
             case 25: // 光标可见性
                 CursorVisible = on;
@@ -1114,8 +1277,11 @@ public sealed class VtScreen
 
     private void ScrollDown()
     {
-        Array.Copy(_cells, 0, _cells, _cols, _cols * (_rows - 1));
-        Array.Fill(_cells, Cell.Blank, 0, _cols);
+        var start = _scrollTop * _cols;
+        var span = (_scrollBottom - _scrollTop) * _cols;
+        if (span > 0)
+            Array.Copy(_cells, start, _cells, start + _cols, span);
+        Array.Fill(_cells, Cell.Blank, start, _cols);
     }
 
     private void EraseDisplay(int mode)
@@ -1179,19 +1345,27 @@ public sealed class VtScreen
         Array.Fill(_cells, Cell.Blank, start, count);
     }
 
+    /// <summary>IL:在光标行插入空行。只在滚动区内生效 —— 否则会把状态栏顶下去。</summary>
     private void InsertLines(int count)
     {
-        count = Math.Min(count, _rows - _y);
-        var tail = (_rows - _y - count) * _cols;
+        if (_y < _scrollTop || _y > _scrollBottom)
+            return;
+
+        count = Math.Min(count, _scrollBottom - _y + 1);
+        var tail = (_scrollBottom - _y + 1 - count) * _cols;
         Array.Copy(_cells, _y * _cols, _cells, (_y + count) * _cols, tail);
         Array.Fill(_cells, Cell.Blank, _y * _cols, count * _cols);
     }
 
+    /// <summary>DL:删除光标行。同样只动滚动区。</summary>
     private void DeleteLines(int count)
     {
-        count = Math.Min(count, _rows - _y);
-        var tail = (_rows - _y - count) * _cols;
+        if (_y < _scrollTop || _y > _scrollBottom)
+            return;
+
+        count = Math.Min(count, _scrollBottom - _y + 1);
+        var tail = (_scrollBottom - _y + 1 - count) * _cols;
         Array.Copy(_cells, (_y + count) * _cols, _cells, _y * _cols, tail);
-        Array.Fill(_cells, Cell.Blank, (_rows - count) * _cols, count * _cols);
+        Array.Fill(_cells, Cell.Blank, (_scrollBottom - count + 1) * _cols, count * _cols);
     }
 }

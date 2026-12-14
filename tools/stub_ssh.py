@@ -102,7 +102,7 @@ def pump(src, dst, gate):
 
 
 class StubServer(paramiko.ServerInterface):
-    def __init__(self, password, quirk=False, authlog=None):
+    def __init__(self, password, quirk=False, authlog=None, offer_ki=False):
         self._password = password
         # direct-tcpip 的目标要从这里带出去:paramiko 只负责把请求交给我们裁决,
         # 真正"连到目标再搬字节"是服务端自己的事。按通道号存,免得两条通道串味。
@@ -112,6 +112,9 @@ class StubServer(paramiko.ServerInterface):
         self._quirk = quirk
         self._poisoned = False
         self._authlog = authlog
+        # offer_ki = 像华为 USG 那样同时广告 password 与 keyboard-interactive,
+        # 用来盯着客户端被拒后会不会拿同一串密码换个通道再试一次(那会多耗一次失败计数)。
+        self._offer_ki = offer_ki
 
     def _note(self, method, ok):
         if self._authlog:
@@ -140,7 +143,17 @@ class StubServer(paramiko.ServerInterface):
         return paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
-        return "password" if self._quirk else "password,publickey"
+        methods = ["password"]
+        if self._offer_ki:
+            methods.append("keyboard-interactive")
+        if not self._quirk:
+            methods.append("publickey")
+        return ",".join(methods)
+
+    def check_auth_interactive(self, username, submethods):
+        # 只记录,不真发追问:本类测试关心的是"客户端有没有在这个通道上浪费一次尝试"。
+        self._note("keyboard-interactive", False)
+        return paramiko.AUTH_FAILED
 
     def check_channel_request(self, kind, chanid):
         if kind in ("session", "direct-tcpip"):
@@ -158,7 +171,7 @@ class StubServer(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
 
-def serve(sshd_port, password, host_key, stop, quirk, authlog, compress):
+def serve(sshd_port, password, host_key, stop, quirk, authlog, compress, offer_ki):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", sshd_port))
@@ -172,7 +185,9 @@ def serve(sshd_port, password, host_key, stop, quirk, authlog, compress):
             continue
         except OSError:
             return
-        threading.Thread(target=handle, args=(client, password, host_key, quirk, authlog, compress), daemon=True).start()
+        threading.Thread(target=handle,
+                         args=(client, password, host_key, quirk, authlog, compress, offer_ki),
+                         daemon=True).start()
 
     listener.close()
 
@@ -203,7 +218,7 @@ def install_quirk_hook():
     paramiko.AuthHandler._parse_userauth_request = poisoned_parse
 
 
-def handle(client, password, host_key, quirk, authlog, compress):
+def handle(client, password, host_key, quirk, authlog, compress, offer_ki):
     try:
         transport = paramiko.Transport(client)
         transport.add_server_key(host_key)
@@ -211,7 +226,7 @@ def handle(client, password, host_key, quirk, authlog, compress):
             # paramiko 默认只 offer none;开了才 offer zlib@openssh.com/zlib,
             # 用来验证客户端的延迟压缩(认证成功后才启用)。
             transport.use_compression(True)
-        server = StubServer(password, quirk, authlog)
+        server = StubServer(password, quirk, authlog, offer_ki)
         transport.start_server(server=server)
 
         while transport.is_active():
@@ -303,6 +318,8 @@ def main():
     parser.add_argument("--authlog", help="把每次认证尝试(方式+结果)追加到这个文件")
     parser.add_argument("--compress", action="store_true",
                         help="offer zlib@openssh.com/zlib 压缩,验证客户端压缩通道")
+    parser.add_argument("--offer-ki", action="store_true",
+                        help="同时广告 keyboard-interactive(模拟华为 USG),记录客户端是否换通道重试")
     parser.add_argument("--host-key", default="", help="固定测试主机密钥 PEM 路径")
     args = parser.parse_args()
 
@@ -320,7 +337,8 @@ def main():
                 if args.host_key else paramiko.RSAKey.generate(2048))
     stop = threading.Event()
     threading.Thread(target=serve,
-                     args=(sshd_port, args.password, host_key, stop, args.quirk, args.authlog, args.compress),
+                     args=(sshd_port, args.password, host_key, stop, args.quirk, args.authlog,
+                           args.compress, args.offer_ki),
                      daemon=True).start()
 
     # 等 sshd 真的开始监听再对外开网关,否则第一个连接会撞空。

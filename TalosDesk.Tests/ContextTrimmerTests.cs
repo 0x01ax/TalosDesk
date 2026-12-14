@@ -119,6 +119,62 @@ public class ContextTrimmerTests
     }
 
     [Fact]
+    public void ShrinksOversizedToolResultWhenNothingCanBeDropped()
+    {
+        // 头部就是一大块工具结果:丢不掉,只能把结果压成短副本,不发必然超限的请求。
+        var withCall = new ChatMessage
+        {
+            Role = "assistant",
+            ToolCalls = new List<ToolCall> { new() { Id = "t1" } },
+        };
+        var huge = new ChatMessage { Role = "tool", ToolCallId = "t1", Content = new string('r', 40_000) };
+        var history = new List<ChatMessage> { withCall, huge, User(Blob('c')) };
+
+        // 预算 = 2050 - 50 = 2000 tokens;40_000 字符 ≈ 10_000 tokens,必须压。
+        var kept = ContextTrimmer.Apply(history, "", 2050, 50);
+        Assert.Equal(3, kept.Count);
+        Assert.Same(withCall, kept[0]);
+        Assert.NotSame(huge, kept[1]);
+        Assert.Equal("t1", kept[1].ToolCallId);
+        Assert.Contains("按上下文预算截断", kept[1].Content);
+        Assert.True(ContextTrimmer.MessageTokens(kept[1]) < ContextTrimmer.MessageTokens(huge));
+        // 原消息不被改:历史与存档里的原文保持完整。
+        Assert.Equal(40_000, huge.Content!.Length);
+    }
+
+    [Fact]
+    public void ShrunkWireStaysWithinBudget()
+    {
+        var withCall = new ChatMessage
+        {
+            Role = "assistant",
+            ToolCalls = new List<ToolCall> { new() { Id = "t1" } },
+        };
+        var huge = new ChatMessage { Role = "tool", ToolCallId = "t1", Content = new string('r', 200_000) };
+        var history = new List<ChatMessage> { withCall, huge, User(Blob('c')) };
+
+        var kept = ContextTrimmer.Apply(history, "", 4000, 50);
+        var used = kept.Sum(ContextTrimmer.MessageTokens);
+        Assert.True(used <= 3950, $"used={used}");
+    }
+
+    [Fact]
+    public void ShortToolResultIsLeftIntact()
+    {
+        // 没超过头尾阈值的结果不压,保证小结果原样送给模型。
+        var withCall = new ChatMessage
+        {
+            Role = "assistant",
+            ToolCalls = new List<ToolCall> { new() { Id = "t1" } },
+        };
+        var small = new ChatMessage { Role = "tool", ToolCallId = "t1", Content = Blob('r') };
+        var history = new List<ChatMessage> { withCall, small, User(Blob('c')) };
+
+        var kept = ContextTrimmer.Apply(history, "", 60, 50);
+        Assert.Same(small, kept[1]);
+    }
+
+    [Fact]
     public void MessageTokensCountsWhatIsActuallySent()
     {
         // tool_calls 参数算进去(写文件类参数可能很大)。

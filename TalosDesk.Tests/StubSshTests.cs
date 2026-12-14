@@ -159,6 +159,35 @@ public class StubSshTests
         }
     }
 
+    /// <summary>
+    /// 华为 USG(真机踩过):服务端同时广告 password 与 keyboard-interactive。
+    /// 密码被拒后不能在同一连接上换 KI 再试一次 —— 同一串密码换个通道几乎不会翻盘,
+    /// 设备却实打实多记一次失败;几次重连就把账号锁死,锁定期内连正确密码也一律被拒,
+    /// 在客户端看来与"密码错"完全同形。
+    /// </summary>
+    [ParamikoFact]
+    public void PasswordRejectionDoesNotFallThroughToKeyboardInteractive()
+    {
+        using var stub = StubSsh.Start(offerKeyboardInteractive: true);
+
+        var options = new SshConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = stub.Port,
+            User = "root",
+            Password = "definitely-not-the-password",
+            KnownFingerprint = TestHostKey.Fingerprint,
+            Timeout = TimeSpan.FromSeconds(15),
+        };
+
+        var error = Assert.Throws<SshException>(() => SshPortForwarder.Open(options, null, TimeSpan.FromSeconds(5)));
+        Assert.Contains("认证失败", error.Message);
+
+        var trace = stub.AuthTrace();
+        Assert.Contains("password fail", trace);
+        Assert.DoesNotContain("keyboard-interactive", trace);
+    }
+
     [ParamikoFact]
     public void EncryptedPrivateKeyUsesSeparatePassphraseAndSkipsAccountPassword()
     {
@@ -381,7 +410,8 @@ internal sealed class StubSsh : IDisposable
     public string AuthTrace() =>
         _authLog is not null && File.Exists(_authLog) ? File.ReadAllText(_authLog) : "";
 
-    public static StubSsh Start(bool quirk = false, [CallerFilePath] string sourceFile = "")
+    public static StubSsh Start(bool quirk = false, bool offerKeyboardInteractive = false,
+        [CallerFilePath] string sourceFile = "")
     {
         ParamikoIntegration.EnsureAvailable();
         var script = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(sourceFile)!, "..", "tools", "stub_ssh.py"));
@@ -421,6 +451,8 @@ internal sealed class StubSsh : IDisposable
             start.ArgumentList.Add(hostKey);
             if (quirk)
                 start.ArgumentList.Add("--quirk");
+            if (offerKeyboardInteractive)
+                start.ArgumentList.Add("--offer-ki");
             process = Process.Start(start)!;
         }
         catch (Exception ex)

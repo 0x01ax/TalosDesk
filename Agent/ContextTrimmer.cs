@@ -98,6 +98,8 @@ public static class ContextTrimmer
     /// contextWindow 为空或 ≤0 时原样返回(不裁)。裁的时候从最前面丢可丢的纯文本消息,
     /// 碰到工具块整块跳过继续往后裁,直到落进「窗口 − 输出预留」的预算;
     /// 最后一条永远保留。
+    /// 丢完仍超预算(头部就是一大块工具结果)时,把工具结果换成头尾短副本 —— 
+    /// 宁可少给几段日志,也不能把请求发成必然超限的大小。
     /// </summary>
     public static List<ChatMessage> Apply(
         IReadOnlyList<ChatMessage> history, string systemPrompt, int? contextWindow, int? maxOutputTokens)
@@ -136,8 +138,51 @@ public static class ContextTrimmer
             head = next;
         }
 
-        if (!any)
+        if (!any && total <= budget)
             return list;
-        return list.Where((_, i) => !drop[i]).ToList();
+
+        var kept = any ? list.Where((_, i) => !drop[i]).ToList() : list;
+        if (total <= budget)
+            return kept;
+
+        // 二次兜底:丢不掉工具块又超预算时,压结果正文而不是硬发超限请求。
+        return ShrinkToolResults(kept, total, budget);
+    }
+
+    /// <summary>兜底压缩时保留的头尾字符数(截断标记行另计)。</summary>
+    private const int ShrinkHeadChars = 1200;
+    private const int ShrinkTailChars = 400;
+
+    /// <summary>
+    /// 工具结果超预算时的最后一道:按发送顺序从最早的结果开始,换成「头 + 尾」的短副本。
+    /// 只复制消息、不改原对象 —— 历史与存档里的原文照样完整,模型要全文可以分段再读。
+    /// 消息一条不删,所以 tool_call 与结果的配对不会散;最后一条永远不动。
+    /// </summary>
+    private static List<ChatMessage> ShrinkToolResults(List<ChatMessage> list, int total, int budget)
+    {
+        for (var i = 0; i < list.Count - 1 && total > budget; i++)
+        {
+            var message = list[i];
+            if (message.Role != "tool"
+                || message.Content is not { } content
+                || content.Length <= ShrinkHeadChars + ShrinkTailChars)
+                continue;
+
+            var copy = new ChatMessage
+            {
+                Role = message.Role,
+                ToolCallId = message.ToolCallId,
+                ThinkingRaw = message.ThinkingRaw,
+                Reasoning = message.Reasoning,
+                Content = content[..ShrinkHeadChars]
+                    + $"\n…(本次发送按上下文预算截断,原长 {content.Length} 字符;需要全文请分段重读)…\n"
+                    + content[^ShrinkTailChars..],
+            };
+
+            total -= MessageTokens(message) - MessageTokens(copy);
+            list[i] = copy;
+        }
+
+        return list;
     }
 }

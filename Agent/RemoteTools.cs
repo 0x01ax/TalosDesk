@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text.Json;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -168,7 +169,41 @@ public static class RemoteTools
         var scaleNote = scale < 1.0
             ? $"\n[注意] 截图已等比缩小到 {width}×{height}(比例 {scale:0.###}),点击坐标请按此尺寸给出,系统会自动换算回原始分辨率。"
             : "";
-        return description + scaleNote;
+
+        // 存一份给用户看:面板把这张图直接挂在工具行下面,不用自己去翻临时目录。
+        var shot = SaveShot(png);
+        return description + scaleNote + "\n\n[截屏] " + shot;
+    }
+
+    /// <summary>截屏存档目录:%LOCALAPPDATA%\TalosDesk\shots(跟日志同目录)。</summary>
+    internal static string ShotDirectory =>
+        Path.Combine(Path.GetDirectoryName(AppLog.FilePath) ?? Path.GetTempPath(), "shots");
+
+    /// <summary>只留最近 40 张:这些图都能重新截,堆着只会白吃磁盘。</summary>
+    private const int KeepShots = 40;
+
+    private static string SaveShot(byte[] png)
+    {
+        var dir = ShotDirectory;
+        Directory.CreateDirectory(dir);
+
+        var path = Path.Combine(dir, $"shot-{DateTime.Now:yyyyMMdd-HHmmss-fff}.png");
+        File.WriteAllBytes(path, png);
+
+        try
+        {
+            var stale = new DirectoryInfo(dir).GetFiles("shot-*.png")
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .Skip(KeepShots);
+            foreach (var file in stale)
+                file.Delete();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 旧图清理失败不影响本次截屏
+        }
+
+        return path;
     }
 
     private static (byte[]? Png, int Width, int Height, double Scale) CaptureScaled(RemotePane pane)

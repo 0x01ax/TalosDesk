@@ -431,4 +431,122 @@ public class VtScreenTests
         // 目录是给外面看的信息,屏幕上不该留下任何痕迹。
         Assert.Equal("ok", screen.RowText(0));
     }
+
+    // ---- 字符集:借 ASCII 画线 ----
+
+    [Fact]
+    public void DecGraphicsCharsetDrawsBoxDrawingLines()
+    {
+        var screen = NewScreen();
+
+        // 这是 ncurses 在 TERM=xterm-256color 下画边框的方式:
+        // ␛(0 切到 DEC 特殊图形集,lqqk 就是 ┌──┐;␛(B 切回普通 ASCII,后面的 lq 还是字母。
+        Feed(screen, "\u001b(0lqqk\u001b(Blq");
+
+        Assert.Equal("┌──┐lq", screen.RowText(0));
+    }
+
+    [Fact]
+    public void DecGraphicsCharsetOnG1FollowsShiftInAndOut()
+    {
+        var screen = NewScreen();
+
+        // ␛) 0 装的是 G1;SO(\x0e) 才切过去,SI(\x0f) 切回 G0。
+        Feed(screen, "\u001b)0\u000eq\u000fq");
+
+        Assert.Equal("─q", screen.RowText(0));
+    }
+
+    // ---- 滚动区(DECSTBM)----
+
+    [Fact]
+    public void ScrollRegionLeavesRowsOutsideItAlone()
+    {
+        var screen = NewScreen(20, 4);
+        Feed(screen, "L0\r\nL1\r\nL2\r\nL3");
+
+        // 只让第 1-2 行成滚动区,再在区底换行:只有区内上滚,状态栏(L2/L3)不动。
+        Feed(screen, "\u001b[1;2r\u001b[2;1H\n");
+
+        Assert.Equal("L1", screen.RowText(0));
+        Assert.Equal("", screen.RowText(1));
+        Assert.Equal("L2", screen.RowText(2));
+        Assert.Equal("L3", screen.RowText(3));
+
+        // 局部滚动区里滚的是 TUI 的半屏,不该往回滚历史里塞。
+        Assert.Equal(0, screen.HistoryCount);
+    }
+
+    [Fact]
+    public void InvertedScrollRegionIsClampedInsteadOfCrashing()
+    {
+        var screen = NewScreen(10, 4);
+
+        // ␛[4;2r:下边界比上边界小。按「下边界至少比上边界大一行」收敛,不能直接除零/越界。
+        Feed(screen, "\u001b[4;2rab");
+
+        Assert.Equal(2, screen.CursorY);
+        Assert.Equal("ab", screen.RowText(2));
+    }
+
+    [Fact]
+    public void ResetScrollRegionRestoresWholeScreen()
+    {
+        var screen = NewScreen(20, 4);
+        Feed(screen, "L0\r\nL1\r\nL2\r\nL3");
+
+        Feed(screen, "\u001b[1;2r\u001b[r\u001b[4;1H\n");
+
+        // 边界恢复整屏后,在最后一行换行就要把首行挤进历史 —— 跟没设过边界时一样。
+        Assert.True(screen.HistoryCount > 0);
+        Assert.Equal("L0", screen.RowText(0));
+    }
+
+    // ---- 自动换行开关(?7)----
+
+    [Fact]
+    public void AutowrapOffKeepsCursorOnLastColumn()
+    {
+        var screen = NewScreen(5, 2);
+        Feed(screen, "\u001b[?7l");
+        Feed(screen, "abcdef");
+
+        // 关掉自动换行:写到最后一列后停在原格覆盖,不能凭空多出一行。
+        Assert.Equal("abcdf", screen.RowText(0));
+        Assert.Equal(0, screen.CursorY);
+        Assert.Equal(4, screen.CursorX);
+    }
+
+    [Fact]
+    public void AutowrapOnByDefaultWrapsToNextRow()
+    {
+        var screen = NewScreen(5, 2);
+        Feed(screen, "abcdef");
+
+        Assert.Equal("abcde", screen.RowText(0));
+        Assert.Equal("f", screen.RowText(1));
+    }
+
+    // ---- 其余几条常见的 CSI ----
+
+    [Fact]
+    public void CsiSaveAndRestoreCursorRoundTrips()
+    {
+        var screen = NewScreen(20, 6);
+
+        // ␛[s / ␛[u 跟 ␛7 / ␛8 是同一个存位,两套写法都得认。
+        Feed(screen, "\u001b[2;3H\u001b[s\u001b[5;1H\u001b[u");
+
+        Assert.Equal(1, screen.CursorY);
+        Assert.Equal(2, screen.CursorX);
+    }
+
+    [Fact]
+    public void RepeatLastCharacterFillsForward()
+    {
+        var screen = NewScreen(20, 4);
+        Feed(screen, "x\u001b[3b");
+
+        Assert.Equal("xxxx", screen.RowText(0));
+    }
 }

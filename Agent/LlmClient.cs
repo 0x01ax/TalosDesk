@@ -9,7 +9,16 @@ namespace TalosDesk.Agent;
 public sealed class ChatMessage
 {
     public string Role { get; set; } = "user";
+
+    /// <summary>发给模型的正文;附件内容也拼在这里。</summary>
     public string? Content { get; set; }
+
+    /// <summary>
+    /// 气泡上显示的文字。带附件的提问只在这里写摘要(附件名),正文留在 Content 里,
+    /// 不把几万字日志铺到屏幕上。null 表示与 Content 相同。不回传给模型。
+    /// </summary>
+    public string? Display { get; set; }
+
     public List<ToolCall>? ToolCalls { get; set; }
     public string? ToolCallId { get; set; }
 

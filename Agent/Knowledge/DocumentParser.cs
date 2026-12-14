@@ -68,7 +68,7 @@ public static class DocumentParser
     /// 【为什么需要它】运维资料常见 Windows 中文 ANSI(GBK)导出的日志/文档,
     /// 硬按 UTF-8 读会整篇乱码 —— 乱码入库后检索永远命中不了,比读不出来更糟。
     /// </summary>
-    private static string ReadTextSmart(string path)
+    internal static string ReadTextSmart(string path)
     {
         var bytes = File.ReadAllBytes(path);
 

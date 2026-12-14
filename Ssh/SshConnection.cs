@@ -349,6 +349,8 @@ public sealed class SshConnection : IDisposable
             }
         }
 
+        // password 与 keyboard-interactive 提交的是同一串密码,只是通道不同。
+        // 服务端两种都提供时只走 password 一条路:被拒就是结论,不换通道重试(见下方 51 分支)。
         var triedKeyboard = false;
         if (Array.IndexOf(methods, "password") >= 0)
         {
@@ -408,10 +410,17 @@ public sealed class SshConnection : IDisposable
                 case 51: // USERAUTH_FAILURE
                 {
                     var next = new SshReader(message, 1).NameList();
-                    if (!triedKeyboard && Array.IndexOf(next, "keyboard-interactive") >= 0)
+                    // 密码被拒后不换通道重试。同一串密码再走 keyboard-interactive 几乎不会翻盘,
+                    // 设备那边却实打实多记一次认证失败 —— 华为 USG 这类设备有失败计数与锁定策略,
+                    // 一条连接双次尝试,几次重连就把账号锁死;锁定期内连正确密码也一律拒,
+                    // 在客户端看来与"密码错"完全同形(真机 USG 上踩过)。
+                    // 只有服务端把 password 从可用方式里撤掉、只剩交互式认证时才换。
+                    if (!triedKeyboard
+                        && Array.IndexOf(next, "keyboard-interactive") >= 0
+                        && Array.IndexOf(next, "password") < 0)
                     {
                         triedKeyboard = true;
-                        log?.Invoke("密码认证被拒,改用 keyboard-interactive");
+                        log?.Invoke("服务端只剩 keyboard-interactive,改用交互式认证");
                         transport.WriteMessage(new SshWriter()
                             .Byte(50)
                             .String(user)

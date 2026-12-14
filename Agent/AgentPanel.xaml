@@ -103,7 +103,11 @@
                 </Grid.RowDefinitions>
 
                 <!-- 排队清单:每条可编辑/插队/删除,点条目回填到输入框编辑。 -->
-                <StackPanel x:Name="QueuePanel" Grid.Row="0" Visibility="Collapsed" Margin="0,0,0,6" />
+                <StackPanel Grid.Row="0">
+                    <StackPanel x:Name="QueuePanel" Visibility="Collapsed" Margin="0,0,0,6" />
+                    <!-- 附件条:发送前挂着,提交时并进同一条消息。 -->
+                    <WrapPanel x:Name="AttachPanel" Visibility="Collapsed" Margin="0,0,0,6" />
+                </StackPanel>
 
                 <TextBox x:Name="Input" Grid.Row="1" Style="{StaticResource GhostText}" MinHeight="44" MaxHeight="140"
                          AcceptsReturn="True" VerticalScrollBarVisibility="Auto" PreviewKeyDown="OnInputKeyDown"
@@ -140,6 +144,12 @@
                                 ToolTip="上下文用量:点击看详情与操作">
                             <TextBlock x:Name="UsageLabel" Text="--" VerticalAlignment="Center" />
                         </Button>
+                        <Button x:Name="AttachButton" Style="{StaticResource FlatButton}"
+                                Content="&#xE723;" Width="28" Height="28" FontSize="13" Padding="0"
+                                FontFamily="Segoe MDL2 Assets"
+                                Margin="0,0,6,0" Click="OnAttachClick"
+                                Foreground="{DynamicResource TextDimBrush}"
+                                ToolTip="添加附件:日志/文本/图片" />
                         <Button x:Name="OptimizeButton" Style="{StaticResource FlatButton}"
                                 Content="✦" Width="28" Height="28" FontSize="14" Padding="0"
                                 Margin="0,0,6,0" Click="OnOptimizePrompt"
