@@ -506,6 +506,10 @@ public partial class AgentPanel : UserControl
         if (string.IsNullOrWhiteSpace(text))
             return;
 
+        // 读附件/优化提示词期间不另起一轮:这时 _busy 还是 false,入队会成没人发的僵尸条目。
+        if (_composing)
+            return;
+
         if (_busy || _optimizing)
         {
             _queue.Add(text);
@@ -526,7 +530,7 @@ public partial class AgentPanel : UserControl
     /// <summary>重新生成最后一轮:砍掉上次的回答与它的工具步骤,不发重复的用户气泡重跑同一问。</summary>
     private async Task RegenerateAsync()
     {
-        if (_busy || _optimizing)
+        if (_busy || _optimizing || _composing)
             return;
 
         if (!_settings.IsConfigured)

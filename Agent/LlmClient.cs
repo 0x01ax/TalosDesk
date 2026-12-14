@@ -96,6 +96,8 @@ public sealed class LlmClient : IChatClient
         Action<ChatDelta>? onDelta,
         CancellationToken ct)
     {
+        // 先把上一轮用量抹掉:重试后这次没带回 usage 时,不能拿旧数字充数。
+        LastUsage = null;
         var payload = BuildPayload(messages, tools, stream: onDelta is not null);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint())
@@ -145,9 +147,18 @@ public sealed class LlmClient : IChatClient
         };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _ep.ApiKey);
 
-        var body = await SendWholeAsync(request, ct);
-        var reply = Parse(body);
-        return string.IsNullOrWhiteSpace(reply.Content) ? "(视觉模型没有返回内容)" : reply.Content!;
+        // 读图的 token 不进对话用量:LastUsage 是「本次用量」芯片的数据源。
+        var saved = LastUsage;
+        try
+        {
+            var body = await SendWholeAsync(request, ct);
+            var reply = Parse(body);
+            return string.IsNullOrWhiteSpace(reply.Content) ? "(视觉模型没有返回内容)" : reply.Content!;
+        }
+        finally
+        {
+            LastUsage = saved;
+        }
     }
 
     // ---- 请求装配 ----

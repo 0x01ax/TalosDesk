@@ -77,11 +77,21 @@ public static class ContextCompactor
         // 安全:不要在 tool_call 对中间切 —— 往前推到安全边界
         splitIndex = SafeSplitPoint(history, splitIndex);
 
+        // 尾部单条就吃掉全部保留预算(常见于一次大文件读取):不能因此整段不压缩,
+        // 退回「保留最近两条」,超出的部分交给 ContextTrimmer 兜底收缩。
+        if (splitIndex <= 0 && history.Count > 3)
+            splitIndex = SafeSplitPoint(history, history.Count - 2);
+
         // 至少保留 2 条近期消息;至少要有 2 条旧消息才值得摘要
         if (splitIndex < 2)
             return (new(), history.ToList());
+
+        // 回退后同样要重走安全边界:切在 tool 结果前面,近段首条就是孤儿 tool_call_id,
+        // OpenAI/Anthropic 会直接拒掉整条请求。
         if (history.Count - splitIndex < 2)
-            splitIndex = history.Count - 2;
+            splitIndex = SafeSplitPoint(history, history.Count - 2);
+        if (splitIndex < 2)
+            return (new(), history.ToList());
 
         return (history.Take(splitIndex).ToList(), history.Skip(splitIndex).ToList());
     }

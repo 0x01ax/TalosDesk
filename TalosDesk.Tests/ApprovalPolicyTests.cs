@@ -317,6 +317,10 @@ public class ApprovalPolicyTests
     [InlineData("cat x | sha256sum")]
     [InlineData("ps aux | grep ssh")]
     [InlineData("tail -f app.log | head -50")]
+    // PowerShell 排版 cmdlet 只读,不能因为名字里有 format 就当成磁盘格式化。
+    [InlineData("Get-Process | Format-Table -AutoSize")]
+    [InlineData("Get-Service | format-list")]
+    [InlineData("Get-Disk | Format-Table Number,Size")]
     [InlineData("")]
     public void OrdinaryCommandsAreNotDangerous(string command) =>
         Assert.False(ApprovalPolicy.IsDangerous(command));

@@ -111,6 +111,22 @@ public class AgentCapabilityTests
         Assert.False(string.IsNullOrEmpty(error));
     }
 
+    // ---- 存主机时的端口口径 ----
+
+    [Fact]
+    public void SaveHostPortFollowsProtocolDefault()
+    {
+        // 构造器预置 22;新建一台 RDP 主机不能把 22 落盘。
+        Assert.Equal(3389, HostTools.PickPort(22, 3389, 22, null));
+        Assert.Equal(5900, HostTools.PickPort(22, 5900, 22, null));
+        // 显式给的端口说了算。
+        Assert.Equal(3390, HostTools.PickPort(22, 3389, 22, 3390));
+        // 自定义过的端口不能被协议默认口抹掉。
+        Assert.Equal(2222, HostTools.PickPort(2222, 3389, 22, null));
+        // 只改备注/名字时,端口原地不动。
+        Assert.Equal(3389, HostTools.PickPort(3389, 3389, 3389, null));
+    }
+
     // ---- 新工具的审批口径 ----
 
     [Theory]

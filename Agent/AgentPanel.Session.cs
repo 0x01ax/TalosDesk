@@ -290,25 +290,20 @@ public partial class AgentPanel : UserControl
     private void RefreshHistoryList(string query)
     {
         var text = query.Trim();
-        if (text.Length == 0)
-        {
-            // 防御性再排一次:历史列表必须严格按更新时间倒序(最近活跃在最上),
-            // 不依赖 ChatStore.List 的实现细节。
-            BuildHistoryRows(ChatStore.List().OrderByDescending(s => s.UpdatedUtc).ToList());
-            return;
-        }
-
-        // 全文搜索要扫全部存档:挪后台线程,回来时查询词变了就丢弃。
-        // 正文走 ChatStore 的缓存索引,反复换词搜不再重读每个 JSON。
+        // 连空查询也走后台:开抽屉要把全部存档的首屏摘要解析一遍,几百条时
+        // 在 UI 线程同步读会直接卡一下。回来时查询词变了就丢弃。
+        // ChatStore 有摘要/正文缓存,反复开抽屉不重读盘。
         _ = Task.Run(() =>
         {
-            var matches = ChatStore.Search(text).OrderByDescending(s => s.UpdatedUtc).ToList();
+            var items = (text.Length == 0 ? ChatStore.List() : ChatStore.Search(text))
+                .OrderByDescending(s => s.UpdatedUtc)
+                .ToList();
             if (Dispatcher.HasShutdownStarted)
                 return;
             _ = Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (HistorySearch.Text.Trim() == text)
-                    BuildHistoryRows(matches);
+                    BuildHistoryRows(items);
             }));
         });
     }

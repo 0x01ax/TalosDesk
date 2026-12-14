@@ -286,20 +286,27 @@ public static class RemoteTools
         if (text.Length > 2000)
             return "一次最多敲 2000 字符,请分段";
 
-        foreach (var c in text)
+        // 分批走 UI:原先是每字符一次 InvokeAsync + 15ms,敲 2000 字要三十秒、
+        // 排两千次派发。合成一批后同一个节奏降到几秒,远端事件队列也来得及消化。
+        const int BatchKeys = 8;
+        for (var offset = 0; offset < text.Length; offset += BatchKeys)
         {
-            var (keysym, needShift) = RemoteKeymap.CharToKeysym(c);
-            if (keysym == 0)
-                continue;
-
+            var batch = text.Substring(offset, Math.Min(BatchKeys, text.Length - offset));
             await pane.Dispatcher.InvokeAsync(() =>
             {
-                if (needShift)
-                    pane.AgentKey(true, RemoteKeymap.ShiftL);
-                pane.AgentKey(true, keysym);
-                pane.AgentKey(false, keysym);
-                if (needShift)
-                    pane.AgentKey(false, RemoteKeymap.ShiftL);
+                foreach (var c in batch)
+                {
+                    var (keysym, needShift) = RemoteKeymap.CharToKeysym(c);
+                    if (keysym == 0)
+                        continue;
+
+                    if (needShift)
+                        pane.AgentKey(true, RemoteKeymap.ShiftL);
+                    pane.AgentKey(true, keysym);
+                    pane.AgentKey(false, keysym);
+                    if (needShift)
+                        pane.AgentKey(false, RemoteKeymap.ShiftL);
+                }
             }).Task;
 
             await Task.Delay(15, ct);

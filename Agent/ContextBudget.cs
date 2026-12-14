@@ -86,4 +86,17 @@ public static class TokenCalibration
 
     /// <summary>测试与切换模型时清干净,免得旧会话的系数串到新模型上。</summary>
     internal static void Reset() => Factors.Clear();
+
+    /// <summary>把落盘的系数灌回内存(启动时一次);坏值跳过,不让一处脏数据拖住估算。</summary>
+    internal static void Seed(IReadOnlyDictionary<string, double> saved)
+    {
+        foreach (var (key, value) in saved)
+        {
+            if (!string.IsNullOrEmpty(key) && double.IsFinite(value))
+                Factors[key] = Math.Clamp(value, MinFactor, MaxFactor);
+        }
+    }
+
+    /// <summary>当前系数的快照:存配置时顺带落盘,重启不必从 1.0 重新猜。</summary>
+    internal static Dictionary<string, double> Snapshot() => new(Factors);
 }

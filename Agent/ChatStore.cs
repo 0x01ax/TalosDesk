@@ -26,7 +26,9 @@ public static class ChatStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
-        WriteIndented = true,
+        // 存档是机器读的,每步都会全量重写一遍:缩进会让体积多三成,
+        // 翻历史时也多一次解析开销。
+        WriteIndented = false,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,

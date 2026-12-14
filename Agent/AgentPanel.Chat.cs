@@ -22,6 +22,11 @@ public partial class AgentPanel : UserControl
 
     private async Task SendAsync()
     {
+        // 读附件期间不接受新一轮:回车不经过 OnAction,少了这道守卫会并发两条
+        // ComposeAsync(旧 _composeCts 既没取消也没释放),最后连着发两轮。
+        if (_composing)
+            return;
+
         var text = Input.Text.Trim();
         if (text.Length == 0 && _attachments.Count == 0)
             return;
@@ -729,12 +734,13 @@ public partial class AgentPanel : UserControl
     {
         for (var attempt = 1; ; attempt++)
         {
-            // 发出去之前把这条线报文的估算 amount 记一份:拿到模型回报的真实
-            // prompt_tokens 后反推校准系数,tokenizer 差异交给系数吸收。
-            var estimated = ContextTrimmer.TokensOf(WireHistory());
+            // 估算与实际发出的必须是同一份报文:分开建两次,
+            // 拿到的是两份历史算出来的量,校准系数就不可信了。
+            var wire = WireHistory();
+            var estimated = ContextTrimmer.TokensOf(wire);
             try
             {
-                var reply = await client.ChatAsync(WireHistory(), tools, live.OnDelta, ct);
+                var reply = await client.ChatAsync(wire, tools, live.OnDelta, ct);
                 if (client.LastUsage is { PromptTokens: > 0 } usage)
                     TokenCalibration.Observe(ActiveModelKey, estimated, usage.PromptTokens);
                 return reply;

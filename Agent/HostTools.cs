@@ -156,6 +156,7 @@ public static class HostTools
         // 先按「已有主机」找:找到就是更新,找不到就把 selector 当新地址。
         var existing = Resolve(devices, selector, out _);
         var record = existing?.Clone() ?? new DeviceRecord { Host = selector };
+        var oldDefaultPort = record.DefaultPort;
 
         if (args.TryGetProperty("protocol", out var p))
         {
@@ -179,12 +180,11 @@ public static class HostTools
             record.Note = note.GetString() ?? "";
         if (args.TryGetProperty("key_path", out var kp))
             record.KeyPath = kp.GetString()?.Trim() ?? "";
-        if (args.TryGetProperty("port", out var pv) && pv.TryGetInt32(out var port) && port > 0)
-            record.Port = port;
+        var explicitPort =
+            args.TryGetProperty("port", out var pv) && pv.TryGetInt32(out var port) && port > 0 ? port : (int?)null;
+        record.Port = PickPort(record.Port, record.DefaultPort, oldDefaultPort, explicitPort);
         if (args.TryGetProperty("baud", out var bv) && bv.TryGetInt32(out var baud) && baud > 0)
             record.BaudRate = baud;
-        if (record.Port <= 0)
-            record.Port = record.DefaultPort;
 
         // 新建时 host 字段就是地址;更新时允许顺带改地址(协议/端口跟着默认口走的逻辑在下面)。
         if (existing is null)
@@ -201,6 +201,18 @@ public static class HostTools
         return existing is null
             ? $"已新建主机 {record.NameOrHost()}({record.ProtocolName} {record.Host}:{record.Port}),id={record.Id}。"
             : $"已更新主机 {record.NameOrHost()}。" + "连接中的会话不受影响,下次连接用新配置。";
+    }
+
+    /// <summary>
+    /// 存主机时端口怎么定。构造器预置的 22 对 RDP/VNC 是错的,所以没显式给端口时
+    /// 必须重算:新建的主机、以及还停在旧协议默认口上的主机,都跟着新协议走;
+    /// 用户自定义过的端口(如 ssh 2222)不能因为改个备注就被抹掉。
+    /// </summary>
+    internal static int PickPort(int currentPort, int newDefaultPort, int oldDefaultPort, int? explicitPort)
+    {
+        if (explicitPort is > 0)
+            return explicitPort.Value;
+        return currentPort <= 0 || currentPort == oldDefaultPort ? newDefaultPort : currentPort;
     }
 
     private static string Delete(JsonElement args, IReadOnlyList<DeviceRecord> devices)

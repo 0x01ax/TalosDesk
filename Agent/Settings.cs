@@ -28,6 +28,12 @@ public sealed class Settings
     /// <summary>审批模式:manual(人工确认) / smart(智能确认) / auto(自动执行)。</summary>
     public string ApprovalMode { get; set; } = "manual";
 
+    /// <summary>
+    /// 按「厂商::模型」记账的 token 估算系数:上下文口径靠它对齐,
+    /// 落盘后重启仍沿用校准结果,不必从 1.0 重新猜。
+    /// </summary>
+    public Dictionary<string, double> TokenFactors { get; set; } = new();
+
     // ---- 出网代理 ----
 
     /// <summary>
@@ -249,6 +255,10 @@ public sealed class Settings
 
             var settings = FromJson(File.ReadAllText(FilePath));
 
+            // 估算系数按「厂商::模型」落盘:重启后不必从 1.0 重新猜一遍。
+            if (settings.TokenFactors is { } factors)
+                TokenCalibration.Seed(factors);
+
             // 老版本的明文密钥:已经用上了,顺手重存一次换成密文,免得明文一直留在盘上。
             if (settings._plaintextKeyFound)
                 settings.Save();
@@ -274,6 +284,7 @@ public sealed class Settings
             if (!string.IsNullOrEmpty(dir))
                 System.IO.Directory.CreateDirectory(dir);
             // 先写临时文件再原子替换:写一半崩溃/断电不会损坏已有配置与密钥密文。
+            TokenFactors = TokenCalibration.Snapshot();
             File.WriteAllText(tmp, ToJson());
             File.Move(tmp, path, overwrite: true);
         }

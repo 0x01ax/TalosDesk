@@ -104,6 +104,77 @@ public class ContextCompactorTests
     }
 
     [Fact]
+    public void SplitNeverStartsWithOrphanToolResult()
+    {
+        // 切点原本落在 3,近段只剩一条又得回退到 2 —— 旧实现直接赋 2,
+        // 近段首条就成了孤儿 tool 结果(接口直接 400)。
+        var history = new List<ChatMessage>
+        {
+            new() { Role = "user", Content = "do something" },
+            new() { Role = "assistant", Content = "ok", ToolCalls = new List<ToolCall> { new() { Id = "tc1", Function = new FunctionCall { Name = "run_command", Arguments = "{}" } } } },
+            new() { Role = "tool", ToolCallId = "tc1", Content = "done" },
+            new() { Role = "user", Content = new string('X', 200) },
+        };
+
+        var (old, recent) = ContextCompactor.Split(history, 100, 90);
+
+        Assert.Equal(history.Count, old.Count + recent.Count);
+        AssertToolCallsIntact(recent);
+    }
+
+    [Fact]
+    public void SplitBacksOffToWholeToolSequenceWhenRecentWouldBeTooShort()
+    {
+        // 尾部只剩一条时往后退,必须退到整组 tool 之前,不能切在 tool 结果前面。
+        var history = new List<ChatMessage>
+        {
+            new() { Role = "user", Content = "do something" },
+            new() { Role = "assistant", Content = "ok" },
+            new() { Role = "user", Content = "read the log" },
+            new() { Role = "assistant", Content = "reading", ToolCalls = new List<ToolCall> { new() { Id = "tc2", Function = new FunctionCall { Name = "read_file", Arguments = "{}" } } } },
+            new() { Role = "tool", ToolCallId = "tc2", Content = "log body" },
+            new() { Role = "user", Content = new string('X', 200) },
+        };
+
+        var (old, recent) = ContextCompactor.Split(history, 100, 90);
+
+        // 旧段仍是 2 条以上(压缩不退化),近段完整地从 tool 对之前开始。
+        Assert.Equal(2, old.Count);
+        Assert.Equal("user", recent[0].Role);
+        AssertToolCallsIntact(recent);
+    }
+
+    [Fact]
+    public void SplitStillCompactsWhenTailMessageExceedsKeepBudget()
+    {
+        // 一次大文件读取就能吃掉全部保留预算:旧实现里 tokens>0 永不成立,
+        // splitIndex 落到 0,整段历史压不动,只能看着窗口被塞满。
+        var history = new List<ChatMessage>();
+        for (var i = 0; i < 10; i++)
+            history.Add(new ChatMessage { Role = i % 2 == 0 ? "user" : "assistant", Content = new string('Y', 100) });
+        history.Add(new ChatMessage { Role = "assistant", Content = "reading", ToolCalls = new List<ToolCall> { new() { Id = "tc9", Function = new FunctionCall { Name = "read_file", Arguments = "{}" } } } });
+        history.Add(new ChatMessage { Role = "tool", ToolCallId = "tc9", Content = new string('Z', 60_000) });
+        history.Add(new ChatMessage { Role = "user", Content = "继续" });
+
+        var (old, recent) = ContextCompactor.Split(history, 8_000, 1_000);
+
+        Assert.True(old.Count > 0);
+        Assert.True(recent.Count >= 2);
+        Assert.Equal(history.Count, old.Count + recent.Count);
+        AssertToolCallsIntact(recent);
+    }
+
+    /// <summary>近段里每一条 tool 结果都能找到它对应的 assistant tool_calls。</summary>
+    private static void AssertToolCallsIntact(List<ChatMessage> recent)
+    {
+        foreach (var tool in recent.Where(m => m.Role == "tool"))
+        {
+            var id = tool.ToolCallId;
+            Assert.Contains(recent, m => m.ToolCalls?.Any(c => c.Id == id) == true);
+        }
+    }
+
+    [Fact]
     public void BuildSummarySourceFormatsMessagesCorrectly()
     {
         var old = new List<ChatMessage>

@@ -337,7 +337,9 @@ public static class ApprovalPolicy
         new Regex(@"\bdd\s+[^|;]*of=/dev/", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new Regex(@"\b(reboot|shutdown|halt|poweroff)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new Regex(@"\binit\s+[06]\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-        new Regex(@"\b(format|fdisk|parted)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        // 裸的 format 是磁盘格式化;PowerShell 的 Format-Table / Format-List 是只读排版,
+        // 后面紧跟 - 的一律让给 Format-Volume 那条专门规则管。
+        new Regex(@"\bformat\b(?!-)|\b(fdisk|parted)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new Regex(@"\b(del|rd|rmdir)\s+/[sq]", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new Regex(@"Remove-Item[^|;]*-Recurse", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new Regex(@"\b(Format-Volume|Stop-Computer|Restart-Computer|Clear-Disk|Initialize-Disk)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),

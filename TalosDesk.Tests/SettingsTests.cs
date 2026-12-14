@@ -220,6 +220,27 @@ public class SettingsTests
     }
 
     [Fact]
+    public void TokenFactorsRoundTripAndSeedIntoCalibration()
+    {
+        var settings = new Settings();
+        settings.TokenFactors["deepseek::deepseek-chat"] = 1.35;
+
+        var loaded = Settings.FromJson(settings.ToJson());
+        Assert.Equal(1.35, loaded.TokenFactors["deepseek::deepseek-chat"]);
+
+        // 灌回内存后估算器认得这个系数:重启不丢校准结果就靠这一步。
+        try
+        {
+            TokenCalibration.Seed(loaded.TokenFactors);
+            Assert.Equal(1.35, TokenCalibration.Factor("deepseek::deepseek-chat"));
+        }
+        finally
+        {
+            TokenCalibration.Reset();
+        }
+    }
+
+    [Fact]
     public void ActiveEndpointCarriesModelParams()
     {
         var settings = WithProvider("custom", "sk-x", "my-model");
