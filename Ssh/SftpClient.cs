@@ -88,6 +88,7 @@ public sealed class SftpClient : IDisposable
     private const string LstatExtension = "lstat@openssh.com";
     private const string PosixRenameExtension = "posix-rename@openssh.com";
     private const string LinkExtension = "link@openssh.com";
+    private const string HardlinkExtension = "hardlink@openssh.com";
     private const string CheckFileExtension = "check-file";
     private const string EmptySha256 = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
     private static readonly TimeSpan RequestIdleTimeout = TimeSpan.FromSeconds(30);
@@ -99,13 +100,15 @@ public sealed class SftpClient : IDisposable
     private const byte FxpClose = 4;
     private const byte FxpRead = 5;
     private const byte FxpWrite = 6;
-    private const byte FxpStat = 7;
+    private const byte FxpLstat = 7;
     private const byte FxpOpendir = 11;
     private const byte FxpReaddir = 12;
     private const byte FxpRemove = 13;
     private const byte FxpMkdir = 14;
     private const byte FxpRmdir = 15;
     private const byte FxpRealpath = 16;
+    private const byte FxpStat = 17;
+    private const byte FxpRename = 18;
     private const byte FxpStatus = 101;
     private const byte FxpHandle = 102;
     private const byte FxpData = 103;
@@ -603,7 +606,7 @@ public sealed class SftpClient : IDisposable
     }
 
     /// <summary>
-    /// STAT:查一个路径的属性。不存在时返回 null(服务端回「文件不存在」),
+    /// STAT(SSH_FXP_STAT,17):查一个路径的属性,跟随 symlink。不存在时返回 null(服务端回「文件不存在」),
     /// 续传前靠它判断对面已经有多少字节。
     /// </summary>
     public SftpEntry? Stat(string path) => Stat(path, CancellationToken.None);
@@ -632,7 +635,11 @@ public sealed class SftpClient : IDisposable
         return new SftpEntry(name, path, directory, attributes.Size ?? 0, attributes.Modified ?? DateTime.MinValue);
     }
 
-    /// <summary>LSTAT:不跟随远端 symlink。服务端未声明扩展时失败关闭。</summary>
+    /// <summary>
+    /// LSTAT:不跟随远端 symlink。服务端声明了 lstat@openssh.com 扩展就用扩展,
+    /// 否则用标准 SSH_FXP_LSTAT(7)—— OpenSSH 8.x/9.x 的 sftp-server 本就只实现标准 opcode、
+    /// 不再声明该扩展,拿扩展是否存在当门槛会让所有读写操作在真机上直接失败。
+    /// </summary>
     public SftpEntry? LStat(string path) => LStat(path, CancellationToken.None);
 
     public SftpEntry? LStat(string path, CancellationToken token) =>
@@ -641,14 +648,14 @@ public sealed class SftpClient : IDisposable
     private SftpEntry? LStatCore(string path, CancellationToken token)
     {
         SafePath.ValidateRemotePath(path, allowRoot: true);
-        RequireExtension(LstatExtension);
         var id = ++_id;
+        byte[] request = _extensions.Contains(LstatExtension)
+            ? new SshWriter().Byte(FxpExtended).UInt32(id).String(LstatExtension).String(path).ToArray()
+            : new SshWriter().Byte(FxpLstat).UInt32(id).String(path).ToArray();
         byte[] packet;
         try
         {
-            packet = Expect(id, new SshWriter()
-                .Byte(FxpExtended).UInt32(id).String(LstatExtension).String(path).ToArray(),
-                FxpAttrs, "LSTAT", token);
+            packet = Expect(id, request, FxpAttrs, "LSTAT", token);
         }
         catch (SftpException ex) when (ex.Code == 2)
         {
@@ -833,7 +840,7 @@ public sealed class SftpClient : IDisposable
         }
 
         var id = ++_id;
-        Call(id, new SshWriter().Byte(18).UInt32(id).String(oldPath).String(newPath).ToArray(), token);
+        Call(id, new SshWriter().Byte(FxpRename).UInt32(id).String(oldPath).String(newPath).ToArray(), token);
     }
 
     /// <summary>
@@ -1020,8 +1027,8 @@ public sealed class SftpClient : IDisposable
             throw new IOException($"目标已存在,且未允许覆盖: {remotePath}");
         if (overwrite)
             RequireExtension(PosixRenameExtension);
-        else
-            RequireExtension(LinkExtension);
+        else if (!_extensions.Contains(LinkExtension) && !_extensions.Contains(HardlinkExtension))
+            throw new NotSupportedException($"服务端未声明 {LinkExtension} 或 {HardlinkExtension},无法安全执行该文件操作");
 
         using var source = File.OpenRead(localPath);
         var sourceLength = source.Length;
@@ -1451,8 +1458,10 @@ public sealed class SftpClient : IDisposable
 
     private void LinkCore(string oldPath, string newPath, CancellationToken token)
     {
+        // OpenSSH 把同语义的扩展叫 hardlink@openssh.com,旧扩展名 link@openssh.com 只在部分实现上声明。
+        var extension = _extensions.Contains(LinkExtension) ? LinkExtension : HardlinkExtension;
         var id = ++_id;
-        Call(id, new SshWriter().Byte(FxpExtended).UInt32(id).String(LinkExtension)
+        Call(id, new SshWriter().Byte(FxpExtended).UInt32(id).String(extension)
             .String(oldPath).String(newPath).ToArray(), token);
     }
 

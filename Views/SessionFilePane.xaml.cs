@@ -1234,8 +1234,6 @@ public partial class SessionFilePane : UserControl, IDisposable
         {
             SafePath.EnsureLocalSourceDirectory(localDir);
             SafePath.ValidateRemotePath(remoteDir);
-            if (!context.Client.Extensions.Contains("lstat@openssh.com"))
-                throw new NotSupportedException("服务端未声明 lstat@openssh.com,拒绝递归上传");
 
             var existing = await Task.Run(() => context.Client.LStat(remoteDir, token), token);
             if (existing is null)
@@ -1430,8 +1428,6 @@ public partial class SessionFilePane : UserControl, IDisposable
         {
             SafePath.EnsureLocalDirectoryTarget(localDir, _localPath);
             SafePath.ValidateRemotePath(remoteDir);
-            if (!context.Client.Extensions.Contains("lstat@openssh.com"))
-                throw new NotSupportedException("服务端未声明 lstat@openssh.com,拒绝递归下载");
             var remoteInfo = await Task.Run(() => context.Client.LStat(remoteDir, token), token);
             if (remoteInfo is null || remoteInfo.IsSymbolicLink || !remoteInfo.IsDirectory)
                 throw new IOException($"远端目录不安全: {remoteDir}");

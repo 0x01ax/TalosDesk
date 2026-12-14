@@ -223,6 +223,7 @@ class StubSftpServer(paramiko.SFTPServer):
         self.no_lstat = kwargs.pop("no_lstat", False)
         self.no_posix_rename = kwargs.pop("no_posix_rename", False)
         self.no_link = kwargs.pop("no_link", False)
+        self.hardlink_only = kwargs.pop("hardlink_only", False)
         self.read_failure_after = kwargs.pop("read_failure_after", None)
         self.write_failure_after = kwargs.pop("write_failure_after", None)
         self.no_hash = kwargs.pop("no_hash", False)
@@ -242,7 +243,7 @@ class StubSftpServer(paramiko.SFTPServer):
         if not self.no_posix_rename:
             extensions += ["posix-rename@openssh.com", ""]
         if not self.no_link:
-            extensions += ["link@openssh.com", ""]
+            extensions += ["hardlink@openssh.com" if self.hardlink_only else "link@openssh.com", ""]
         message = Message()
         message.add_int(3)
         message.add(*extensions)
@@ -280,7 +281,7 @@ class StubSftpServer(paramiko.SFTPServer):
                 else:
                     self._send_status(request_number, result)
                 return
-            if tag == "link@openssh.com" and not self.no_link:
+            if tag in ("link@openssh.com", "hardlink@openssh.com") and not self.no_link:
                 oldpath = message.get_text()
                 newpath = message.get_text()
                 self._send_status(request_number, self.server.link(oldpath, newpath))
@@ -391,7 +392,7 @@ def serve(host, port, root, no_sftp, ready, require_key=False,
           rename_failure=False, no_lstat=False, no_posix_rename=False,
           no_link=False, read_failure_after=None, malicious_names=False,
           fake_symlink=False, no_hash=False, write_failure_after=None,
-          hash_unsupported=False, realpath_home=""):
+          hash_unsupported=False, realpath_home="", hardlink_only=False):
     host_key = (paramiko.RSAKey.from_private_key_file(host_key_path)
                 if host_key_path else paramiko.RSAKey.generate(2048))
 
@@ -416,7 +417,8 @@ def serve(host, port, root, no_sftp, ready, require_key=False,
             args=(client, host_key, root, no_sftp, require_key, extended_data,
                   readdir_failure, rename_failure, no_lstat, no_posix_rename,
                   no_link, read_failure_after, malicious_names, fake_symlink,
-                  no_hash, write_failure_after, hash_unsupported, realpath_home),
+                  no_hash, write_failure_after, hash_unsupported, realpath_home,
+                  hardlink_only),
             daemon=True,
         ).start()
 
@@ -426,7 +428,7 @@ def handle(client, host_key, root, no_sftp, require_key=False,
             no_lstat=False, no_posix_rename=False, no_link=False,
             read_failure_after=None, malicious_names=False, fake_symlink=False,
             no_hash=False, write_failure_after=None, hash_unsupported=False,
-            realpath_home=""):
+            realpath_home="", hardlink_only=False):
     try:
         transport = paramiko.Transport(client)
         transport.add_server_key(host_key)
@@ -439,6 +441,7 @@ def handle(client, host_key, root, no_sftp, require_key=False,
                 fake_symlink, extended_data=extended_data, readdir_failure=readdir_failure,
                 rename_failure=rename_failure, no_lstat=no_lstat,
                 no_posix_rename=no_posix_rename, no_link=no_link,
+                hardlink_only=hardlink_only,
                 read_failure_after=read_failure_after,
                 write_failure_after=write_failure_after, no_hash=no_hash,
                 hash_unsupported=hash_unsupported, realpath_home=realpath_home,
@@ -481,6 +484,8 @@ def main():
     parser.add_argument("--no-lstat", action="store_true", help="不声明 lstat 扩展")
     parser.add_argument("--no-posix-rename", action="store_true", help="不声明原子 rename 扩展")
     parser.add_argument("--no-link", action="store_true", help="不声明原子 no-clobber link 扩展")
+    parser.add_argument("--hardlink-only", action="store_true",
+                        help="像 OpenSSH 一样只声明 hardlink@openssh.com(不声明 link@openssh.com)")
     parser.add_argument("--read-failure-after", type=int, default=None, help="成功读取 N 块后注入失败")
     parser.add_argument("--malicious-names", action="store_true", help="READDIR 返回 ../escape.txt")
     parser.add_argument("--fake-symlink", action="store_true", help="LSTAT 把 /linked.txt 模拟为符号链接")
@@ -500,7 +505,7 @@ def main():
         args.rename_failure, args.no_lstat, args.no_posix_rename, args.no_link,
         args.read_failure_after, args.malicious_names, args.fake_symlink,
         args.no_hash, args.write_failure_after, args.hash_unsupported,
-        args.realpath_home,
+        args.realpath_home, args.hardlink_only,
     )
 
 

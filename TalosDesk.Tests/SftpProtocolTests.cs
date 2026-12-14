@@ -138,17 +138,64 @@ public class SftpProtocolTests
     }
 
     [ParamikoFact]
-    public void MissingLstatExtensionFailsClosed()
+    public void MissingLstatExtensionFallsBackToStandardLstat()
     {
+        // OpenSSH 8.x/9.x 的 sftp-server 不再声明 lstat@openssh.com,但标准 SSH_FXP_LSTAT(7) 照常可用。
+        // 拿扩展声明当门槛会让真机上的上传/下载/删除全部失败。
         using var stub = StubSftp.Start(noLstat: true);
         stub.WriteFile("file.txt", "content");
+        stub.MakeDirectory("adir");
         using var client = Open(stub);
-        var local = Path.Combine(Path.GetTempPath(), "talos-no-lstat-" + Guid.NewGuid().ToString("N") + ".txt");
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "local.txt");
+        var source = Path.Combine(directory, "source.txt");
 
-        Assert.False(client.Extensions.Contains("lstat@openssh.com"));
-        Assert.Throws<NotSupportedException>(() => client.LStat("/file.txt"));
-        Assert.Throws<NotSupportedException>(() => client.Download("/file.txt", local, null));
-        Assert.False(File.Exists(local));
+        try
+        {
+            Assert.False(client.Extensions.Contains("lstat@openssh.com"));
+            var file = client.LStat("/file.txt");
+            Assert.NotNull(file);
+            Assert.Equal("content".Length, file!.Size);
+            Assert.False(file.IsDirectory);
+            Assert.True(client.LStat("/adir")!.IsDirectory);
+            Assert.Null(client.LStat("/not-there.txt"));
+
+            client.Download("/file.txt", local, null);
+            Assert.Equal("content", File.ReadAllText(local));
+
+            File.WriteAllText(source, "uploaded-without-lstat-extension");
+            client.Upload(source, "/uploaded.txt", null, CancellationToken.None, resume: false, overwrite: true);
+            Assert.Equal("uploaded-without-lstat-extension", File.ReadAllText(stub.RootPath("uploaded.txt")));
+            AssertNoRemoteTemp(stub);
+        }
+        finally
+        {
+            TempClean.Delete(directory);
+        }
+    }
+
+    [ParamikoFact]
+    public void StandardLstatFallbackStillRejectsRemoteSymlink()
+    {
+        using var stub = StubSftp.Start(noLstat: true, fakeSymlink: true);
+        stub.WriteFile("linked.txt", "target-content");
+        using var client = Open(stub);
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "local.txt");
+
+        try
+        {
+            File.WriteAllText(local, "replacement");
+            Assert.False(client.Extensions.Contains("lstat@openssh.com"));
+            Assert.True(client.LStat("/linked.txt")!.IsSymbolicLink);
+            Assert.Throws<IOException>(() => client.Download("/linked.txt", local, null));
+            Assert.Throws<IOException>(() => client.Upload(local, "/linked.txt", null));
+            Assert.Equal("target-content", File.ReadAllText(stub.RootPath("linked.txt")));
+        }
+        finally
+        {
+            TempClean.Delete(directory);
+        }
     }
 
     [ParamikoFact]
@@ -164,6 +211,8 @@ public class SftpProtocolTests
         {
             File.WriteAllText(local, "replacement");
             Assert.True(client.LStat("/linked.txt")!.IsSymbolicLink);
+            // STAT 跟随链接:同一个桩上 STAT 照常返回目标文件属性,只有 LSTAT 能看见链接。
+            Assert.False(client.Stat("/linked.txt")!.IsSymbolicLink);
             Assert.Throws<IOException>(() => client.Download("/linked.txt", local, null));
             Assert.Throws<IOException>(() => client.Upload(local, "/linked.txt", null));
             Assert.Equal("target-content", File.ReadAllText(stub.RootPath("linked.txt")));
@@ -282,6 +331,31 @@ public class SftpProtocolTests
         try
         {
             File.WriteAllText(local, "new");
+            client.Upload(local, "/target.txt", null, CancellationToken.None, resume: false, overwrite: false);
+
+            Assert.Equal("new", File.ReadAllText(stub.RootPath("target.txt")));
+            AssertNoRemoteTemp(stub);
+        }
+        finally
+        {
+            TempClean.Delete(directory);
+        }
+    }
+
+    [ParamikoFact]
+    public void NoClobberUploadUsesHardlinkExtensionLikeOpenSsh()
+    {
+        // OpenSSH 只声明 hardlink@openssh.com(不声明 link@openssh.com),no-clobber 发布得走它。
+        using var stub = StubSftp.Start(hardlinkOnly: true);
+        using var client = Open(stub);
+        var directory = TempDirectory();
+        var local = Path.Combine(directory, "source.txt");
+
+        try
+        {
+            File.WriteAllText(local, "new");
+            Assert.Contains("hardlink@openssh.com", client.Extensions);
+            Assert.DoesNotContain("link@openssh.com", client.Extensions);
             client.Upload(local, "/target.txt", null, CancellationToken.None, resume: false, overwrite: false);
 
             Assert.Equal("new", File.ReadAllText(stub.RootPath("target.txt")));
