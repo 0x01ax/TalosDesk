@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 
 namespace TalosDesk.Views;
@@ -48,55 +49,30 @@ public partial class VaultView
         var left = new StackPanel { Margin = new Thickness(0, 0, 14, 0) };
 
         var titleRow = new StackPanel { Orientation = Orientation.Horizontal };
-        var title = new TextBlock
-        {
-            Text = key.DisplayName,
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        title.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var title = SelectableText.Plain(key.DisplayName, 13, wrap: false);
+        title.FontWeight = FontWeights.SemiBold;
+        title.VerticalAlignment = VerticalAlignment.Center;
         titleRow.Children.Add(title);
         titleRow.Children.Add(BuildKeyChip(string.IsNullOrWhiteSpace(key.Summary) ? "未知类型" : key.Summary));
         left.Children.Add(titleRow);
 
-        var path = new TextBlock
-        {
-            Text = key.Path,
-            FontSize = 11,
-            Margin = new Thickness(0, 5, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            ToolTip = key.Path,
-        };
-        path.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-        path.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        var path = SelectableText.Plain(key.Path, 11, "TextDimBrush", mono: true, wrap: false);
+        path.Margin = new Thickness(0, 5, 0, 0);
+        path.ToolTip = key.Path;
         left.Children.Add(path);
 
         if (!string.IsNullOrWhiteSpace(key.Fingerprint))
         {
-            var fingerprint = new TextBlock
-            {
-                Text = key.Fingerprint,
-                FontSize = 11,
-                Margin = new Thickness(0, 4, 0, 0),
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                ToolTip = key.Fingerprint,
-            };
-            fingerprint.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-            fingerprint.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var fingerprint = SelectableText.Plain(key.Fingerprint, 11, "TextFaintBrush", mono: true, wrap: false);
+            fingerprint.Margin = new Thickness(0, 4, 0, 0);
+            fingerprint.ToolTip = key.Fingerprint;
             left.Children.Add(fingerprint);
         }
 
         if (!string.IsNullOrWhiteSpace(key.Note))
         {
-            var note = new TextBlock
-            {
-                Text = key.Note,
-                FontSize = 11,
-                Margin = new Thickness(0, 4, 0, 0),
-                TextWrapping = TextWrapping.Wrap,
-            };
-            note.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var note = SelectableText.Plain(key.Note, 11, "TextFaintBrush");
+            note.Margin = new Thickness(0, 4, 0, 0);
             left.Children.Add(note);
         }
 
@@ -124,10 +100,10 @@ public partial class VaultView
             Margin = new Thickness(8, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        chip.Child = new TextBlock
+        chip.Child = new TextBox
         {
             Text = text,
-            Style = (Style)Application.Current.FindResource("ChipText"),
+            Style = (Style)Application.Current.FindResource("ChipTextBox"),
         };
         return chip;
     }
@@ -139,14 +115,10 @@ public partial class VaultView
         var dot = new Ellipse { Style = (Style)Application.Current.FindResource("StatusDot") };
         dot.SetResourceReference(Shape.FillProperty, key.Exists ? "OkBrush" : "DangerBrush");
 
-        var text = new TextBlock
-        {
-            Text = key.Exists ? "文件在位" : "文件已经不在了 —— 用到它的主机会退回密码认证",
-            FontSize = 11,
-            Margin = new Thickness(5, 0, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        text.SetResourceReference(TextBlock.ForegroundProperty, key.Exists ? "TextFaintBrush" : "DangerBrush");
+        var text = SelectableText.Plain(
+            key.Exists ? "文件在位" : "文件已经不在了 —— 用到它的主机会退回密码认证",
+            11, key.Exists ? "TextFaintBrush" : "DangerBrush");
+        text.Margin = new Thickness(5, 0, 0, 0);
 
         row.Children.Add(dot);
         row.Children.Add(text);

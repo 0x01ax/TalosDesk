@@ -382,13 +382,9 @@ public partial class AgentPanel : UserControl
 
         if (!any)
         {
-            ModelPickList.Children.Add(new TextBlock
-            {
-                Text = "还没有启用的厂商。",
-                FontSize = 12,
-                Margin = new Thickness(8, 6, 8, 4),
-                Foreground = (System.Windows.Media.Brush)FindResource("TextDimBrush"),
-            });
+            var empty = SelectableText.Plain("还没有启用的厂商。", 12, "TextDimBrush");
+            empty.Margin = new Thickness(8, 6, 8, 4);
+            ModelPickList.Children.Add(empty);
         }
 
         var settingsRow = new TextBlock

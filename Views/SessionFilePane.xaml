@@ -41,10 +41,11 @@
                        VerticalAlignment="Center" />
 
             <!-- 路径:可点的一段一段的 crumb 太重,这里就是一行纯文本 -->
-            <TextBlock x:Name="RemotePathText" Grid.Column="1" Text="/"
-                       FontFamily="{StaticResource MonoFont}" FontSize="11"
-                       Foreground="{DynamicResource TextFaintBrush}" Margin="8,0,8,0"
-                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            <TextBox x:Name="RemotePathText" Grid.Column="1" Style="{StaticResource SelectableText}"
+                     Text="/" TextWrapping="NoWrap"
+                     FontFamily="{StaticResource MonoFont}" FontSize="11"
+                     Foreground="{DynamicResource TextFaintBrush}" Margin="8,0,8,0"
+                     VerticalAlignment="Center" />
 
             <StackPanel Grid.Column="2" Orientation="Horizontal">
                 <Button x:Name="UpButton" Style="{StaticResource ChromeButton}" Click="OnUp"
@@ -87,10 +88,10 @@
             <DockPanel Grid.Column="0" Margin="8,0,4,0">
                 <TextBlock DockPanel.Dock="Top" Text="本机" FontSize="10.5"
                            Foreground="{DynamicResource TextFaintBrush}" Margin="0,0,0,3" />
-                <TextBlock x:Name="LocalPathText" DockPanel.Dock="Top"
-                           FontFamily="{StaticResource MonoFont}" FontSize="10.5"
-                           Foreground="{DynamicResource TextFaintBrush}" Margin="0,0,0,3"
-                           TextTrimming="CharacterEllipsis" />
+                <TextBox x:Name="LocalPathText" DockPanel.Dock="Top"
+                         Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
+                         FontFamily="{StaticResource MonoFont}" FontSize="10.5"
+                         Foreground="{DynamicResource TextFaintBrush}" Margin="0,0,0,3" />
                 <!--
                     本机这一栏是「下载落点」:远端的文件拖进来就存到当前目录。
                     AllowDrop 挂在 ScrollViewer 上而不是里面的 StackPanel ——
@@ -122,9 +123,10 @@
 
         <!-- 底部状态行 -->
         <Border Grid.Row="2" Background="{DynamicResource BgInsetBrush}">
-            <TextBlock x:Name="StatusText" Text="未连接" FontSize="10.5"
-                       Foreground="{DynamicResource TextFaintBrush}" Margin="8,0"
-                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            <TextBox x:Name="StatusText" Text="未连接" Style="{StaticResource SelectableText}"
+                     FontSize="10.5" TextWrapping="NoWrap"
+                     Foreground="{DynamicResource TextFaintBrush}" Margin="8,0"
+                     VerticalAlignment="Center" />
         </Border>
     </Grid>
 </UserControl>

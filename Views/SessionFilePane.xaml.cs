@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 using TalosDesk.Sessions;
 using TalosDesk.Ssh;
@@ -604,6 +605,16 @@ public partial class SessionFilePane : UserControl, IDisposable
         var copy = new MenuItem { Header = "复制", Style = (Style)FindResource("MenuItemDark") };
         copy.Click += (_, _) => CopySelection();
         menu.Items.Add(copy);
+
+        // 列表行按下即被捕获拿去拖拽,行内文字选不中 —— 远端路径从这里取。
+        var copyPath = new MenuItem { Header = "复制路径", Style = (Style)FindResource("MenuItemDark") };
+        copyPath.Click += (_, _) =>
+        {
+            var paths = SelectedRemotePayloads();
+            if (paths.Length > 0)
+                Clipboard.SetText(string.Join(Environment.NewLine, paths.Select(p => p.FullPath)));
+        };
+        menu.Items.Add(copyPath);
 
         var rename = new MenuItem { Header = "重命名", Style = (Style)FindResource("MenuItemDark") };
         rename.Click += (_, _) => _ = RenameRemoteAsync(entry);
@@ -1689,14 +1700,8 @@ public partial class SessionFilePane : UserControl, IDisposable
 
     private void AddEmptyRow(string message)
     {
-        var text = new TextBlock
-        {
-            Text = message,
-            FontSize = 11,
-            Margin = new Thickness(3, 4, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        text.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var text = SelectableText.Plain(message, 11, "TextFaintBrush");
+        text.Margin = new Thickness(3, 4, 0, 0);
 
         var border = new Border { Child = text };
         RemoteList.Children.Add(border);
@@ -1705,14 +1710,8 @@ public partial class SessionFilePane : UserControl, IDisposable
     /// <summary>本机那一栏的提示行。和 <see cref="AddEmptyRow"/> 分开,免得消息串到对面去。</summary>
     private void AddLocalNotice(string message)
     {
-        var text = new TextBlock
-        {
-            Text = message,
-            FontSize = 11,
-            Margin = new Thickness(3, 4, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        text.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var text = SelectableText.Plain(message, 11, "TextFaintBrush");
+        text.Margin = new Thickness(3, 4, 0, 0);
 
         LocalList.Children.Add(new Border { Child = text });
     }

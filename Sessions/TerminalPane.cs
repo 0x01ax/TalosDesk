@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 using TalosDesk.Ssh;
 using TalosDesk.Terminal;
@@ -37,7 +38,7 @@ public sealed class TerminalPane : Grid, IDisposable
 
     private readonly Border _searchBar;
     private readonly TextBox _searchBox;
-    private readonly TextBlock _searchCount;
+    private readonly TextBox _searchCount;
 
     public TerminalControl Terminal { get; }
     public string Title { get; }
@@ -329,7 +330,7 @@ public sealed class TerminalPane : Grid, IDisposable
     /// 不能让它把 Terminal 的边距顶下来 —— 那块一改网格尺寸就变,会话跟着 resize,
     /// 光标和正在跑的命令会被重排一次。所以是浮层,盖住右上角几个字也无妨。
     /// </summary>
-    private (Border Bar, TextBox Box, TextBlock Count) BuildSearchBar()
+    private (Border Bar, TextBox Box, TextBox Count) BuildSearchBar()
     {
         var magnifier = new ShapePath
         {
@@ -352,15 +353,11 @@ public sealed class TerminalPane : Grid, IDisposable
         box.TextChanged += (_, _) => ApplySearch(box.Text);
         box.PreviewKeyDown += OnSearchKeyDown;
 
-        var count = new TextBlock
-        {
-            VerticalAlignment = VerticalAlignment.Center,
-            MinWidth = 36,
-            Margin = new Thickness(10, 0, 4, 0),
-            TextAlignment = TextAlignment.Center,
-            FontSize = 11.5,
-            Foreground = (Brush)FindResource("TextDimBrush"),
-        };
+        var count = SelectableText.Plain("", 11.5, "TextDimBrush", wrap: false);
+        count.VerticalAlignment = VerticalAlignment.Center;
+        count.MinWidth = 36;
+        count.Margin = new Thickness(10, 0, 4, 0);
+        count.TextAlignment = TextAlignment.Center;
 
         Button GlyphButton(string data, string tip, Action onClick)
         {

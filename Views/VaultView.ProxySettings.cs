@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 using TalosDesk.Tunnel;
 using Path = System.Windows.Shapes.Path;
@@ -209,16 +210,9 @@ public partial class VaultView
             titleRow.Children.Add(BuildCountChip($"{nodes.Count} 个节点"));
         left.Children.Add(titleRow);
 
-        var url = new TextBlock
-        {
-            Text = source.MaskedUrl,
-            FontSize = 11,
-            Margin = new Thickness(0, 5, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            ToolTip = "订阅地址只在本机使用",
-        };
-        url.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-        url.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var url = SelectableText.Plain(source.MaskedUrl, 11, "TextFaintBrush", mono: true, wrap: false);
+        url.Margin = new Thickness(0, 5, 0, 0);
+        url.ToolTip = "订阅地址只在本机使用";
         left.Children.Add(url);
 
         left.Children.Add(BuildSubscriptionStateLine(source));
@@ -283,12 +277,12 @@ public partial class VaultView
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        var label = new TextBlock
+        var label = new TextBox
         {
             Text = text,
-            Style = (Style)Application.Current.FindResource("ChipText"),
+            Style = (Style)Application.Current.FindResource("ChipTextBox"),
         };
-        label.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        label.SetResourceReference(Control.ForegroundProperty, "TextFaintBrush");
         chip.Child = label;
         return chip;
     }
@@ -307,14 +301,8 @@ public partial class VaultView
         var dot = new Ellipse { Style = (Style)Application.Current.FindResource("StatusDot") };
         dot.SetResourceReference(Shape.FillProperty, brush == "DangerBrush" ? "DangerBrush" : "OkBrush");
 
-        var label = new TextBlock
-        {
-            Text = text,
-            FontSize = 11,
-            Margin = new Thickness(5, 0, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        label.SetResourceReference(TextBlock.ForegroundProperty, brush);
+        var label = SelectableText.Plain(text, 11, brush);
+        label.Margin = new Thickness(5, 0, 0, 0);
 
         row.Children.Add(dot);
         row.Children.Add(label);
@@ -586,28 +574,16 @@ public partial class VaultView
         var left = new StackPanel { Margin = new Thickness(0, 0, 14, 0) };
 
         var titleRow = new StackPanel { Orientation = Orientation.Horizontal };
-        var title = new TextBlock
-        {
-            Text = proxy.DisplayName,
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        title.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var title = SelectableText.Plain(proxy.DisplayName, 13, wrap: false);
+        title.FontWeight = FontWeights.SemiBold;
+        title.VerticalAlignment = VerticalAlignment.Center;
         titleRow.Children.Add(title);
         titleRow.Children.Add(BuildKeyChip(proxy.KindName));
         left.Children.Add(titleRow);
 
-        var endpoint = new TextBlock
-        {
-            Text = proxy.Endpoint,
-            FontSize = 11,
-            Margin = new Thickness(0, 5, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            ToolTip = proxy.Endpoint,
-        };
-        endpoint.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-        endpoint.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        var endpoint = SelectableText.Plain(proxy.Endpoint, 11, "TextDimBrush", mono: true, wrap: false);
+        endpoint.Margin = new Thickness(0, 5, 0, 0);
+        endpoint.ToolTip = proxy.Endpoint;
         left.Children.Add(endpoint);
 
         left.Children.Add(BuildProxyStateLine(proxy));
@@ -665,14 +641,8 @@ public partial class VaultView
         var dot = new Ellipse { Style = (Style)Application.Current.FindResource("StatusDot") };
         dot.SetResourceReference(Shape.FillProperty, brush == "DangerBrush" ? "DangerBrush" : "OkBrush");
 
-        var label = new TextBlock
-        {
-            Text = text,
-            FontSize = 11,
-            Margin = new Thickness(5, 0, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        label.SetResourceReference(TextBlock.ForegroundProperty, brush);
+        var label = SelectableText.Plain(text, 11, brush);
+        label.Margin = new Thickness(5, 0, 0, 0);
 
         row.Children.Add(dot);
         row.Children.Add(label);

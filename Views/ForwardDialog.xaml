@@ -76,8 +76,8 @@
             </StackPanel>
         </Grid>
 
-        <TextBlock x:Name="HintText" FontSize="11" Margin="0,12,0,0"
-                   TextWrapping="Wrap" Foreground="{DynamicResource TextFaintBrush}" />
+        <TextBox x:Name="HintText" Style="{StaticResource SelectableText}" FontSize="11"
+                 Margin="0,12,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
             <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"

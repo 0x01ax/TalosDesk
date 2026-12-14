@@ -72,8 +72,9 @@
                 </StackPanel>
             </StackPanel>
 
-            <TextBlock x:Name="StatusText" Grid.Row="3" FontSize="11.5" Margin="0,10,0,0"
-                       TextWrapping="Wrap" Foreground="{DynamicResource TextFaintBrush}" />
+            <TextBox x:Name="StatusText" Grid.Row="3" Style="{StaticResource SelectableText}"
+                     FontSize="11.5" Margin="0,10,0,0"
+                     Foreground="{DynamicResource TextFaintBrush}" />
 
             <Grid Grid.Row="4" Margin="0,10,0,6">
                 <Grid.ColumnDefinitions>
@@ -85,8 +86,9 @@
                 <TextBlock x:Name="PreviewHeading" Text="预览" FontWeight="SemiBold" FontSize="12"
                            VerticalAlignment="Center" Foreground="{DynamicResource TextBrush}" />
 
-                <TextBlock x:Name="PreviewCount" Grid.Column="1" FontSize="11" Margin="10,0,0,0"
-                           VerticalAlignment="Center" Foreground="{DynamicResource TextFaintBrush}" />
+                <TextBox x:Name="PreviewCount" Grid.Column="1" Style="{StaticResource SelectableText}"
+                         FontSize="11" Margin="10,0,0,0" VerticalAlignment="Center"
+                         Foreground="{DynamicResource TextFaintBrush}" />
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal">
                     <!-- 不能在这里写 IsChecked="True":XAML 解析到这一行会立刻触发 Checked,

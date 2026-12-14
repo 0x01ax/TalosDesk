@@ -296,9 +296,10 @@
                               Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.1"
                               StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                               Stretch="Uniform" HorizontalAlignment="Center" />
-                        <TextBlock Text="没有会话" FontSize="13" FontWeight="SemiBold"
-                                   HorizontalAlignment="Center" Foreground="{DynamicResource TextDimBrush}"
-                                   Margin="0,14,0,0" />
+                        <TextBox Text="没有会话" FontSize="13" FontWeight="SemiBold"
+                                 Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
+                                 HorizontalAlignment="Center" Foreground="{DynamicResource TextDimBrush}"
+                                 Margin="0,14,0,0" />
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
                             <Button Style="{StaticResource PrimaryButton}" Click="OnLocalPowerShell"
                                     Content="本机 PowerShell" Padding="14,7" />
@@ -330,20 +331,31 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse x:Name="StatusDot" Style="{StaticResource StatusDot}"
                              Fill="{DynamicResource TextFaintBrush}" />
-                    <TextBlock x:Name="StatusSession" Text="就绪" Margin="7,0,0,0"
-                               Foreground="{DynamicResource TextFaintBrush}" FontSize="11" />
+                    <TextBox x:Name="StatusSession" Text="就绪" Margin="7,0,0,0"
+                             Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
+                             VerticalAlignment="Center"
+                             Foreground="{DynamicResource TextFaintBrush}" FontSize="11" />
                     <!-- 搜索过滤时冒出来的提示:「匹配到 3 台」。 -->
-                    <TextBlock x:Name="StatusFilter" Margin="10,0,0,0" FontSize="11"
-                               Foreground="{DynamicResource AccentBrush}" Visibility="Collapsed" />
+                    <TextBox x:Name="StatusFilter" Margin="10,0,0,0" FontSize="11"
+                             Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
+                             VerticalAlignment="Center"
+                             Foreground="{DynamicResource AccentBrush}" Visibility="Collapsed" />
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                    <TextBlock x:Name="StatusSize" Text="— × —" Style="{StaticResource MonoMeta}" />
+                    <TextBox x:Name="StatusSize" Text="— × —"
+                             Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
+                             FontFamily="{StaticResource MonoFont}" FontSize="11"
+                             Foreground="{DynamicResource TextFaintBrush}"
+                             VerticalAlignment="Center" />
                     <Border Style="{StaticResource ToolDivider}" Margin="10,0" Height="11" />
                     <TextBlock Text="UTF-8" Style="{StaticResource MonoMeta}" />
                     <Border Style="{StaticResource ToolDivider}" Margin="10,0" Height="11" />
                     <!-- 版本号:用户反馈问题时看右下角,比翻 exe 属性方便。 -->
-                    <TextBlock x:Name="StatusVersion" Text="v—" Style="{StaticResource MonoMeta}"
-                               ToolTip="程序版本" />
+                    <TextBox x:Name="StatusVersion" Text="v—"
+                             Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
+                             FontFamily="{StaticResource MonoFont}" FontSize="11"
+                             Foreground="{DynamicResource TextFaintBrush}"
+                             VerticalAlignment="Center" ToolTip="程序版本" />
                 </StackPanel>
             </Grid>
         </Border>

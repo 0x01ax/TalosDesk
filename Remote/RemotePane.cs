@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using TalosDesk.Agent;
 using TalosDesk.Rdp;
 using TalosDesk.Views;
 using TalosDesk.Vnc;
@@ -77,7 +78,7 @@ public sealed class RemotePane : Grid, IDisposable
     };
 
     private readonly Border _overlay;
-    private readonly TextBlock _status;
+    private readonly TextBox _status;
 
     /// <summary>断连后盖在画面上的那层。收起时就是「正在连接…」,展开时是断开提示。</summary>
     private readonly StackPanel _overlayContent;
@@ -504,14 +505,11 @@ public sealed class RemotePane : Grid, IDisposable
         FocusVisualStyle = null;
         ClipToBounds = true;
 
-        _status = new TextBlock
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            TextAlignment = TextAlignment.Center,
-            FontSize = 12,
-        };
-        _status.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
-        _status.SetResourceReference(TextBlock.FontFamilyProperty, "UiFont");
+        // 状态/报错落在遮罩上:断开原因要能拖选复制,不靠截图转述。
+        _status = SelectableText.Plain("", 12, "TextDimBrush");
+        _status.HorizontalAlignment = HorizontalAlignment.Center;
+        _status.TextAlignment = TextAlignment.Center;
+        _status.SetResourceReference(Control.FontFamilyProperty, "UiFont");
 
         // 遮罩层里除了状态文字,断开时还会多一个重连按钮,所以内容是个竖排容器。
         _overlayContent = new StackPanel
@@ -1116,7 +1114,7 @@ public sealed class RemotePane : Grid, IDisposable
     private void ShowDisconnectOverlay(int code)
     {
         _status.Text = DisconnectMessage(code);
-        _status.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+        _status.SetResourceReference(Control.ForegroundProperty, "DangerBrush");
 
         // 重连按钮每次重建:上一次那个已经跟着旧会话一起没意义了。
         if (_reconnectButton is not null)
@@ -1168,7 +1166,7 @@ public sealed class RemotePane : Grid, IDisposable
         if (_reconnectButton is not null)
             _reconnectButton.IsEnabled = false;
 
-        _status.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        _status.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
         _status.Text = "正在重新连接…";
         _overlay.Visibility = Visibility.Visible;
 
@@ -1784,7 +1782,7 @@ public sealed class RemotePane : Grid, IDisposable
                 _reconnectButton = null;
             }
 
-            _status.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+            _status.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
             _overlay.Visibility = Visibility.Collapsed;
 
             AppLog.Write($"RDP 首屏已呈现(累计 {Presents} 次上屏),画面 {bw}x{bh},遮罩已收起");

@@ -13,90 +13,158 @@ using TalosDesk.Sessions;
 namespace TalosDesk.Agent;
 
 /// <summary>
-/// 流式回答的活组件:边收边渲染的 LiveReply、思考折叠块、工具结果行。
+/// 流式回答的活组件:边收边渲染的 LiveReply、思考折叠块、工具调用组。
 /// </summary>
 public partial class AgentPanel : UserControl
 {
 
     /// <summary>
-    /// 工具调用行:表头是「› 工具名 · 耗时」,结果正文挂在下面默认收起;
-    /// 有结果时表头带 ▸/▾,点一下展开 —— 用户能核对模型到底看到了什么。
+    /// 一轮里的工具调用合成一组 —— 一个问题跑过哪些命令、结果是什么,
+    /// 收起时只占一行(「▸ 4 条命令 · 0.6s」),展开按执行顺序列出。
+    /// 运行中自动展开(看得见正在跑什么),本轮结束自动收起(不留一屏噪音)。
     /// </summary>
-    private sealed class ToolRow
+    internal sealed class ToolGroupRow
     {
         /// <summary>界面展示上限:结果入历史时已限长,这里再收一道,免得一次展开重排几万字符。</summary>
         private const int MaxShownChars = 4000;
 
         private readonly TextBlock _header;
-        private readonly TextBlock _body;
-        private readonly ScrollViewer _viewport;
-        private string _caption;
-        private string _text = "";
+        private readonly StackPanel _list;
+        private readonly Border _body;
+        private int _count;
+        private TimeSpan _total;
+        private bool _onlyCommands = true;
         private bool _expanded;
 
         public StackPanel Root { get; }
 
-        public ToolRow(string caption)
+        public ToolGroupRow(bool expanded)
         {
-            _caption = caption;
-
             _header = new TextBlock
             {
-                Text = caption,
                 FontSize = 11,
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 6),
+                Margin = new Thickness(0, 0, 0, 4),
+                Cursor = Cursors.Hand,
             };
             _header.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
             _header.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-
-            _body = new TextBlock
-            {
-                FontSize = 11,
-                TextWrapping = TextWrapping.Wrap,
-            };
-            _body.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
-            _body.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-
-            _viewport = new ScrollViewer
-            {
-                Content = _body,
-                MaxHeight = 240,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Visibility = Visibility.Collapsed,
-                Margin = new Thickness(0, 0, 0, 6),
-            };
-
-            Root = new StackPanel();
-            Root.Children.Add(_header);
-            Root.Children.Add(_viewport);
-        }
-
-        /// <summary>往表头续一段(耗时之类),与结果分开挂,顺序不乱。</summary>
-        public void AppendSuffix(string suffix)
-        {
-            _caption += suffix;
-            RenderHeader();
-        }
-
-        /// <summary>挂上结果正文;带截屏存档的结果顺带把画面缩略图挂出来,不用用户自己去找图。</summary>
-        public void Attach(string? result)
-        {
-            if (string.IsNullOrWhiteSpace(result))
-                return;
-
-            var (text, shot) = SplitShot(result);
-            _text = text.Length <= MaxShownChars
-                ? text
-                : text[..MaxShownChars] + $"\n…(共 {text.Length} 字符,界面只显示前 {MaxShownChars} 字符)…";
-            _body.Text = _text;
-            _header.Cursor = Cursors.Hand;
             _header.MouseLeftButtonUp += (_, _) => Toggle();
-            RenderHeader();
 
-            if (shot is not null && BuildShot(shot) is { } preview)
-                Root.Children.Add(preview);
+            _list = new StackPanel();
+            _body = new Border
+            {
+                Child = _list,
+                BorderThickness = new Thickness(2, 0, 0, 0),
+                Padding = new Thickness(8, 2, 0, 0),
+                Margin = new Thickness(0, 0, 0, 4),
+            };
+            _body.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+
+            Root = new StackPanel { Margin = new Thickness(0, 0, 6, 3) };
+            Root.Children.Add(_header);
+            Root.Children.Add(_body);
+
+            _expanded = expanded;
+            _body.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+            RenderHeader();
+        }
+
+        /// <summary>先出条目,结果稍后回填 —— 命令跑到一半也能看见跑的到底是什么。</summary>
+        public ToolEntry Begin(string label, bool isCommand)
+        {
+            _count++;
+            if (!isCommand)
+                _onlyCommands = false;
+            if (!_expanded)
+            {
+                _expanded = true;
+                _body.Visibility = Visibility.Visible;
+            }
+
+            var entry = new ToolEntry(this, label);
+            _list.Children.Add(entry.Root);
+            RenderHeader();
+            return entry;
+        }
+
+        /// <summary>本轮收尾:收起成一行。想回看随时点开。</summary>
+        public void Finish()
+        {
+            _expanded = false;
+            _body.Visibility = Visibility.Collapsed;
+            RenderHeader();
+        }
+
+        private void OnEntryDone(TimeSpan? elapsed)
+        {
+            if (elapsed is { } span)
+                _total += span;
+            RenderHeader();
+        }
+
+        private void Toggle()
+        {
+            _expanded = !_expanded;
+            _body.Visibility = _expanded ? Visibility.Visible : Visibility.Collapsed;
+            RenderHeader();
+        }
+
+        private void RenderHeader()
+        {
+            // 全是命令就叫「命令」,掺了界面/文件操作就叫「操作」—— 话术跟着实际内容。
+            var noun = _onlyCommands ? "命令" : "操作";
+            _header.Text = (_expanded ? "▾ " : "▸ ") + _count + " 条" + noun
+                + (_total > TimeSpan.Zero ? " · " + Elapsed.Describe(_total) : "");
+        }
+
+        /// <summary>组内一条:命令行(命令显原文、别的工具显名字)+ 可选中的结果正文 + 截屏缩略图。</summary>
+        public sealed class ToolEntry
+        {
+            private readonly ToolGroupRow _group;
+            private readonly string _label;
+            private readonly TextBox _line;
+            private bool _done;
+
+            public StackPanel Root { get; }
+
+            public ToolEntry(ToolGroupRow group, string label)
+            {
+                _group = group;
+                _label = label;
+                _line = SelectableText.Plain(label, 10.5, "TextFaintBrush", mono: true);
+                _line.Margin = new Thickness(0, 0, 0, 2);
+
+                Root = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
+                Root.Children.Add(_line);
+            }
+
+            /// <summary>挂上结果与耗时;带截屏存档的顺带把画面缩略图挂出来,不用自己去找图。</summary>
+            public void Done(string? result, TimeSpan? elapsed)
+            {
+                if (_done)
+                    return;
+                _done = true;
+                if (elapsed is { } span)
+                    _line.Text = _label + " · " + Elapsed.Describe(span);
+                _group.OnEntryDone(elapsed);
+
+                if (string.IsNullOrWhiteSpace(result))
+                    return;
+
+                var (text, shot) = SplitShot(result);
+                if (text.Trim().Length > 0)
+                {
+                    Root.Children.Add(SelectableText.Plain(
+                        text.Length <= MaxShownChars
+                            ? text.TrimEnd()
+                            : text[..MaxShownChars] + $"\n…(共 {text.Length} 字符,界面只显示前 {MaxShownChars} 字符)…",
+                        10.5, "TextDimBrush", mono: true));
+                }
+
+                if (shot is not null && BuildShot(shot) is { } preview)
+                    Root.Children.Add(preview);
+            }
         }
 
         /// <summary>结果尾部的「[截屏] 路径」抽出来:文字照旧进正文,图片单独挂缩略图。</summary>
@@ -166,16 +234,6 @@ public partial class AgentPanel : UserControl
             };
             return frame;
         }
-
-        private void Toggle()
-        {
-            _expanded = !_expanded;
-            _viewport.Visibility = _expanded ? Visibility.Visible : Visibility.Collapsed;
-            RenderHeader();
-        }
-
-        private void RenderHeader() =>
-            _header.Text = (_text.Length == 0 ? "" : _expanded ? "▾ " : "▸ ") + _caption;
     }
 
 
@@ -273,6 +331,11 @@ public partial class AgentPanel : UserControl
             _flush = null;
             Flush();
             _thinkCard?.Collapse();
+
+            // 取消或出错时正文就停在这行临时 TextBlock 上:换成可选中的文本框,
+            // 半截回答也能拖选复制。成功时 RenderFinal 会再换成 Markdown 版。
+            if (_bubble is not null && ReferenceEquals(_bubble.Child, _block) && _text.Length > 0)
+                _bubble.Child = SelectableText.Plain(_text.ToString());
         }
 
         /// <summary>整轮拿到后:正文换成轻量 Markdown 渲染(代码块/加粗/行内代码)。</summary>
@@ -299,7 +362,7 @@ public partial class AgentPanel : UserControl
     private sealed class ThinkingCard
     {
         private readonly TextBlock _header;
-        private readonly TextBlock _body;
+        private readonly TextBox _body;
         private readonly System.Diagnostics.Stopwatch _sw = System.Diagnostics.Stopwatch.StartNew();
         private bool _expanded = true;
         private string _label = "思考中…";
@@ -317,14 +380,8 @@ public partial class AgentPanel : UserControl
             _header.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
             _header.MouseLeftButtonUp += (_, _) => Toggle();
 
-            _body = new TextBlock
-            {
-                Text = text,
-                FontSize = 11.5,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 4, 0, 0),
-            };
-            _body.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+            _body = SelectableText.Plain(text, 11.5, "TextDimBrush");
+            _body.Margin = new Thickness(0, 4, 0, 0);
 
             var stack = new StackPanel();
             stack.Children.Add(_header);
@@ -349,7 +406,7 @@ public partial class AgentPanel : UserControl
             }
         }
 
-        public void Append(string piece) => AppendRun(_body, piece);
+        public void Append(string piece) => _body.AppendText(piece);
 
         public void Collapse()
         {

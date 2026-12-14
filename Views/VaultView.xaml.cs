@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 using TalosDesk.Tunnel;
 using Path = System.Windows.Shapes.Path;
@@ -459,7 +460,7 @@ public partial class VaultView : UserControl
     // ---- 通用页面件 ----
 
     // 页面顶部的一句回执:亮几秒自己退场,不长期占着版面。
-    private TextBlock? _pageFlash;
+    private TextBox? _pageFlash;
     private DispatcherTimer? _pageFlashTimer;
 
     /// <summary>在页面最上方闪一条操作回执:成功/中性 3 秒,失败 8 秒,到点自己消失。</summary>
@@ -467,15 +468,13 @@ public partial class VaultView : UserControl
     {
         HidePageFlash();
 
-        _pageFlash = new TextBlock
-        {
-            Text = text,
-            FontSize = 11,
-            Margin = new Thickness(2, 0, 0, 10),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        _pageFlash.SetResourceReference(TextBlock.ForegroundProperty,
+        // 回执里可能带着失败原因,要能拖选复制。鼠标停在上面时暂停倒计时,
+        // 免得刚选到一半就被收走。
+        _pageFlash = SelectableText.Plain(text, 11,
             ok switch { true => "OkBrush", false => "DangerBrush", null => "TextDimBrush" });
+        _pageFlash.Margin = new Thickness(2, 0, 0, 10);
+        _pageFlash.MouseEnter += (_, _) => _pageFlashTimer?.Stop();
+        _pageFlash.MouseLeave += (_, _) => _pageFlashTimer?.Start();
         PageHost.Children.Insert(0, _pageFlash);
 
         if (_pageFlashTimer is null)
@@ -516,8 +515,8 @@ public partial class VaultView : UserControl
         var head = new TextBlock { Text = title, FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
         head.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
 
-        var body = new TextBlock { Text = detail, FontSize = 12, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap };
-        body.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        var body = SelectableText.Plain(detail, 12, "TextDimBrush");
+        body.Margin = new Thickness(0, 6, 0, 0);
 
         stack.Children.Add(head);
         stack.Children.Add(body);
@@ -537,17 +536,12 @@ public partial class VaultView : UserControl
 
         foreach (var entry in entries)
         {
-            var target = new TextBlock { Text = entry.Target, FontSize = 12.5 };
-            target.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            var target = SelectableText.Plain(entry.Target, 12.5);
 
-            var fingerprint = new TextBlock
-            {
-                Text = entry.Fingerprint,
-                FontSize = 11,
-                Margin = new Thickness(0, 3, 0, 0),
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            };
-            fingerprint.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            // 指纹是最常被复制去核对的一行:等宽、单行给全,不截断。
+            var fingerprint = SelectableText.Plain(
+                entry.Fingerprint, 11, "TextFaintBrush", mono: true, wrap: false);
+            fingerprint.Margin = new Thickness(0, 3, 0, 0);
 
             var remove = new Button
             {
@@ -579,19 +573,12 @@ public partial class VaultView : UserControl
             text = $"读日志失败: {ex.Message}";
         }
 
-        var path = new TextBlock { Text = AppLog.FilePath, FontSize = 11, Margin = new Thickness(0, 0, 0, 10) };
-        path.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var path = SelectableText.Plain(AppLog.FilePath, 11, "TextFaintBrush", wrap: false);
+        path.Margin = new Thickness(0, 0, 0, 10);
         PageHost.Children.Add(path);
 
-        var body = new TextBlock
-        {
-            Text = string.IsNullOrEmpty(text) ? "日志还是空的。" : text,
-            FontFamily = (FontFamily)FindResource("MonoFont"),
-            FontSize = 11.5,
-            TextWrapping = TextWrapping.Wrap,
-            LineHeight = 17,
-        };
-        body.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        var body = SelectableText.Plain(
+            string.IsNullOrEmpty(text) ? "日志还是空的。" : text, 11.5, "TextDimBrush", mono: true);
         PageHost.Children.Add(body);
     }
 

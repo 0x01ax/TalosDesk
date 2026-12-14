@@ -4,6 +4,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 
 namespace TalosDesk.Views;
@@ -70,14 +71,9 @@ public partial class VaultView
         AddMonitorCell(grid, 5, "采样");
         AddMonitorCell(grid, 6, "");
 
-        var guard = new TextBlock
-        {
-            Text = "监控",
-            FontSize = 11.5,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        guard.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var guard = SelectableText.Plain("监控", 11.5, "TextFaintBrush", wrap: false);
+        guard.HorizontalAlignment = HorizontalAlignment.Right;
+        guard.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(guard, 7);
         grid.Children.Add(guard);
         return grid;
@@ -88,22 +84,11 @@ public partial class VaultView
         // 移出监控的机器不挂旧数:旁边写着「不采集」却还摆着上次的延迟,只会让人读错。
         var sample = device.MonitorOn && _samples.TryGetValue(device.Id, out var cached) ? cached : null;
 
-        var name = new TextBlock
-        {
-            Text = DisplayName(device),
-            FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        name.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var name = SelectableText.Plain(DisplayName(device), 12.5, wrap: false);
+        name.FontWeight = FontWeights.SemiBold;
 
-        var target = new TextBlock
-        {
-            Text = $"{device.Target}:{device.Port}",
-            FontSize = 10.5,
-            Margin = new Thickness(0, 2, 0, 0),
-        };
-        target.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var target = SelectableText.Plain($"{device.Target}:{device.Port}", 10.5, "TextFaintBrush", wrap: false);
+        target.Margin = new Thickness(0, 2, 0, 0);
 
         var titleStack = new StackPanel();
         titleStack.Children.Add(name);
@@ -123,13 +108,9 @@ public partial class VaultView
         grid.Children.Add(disk);
         grid.Children.Add(at);
 
-        var status = new TextBlock
-        {
-            FontSize = 11,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            HorizontalAlignment = HorizontalAlignment.Right,
-        };
+        var status = SelectableText.Plain("", 11, "TextFaintBrush", wrap: false);
+        status.VerticalAlignment = VerticalAlignment.Center;
+        status.HorizontalAlignment = HorizontalAlignment.Right;
         Grid.SetColumn(status, 6);
         grid.Children.Add(status);
 
@@ -145,7 +126,7 @@ public partial class VaultView
         void ShowStatus()
         {
             status.Text = StatusText(device, sample);
-            status.SetResourceReference(TextBlock.ForegroundProperty, StatusBrush(device, sample));
+            status.SetResourceReference(Control.ForegroundProperty, StatusBrush(device, sample));
         }
 
         Show(sample);
@@ -262,16 +243,10 @@ public partial class VaultView
     }
 
     /// <summary>造一个格子但不入盘:行内要逐次改字(勾掉监控就抹回「—」),得留住引用。</summary>
-    private TextBlock NewMonitorCell(int column, string text)
+    private TextBox NewMonitorCell(int column, string text)
     {
-        var block = new TextBlock
-        {
-            Text = text,
-            FontSize = 11.5,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        block.SetResourceReference(TextBlock.ForegroundProperty, column == 0 ? "TextFaintBrush" : "TextDimBrush");
+        var block = SelectableText.Plain(text, 11.5, column == 0 ? "TextFaintBrush" : "TextDimBrush", wrap: false);
+        block.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(block, column);
         return block;
     }

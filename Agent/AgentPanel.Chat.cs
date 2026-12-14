@@ -412,6 +412,8 @@ public partial class AgentPanel : UserControl
         // 跨回合不继承 —— 用户下一轮没再提,就不该再自动执行。
         _grantedThisTurn.Clear();
         _deniedThisTurn.Clear();
+        // 一条用户消息就是一轮:工具组从这一轮的第一条调用开始建。
+        _toolGroup = null;
         var judgeContext = JudgeContext(context, requestText);
 
         try
@@ -597,7 +599,7 @@ public partial class AgentPanel : UserControl
                     var call = plan.Call;
                     if (plan.Invalid is not null)
                     {
-                        AddToolLine("› " + call.Function.Name + " · 参数无效").Attach(plan.Invalid);
+                        AddToolEntry(call, "参数无效").Done(plan.Invalid, null);
                         _history.Add(new ChatMessage
                         {
                             Role = "tool",
@@ -607,22 +609,17 @@ public partial class AgentPanel : UserControl
                         continue;
                     }
 
-                    ToolRow? toolLine = null;
+                    ToolGroupRow.ToolEntry? entry = null;
                     if (!plan.NeedsHuman || plan.PreDenied)
-                        toolLine = AddToolLine("› " + call.Function.Name
-                            + (plan.JudgeNote is null ? "" : " · " + plan.JudgeNote));
+                        entry = AddToolEntry(call, plan.JudgeNote);
 
                     var toolSw = System.Diagnostics.Stopwatch.StartNew();
                     var result = plan.PreDenied ? "本轮已拒绝过相同操作,未执行"
                         : plan.NeedsHuman && !plan.Approved ? "用户拒绝了这次操作"
                         : await RouteAsync(call, context, ct);
 
-                    // 操作行直接报耗时;结果挂同一行(默认收起),不另开一块。
-                    if (toolLine is not null)
-                    {
-                        toolLine.AppendSuffix(" · " + Elapsed.Describe(toolSw.Elapsed));
-                        toolLine.Attach(result);
-                    }
+                    // 结果回填到这一条下面(默认收在组里),不另开一块。
+                    entry?.Done(result, toolSw.Elapsed);
 
                     _history.Add(new ChatMessage
                     {
@@ -658,6 +655,11 @@ public partial class AgentPanel : UserControl
             AppLog.Write($"智能体失败: {ex}");
             return false;
         }
+        finally
+        {
+            // 无论跑完还是中止,本轮工具组都收起成一行。
+            EndToolGroup();
+        }
     }
 
     /// <summary>
@@ -684,7 +686,7 @@ public partial class AgentPanel : UserControl
     /// </summary>
     private async Task RunParallelToolsAsync(IReadOnlyList<ToolCall> calls, ToolContext context, CancellationToken ct)
     {
-        var lines = calls.Select(c => AddToolLine("› " + c.Function.Name)).ToArray();
+        var entries = calls.Select(c => AddToolEntry(c)).ToArray();
         var results = new string[calls.Count];
         var elapsed = new TimeSpan[calls.Count];
 
@@ -713,8 +715,7 @@ public partial class AgentPanel : UserControl
 
         for (var i = 0; i < calls.Count; i++)
         {
-            lines[i].AppendSuffix(" · " + Elapsed.Describe(elapsed[i]));
-            lines[i].Attach(results[i]);
+            entries[i].Done(results[i], elapsed[i]);
             _history.Add(new ChatMessage
             {
                 Role = "tool",

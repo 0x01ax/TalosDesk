@@ -27,8 +27,8 @@
         <chrome:ChromeBar Grid.Row="0" ShowMaximize="False" />
 
         <StackPanel Grid.Row="1" Margin="20,18,20,16">
-            <TextBlock x:Name="BodyText" FontSize="12" TextWrapping="Wrap"
-                       Foreground="{DynamicResource TextBrush}" LineHeight="19" />
+            <TextBox x:Name="BodyText" Style="{StaticResource SelectableText}"
+                     FontSize="12" Foreground="{DynamicResource TextBrush}" />
 
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
                 <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"

@@ -24,11 +24,12 @@
         <chrome:ChromeBar Grid.Row="0" ShowMaximize="False" />
 
         <StackPanel Grid.Row="1" Margin="20,18,20,16">
-            <TextBlock x:Name="CaptionText" Foreground="{DynamicResource TextDimBrush}"
-                       FontSize="11.5" Margin="0,0,0,8" TextWrapping="Wrap" />
+            <TextBox x:Name="CaptionText" Style="{StaticResource SelectableText}"
+                     Foreground="{DynamicResource TextDimBrush}"
+                     FontSize="11.5" Margin="0,0,0,8" />
             <TextBox x:Name="Input" Style="{StaticResource FieldBox}" />
-            <TextBlock x:Name="HintText" FontSize="11" Margin="0,8,0,0"
-                       TextWrapping="Wrap" Foreground="{DynamicResource TextFaintBrush}" />
+            <TextBox x:Name="HintText" Style="{StaticResource SelectableText}" FontSize="11"
+                     Margin="0,8,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
                 <Button Style="{StaticResource FlatButton}" Content="取消" Click="OnCancel"

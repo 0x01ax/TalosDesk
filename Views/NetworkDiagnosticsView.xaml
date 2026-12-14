@@ -219,9 +219,8 @@
                 </WrapPanel>
 
                 <!-- 选了连路之后:哪些能过代理,当场说清楚,不让人点了才知道 -->
-                <TextBlock x:Name="ViaHint" Margin="0,0,0,2" FontSize="11" LineHeight="17"
-                           TextWrapping="Wrap" Visibility="Collapsed"
-                           Foreground="{DynamicResource TextFaintBrush}" />
+                <TextBox x:Name="ViaHint" Style="{StaticResource SelectableText}" Margin="0,0,0,2" FontSize="11"
+                         Visibility="Collapsed" Foreground="{DynamicResource TextFaintBrush}" />
 
                 <!-- ===== 结果卡 ===== -->
                 <Border x:Name="ResultPanel" Margin="0,16,0,0" Padding="16,13" CornerRadius="10"
@@ -237,15 +236,17 @@
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Ellipse x:Name="StatusDot" Style="{StaticResource StatusDot}"
                                          Fill="{DynamicResource TextFaintBrush}" />
-                                <TextBlock x:Name="ResultTitle" Margin="9,0,0,0" FontSize="12.5"
-                                           FontWeight="SemiBold" VerticalAlignment="Center"
-                                           TextTrimming="CharacterEllipsis"
-                                           Foreground="{DynamicResource TextBrush}" />
+                                <TextBox x:Name="ResultTitle" Style="{StaticResource SelectableText}" Margin="9,0,0,0"
+                                         FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center"
+                                         Foreground="{DynamicResource TextBrush}" />
                             </StackPanel>
 
                             <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right"
                                         VerticalAlignment="Center">
-                                <TextBlock x:Name="ResultMeta" Style="{StaticResource MonoMeta}" />
+                                <TextBox x:Name="ResultMeta" Style="{StaticResource SelectableText}"
+                                         FontFamily="{StaticResource MonoFont}" FontSize="11"
+                                         Foreground="{DynamicResource TextFaintBrush}"
+                                         VerticalAlignment="Center" />
                                 <Button x:Name="CopyButton" Content="复制报告" Margin="12,0,0,0"
                                         Style="{StaticResource OutlineButton}" Padding="10,3" FontSize="11"
                                         IsEnabled="False" Click="OnCopy"
@@ -290,8 +291,8 @@
                                      AutomationProperties.Name="诊断原始输出" />
                         </Border>
 
-                        <TextBlock x:Name="ResultText" Margin="0,12,0,0" FontSize="12" LineHeight="19"
-                                   TextWrapping="Wrap" Foreground="{DynamicResource TextBrush}" />
+                        <TextBox x:Name="ResultText" Style="{StaticResource SelectableText}" Margin="0,12,0,0"
+                                 FontSize="12" Foreground="{DynamicResource TextBrush}" />
 
                         <!-- 下一步:按结果给的复查动作,点了就换好参数直接跑 -->
                         <WrapPanel x:Name="NextSteps" Margin="0,12,0,0" Visibility="Collapsed" />

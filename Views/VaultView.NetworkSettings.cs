@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using TalosDesk.Agent;
 using TalosDesk.Sys;
 
 namespace TalosDesk.Views;
@@ -42,7 +43,7 @@ public partial class VaultView
     private NetworkPane _networkPane = NetworkPane.Routes;
     private bool _networkShowOnLink;
     private StackPanel? _networkBody;
-    private TextBlock? _networkFlash;
+    private TextBox? _networkFlash;
 
     // 结果回执只是「看一眼」:亮几秒就自己退场,不长期占着页面。
     private DispatcherTimer? _networkFlashTimer;
@@ -65,13 +66,9 @@ public partial class VaultView
         // 分段标签钉在滚动区上方:路由表再长,三个标题也不跟着滚走。
         ShowPageTabs(BuildNetworkTabs());
 
-        _networkFlash = new TextBlock
-        {
-            FontSize = 11,
-            Margin = new Thickness(2, 0, 0, 8),
-            Visibility = Visibility.Collapsed,
-            TextWrapping = TextWrapping.Wrap,
-        };
+        _networkFlash = SelectableText.Plain("", 11);
+        _networkFlash.Margin = new Thickness(2, 0, 0, 8);
+        _networkFlash.Visibility = Visibility.Collapsed;
         PageHost.Children.Add(_networkFlash);
 
         _networkBody = new StackPanel();
@@ -421,16 +418,8 @@ public partial class VaultView
     private static void RouteCell(Grid grid, string text, int column, string brush, double size = 11,
         bool mono = true)
     {
-        var block = new TextBlock
-        {
-            Text = text,
-            FontSize = size,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        if (mono)
-            block.FontFamily = (FontFamily)grid.FindResource("MonoFont");
-        block.SetResourceReference(TextBlock.ForegroundProperty, brush);
+        var block = SelectableText.Plain(text, size, brush, mono, wrap: false);
+        block.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(block, column);
         grid.Children.Add(block);
     }
@@ -555,57 +544,28 @@ public partial class VaultView
         dot.SetResourceReference(Shape.FillProperty,
             adapter.Up ? "OkBrush" : adapter.AdminEnabled ? "WarnBrush" : "TextFaintBrush");
 
-        var name = new TextBlock
-        {
-            Text = adapter.Name,
-            FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        name.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var name = SelectableText.Plain(adapter.Name, 12.5, wrap: false);
+        name.FontWeight = FontWeights.SemiBold;
 
-        var state = new TextBlock
-        {
-            Text = adapter.StateText,
-            FontSize = 10.5,
-            Margin = new Thickness(8, 1, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        state.SetResourceReference(TextBlock.ForegroundProperty,
-            adapter.Up ? "OkBrush" : adapter.AdminEnabled ? "WarnBrush" : "TextFaintBrush");
+        var state = SelectableText.Plain(
+            adapter.StateText, 10.5,
+            adapter.Up ? "OkBrush" : adapter.AdminEnabled ? "WarnBrush" : "TextFaintBrush",
+            wrap: false);
+        state.Margin = new Thickness(8, 1, 0, 0);
+        state.VerticalAlignment = VerticalAlignment.Center;
 
         var nameRow = new StackPanel { Orientation = Orientation.Horizontal };
         nameRow.Children.Add(name);
         nameRow.Children.Add(state);
 
-        var description = new TextBlock
-        {
-            Text = adapter.Description,
-            FontSize = 10.5,
-            Margin = new Thickness(0, 3, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        description.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var description = SelectableText.Plain(adapter.Description, 10.5, "TextFaintBrush", wrap: false);
+        description.Margin = new Thickness(0, 3, 0, 0);
 
-        var detail = new TextBlock
-        {
-            Text = AdapterDetail(adapter),
-            FontFamily = (FontFamily)FindResource("MonoFont"),
-            FontSize = 10.5,
-            Margin = new Thickness(0, 5, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        detail.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        var detail = SelectableText.Plain(AdapterDetail(adapter), 10.5, "TextDimBrush", mono: true, wrap: false);
+        detail.Margin = new Thickness(0, 5, 0, 0);
 
-        var sub = new TextBlock
-        {
-            Text = AdapterSubLine(adapter),
-            FontFamily = (FontFamily)FindResource("MonoFont"),
-            FontSize = 10.5,
-            Margin = new Thickness(0, 3, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        sub.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var sub = SelectableText.Plain(AdapterSubLine(adapter), 10.5, "TextFaintBrush", mono: true, wrap: false);
+        sub.Margin = new Thickness(0, 3, 0, 0);
 
         var texts = new StackPanel();
         texts.Children.Add(nameRow);
@@ -909,24 +869,12 @@ public partial class VaultView
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(104) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            var label = new TextBlock
-            {
-                Text = name,
-                FontFamily = (FontFamily)FindResource("MonoFont"),
-                FontSize = 11,
-            };
-            label.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+            var label = SelectableText.Plain(name, 11, "TextDimBrush", mono: true, wrap: false);
             row.Children.Add(label);
 
-            var text = new TextBlock
-            {
-                Text = value.Length > 0 ? value : "未设置",
-                FontFamily = (FontFamily)FindResource("MonoFont"),
-                FontSize = 11,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            };
-            text.SetResourceReference(TextBlock.ForegroundProperty,
-                value.Length > 0 ? "TextBrush" : "TextFaintBrush");
+            var text = SelectableText.Plain(
+                value.Length > 0 ? value : "未设置",
+                11, value.Length > 0 ? "TextBrush" : "TextFaintBrush", mono: true, wrap: false);
             Grid.SetColumn(text, 1);
             row.Children.Add(text);
             env.Children.Add(row);
@@ -1014,7 +962,7 @@ public partial class VaultView
 
         _networkFlash.Text = text;
         _networkFlash.Visibility = Visibility.Visible;
-        _networkFlash.SetResourceReference(TextBlock.ForegroundProperty,
+        _networkFlash.SetResourceReference(Control.ForegroundProperty,
             ok switch { true => "OkBrush", false => "DangerBrush", null => "TextDimBrush" });
 
         // 成功看一眼就可以退下;失败把系统原话多留几秒让人读完。

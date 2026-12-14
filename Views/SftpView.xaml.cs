@@ -5,6 +5,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 using TalosDesk.Ssh;
 using Path = System.Windows.Shapes.Path;
@@ -428,6 +429,13 @@ public partial class SftpView : UserControl, IDisposable
         if (!up)
         {
             var menu = new ContextMenu { Style = (Style)FindResource("MenuDark") };
+
+            // 列表行要接管按下事件做拖拽,行内文字选不中(与资源管理器同理),
+            // 路径只能从这里拿走。
+            var copyPath = new MenuItem { Header = "复制路径", Style = (Style)FindResource("MenuItemDark") };
+            copyPath.Click += (_, _) => Clipboard.SetText(fullPath);
+            menu.Items.Add(copyPath);
+
             var rename = new MenuItem { Header = "重命名", Style = (Style)FindResource("MenuItemDark") };
             rename.Click += (_, _) => RenameLocal(fullPath, isDirectory);
             menu.Items.Add(rename);
@@ -746,6 +754,10 @@ public partial class SftpView : UserControl, IDisposable
         if (entry is not null && _client is not null)
         {
             var menu = new ContextMenu { Style = (Style)FindResource("MenuDark") };
+
+            var copyPath = new MenuItem { Header = "复制路径", Style = (Style)FindResource("MenuItemDark") };
+            copyPath.Click += (_, _) => Clipboard.SetText(entry.FullPath);
+            menu.Items.Add(copyPath);
 
             var rename = new MenuItem { Header = "重命名", Style = (Style)FindResource("MenuItemDark") };
             rename.Click += (_, _) => _ = RenameRemoteAsync(entry);
@@ -1374,7 +1386,7 @@ public partial class SftpView : UserControl, IDisposable
     /// <summary>传输记录里的一行:名字、状态,外加一个只在失败时露面的「续传」按钮。</summary>
     private sealed class TransferView
     {
-        public TransferView(Border row, TextBlock state, Button retry)
+        public TransferView(Border row, TextBox state, Button retry)
         {
             Row = row;
             State = state;
@@ -1382,30 +1394,19 @@ public partial class SftpView : UserControl, IDisposable
         }
 
         public Border Row { get; }
-        public TextBlock State { get; }
+        public TextBox State { get; }
         public Button Retry { get; }
     }
 
     private TransferView AddTransfer(string title, Action? retry)
     {
-        var name = new TextBlock
-        {
-            Text = title,
-            FontSize = 11.5,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        name.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var name = SelectableText.Plain(title, 11.5, wrap: false);
+        name.VerticalAlignment = VerticalAlignment.Center;
 
-        var state = new TextBlock
-        {
-            Text = "进行中",
-            FontSize = 11,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(12, 0, 0, 0),
-        };
-        state.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var state = SelectableText.Plain("进行中", 11, "TextFaintBrush", wrap: false);
+        state.HorizontalAlignment = HorizontalAlignment.Right;
+        state.VerticalAlignment = VerticalAlignment.Center;
+        state.Margin = new Thickness(12, 0, 0, 0);
 
         var retryButton = new Button
         {
@@ -1424,7 +1425,7 @@ public partial class SftpView : UserControl, IDisposable
             {
                 retryButton.Visibility = Visibility.Collapsed;
                 state.Text = "进行中";
-                state.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+                state.SetResourceReference(Control.ForegroundProperty, "TextFaintBrush");
                 retry();
             };
         }
@@ -1467,7 +1468,7 @@ public partial class SftpView : UserControl, IDisposable
         Dispatcher.Invoke(() =>
         {
             view.State.Text = text;
-            view.State.SetResourceReference(TextBlock.ForegroundProperty, ok ? "OkBrush" : "DangerBrush");
+            view.State.SetResourceReference(Control.ForegroundProperty, ok ? "OkBrush" : "DangerBrush");
             // 失败才露出续传按钮;成功或没给重试入口的行保持干净。
             view.Retry.Visibility = ok ? Visibility.Collapsed : Visibility.Visible;
         });
@@ -1482,7 +1483,7 @@ public partial class SftpView : UserControl, IDisposable
         // 只清状态已经不是“进行中”的那些,正在跑的留着。
         foreach (var row in finished)
         {
-            if (row.Child is not Grid grid || grid.Children.Count < 2 || grid.Children[1] is not TextBlock state)
+            if (row.Child is not Grid grid || grid.Children.Count < 2 || grid.Children[1] is not TextBox state)
                 continue;
             if (state.Text.StartsWith("进行中", StringComparison.Ordinal))
                 continue;
@@ -1550,14 +1551,8 @@ public partial class SftpView : UserControl, IDisposable
 
     private static void AddEmptyRow(Panel host, string message)
     {
-        var text = new TextBlock
-        {
-            Text = message,
-            FontSize = 11.5,
-            Margin = new Thickness(14, 10, 14, 10),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        text.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var text = SelectableText.Plain(message, 11.5, "TextFaintBrush");
+        text.Margin = new Thickness(14, 10, 14, 10);
         host.Children.Add(text);
     }
 

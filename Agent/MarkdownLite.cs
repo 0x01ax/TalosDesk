@@ -1,21 +1,31 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
-using System.Windows.Media;
 
 namespace TalosDesk.Agent;
 
 /// <summary>
 /// 轻量 Markdown:代码块、行内代码、加粗、标题、列表。
 /// 不引完整渲染器 —— 运维回答里就这几样常用,其余按原文显示。
+///
+/// 输出 FlowDocument 而不是一堆 TextBlock:回答正文必须能拖选复制,
+/// 而只有 RichTextBox/FlowDocument 能同时保住行内样式与原生选择行为。
 /// </summary>
 internal static class MarkdownLite
 {
-    public static StackPanel Render(string text)
+    public static RichTextBox Render(string text)
     {
-        var panel = new StackPanel();
-        var parts = text.Split("```");
+        var doc = new FlowDocument
+        {
+            PagePadding = new Thickness(0),
+            ColumnWidth = double.PositiveInfinity,
+            FontSize = 12.5,
+            LineHeight = 19,
+            TextAlignment = TextAlignment.Left,
+        };
+        doc.SetResourceReference(TextElement.ForegroundProperty, "TextBrush");
 
+        var parts = text.Split("```");
         for (var i = 0; i < parts.Length; i++)
         {
             if (i % 2 == 1)
@@ -26,7 +36,7 @@ internal static class MarkdownLite
                 if (firstBreak >= 0 && firstBreak <= 20 && !code[..firstBreak].Contains(' '))
                     code = code[(firstBreak + 1)..];
 
-                panel.Children.Add(CodeBlock(code.TrimEnd()));
+                doc.Blocks.Add(CodeBlock(code.TrimEnd()));
             }
             else
             {
@@ -34,74 +44,75 @@ internal static class MarkdownLite
                 {
                     if (line.Trim().Length == 0)
                         continue;
-                    panel.Children.Add(TextLine(line));
+                    doc.Blocks.Add(TextLine(line));
                 }
             }
         }
 
-        return panel;
+        return SelectableText.Rich(doc);
     }
 
-    private static Border CodeBlock(string code)
+    /// <summary>
+    /// 代码块:等宽字体 + 深底描边。不走 BlockUIContainer —— 内嵌控件按自身宽度布局,
+    /// 长行会被直接裁掉;段落随文档宽度自动折行,选择也不出问题。
+    /// </summary>
+    private static Block CodeBlock(string code)
     {
-        var block = new TextBlock
+        var paragraph = new Paragraph
         {
-            Text = code,
             FontSize = 11.5,
-            TextWrapping = TextWrapping.Wrap,
-        };
-        block.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-        block.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-
-        var border = new Border
-        {
-            Child = block,
-            CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(1),
+            LineHeight = 17,
+            Margin = new Thickness(0, 2, 0, 8),
             Padding = new Thickness(8, 6, 8, 6),
-            Margin = new Thickness(0, 2, 0, 6),
+            BorderThickness = new Thickness(1),
         };
-        border.SetResourceReference(Border.BackgroundProperty, "BgBrush");
-        border.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
-        return border;
+        paragraph.SetResourceReference(TextElement.FontFamilyProperty, "MonoFont");
+        paragraph.SetResourceReference(TextElement.BackgroundProperty, "BgBrush");
+        paragraph.SetResourceReference(Block.BorderBrushProperty, "LineBrush");
+
+        var lines = code.ReplaceLineEndings("\n").Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (i > 0)
+                paragraph.Inlines.Add(new LineBreak());
+            paragraph.Inlines.Add(new Run(lines[i]));
+        }
+        return paragraph;
     }
 
-    private static TextBlock TextLine(string line)
+    private static Paragraph TextLine(string line)
     {
         var trimmed = line.TrimStart();
-        var block = new TextBlock
+        var paragraph = new Paragraph
         {
-            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 3),
             FontSize = 12.5,
             LineHeight = 19,
-            Margin = new Thickness(0, 0, 0, 3),
         };
-        block.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
 
         var content = trimmed;
         if (trimmed.StartsWith("### "))
         {
             content = trimmed[4..];
-            block.FontSize = 12.5;
-            block.FontWeight = FontWeights.SemiBold;
+            paragraph.FontWeight = FontWeights.SemiBold;
         }
         else if (trimmed.StartsWith("## ") || trimmed.StartsWith("# "))
         {
             content = trimmed[(trimmed.IndexOf(' ') + 1)..];
-            block.FontSize = 13.5;
-            block.FontWeight = FontWeights.SemiBold;
+            paragraph.FontSize = 13.5;
+            paragraph.FontWeight = FontWeights.SemiBold;
         }
         else if (trimmed.StartsWith("- ") || trimmed.StartsWith("* "))
         {
             content = "•  " + trimmed[2..];
         }
 
-        AddInlines(block, content);
-        return block;
+        AddInlines(paragraph, content);
+        return paragraph;
     }
 
     /// <summary>行内:**加粗** 与 `代码`,其余原样。</summary>
-    private static void AddInlines(TextBlock block, string text)
+    private static void AddInlines(Paragraph paragraph, string text)
     {
         var i = 0;
         var plain = new System.Text.StringBuilder();
@@ -110,7 +121,7 @@ internal static class MarkdownLite
         {
             if (plain.Length > 0)
             {
-                block.Inlines.Add(new Run(plain.ToString()));
+                paragraph.Inlines.Add(new Run(plain.ToString()));
                 plain.Clear();
             }
         }
@@ -126,7 +137,7 @@ internal static class MarkdownLite
                     var code = new Run(text[(i + 1)..end]);
                     code.SetResourceReference(TextElement.FontFamilyProperty, "MonoFont");
                     code.SetResourceReference(TextElement.BackgroundProperty, "BgBrush");
-                    block.Inlines.Add(code);
+                    paragraph.Inlines.Add(code);
                     i = end + 1;
                     continue;
                 }
@@ -137,7 +148,7 @@ internal static class MarkdownLite
                 if (end > i)
                 {
                     Flush();
-                    block.Inlines.Add(new Bold(new Run(text[(i + 2)..end])));
+                    paragraph.Inlines.Add(new Bold(new Run(text[(i + 2)..end])));
                     i = end + 2;
                     continue;
                 }

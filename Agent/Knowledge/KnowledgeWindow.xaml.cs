@@ -45,14 +45,10 @@ public partial class KnowledgeWindow : Window
 
         if (_store.Docs.Count == 0)
         {
-            var empty = new TextBlock
-            {
-                Text = "还没有资料。点上方按钮上传/粘贴,或把文件、文件夹直接拖进来。助手回答时会先检索这里。",
-                FontSize = 12,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 8, 0, 0),
-            };
-            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+            var empty = SelectableText.Plain(
+                "还没有资料。点上方按钮上传/粘贴,或把文件、文件夹直接拖进来。助手回答时会先检索这里。",
+                12, "TextDimBrush");
+            empty.Margin = new Thickness(0, 8, 0, 0);
             DocList.Children.Add(empty);
         }
 
@@ -83,14 +79,10 @@ public partial class KnowledgeWindow : Window
 
     private Border BuildLessonRow(LessonStore store, Lesson lesson)
     {
-        var text = new TextBlock
-        {
-            Text = lesson.Enabled ? lesson.Text : lesson.Text + "(已停用)",
-            FontSize = 11.5,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        text.SetResourceReference(TextBlock.ForegroundProperty, lesson.Enabled ? "TextDimBrush" : "TextFaintBrush");
+        var text = SelectableText.Plain(
+            lesson.Enabled ? lesson.Text : lesson.Text + "(已停用)",
+            11.5, lesson.Enabled ? "TextDimBrush" : "TextFaintBrush");
+        text.VerticalAlignment = VerticalAlignment.Center;
 
         var toggle = new Button { Content = lesson.Enabled ? "停用" : "启用" };
         toggle.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
@@ -117,21 +109,12 @@ public partial class KnowledgeWindow : Window
 
     private Border BuildRow(KnowledgeDoc doc)
     {
-        var name = new TextBlock
-        {
-            Text = doc.Name,
-            FontSize = 12.5,
-            TextWrapping = TextWrapping.Wrap,
-        };
-        name.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var name = SelectableText.Plain(doc.Name, 12.5);
 
-        var meta = new TextBlock
-        {
-            Text = $"{doc.Chunks.Count} 块 · {doc.AddedUtc.ToLocalTime():yyyy-MM-dd HH:mm}",
-            FontSize = 11,
-            Margin = new Thickness(0, 2, 0, 0),
-        };
-        meta.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var meta = SelectableText.Plain(
+            $"{doc.Chunks.Count} 块 · {doc.AddedUtc.ToLocalTime():yyyy-MM-dd HH:mm}",
+            11, "TextFaintBrush");
+        meta.Margin = new Thickness(0, 2, 0, 0);
 
         var info = new StackPanel();
         info.Children.Add(name);

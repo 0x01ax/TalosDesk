@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using TalosDesk.Agent;
 using TalosDesk.Ssh;
 
 namespace TalosDesk.Views;
@@ -77,34 +78,16 @@ public partial class TransfersPanel : UserControl
         icon.SetResourceReference(Shape.StrokeProperty,
             record.State == "失败" ? "DangerBrush" : record.State == "完成" ? "OkBrush" : "TextFaintBrush");
 
-        var title = new TextBlock
-        {
-            Text = record.Title,
-            FontSize = 11.5,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            TextWrapping = TextWrapping.Wrap,
-        };
-        title.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var title = SelectableText.Plain(record.Title, 11.5);
 
-        var summary = new TextBlock
-        {
-            Text = record.Summary,
-            FontSize = 10.5,
-            Margin = new Thickness(0, 2, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        summary.SetResourceReference(TextBlock.ForegroundProperty,
+        var summary = SelectableText.Plain(record.Summary, 10.5,
             record.State == "失败" ? "DangerBrush" : "TextFaintBrush");
+        summary.Margin = new Thickness(0, 2, 0, 0);
 
-        var time = new TextBlock
-        {
-            Text = record.StartedAt.ToString("HH:mm:ss"),
-            FontSize = 10,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(8, 0, 0, 0),
-        };
-        time.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var time = SelectableText.Plain(record.StartedAt.ToString("HH:mm:ss"), 10, "TextFaintBrush", wrap: false);
+        time.HorizontalAlignment = HorizontalAlignment.Right;
+        time.VerticalAlignment = VerticalAlignment.Top;
+        time.Margin = new Thickness(8, 0, 0, 0);
 
         var head = new Grid();
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });

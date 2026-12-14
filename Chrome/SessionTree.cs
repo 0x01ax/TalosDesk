@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 using TalosDesk.Sessions;
 using TalosDesk.Views;
@@ -315,13 +316,9 @@ public partial class SessionTree : UserControl
 
         if (_tabs.Count == 0)
         {
-            SessionList.Children.Add(new TextBlock
-            {
-                Text = "还没有打开的会话",
-                FontSize = 11.5,
-                Foreground = (Brush)FindResource("TextFaintBrush"),
-                Margin = new Thickness(22, 4, 10, 6),
-            });
+            var empty = SelectableText.Plain("还没有打开的会话", 11.5, "TextFaintBrush");
+            empty.Margin = new Thickness(22, 4, 10, 6);
+            SessionList.Children.Add(empty);
             return;
         }
 
@@ -473,13 +470,9 @@ public partial class SessionTree : UserControl
         var persisted = AppPreferences.Instance.HostGroups;
         if (hosts.Count == 0 && persisted.Count == 0)
         {
-            HostList.Children.Add(new TextBlock
-            {
-                Text = "还没有保存的设备",
-                FontSize = 11.5,
-                Foreground = (Brush)FindResource("TextFaintBrush"),
-                Margin = new Thickness(22, 4, 10, 6),
-            });
+            var empty = SelectableText.Plain("还没有保存的设备", 11.5, "TextFaintBrush");
+            empty.Margin = new Thickness(22, 4, 10, 6);
+            HostList.Children.Add(empty);
             return;
         }
 
@@ -518,14 +511,8 @@ public partial class SessionTree : UserControl
         // 搜了个空:什么都不剩 —— 说清楚是「没匹配上」而不是「树空了」。
         if (_visibleHostCount == 0 && _filter.Length > 0)
         {
-            var text = new TextBlock
-            {
-                Text = $"没有匹配「{_filter}」的主机",
-                FontSize = 11.5,
-                Foreground = (Brush)FindResource("TextFaintBrush"),
-                Margin = new Thickness(22, 4, 10, 6),
-                TextWrapping = TextWrapping.Wrap,
-            };
+            var text = SelectableText.Plain($"没有匹配「{_filter}」的主机", 11.5, "TextFaintBrush");
+            text.Margin = new Thickness(22, 4, 10, 6);
             HostList.Children.Add(text);
         }
     }

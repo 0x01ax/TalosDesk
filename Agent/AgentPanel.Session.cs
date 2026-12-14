@@ -317,13 +317,10 @@ public partial class AgentPanel : UserControl
 
         if (items.Count == 0)
         {
-            var empty = new TextBlock
-            {
-                Text = HistorySearch.Text.Trim().Length > 0 ? "没有匹配的对话。" : "还没有历史对话。",
-                FontSize = 11.5,
-                Margin = new Thickness(0, 4, 0, 0),
-            };
-            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var empty = SelectableText.Plain(
+                HistorySearch.Text.Trim().Length > 0 ? "没有匹配的对话。" : "还没有历史对话。",
+                11.5, "TextFaintBrush");
+            empty.Margin = new Thickness(0, 4, 0, 0);
             HistoryList.Children.Add(empty);
             return;
         }
@@ -400,14 +397,8 @@ public partial class AgentPanel : UserControl
     /// <summary>删除后的撤销条:淡字一行,点「撤销」原样写回。</summary>
     private Border BuildUndoRow(ChatSession session)
     {
-        var text = new TextBlock
-        {
-            Text = $"已删除「{session.Title}」",
-            FontSize = 11,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        text.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var text = SelectableText.Plain($"已删除「{session.Title}」", 11, "TextFaintBrush", wrap: false);
+        text.VerticalAlignment = VerticalAlignment.Center;
 
         var undo = new Button
         {

@@ -25,9 +25,10 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <TextBlock Grid.Row="0" Text="把一段故障记录、命令输出或笔记贴进来,命名后入库,助手检索知识库时就能命中。"
-                       Foreground="{DynamicResource TextDimBrush}"
-                       FontSize="11.5" TextWrapping="Wrap" Margin="0,0,0,10" />
+            <TextBox Grid.Row="0" Style="{StaticResource SelectableText}"
+                     Text="把一段故障记录、命令输出或笔记贴进来,命名后入库,助手检索知识库时就能命中。"
+                     Foreground="{DynamicResource TextDimBrush}"
+                     FontSize="11.5" Margin="0,0,0,10" />
 
             <TextBox x:Name="NameBox" Grid.Row="1" Style="{StaticResource FieldBox}"
                      ToolTip="资料名称" Margin="0,0,0,8" />

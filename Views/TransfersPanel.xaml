@@ -33,9 +33,8 @@
             <StackPanel x:Name="List" Margin="10,4,6,8" />
         </ScrollViewer>
 
-        <TextBlock x:Name="Empty" Grid.Row="1" Margin="22,10,10,10"
-                   Text="还没有传输记录" FontSize="11.5"
-                   Foreground="{DynamicResource TextFaintBrush}"
-                   TextWrapping="Wrap" />
+        <TextBox x:Name="Empty" Grid.Row="1" Margin="22,10,10,10"
+                 Style="{StaticResource SelectableText}" Text="还没有传输记录" FontSize="11.5"
+                 Foreground="{DynamicResource TextFaintBrush}" />
     </Grid>
 </UserControl>

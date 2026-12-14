@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using TalosDesk.Agent;
 using TalosDesk.Chrome;
 using TalosDesk.Net;
 
@@ -208,7 +209,7 @@ public partial class ManualConnectDialog : Window
     private void ShowProbeMessage(string message, string brush)
     {
         ProbeResultText.Text = message;
-        ProbeResultText.SetResourceReference(TextBlock.ForegroundProperty, brush);
+        ProbeResultText.SetResourceReference(Control.ForegroundProperty, brush);
         ProbeResultText.Visibility = Visibility.Visible;
     }
 
@@ -331,13 +332,8 @@ public partial class ManualConnectDialog : Window
         // 一台都没有也要有个落点:空白一片会让人以为窗口没画完。
         if (_pickMatches.Count == 0)
         {
-            var empty = new TextBlock
-            {
-                Text = "没有匹配的主机",
-                FontSize = 11.5,
-                Margin = new Thickness(8, 8, 8, 8),
-            };
-            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var empty = SelectableText.Plain("没有匹配的主机", 11.5, "TextFaintBrush");
+            empty.Margin = new Thickness(8, 8, 8, 8);
             PickRows.Children.Add(empty);
             return;
         }
@@ -421,8 +417,7 @@ public partial class ManualConnectDialog : Window
 
         if (ports.Length == 0)
         {
-            var empty = new TextBlock { Text = "没检测到串口", FontSize = 11 };
-            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var empty = SelectableText.Plain("没检测到串口", 11, "TextFaintBrush", wrap: false);
             SerialListPanel.Children.Add(empty);
             return;
         }

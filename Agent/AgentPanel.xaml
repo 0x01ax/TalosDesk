@@ -53,6 +53,7 @@
             </ScrollViewer>
 
             <ScrollViewer x:Name="DialogScroll" Grid.Column="1" VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
                           Margin="2,8,10,0">
                 <StackPanel x:Name="Dialog" />
             </ScrollViewer>
@@ -173,8 +174,8 @@
             <Border Background="{DynamicResource BgElevBrush}" BorderBrush="{DynamicResource LineBrush}"
                     BorderThickness="1" MinWidth="220" Padding="10,8">
                 <StackPanel>
-                    <TextBlock x:Name="UsageDetail" FontSize="12" FontWeight="SemiBold"
-                               Foreground="{DynamicResource TextBrush}" />
+                    <TextBox x:Name="UsageDetail" Style="{StaticResource SelectableText}" FontSize="12" FontWeight="SemiBold"
+                             Foreground="{DynamicResource TextBrush}" />
                     <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                         <Button x:Name="CompactNowButton" Style="{StaticResource FlatButton}" Content="压缩当前会话"
                                 FontSize="11.5" Click="OnCompactNow"

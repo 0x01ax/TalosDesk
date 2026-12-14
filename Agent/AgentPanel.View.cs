@@ -234,6 +234,7 @@ public partial class AgentPanel : UserControl
     {
         start = Math.Clamp(start, 0, _history.Count);
         _suppressScroll = true;
+        _drawingHistory = true;
         try
         {
             Dialog.Children.Clear();
@@ -251,6 +252,9 @@ public partial class AgentPanel : UserControl
         finally
         {
             _suppressScroll = false;
+            _drawingHistory = false;
+            // 重画后没有「本轮」可言,下一轮重新建组。
+            _toolGroup = null;
         }
         ScrollToEnd(force: true);
     }
@@ -297,6 +301,7 @@ public partial class AgentPanel : UserControl
         _insertAt = insertIndex;
         _turnInsertAt = 0;
         _suppressScroll = true;
+        _drawingHistory = true;
         try
         {
             for (var i = newStart; i < _drawnStart; i++)
@@ -307,6 +312,8 @@ public partial class AgentPanel : UserControl
             _insertAt = null;
             _turnInsertAt = null;
             _suppressScroll = false;
+            _drawingHistory = false;
+            _toolGroup = null;
         }
         _drawnStart = newStart;
         RenumberTurns();
@@ -341,18 +348,15 @@ public partial class AgentPanel : UserControl
         {
             // 压缩摘要这类系统消息只需要一行回显,不铺成用户气泡。
             case "system" when !string.IsNullOrWhiteSpace(message.Display):
-                var note = new TextBlock
-                {
-                    Text = message.Display,
-                    FontSize = 11.5,
-                    TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(0, 0, 0, 8),
-                    Tag = index,
-                };
-                note.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+                _toolGroup = null;
+                var note = SelectableText.Plain(message.Display, 11.5, "TextFaintBrush");
+                note.Margin = new Thickness(0, 0, 0, 8);
+                note.Tag = index;
                 AddDialogChild(note);
                 break;
             case "user" when !string.IsNullOrWhiteSpace(message.Content):
+                // 换提问就是新的一轮工具组。
+                _toolGroup = null;
                 AddBubble(message.Display ?? message.Content!, mine: true).Tag = index;
                 AddMessageActions(message, allowRegenerate: false);
                 break;
@@ -368,11 +372,11 @@ public partial class AgentPanel : UserControl
                 {
                     foreach (var call in message.ToolCalls)
                     {
-                        var row = AddToolLine("› " + call.Function.Name);
-                        row.Root.Tag = index;
+                        var entry = AddToolEntry(call);
+                        entry.Root.Tag = index;
                         // 重画时把当时的结果挂回去,回看能展开核对。
                         if (ToolResultIndex().TryGetValue(call.Id, out var result))
-                            row.Attach(result);
+                            entry.Done(result, null);
                     }
                 }
                 break;
@@ -381,17 +385,10 @@ public partial class AgentPanel : UserControl
 
     // ---- 对话渲染 ----
 
+    /// <summary>用户气泡:正文走可选中的只读文本框,想复制哪段拖哪段。</summary>
     private Border AddBubble(string text, bool mine)
     {
-        var block = new TextBlock
-        {
-            Text = text,
-            TextWrapping = TextWrapping.Wrap,
-            FontSize = 12.5,
-            LineHeight = 19,
-        };
-        block.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-        var bubble = AddBubbleCore(block, mine);
+        var bubble = AddBubbleCore(SelectableText.Plain(text), mine);
         if (mine)
             AddTurnDot(bubble, text);
         return bubble;
@@ -650,13 +647,43 @@ public partial class AgentPanel : UserControl
         return card.Root;
     }
 
-    /// <summary>一次工具调用的一行:表头常显,结果正文默认收起,点表头展开。</summary>
-    private ToolRow AddToolLine(string text)
+    /// <summary>本轮(一次提问)的工具组合:第一条调用时建,换轮时换。</summary>
+    private ToolGroupRow? _toolGroup;
+
+    /// <summary>正在重画历史:工具组默认收起 —— 回看要的是结构,不是一屏结果。</summary>
+    private bool _drawingHistory;
+
+    private ToolGroupRow ToolGroup()
     {
-        var row = new ToolRow(text);
-        AddDialogChild(row.Root);
-        ScrollToEnd();
-        return row;
+        if (_toolGroup is null)
+        {
+            _toolGroup = new ToolGroupRow(expanded: !_drawingHistory);
+            AddDialogChild(_toolGroup.Root);
+            ScrollToEnd();
+        }
+        return _toolGroup;
+    }
+
+    /// <summary>组里添一条,先出命令行,结果等跑完回填。</summary>
+    private ToolGroupRow.ToolEntry AddToolEntry(ToolCall call, string? note = null)
+    {
+        var label = ToolEntryLabel(call);
+        if (!string.IsNullOrEmpty(note))
+            label += " · " + note;
+        return ToolGroup().Begin(label, call.Function.Name == "run_command");
+    }
+
+    /// <summary>命令显原文(能拖去复制重跑),别的工具显名字 —— 展开就是「跑了什么」。</summary>
+    private static string ToolEntryLabel(ToolCall call) =>
+        call.Function.Name == "run_command"
+            ? "$ " + ReadCommand(call.Function.Arguments).Trim()
+            : call.Function.Name;
+
+    /// <summary>本轮结束:工具组收起成一行。</summary>
+    private void EndToolGroup()
+    {
+        _toolGroup?.Finish();
+        _toolGroup = null;
     }
 
     /// <summary>tool_call_id → 结果正文的重画索引;RedrawFrom / 新对话时失效重建。</summary>

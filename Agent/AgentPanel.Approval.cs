@@ -96,14 +96,8 @@ public partial class AgentPanel : UserControl
 
     private void AddNotice(string text)
     {
-        var line = new TextBlock
-        {
-            Text = text,
-            FontSize = 11.5,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 8),
-        };
-        line.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var line = SelectableText.Plain(text, 11.5, "TextFaintBrush");
+        line.Margin = new Thickness(0, 0, 0, 8);
 
         Dialog.Children.Add(line);
         ScrollToEnd();
@@ -158,14 +152,7 @@ public partial class AgentPanel : UserControl
         };
         titleText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
 
-        var detailText = new TextBlock
-        {
-            Text = detail,
-            FontSize = 12,
-            TextWrapping = TextWrapping.Wrap,
-        };
-        detailText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-        detailText.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
+        var detailText = SelectableText.Plain(detail, 12, mono: true);
 
         // 长命令/长参数要能全看完再决定:限高交给滚动视口,不把文字直接裁掉。
         var detailViewport = new ScrollViewer
@@ -193,14 +180,8 @@ public partial class AgentPanel : UserControl
         stack.Children.Add(detailViewport);
         if (!string.IsNullOrWhiteSpace(reason))
         {
-            var reasonText = new TextBlock
-            {
-                Text = "助手判定: " + reason,
-                FontSize = 11,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 6, 0, 0),
-            };
-            reasonText.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+            var reasonText = SelectableText.Plain("助手判定: " + reason, 11, "TextDimBrush");
+            reasonText.Margin = new Thickness(0, 6, 0, 0);
             stack.Children.Add(reasonText);
         }
         stack.Children.Add(buttons);
@@ -223,14 +204,9 @@ public partial class AgentPanel : UserControl
 
             buttons.Visibility = Visibility.Collapsed;
 
-            var verdict = new TextBlock
-            {
-                Text = ok ? "已允许" : "已拒绝",
-                FontSize = 11,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 6, 0, 0),
-            };
-            verdict.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var verdict = SelectableText.Plain(ok ? "已允许" : "已拒绝", 11, "TextFaintBrush", wrap: false);
+            verdict.HorizontalAlignment = HorizontalAlignment.Right;
+            verdict.Margin = new Thickness(0, 6, 0, 0);
             stack.Children.Add(verdict);
 
             ScrollToEnd();

@@ -6,6 +6,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using TalosDesk.Agent;
 using TalosDesk.Sys;
 
 namespace TalosDesk.Views;
@@ -52,22 +53,23 @@ public partial class VaultView
     private string _procSignature = "";
 
     // 1 秒刷新的那些格子。页面一切走就置空,迟到的采样结果不再往旧控件上写。
-    private TextBlock? _cpuValue;
-    private TextBlock? _ramValue;
-    private TextBlock? _ramDetail;
-    private TextBlock? _ramExtra;
-    private TextBlock? _commitValue;
-    private TextBlock? _commitDetail;
-    private TextBlock? _netValue;
-    private TextBlock? _netDetail;
-    private TextBlock? _localNote;
+    // 全部是可选中只读文本框:指标、路径、原因都能直接拖去粘。
+    private TextBox? _cpuValue;
+    private TextBox? _ramValue;
+    private TextBox? _ramDetail;
+    private TextBox? _ramExtra;
+    private TextBox? _commitValue;
+    private TextBox? _commitDetail;
+    private TextBox? _netValue;
+    private TextBox? _netDetail;
+    private TextBox? _localNote;
     private LocalBar? _ramBar;
     private LocalBar? _commitBar;
     private Polyline? _cpuLine;
     private Line? _cpuBase;
     private Canvas? _cpuGraph;
     private StackPanel? _volumeHost;
-    private TextBlock? _procSummary;
+    private TextBox? _procSummary;
     private StackPanel? _procHost;
     private StackPanel? _procCpuHost;
 
@@ -161,14 +163,9 @@ public partial class VaultView
         stack.Children.Add(BuildLocalLiveHead());
         stack.Children.Add(BuildLocalTiles());
 
-        _localNote = new TextBlock
-        {
-            FontSize = 10.5,
-            Margin = new Thickness(2, 8, 0, 0),
-            Visibility = Visibility.Collapsed,
-            TextWrapping = TextWrapping.Wrap,
-        };
-        _localNote.SetResourceReference(TextBlock.ForegroundProperty, "WarnBrush");
+        _localNote = SelectableText.Plain("", 10.5, "WarnBrush");
+        _localNote.Margin = new Thickness(2, 8, 0, 0);
+        _localNote.Visibility = Visibility.Collapsed;
         stack.Children.Add(_localNote);
 
         return LocalCard(stack);
@@ -179,15 +176,9 @@ public partial class VaultView
     {
         if (facts is null)
         {
-            var hint = new TextBlock
-            {
-                Text = error is null ? "正在读取本机信息…" : $"本机信息读取失败:{error}",
-                FontSize = 11.5,
-                TextWrapping = TextWrapping.Wrap,
-            };
-            hint.SetResourceReference(TextBlock.ForegroundProperty,
-                error is null ? "TextDimBrush" : "WarnBrush");
-            return hint;
+            return SelectableText.Plain(
+                error is null ? "正在读取本机信息…" : $"本机信息读取失败:{error}",
+                11.5, error is null ? "TextDimBrush" : "WarnBrush");
         }
 
         var avatar = new Border
@@ -210,32 +201,14 @@ public partial class VaultView
         initial.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
         avatar.Child = initial;
 
-        var name = new TextBlock
-        {
-            Text = facts.Machine.Length > 0 ? facts.Machine : "本机",
-            FontSize = 16,
-            FontWeight = FontWeights.SemiBold,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        name.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var name = SelectableText.Plain(facts.Machine.Length > 0 ? facts.Machine : "本机", 16, wrap: false);
+        name.FontWeight = FontWeights.SemiBold;
 
-        var os = new TextBlock
-        {
-            Text = facts.Os.Length > 0 ? facts.Os : "未知系统",
-            FontSize = 11.5,
-            Margin = new Thickness(0, 3, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        os.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        var os = SelectableText.Plain(facts.Os.Length > 0 ? facts.Os : "未知系统", 11.5, "TextDimBrush");
+        os.Margin = new Thickness(0, 3, 0, 0);
 
-        var cpu = new TextBlock
-        {
-            Text = $"{facts.Cpu} · {facts.Cores} 线程",
-            FontSize = 11,
-            Margin = new Thickness(0, 4, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        cpu.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var cpu = SelectableText.Plain($"{facts.Cpu} · {facts.Cores} 线程", 11, "TextFaintBrush");
+        cpu.Margin = new Thickness(0, 4, 0, 0);
 
         // 胶囊按「是什么 → 有多少 → 在哪」排;地址用等宽字,IP 里数字对齐才好扫。
         var chips = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
@@ -297,14 +270,9 @@ public partial class VaultView
         title.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
         head.Children.Add(title);
 
-        var note = new TextBlock
-        {
-            Text = "每秒刷新 · 离开本页停止",
-            FontSize = 10.5,
-            Margin = new Thickness(8, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        note.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var note = SelectableText.Plain("每秒刷新 · 离开本页停止", 10.5, "TextFaintBrush", wrap: false);
+        note.Margin = new Thickness(8, 0, 0, 0);
+        note.VerticalAlignment = VerticalAlignment.Center;
         head.Children.Add(note);
         return head;
     }
@@ -437,30 +405,18 @@ public partial class VaultView
         return block;
     }
 
-    private static TextBlock TileValue(string text)
+    private static TextBox TileValue(string text)
     {
-        var block = new TextBlock
-        {
-            Text = text,
-            FontSize = 18,
-            FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(0, 3, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        block.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var block = SelectableText.Plain(text, 18, wrap: false);
+        block.FontWeight = FontWeights.SemiBold;
+        block.Margin = new Thickness(0, 3, 0, 0);
         return block;
     }
 
-    private static TextBlock TileDetail(string text)
+    private static TextBox TileDetail(string text)
     {
-        var block = new TextBlock
-        {
-            Text = text,
-            FontSize = 10.5,
-            Margin = new Thickness(0, 3, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        block.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var block = SelectableText.Plain(text, 10.5, "TextFaintBrush", wrap: false);
+        block.Margin = new Thickness(0, 3, 0, 0);
         return block;
     }
 
@@ -532,14 +488,8 @@ public partial class VaultView
         var caption = new TextBlock { Text = label, FontSize = 10.5 };
         caption.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
 
-        var text = new TextBlock
-        {
-            Text = value,
-            FontSize = 11.5,
-            Margin = new Thickness(0, 2, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var text = SelectableText.Plain(value, 11.5);
+        text.Margin = new Thickness(0, 2, 0, 0);
 
         var cell = new StackPanel { Width = 236, Margin = new Thickness(0, 0, 16, 10) };
         cell.Children.Add(caption);
@@ -617,33 +567,14 @@ public partial class VaultView
         };
         dot.SetResourceReference(Shape.FillProperty, adapter.Up ? "OkBrush" : "TextFaintBrush");
 
-        var name = new TextBlock
-        {
-            Text = adapter.Name,
-            FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        name.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var name = SelectableText.Plain(adapter.Name, 12.5, wrap: false);
+        name.FontWeight = FontWeights.SemiBold;
 
-        var meta = new TextBlock
-        {
-            Text = BuildAdapterMeta(adapter),
-            FontSize = 10.5,
-            Margin = new Thickness(0, 2, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        meta.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        var meta = SelectableText.Plain(BuildAdapterMeta(adapter), 10.5, "TextDimBrush", wrap: false);
+        meta.Margin = new Thickness(0, 2, 0, 0);
 
-        var detail = new TextBlock
-        {
-            Text = BuildAdapterDetail(adapter),
-            FontFamily = (FontFamily)FindResource("MonoFont"),
-            FontSize = 10.5,
-            Margin = new Thickness(0, 3, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        detail.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var detail = SelectableText.Plain(BuildAdapterDetail(adapter), 10.5, "TextFaintBrush", mono: true, wrap: false);
+        detail.Margin = new Thickness(0, 3, 0, 0);
 
         var texts = new StackPanel();
         texts.Children.Add(name);
@@ -739,13 +670,8 @@ public partial class VaultView
         var stack = new StackPanel();
         stack.Children.Add(CardHeader("进程 · 内存"));
 
-        _procSummary = new TextBlock
-        {
-            Text = "—",
-            FontSize = 10.5,
-            Margin = new Thickness(0, 0, 0, 4),
-        };
-        _procSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        _procSummary = SelectableText.Plain("—", 10.5, "TextFaintBrush");
+        _procSummary.Margin = new Thickness(0, 0, 0, 4);
         stack.Children.Add(_procSummary);
 
         var host = new StackPanel { Margin = new Thickness(0, 2, 0, 0) };
@@ -783,13 +709,8 @@ public partial class VaultView
 
         if (note is not null)
         {
-            var hint = new TextBlock
-            {
-                Text = note,
-                FontSize = 10.5,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            hint.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var hint = SelectableText.Plain(note, 10.5, "TextFaintBrush", wrap: false);
+            hint.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(hint, 1);
             row.Children.Add(hint);
         }
@@ -823,27 +744,16 @@ public partial class VaultView
             var used = Math.Max(0, volume.Total - volume.Free);
             var percent = LocalFormat.Percent(used, volume.Total);
 
-            var label = new TextBlock
-            {
-                Text = volume.Label,
-                FontFamily = (FontFamily)FindResource("MonoFont"),
-                FontSize = 11.5,
-                FontWeight = FontWeights.SemiBold,
-            };
-            label.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            var label = SelectableText.Plain(volume.Label, 11.5, mono: true, wrap: false);
+            label.FontWeight = FontWeights.SemiBold;
 
             // 文件系统与卷类型不是主角,但看磁盘时经常要:挂在盘符下面一行小字。
             var formatText = volume.Kind.Length > 0
                 ? $"{volume.Format} · {volume.Kind}"
                 : volume.Format;
-            var format = new TextBlock
-            {
-                Text = formatText,
-                FontSize = 9.5,
-                Margin = new Thickness(0, 1, 0, 0),
-                Visibility = formatText.Length > 0 ? Visibility.Visible : Visibility.Collapsed,
-            };
-            format.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var format = SelectableText.Plain(formatText, 9.5, "TextFaintBrush");
+            format.Margin = new Thickness(0, 1, 0, 0);
+            format.Visibility = formatText.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
 
             var labelStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             labelStack.Children.Add(label);
@@ -867,23 +777,15 @@ public partial class VaultView
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
-            var percentText = new TextBlock
-            {
-                Text = $"{percent:0}%",
-                FontSize = 11.5,
-                FontWeight = FontWeights.SemiBold,
-            };
-            percentText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            var percentText = SelectableText.Plain($"{percent:0}%", 11.5, wrap: false);
+            percentText.FontWeight = FontWeights.SemiBold;
             value.Children.Add(percentText);
 
-            var freeText = new TextBlock
-            {
-                Text = $"剩 {LocalFormat.Bytes(volume.Free)} / {LocalFormat.Bytes(volume.Total)}",
-                FontSize = 10.5,
-                Margin = new Thickness(8, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            freeText.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var freeText = SelectableText.Plain(
+                $"剩 {LocalFormat.Bytes(volume.Free)} / {LocalFormat.Bytes(volume.Total)}",
+                10.5, "TextFaintBrush", wrap: false);
+            freeText.Margin = new Thickness(8, 0, 0, 0);
+            freeText.VerticalAlignment = VerticalAlignment.Center;
             value.Children.Add(freeText);
 
             Grid.SetColumn(value, 2);
@@ -961,50 +863,26 @@ public partial class VaultView
         if (share is not null)
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
 
-        var rank = new TextBlock
-        {
-            Text = index.ToString(),
-            FontFamily = (FontFamily)FindResource("MonoFont"),
-            FontSize = 10.5,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        rank.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var rank = SelectableText.Plain(index.ToString(), 10.5, "TextFaintBrush", mono: true, wrap: false);
+        rank.VerticalAlignment = VerticalAlignment.Center;
         grid.Children.Add(rank);
 
-        var label = new TextBlock
-        {
-            Text = name,
-            FontSize = 11.5,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        label.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        var label = SelectableText.Plain(name, 11.5, "TextDimBrush", wrap: false);
+        label.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(label, 1);
         grid.Children.Add(label);
 
-        var amount = new TextBlock
-        {
-            Text = value,
-            FontFamily = (FontFamily)FindResource("MonoFont"),
-            FontSize = 11,
-            Margin = new Thickness(12, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        amount.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var amount = SelectableText.Plain(value, 11, mono: true, wrap: false);
+        amount.Margin = new Thickness(12, 0, 0, 0);
+        amount.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(amount, 2);
         grid.Children.Add(amount);
 
         if (share is not null)
         {
-            var shareText = new TextBlock
-            {
-                Text = share,
-                FontFamily = (FontFamily)FindResource("MonoFont"),
-                FontSize = 10.5,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            shareText.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var shareText = SelectableText.Plain(share, 10.5, "TextFaintBrush", mono: true, wrap: false);
+            shareText.HorizontalAlignment = HorizontalAlignment.Right;
+            shareText.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(shareText, 3);
             grid.Children.Add(shareText);
         }
@@ -1159,16 +1037,10 @@ public partial class VaultView
         return card;
     }
 
-    private static TextBlock FactLine(string text, string brush = "TextDimBrush")
+    private static TextBox FactLine(string text, string brush = "TextDimBrush")
     {
-        var line = new TextBlock
-        {
-            Text = text,
-            FontSize = 11,
-            Margin = new Thickness(0, 3, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        line.SetResourceReference(TextBlock.ForegroundProperty, brush);
+        var line = SelectableText.Plain(text, 11, brush);
+        line.Margin = new Thickness(0, 3, 0, 0);
         return line;
     }
 
@@ -1181,7 +1053,7 @@ public partial class VaultView
             Margin = new Thickness(0, 0, 6, 6),
         };
 
-        var label = new TextBlock { Text = text, Style = (Style)FindResource("ChipText") };
+        var label = new TextBox { Text = text, Style = (Style)FindResource("ChipTextBox") };
         chip.Child = label;
         return chip;
     }
@@ -1194,10 +1066,10 @@ public partial class VaultView
             Margin = new Thickness(0, 0, 6, 6),
         };
 
-        var label = new TextBlock
+        var label = new TextBox
         {
             Text = text,
-            Style = (Style)FindResource("ChipText"),
+            Style = (Style)FindResource("ChipTextBox"),
             FontFamily = (FontFamily)FindResource("MonoFont"),
         };
         chip.Child = label;
@@ -1216,8 +1088,8 @@ public partial class VaultView
         };
         badge.SetResourceReference(Border.BackgroundProperty, accent ? "AccentFillBrush" : "BgInsetBrush");
 
-        var label = new TextBlock { Text = text, FontSize = 10.5 };
-        label.SetResourceReference(TextBlock.ForegroundProperty, accent ? "AccentBrush" : "TextFaintBrush");
+        var label = new TextBox { Text = text, Style = (Style)FindResource("ChipTextBox") };
+        label.SetResourceReference(Control.ForegroundProperty, accent ? "AccentBrush" : "TextFaintBrush");
         badge.Child = label;
         return badge;
     }

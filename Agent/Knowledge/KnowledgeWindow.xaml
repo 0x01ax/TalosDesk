@@ -32,8 +32,9 @@
                 <Button x:Name="ClearButton" Style="{StaticResource DialogButton}" Content="清空知识库"
                         Margin="6,0,0,0" Click="OnClear" />
             </StackPanel>
-            <TextBlock x:Name="StatusText" HorizontalAlignment="Right" VerticalAlignment="Center"
-                       FontSize="11.5" Foreground="{DynamicResource TextDimBrush}" />
+            <TextBox x:Name="StatusText" Style="{StaticResource SelectableText}" HorizontalAlignment="Right"
+                     VerticalAlignment="Center" FontSize="11.5"
+                     Foreground="{DynamicResource TextDimBrush}" />
         </Grid>
 
         <!-- 文档清单 -->
@@ -55,8 +56,8 @@
         <!-- 底部说明 -->
         <Border Grid.Row="4" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0"
                 Padding="16,10">
-            <TextBlock x:Name="HintText" FontSize="11.5" TextWrapping="Wrap"
-                       Foreground="{DynamicResource TextFaintBrush}" />
+            <TextBox x:Name="HintText" Style="{StaticResource SelectableText}" FontSize="11.5"
+                     Foreground="{DynamicResource TextFaintBrush}" />
         </Border>
     </Grid>
 </Window>

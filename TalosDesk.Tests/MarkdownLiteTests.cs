@@ -12,25 +12,37 @@ namespace TalosDesk.Tests;
 /// </summary>
 public class MarkdownLiteTests
 {
-    // TextBlock 走 Inlines 渲染后 .Text 恒为空串,取可见文本要走 TextRange。
-    private static string TextOf(TextBlock line) => new TextRange(line.ContentStart, line.ContentEnd).Text;
+    // Paragraph 的 ContentEnd 带一个段落回车,取可见文本时去掉。
+    private static string TextOf(TextElement element) =>
+        new TextRange(element.ContentStart, element.ContentEnd).Text.TrimEnd('\r', '\n');
 
     [Fact]
     public void FencedCodeBecomesMonoBlockWithoutLanguageTag() => Sta.Run(() =>
     {
-        var panel = MarkdownLite.Render("看这个:\n```bash\nls -la\n```");
+        var box = MarkdownLite.Render("看这个:\n```bash\nls -la\n```");
 
-        var border = panel.Children.OfType<Border>().Single();
-        var block = (TextBlock)border.Child;
-        Assert.Equal("ls -la", block.Text);
+        // 代码块是流内段落(可折行、可选中),不是内嵌控件
+        var code = box.Document.Blocks.OfType<Paragraph>().Last();
+        Assert.Equal("ls -la", TextOf(code));
+        Assert.DoesNotContain("bash", TextOf(code));
+    });
+
+    [Fact]
+    public void MultiLineCodeKeepsLineBreaks() => Sta.Run(() =>
+    {
+        var box = MarkdownLite.Render("```\nline1\nline2\n```");
+
+        var code = box.Document.Blocks.OfType<Paragraph>().Single();
+        Assert.Single(code.Inlines.OfType<LineBreak>());
+        Assert.Equal("line1\r\nline2", TextOf(code));
     });
 
     [Fact]
     public void PlainTextOutsideFenceStaysText() => Sta.Run(() =>
     {
-        var panel = MarkdownLite.Render("第一行\n第二行");
+        var box = MarkdownLite.Render("第一行\n第二行");
 
-        var lines = panel.Children.OfType<TextBlock>().ToList();
+        var lines = box.Document.Blocks.OfType<Paragraph>().ToList();
         Assert.Equal(2, lines.Count);
         Assert.Equal("第一行", TextOf(lines[0]));
         Assert.Equal("第二行", TextOf(lines[1]));
@@ -39,9 +51,9 @@ public class MarkdownLiteTests
     [Fact]
     public void InlineCodeAndBoldAreRendered() => Sta.Run(() =>
     {
-        var panel = MarkdownLite.Render("用 `ls` 看 **目录**");
+        var box = MarkdownLite.Render("用 `ls` 看 **目录**");
 
-        var line = panel.Children.OfType<TextBlock>().Single();
+        var line = box.Document.Blocks.OfType<Paragraph>().Single();
         var bold = line.Inlines.OfType<Bold>().Single();
         Assert.Equal("目录", new TextRange(bold.ContentStart, bold.ContentEnd).Text);
         // 行内代码是独立 Run,正文里不再带反引号。
@@ -52,9 +64,9 @@ public class MarkdownLiteTests
     [Fact]
     public void HeadingsLoseHashesAndGainWeight() => Sta.Run(() =>
     {
-        var panel = MarkdownLite.Render("## 标题");
+        var box = MarkdownLite.Render("## 标题");
 
-        var line = panel.Children.OfType<TextBlock>().Single();
+        var line = box.Document.Blocks.OfType<Paragraph>().Single();
         Assert.Equal("标题", TextOf(line));
         Assert.Equal(FontWeights.SemiBold, line.FontWeight);
     });
@@ -62,9 +74,9 @@ public class MarkdownLiteTests
     [Fact]
     public void ListItemsGetBullet() => Sta.Run(() =>
     {
-        var panel = MarkdownLite.Render("- 甲\n* 乙");
+        var box = MarkdownLite.Render("- 甲\n* 乙");
 
-        var lines = panel.Children.OfType<TextBlock>().ToList();
+        var lines = box.Document.Blocks.OfType<Paragraph>().ToList();
         Assert.Equal(2, lines.Count);
         Assert.StartsWith("•", TextOf(lines[0]));
         Assert.Contains("甲", TextOf(lines[0]));
@@ -75,15 +87,25 @@ public class MarkdownLiteTests
     public void UnmatchedMarkersStayLiteral() => Sta.Run(() =>
     {
         // 没闭合的 ` 和 ** 不该吞字,原样显示。
-        var panel = MarkdownLite.Render("价格 5*3 和 `未闭合");
+        var box = MarkdownLite.Render("价格 5*3 和 `未闭合");
 
-        var line = panel.Children.OfType<TextBlock>().Single();
+        var line = box.Document.Blocks.OfType<Paragraph>().Single();
         Assert.Equal("价格 5*3 和 `未闭合", TextOf(line));
     });
 
     [Fact]
-    public void EmptyInputGivesEmptyPanel() => Sta.Run(() =>
+    public void EmptyInputGivesEmptyDocument() => Sta.Run(() =>
     {
-        Assert.Empty(MarkdownLite.Render("").Children);
+        Assert.Empty(MarkdownLite.Render("").Document.Blocks);
+    });
+
+    [Fact]
+    public void RenderedBodyIsSelectable() => Sta.Run(() =>
+    {
+        // 自由复制的底子:正文控件必须可选中、只读,且不带内层滚动条。
+        var box = MarkdownLite.Render("随便一句话");
+
+        Assert.True(box.IsReadOnly);
+        Assert.Equal(ScrollBarVisibility.Disabled, ScrollViewer.GetVerticalScrollBarVisibility(box));
     });
 }

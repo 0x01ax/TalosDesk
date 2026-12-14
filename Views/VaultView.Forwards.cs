@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 
 namespace TalosDesk.Views;
@@ -67,50 +68,29 @@ public partial class VaultView
         var left = new StackPanel { Margin = new Thickness(0, 0, 14, 0) };
 
         var titleRow = new StackPanel { Orientation = Orientation.Horizontal };
-        titleRow.Children.Add(new TextBlock
-        {
-            Text = rule.Name,
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-        ((TextBlock)titleRow.Children[0]).SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var title = SelectableText.Plain(rule.Name, 13, wrap: false);
+        title.FontWeight = FontWeights.SemiBold;
+        title.VerticalAlignment = VerticalAlignment.Center;
+        titleRow.Children.Add(title);
         titleRow.Children.Add(BuildChip(rule.DirectionLabel));
         left.Children.Add(titleRow);
 
-        var host = new TextBlock
-        {
-            Text = device is null
+        var host = SelectableText.Plain(
+            device is null
                 ? "设备已从主机清单删除 —— 这条规则启动不了"
                 : $"{DisplayName(device)}  {device.Target}:{device.Port}",
-            FontSize = 11,
-            Margin = new Thickness(0, 5, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        host.SetResourceReference(TextBlock.ForegroundProperty, device is null ? "DangerBrush" : "TextFaintBrush");
+            11, device is null ? "DangerBrush" : "TextFaintBrush", wrap: false);
+        host.Margin = new Thickness(0, 5, 0, 0);
         left.Children.Add(host);
 
-        var route = new TextBlock
-        {
-            Text = rule.RouteText,
-            FontSize = 11.5,
-            Margin = new Thickness(0, 4, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        route.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-        route.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        var route = SelectableText.Plain(rule.RouteText, 11.5, "TextDimBrush", mono: true);
+        route.Margin = new Thickness(0, 4, 0, 0);
         left.Children.Add(route);
 
         if (!string.IsNullOrWhiteSpace(rule.Note))
         {
-            var note = new TextBlock
-            {
-                Text = rule.Note,
-                FontSize = 11,
-                Margin = new Thickness(0, 4, 0, 0),
-                TextWrapping = TextWrapping.Wrap,
-            };
-            note.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var note = SelectableText.Plain(rule.Note, 11, "TextFaintBrush");
+            note.Margin = new Thickness(0, 4, 0, 0);
             left.Children.Add(note);
         }
 
@@ -186,10 +166,10 @@ public partial class VaultView
             Margin = new Thickness(8, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        chip.Child = new TextBlock
+        chip.Child = new TextBox
         {
             Text = text,
-            Style = (Style)Application.Current.FindResource("ChipText"),
+            Style = (Style)Application.Current.FindResource("ChipTextBox"),
         };
         return chip;
     }
@@ -207,9 +187,8 @@ public partial class VaultView
             _ => "LineStrongBrush",
         });
 
-        var text = new TextBlock
-        {
-            Text = status.State switch
+        var text = SelectableText.Plain(
+            status.State switch
             {
                 ForwardState.Running => $"运行中  {status.Detail}",
                 ForwardState.Starting => "正在建立隧道…",
@@ -218,12 +197,8 @@ public partial class VaultView
                 ForwardState.Failed => $"启动失败:{status.Error}",
                 _ => "未启动",
             },
-            FontSize = 11,
-            Margin = new Thickness(5, 0, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        text.SetResourceReference(TextBlock.ForegroundProperty,
-            status.State == ForwardState.Failed ? "DangerBrush" : "TextFaintBrush");
+            11, status.State == ForwardState.Failed ? "DangerBrush" : "TextFaintBrush");
+        text.Margin = new Thickness(5, 0, 0, 0);
 
         row.Children.Add(dot);
         row.Children.Add(text);

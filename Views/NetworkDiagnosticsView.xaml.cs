@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 using TalosDesk.Net;
 
@@ -622,7 +623,7 @@ public partial class NetworkDiagnosticsView : UserControl
         SetStatusTone(ProbeTone.Danger);
         ShowHops(null);
         ShowRaw("");
-        ResultText.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+        ResultText.SetResourceReference(Control.ForegroundProperty, "DangerBrush");
         ResultText.Text = message;
         ShowNextSteps(null);
         _lastReport = message;
@@ -637,7 +638,7 @@ public partial class NetworkDiagnosticsView : UserControl
         var hasRaw = !string.IsNullOrWhiteSpace(raw);
         RawText.Text = hasRaw ? raw : "";
         RawPanel.Visibility = Visible(hasRaw);
-        ResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        ResultText.SetResourceReference(Control.ForegroundProperty, "TextBrush");
     }
 
     private void ShowNextSteps(IReadOnlyList<ProbeStep>? steps)
@@ -748,11 +749,11 @@ public partial class NetworkDiagnosticsView : UserControl
         switch (hop.Kind)
         {
             case TraceHopKind.Destination:
-                note.SetResourceReference(TextBlock.ForegroundProperty, "OkBrush");
+                note.SetResourceReference(Control.ForegroundProperty, "OkBrush");
                 break;
             case TraceHopKind.Unreachable:
-                note.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
-                address.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+                note.SetResourceReference(Control.ForegroundProperty, "DangerBrush");
+                address.SetResourceReference(Control.ForegroundProperty, "DangerBrush");
                 break;
         }
 
@@ -766,21 +767,11 @@ public partial class NetworkDiagnosticsView : UserControl
         return grid;
     }
 
-    private TextBlock Cell(string text, bool mono, bool faint)
+    private TextBox Cell(string text, bool mono, bool faint)
     {
-        var block = new TextBlock
-        {
-            Text = text,
-            FontSize = 11.5,
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-
-        if (mono)
-            block.FontFamily = MonoFamily;
-
-        block.SetResourceReference(TextBlock.ForegroundProperty, faint ? "TextFaintBrush" : "TextBrush");
-        return block;
+        var cell = SelectableText.Plain(text, 11.5, faint ? "TextFaintBrush" : "TextBrush", mono, wrap: false);
+        cell.VerticalAlignment = VerticalAlignment.Center;
+        return cell;
     }
 
     private FontFamily MonoFamily =>

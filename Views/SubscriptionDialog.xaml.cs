@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using TalosDesk.Agent;
 using TalosDesk.Chrome;
 using TalosDesk.Hosts;
 using TalosDesk.Tunnel;
@@ -25,7 +26,7 @@ public partial class SubscriptionDialog : Window
         public required FrameworkElement Container { get; init; }
 
         /// <summary>那一行的说明文字(延迟结果接在它后面)。</summary>
-        public required TextBlock Detail { get; init; }
+        public required TextBox Detail { get; init; }
 
         /// <summary>没测延迟时的原文。重测时从它重新拼,不会越接越长。</summary>
         public required string BaseDetail { get; init; }
@@ -238,17 +239,12 @@ public partial class SubscriptionDialog : Window
             _ => "",
         };
 
-        var detail = new TextBlock
-        {
-            Text = usable
+        var detail = SelectableText.Plain(
+            usable
                 ? $"{tag} · {entry.RawType} {entry.Endpoint}{security}"
                 : $"{tag} · {entry.RawType} {entry.Endpoint} · {entry.Unsupported}",
-            FontSize = 10.5,
-            Margin = new Thickness(20, 2, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-        };
-        detail.SetResourceReference(TextBlock.ForegroundProperty,
-            usable ? "TextFaintBrush" : "DangerBrush");
+            10.5, usable ? "TextFaintBrush" : "DangerBrush");
+        detail.Margin = new Thickness(20, 2, 0, 0);
 
         var panel = new StackPanel();
         panel.Children.Add(box);
@@ -346,7 +342,7 @@ public partial class SubscriptionDialog : Window
                     else
                     {
                         row.Detail.Text = $"{row.BaseDetail} · 不可用:{result.Error}";
-                        row.Detail.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+                        row.Detail.SetResourceReference(Control.ForegroundProperty, "DangerBrush");
                     }
                 }
                 finally
@@ -463,7 +459,7 @@ public partial class SubscriptionDialog : Window
     private void SetStatus(string text, string brush)
     {
         StatusText.Text = text;
-        StatusText.SetResourceReference(TextBlock.ForegroundProperty, brush);
+        StatusText.SetResourceReference(Control.ForegroundProperty, brush);
     }
 
     private void Warn(string message) => SetStatus(message, "DangerBrush");

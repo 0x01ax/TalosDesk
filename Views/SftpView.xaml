@@ -46,8 +46,9 @@
                             Click="OnCancel" IsEnabled="False" Content="取消"
                             ToolTip="取消当前连接或传输,并作废该客户端" />
 
-                    <TextBlock x:Name="StatusText" Text="未连接" FontSize="11.5" Margin="12,0,0,0"
-                               Foreground="{DynamicResource TextFaintBrush}" VerticalAlignment="Center" />
+                    <TextBox x:Name="StatusText" Text="未连接" Style="{StaticResource SelectableText}"
+                             FontSize="11.5" Margin="12,0,0,0" TextWrapping="NoWrap"
+                             Foreground="{DynamicResource TextFaintBrush}" VerticalAlignment="Center" />
                 </StackPanel>
 
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
@@ -121,9 +122,10 @@
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBlock x:Name="RemoteTitle" Text="远端" FontSize="11.5" VerticalAlignment="Center"
                                        Foreground="{DynamicResource TextFaintBrush}" />
-                            <TextBlock x:Name="RemotePathText" Text="/" FontSize="11.5" Margin="8,0,0,0"
-                                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="240"
-                                       Foreground="{DynamicResource TextDimBrush}" />
+                            <TextBox x:Name="RemotePathText" Text="/" Style="{StaticResource SelectableText}"
+                                     FontSize="11.5" Margin="8,0,0,0" TextWrapping="NoWrap"
+                                     VerticalAlignment="Center" MaxWidth="240"
+                                     Foreground="{DynamicResource TextDimBrush}" />
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                             <Button Style="{StaticResource ChromeButton}" FontSize="11.5" Click="OnNewRemoteFolder"

@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using TalosDesk.Agent;
 
 namespace TalosDesk.Hosts;
 
@@ -89,14 +90,10 @@ public partial class ImportHostsDialog : Window
         check.Checked += (_, _) => UpdateSelected();
         check.Unchecked += (_, _) => UpdateSelected();
 
-        var source = new TextBlock
-        {
-            Text = candidate.Exists ? "已在清单" : candidate.SourceName,
-            FontSize = 10,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(10, 0, 4, 0),
-        };
-        source.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var source = SelectableText.Plain(candidate.Exists ? "已在清单" : candidate.SourceName, 10,
+            "TextFaintBrush", wrap: false);
+        source.VerticalAlignment = VerticalAlignment.Center;
+        source.Margin = new Thickness(10, 0, 4, 0);
 
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });

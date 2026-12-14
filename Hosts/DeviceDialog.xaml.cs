@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using TalosDesk.Agent;
 using TalosDesk.Chrome;
 
 namespace TalosDesk.Hosts;
@@ -141,8 +142,7 @@ public partial class DeviceDialog : Window
 
         if (ports.Length == 0)
         {
-            var empty = new TextBlock { Text = "没检测到串口", FontSize = 11 };
-            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            var empty = SelectableText.Plain("没检测到串口", 11, "TextFaintBrush", wrap: false);
             SerialListPanel.Children.Add(empty);
             return;
         }

@@ -3,6 +3,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using TalosDesk.Agent;
 using TalosDesk.Chrome;
 using TalosDesk.Remote;
 
@@ -70,13 +71,9 @@ public partial class RemoteKeyDialog : Window
         }
         else
         {
-            RowHost.Children.Add(new TextBlock
-            {
-                Text = "还没有自定义组合键",
-                FontSize = 11.5,
-                Margin = new Thickness(2, 4, 0, 4),
-                Foreground = (Brush)FindResource("TextFaintBrush"),
-            });
+            var empty = SelectableText.Plain("还没有自定义组合键", 11.5, "TextFaintBrush");
+            empty.Margin = new Thickness(2, 4, 0, 4);
+            RowHost.Children.Add(empty);
         }
 
         // 到上限就不再让点「添加」,免得点了没反应。
@@ -95,13 +92,9 @@ public partial class RemoteKeyDialog : Window
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var text = new TextBlock
-        {
-            Text = label,
-            FontSize = 12,
-            VerticalAlignment = VerticalAlignment.Center,
-            Foreground = (Brush)FindResource(remove is null ? "TextFaintBrush" : "TextBrush"),
-        };
+        var text = SelectableText.Plain(label, 12,
+            remove is null ? "TextFaintBrush" : "TextBrush");
+        text.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetName(text, label);
         row.Children.Add(text);
 

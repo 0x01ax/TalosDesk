@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using TalosDesk.Agent;
 using TalosDesk.Hosts;
 
 namespace TalosDesk.Chrome;
@@ -33,24 +34,11 @@ internal static class HostPeek
         var panel = new StackPanel { Margin = new Thickness(14, 12, 14, 12) };
 
         // ---- 头:名字 + 地址 ----
-        var title = new TextBlock
-        {
-            Text = DisplayName(device),
-            FontSize = 13.5,
-            FontWeight = FontWeights.SemiBold,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        title.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var title = SelectableText.Plain(DisplayName(device), 13.5, wrap: false);
+        title.FontWeight = FontWeights.SemiBold;
 
-        var address = new TextBlock
-        {
-            Text = $"{device.Target}:{device.Port}",
-            FontSize = 11,
-            Margin = new Thickness(0, 3, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        address.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-        address.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        var address = SelectableText.Plain($"{device.Target}:{device.Port}", 11, "TextFaintBrush", mono: true, wrap: false);
+        address.Margin = new Thickness(0, 3, 0, 0);
 
         panel.Children.Add(title);
         panel.Children.Add(address);
@@ -130,15 +118,7 @@ internal static class HostPeek
         var labelText = new TextBlock { Text = label, FontSize = 11, Width = 58 };
         labelText.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
 
-        var valueText = new TextBlock
-        {
-            Text = value,
-            FontSize = 12,
-            TextWrapping = TextWrapping.Wrap,
-        };
-        if (mono)
-            valueText.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-        valueText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        var valueText = SelectableText.Plain(value, 12, mono: mono);
 
         var grid = new Grid { Margin = new Thickness(0, 0, 0, 6) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });

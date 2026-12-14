@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
+using TalosDesk.Agent;
 using TalosDesk.Chrome;
 
 namespace TalosDesk.Views;
@@ -62,14 +63,8 @@ internal static class ValueDialog
 
         if (caption.Length > 0)
         {
-            var text = new TextBlock
-            {
-                Text = caption,
-                FontSize = 12,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, fields.Count > 0 ? 14 : 6),
-            };
-            text.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+            var text = SelectableText.Plain(caption, 12, "TextDimBrush");
+            text.Margin = new Thickness(0, 0, 0, fields.Count > 0 ? 14 : 6);
             body.Children.Add(text);
         }
 
@@ -97,14 +92,8 @@ internal static class ValueDialog
 
             if (field.Hint.Length > 0)
             {
-                var hint = new TextBlock
-                {
-                    Text = field.Hint,
-                    FontSize = 10.5,
-                    Margin = new Thickness(0, 0, 0, 12),
-                    TextWrapping = TextWrapping.Wrap,
-                };
-                hint.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+                var hint = SelectableText.Plain(field.Hint, 10.5, "TextFaintBrush");
+                hint.Margin = new Thickness(0, 0, 0, 12);
                 body.Children.Add(hint);
             }
         }
