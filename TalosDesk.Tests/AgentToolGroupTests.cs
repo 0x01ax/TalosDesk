@@ -18,7 +18,7 @@ public class AgentToolGroupTests
     private static StackPanel Entries(AgentPanel.ToolGroupRow group) => (StackPanel)Body(group).Child;
 
     [Fact]
-    public void HistoryRedrawStartsCollapsed() => Sta.Run(() =>
+    public void StartsCollapsedByDefault() => Sta.Run(() =>
     {
         var group = new AgentPanel.ToolGroupRow(expanded: false);
 
@@ -27,15 +27,15 @@ public class AgentToolGroupTests
     });
 
     [Fact]
-    public void FirstEntryExpandsAndHeaderCountsCommands() => Sta.Run(() =>
+    public void FirstEntryStaysCollapsedAndCountsCommands() => Sta.Run(() =>
     {
         var group = new AgentPanel.ToolGroupRow(expanded: false);
 
         group.Begin("$ uname -a", isCommand: true);
 
-        // 跑起来就展开:用户要看得见正在跑什么。
-        Assert.Equal(Visibility.Visible, Body(group).Visibility);
-        Assert.Equal("▾ 1 条命令", Header(group).Text);
+        // 跑起来也不摊开:收起只累计数,要看就点标题。
+        Assert.Equal(Visibility.Collapsed, Body(group).Visibility);
+        Assert.Equal("▸ 1 条命令", Header(group).Text);
     });
 
     [Fact]
@@ -49,7 +49,7 @@ public class AgentToolGroupTests
         var row = (StackPanel)Entries(group).Children[0];
         Assert.Equal("$ uname -a · 0.1s", ((TextBox)row.Children[0]).Text);
         Assert.Equal("Linux box 6.1", ((TextBox)row.Children[1]).Text);
-        Assert.Equal("▾ 1 条命令 · 0.1s", Header(group).Text);
+        Assert.Equal("▸ 1 条命令 · 0.1s", Header(group).Text);
     });
 
     [Fact]

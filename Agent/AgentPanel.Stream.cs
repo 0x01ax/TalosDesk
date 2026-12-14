@@ -20,8 +20,8 @@ public partial class AgentPanel : UserControl
 
     /// <summary>
     /// 一轮里的工具调用合成一组 —— 一个问题跑过哪些命令、结果是什么,
-    /// 收起时只占一行(「▸ 4 条命令 · 0.6s」),展开按执行顺序列出。
-    /// 运行中自动展开(看得见正在跑什么),本轮结束自动收起(不留一屏噪音)。
+    /// 收起时只占一行(「▸ 4 条命令 · 0.6s」),点标题才展开按执行顺序列出。
+    /// 默认就是收起的:跑的时候也不摊开,正文读起来不被打断。
     /// </summary>
     internal sealed class ToolGroupRow
     {
@@ -70,17 +70,12 @@ public partial class AgentPanel : UserControl
             RenderHeader();
         }
 
-        /// <summary>先出条目,结果稍后回填 —— 命令跑到一半也能看见跑的到底是什么。</summary>
+        /// <summary>先出条目,结果稍后回填 —— 展开时能看见跑的到底是什么;收起时只累计数。</summary>
         public ToolEntry Begin(string label, bool isCommand)
         {
             _count++;
             if (!isCommand)
                 _onlyCommands = false;
-            if (!_expanded)
-            {
-                _expanded = true;
-                _body.Visibility = Visibility.Visible;
-            }
 
             var entry = new ToolEntry(this, label);
             _list.Children.Add(entry.Root);
@@ -348,8 +343,10 @@ public partial class AgentPanel : UserControl
                 _bubble.Child = MarkdownLite.Render(reply.Content!);
             else
                 _panel.AddMarkdownBubble(reply.Content!);
-            // 带工具调用的中间回答不给「重新生成」:那会把整轮倒回去,语义不直觉。
-            _panel.AddMessageActions(reply, allowRegenerate: reply.ToolCalls is not { Count: > 0 });
+            // 带工具调用的中间回答不挂动作行:后面还要接工具步骤,那排「复制」会把它劈成两段;
+            // 收尾那条无工具调用的回答才给「复制 / 重新生成」。
+            if (reply.ToolCalls is not { Count: > 0 })
+                _panel.AddMessageActions(reply, allowRegenerate: true);
             _panel.ScrollToEnd();
         }
     }

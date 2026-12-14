@@ -234,7 +234,6 @@ public partial class AgentPanel : UserControl
     {
         start = Math.Clamp(start, 0, _history.Count);
         _suppressScroll = true;
-        _drawingHistory = true;
         try
         {
             Dialog.Children.Clear();
@@ -252,7 +251,6 @@ public partial class AgentPanel : UserControl
         finally
         {
             _suppressScroll = false;
-            _drawingHistory = false;
             // 重画后没有「本轮」可言,下一轮重新建组。
             _toolGroup = null;
         }
@@ -301,7 +299,6 @@ public partial class AgentPanel : UserControl
         _insertAt = insertIndex;
         _turnInsertAt = 0;
         _suppressScroll = true;
-        _drawingHistory = true;
         try
         {
             for (var i = newStart; i < _drawnStart; i++)
@@ -312,7 +309,6 @@ public partial class AgentPanel : UserControl
             _insertAt = null;
             _turnInsertAt = null;
             _suppressScroll = false;
-            _drawingHistory = false;
             _toolGroup = null;
         }
         _drawnStart = newStart;
@@ -363,11 +359,9 @@ public partial class AgentPanel : UserControl
             case "assistant":
                 if (!string.IsNullOrWhiteSpace(message.Reasoning))
                     AddThinkingCard(message.Reasoning!).Tag = index;
-                if (!string.IsNullOrWhiteSpace(message.Content))
-                {
+                var hasContent = !string.IsNullOrWhiteSpace(message.Content);
+                if (hasContent)
                     AddMarkdownBubble(message.Content!).Tag = index;
-                    AddMessageActions(message, CanRegenerate(index));
-                }
                 if (message.ToolCalls is { Count: > 0 })
                 {
                     foreach (var call in message.ToolCalls)
@@ -379,6 +373,10 @@ public partial class AgentPanel : UserControl
                             entry.Done(result, null);
                     }
                 }
+                // 中间回答(带工具调用那条)不挂动作行:夹在正文与工具步骤之间只是一排噪音,
+                // 正文本身可拖选复制。只有收尾的纯正文回答才给「复制 / 重新生成」。
+                if (hasContent && message.ToolCalls is not { Count: > 0 })
+                    AddMessageActions(message, CanRegenerate(index));
                 break;
         }
     }
@@ -404,7 +402,8 @@ public partial class AgentPanel : UserControl
             Child = child,
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(8, 6, 8, 6),
-            Margin = mine ? new Thickness(24, 0, 0, 6) : new Thickness(0, 0, 6, 6),
+            // 底边只留 4:紧跟其后的动作行算这条消息的尾巴,轮与轮之间的间距交给动作行去撑。
+            Margin = mine ? new Thickness(24, 0, 0, 4) : new Thickness(0, 0, 6, 4),
             HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
         };
         bubble.SetResourceReference(Border.BackgroundProperty, mine ? "AccentFillBrush" : "BgInsetBrush");
@@ -416,8 +415,8 @@ public partial class AgentPanel : UserControl
     }
 
     /// <summary>
-    /// 消息下方的一行动作:每条可「复制」;用户消息可「重发」;只有最后一轮的回答可「重新生成」。
-    /// 淡字、无底、单击即执行,不另弹提示。
+    /// 消息收尾的一行动作:每条可「复制」;用户消息可「重发」;只有最后一轮的回答可「重新生成」。
+    /// 紧贴自己那条气泡,行首缩进对齐气泡正文左缘;淡字无底,悬停才提亮。
     /// </summary>
     private void AddMessageActions(ChatMessage message, bool allowRegenerate)
     {
@@ -429,7 +428,9 @@ public partial class AgentPanel : UserControl
         {
             Orientation = Orientation.Horizontal,
             HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            Margin = mine ? new Thickness(0, 0, 30, 4) : new Thickness(0, 0, 8, 4),
+            // 上紧下松:贴着上面那条气泡,再把这一轮和下一轮隔开;
+            // 缩进让按钮内边距抵掉后,淡字正好落在气泡正文的左缘/右缘上。
+            Margin = mine ? new Thickness(0, 0, 8, 10) : new Thickness(2, 0, 8, 12),
         };
 
         Button? copy = null;
@@ -452,13 +453,17 @@ public partial class AgentPanel : UserControl
         var button = new Button
         {
             Content = text,
-            FontSize = 10.5,
-            Padding = new Thickness(4, 0, 4, 0),
-            Margin = new Thickness(0, 0, 6, 0),
+            FontSize = 11,
+            Padding = new Thickness(6, 1, 6, 1),
+            Margin = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
             Cursor = Cursors.Hand,
         };
         button.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
-        button.SetResourceReference(Control.ForegroundProperty, "TextFaintBrush");
+        button.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
+        // 悬停提亮到正文色:这行淡字平时安静,指上去才知道能点。
+        button.MouseEnter += (_, _) => button.SetResourceReference(Control.ForegroundProperty, "TextBrush");
+        button.MouseLeave += (_, _) => button.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
         button.Click += async (_, _) => await action();
         return button;
     }
@@ -647,17 +652,14 @@ public partial class AgentPanel : UserControl
         return card.Root;
     }
 
-    /// <summary>本轮(一次提问)的工具组合:第一条调用时建,换轮时换。</summary>
+    /// <summary>本轮(一次提问)的工具组合:第一条调用时建,换轮时换。始终默认收起。</summary>
     private ToolGroupRow? _toolGroup;
-
-    /// <summary>正在重画历史:工具组默认收起 —— 回看要的是结构,不是一屏结果。</summary>
-    private bool _drawingHistory;
 
     private ToolGroupRow ToolGroup()
     {
         if (_toolGroup is null)
         {
-            _toolGroup = new ToolGroupRow(expanded: !_drawingHistory);
+            _toolGroup = new ToolGroupRow(expanded: false);
             AddDialogChild(_toolGroup.Root);
             ScrollToEnd();
         }
