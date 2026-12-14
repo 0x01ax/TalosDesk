@@ -640,6 +640,28 @@
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
     </Style>
 
+    <!--
+        可选只读文本:凡是给人看的正文/值/日志/提示,都用它代替 TextBlock,
+        鼠标拖选 + Ctrl+C 就是原生行为。绑定一律写 Mode=OneWay(只读控件默认 TwoWay)。
+        内层滚动条全禁,滚轮留给外层容器。
+    -->
+    <Style x:Key="SelectableText" TargetType="TextBox">
+        <Setter Property="IsReadOnly" Value="True" />
+        <Setter Property="IsReadOnlyCaretVisible" Value="False" />
+        <Setter Property="IsUndoEnabled" Value="False" />
+        <Setter Property="IsTabStop" Value="False" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Margin" Value="0" />
+        <Setter Property="FontSize" Value="12.5" />
+        <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+        <Setter Property="TextWrapping" Value="Wrap" />
+        <Setter Property="VerticalContentAlignment" Value="Top" />
+        <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Disabled" />
+        <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+    </Style>
+
     <!-- ChipText 的可选中版:胶囊里的值(用户名、内存、IP)也要能拖选复制。 -->
     <Style x:Key="ChipTextBox" TargetType="TextBox" BasedOn="{StaticResource SelectableText}">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
@@ -1062,28 +1084,6 @@
         <Setter Property="FontSize" Value="11" />
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
         <Setter Property="VerticalAlignment" Value="Center" />
-    </Style>
-
-    <!--
-        可选只读文本:凡是给人看的正文/值/日志/提示,都用它代替 TextBlock,
-        鼠标拖选 + Ctrl+C 就是原生行为。绑定一律写 Mode=OneWay(只读控件默认 TwoWay)。
-        内层滚动条全禁,滚轮留给外层容器。
-    -->
-    <Style x:Key="SelectableText" TargetType="TextBox">
-        <Setter Property="IsReadOnly" Value="True" />
-        <Setter Property="IsReadOnlyCaretVisible" Value="False" />
-        <Setter Property="IsUndoEnabled" Value="False" />
-        <Setter Property="IsTabStop" Value="False" />
-        <Setter Property="BorderThickness" Value="0" />
-        <Setter Property="Background" Value="Transparent" />
-        <Setter Property="Padding" Value="0" />
-        <Setter Property="Margin" Value="0" />
-        <Setter Property="FontSize" Value="12.5" />
-        <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
-        <Setter Property="TextWrapping" Value="Wrap" />
-        <Setter Property="VerticalContentAlignment" Value="Top" />
-        <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Disabled" />
-        <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
     </Style>
 
     <!-- ================= 提示条 ================= -->

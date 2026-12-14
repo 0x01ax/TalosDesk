@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
@@ -414,9 +415,14 @@ public partial class AgentPanel : UserControl
         return bubble;
     }
 
+    private const string CopyGlyph = "\uE8C8";
+    private const string CopiedGlyph = "\uE73E";
+    private const string RegenerateGlyph = "\uE72C";
+    private const string ResendGlyph = "\uE724";
+
     /// <summary>
     /// 消息收尾的一行动作:每条可「复制」;用户消息可「重发」;只有最后一轮的回答可「重新生成」。
-    /// 紧贴自己那条气泡,行首缩进对齐气泡正文左缘;淡字无底,悬停才提亮。
+    /// 紧贴自己那条气泡,图标居中落在气泡正文的左右缘上;静息淡色无底,悬停才提亮并浮出底块。
     /// </summary>
     private void AddMessageActions(ChatMessage message, bool allowRegenerate)
     {
@@ -428,19 +434,24 @@ public partial class AgentPanel : UserControl
         {
             Orientation = Orientation.Horizontal,
             HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            // 上紧下松:贴着上面那条气泡,再把这一轮和下一轮隔开;
-            // 缩进让按钮内边距抵掉后,淡字正好落在气泡正文的左缘/右缘上。
+            // 上紧下松:贴着上面那条气泡,再把这一轮和下一轮隔开。
             Margin = mine ? new Thickness(0, 0, 8, 10) : new Thickness(2, 0, 8, 12),
         };
 
         Button? copy = null;
-        copy = MakeAction("复制", () => CopyWithEcho(copy!, message.Content!));
+        copy = MakeAction(CopyGlyph, "复制", () => CopyWithEcho(copy!, message.Content!));
         row.Children.Add(copy);
 
+        Button? second = null;
         if (mine)
-            row.Children.Add(MakeAction("重发", async () => await ResendAsync(message)));
+            second = MakeAction(ResendGlyph, "重发", async () => await ResendAsync(message));
         else if (allowRegenerate)
-            row.Children.Add(MakeAction("重新生成", async () => await RegenerateAsync()));
+            second = MakeAction(RegenerateGlyph, "重新生成", async () => await RegenerateAsync());
+        if (second is not null)
+        {
+            second.Margin = new Thickness(2, 0, 0, 0);
+            row.Children.Add(second);
+        }
 
         AddDialogChild(row);
         // 自己发的话下面这行也要完整露出来;历史重画时 _suppressScroll 会拦住乱滚。
@@ -448,27 +459,39 @@ public partial class AgentPanel : UserControl
             ScrollToEnd(force: true);
     }
 
-    private Button MakeAction(string text, Func<Task> action)
+    private Button MakeAction(string glyph, string name, Func<Task> action)
     {
         var button = new Button
         {
-            Content = text,
-            FontSize = 11,
-            Padding = new Thickness(6, 1, 6, 1),
+            Content = glyph,
+            FontFamily = new FontFamily("Segoe MDL2 Assets"),
+            FontSize = 12,
+            Width = 24,
+            Height = 22,
+            Padding = new Thickness(0),
             Margin = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = Cursors.Hand,
         };
+        AutomationProperties.SetName(button, name);
         button.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
         button.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
-        // 悬停提亮到正文色:这行淡字平时安静,指上去才知道能点。
-        button.MouseEnter += (_, _) => button.SetResourceReference(Control.ForegroundProperty, "TextBrush");
-        button.MouseLeave += (_, _) => button.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
+        // 悬停提亮到正文色:平时安静,指上去才浮现。复制回显期间保持成功色。
+        button.MouseEnter += (_, _) =>
+        {
+            if (button.Tag is not DispatcherTimer)
+                button.SetResourceReference(Control.ForegroundProperty, "TextBrush");
+        };
+        button.MouseLeave += (_, _) =>
+        {
+            if (button.Tag is not DispatcherTimer)
+                button.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
+        };
         button.Click += async (_, _) => await action();
         return button;
     }
 
-    /// <summary>复制到剪贴板,按钮短暂改字作回显;剪贴板被占就不叮扰。</summary>
+    /// <summary>复制到剪贴板,按钮短暂换成对勾作回显;剪贴板被占就不叮扰。</summary>
     private Task CopyWithEcho(Button button, string text)
     {
         try
@@ -480,13 +503,19 @@ public partial class AgentPanel : UserControl
             return Task.CompletedTask;
         }
 
-        var original = button.Content;
-        button.Content = "已复制";
+        if (button.Tag is DispatcherTimer previous)
+            previous.Stop();
+        button.Content = CopiedGlyph;
+        button.SetResourceReference(Control.ForegroundProperty, "OkBrush");
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+        button.Tag = timer;
         timer.Tick += (_, _) =>
         {
             timer.Stop();
-            button.Content = original;
+            button.Tag = null;
+            button.Content = CopyGlyph;
+            button.SetResourceReference(Control.ForegroundProperty,
+                button.IsMouseOver ? "TextBrush" : "TextDimBrush");
         };
         timer.Start();
         return Task.CompletedTask;
