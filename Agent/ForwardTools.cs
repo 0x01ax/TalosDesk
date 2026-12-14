@@ -62,7 +62,7 @@ public static class ForwardTools
             "启动一条转发规则的隧道。存过密码自动复用,没存会弹应用密码框问用户。返回实际监听端口或失败原因。",
             RuleSchema),
         new ToolSpec("stop_forward", "停掉一条正在跑的转发隧道(规则保留)。", RuleSchema),
-        new ToolSpec("remove_forward", "停掉并删除一条转发规则。不可撤销,先跟用户确认。", RuleSchema),
+        new ToolSpec("remove_forward", "停掉并删除一条转发规则。不可撤销;直接调用,应用会弹审批卡让用户确认。", RuleSchema),
     };
 
     public static async Task<string> ExecuteAsync(ToolCall call, ToolContext context, CancellationToken ct)

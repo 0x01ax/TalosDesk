@@ -77,7 +77,7 @@ public static class HostTools
             "新建或更新主机清单里的一台设备(与左树「编辑主机」同效)。更新时只改给出的字段。" +
             "删除/改地址这类影响后续连接的操作,先跟用户说明。",
             SaveSchema),
-        new ToolSpec("delete_host", "从主机清单删除一台设备(不影响已开着的会话)。不可撤销,先跟用户确认。", DeleteSchema),
+        new ToolSpec("delete_host", "从主机清单删除一台设备(不影响已开着的会话)。不可撤销;直接调用,应用会弹审批卡让用户确认。", DeleteSchema),
     };
 
     public static Task<string> ExecuteAsync(ToolCall call, ToolContext context, CancellationToken ct)

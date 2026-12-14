@@ -58,7 +58,7 @@ public static class ConnectTools
         new ToolSpec(
             "disconnect_session",
             "关闭/断开一个开着的会话(RDP/SSH/Telnet/VNC/串口标签)。" +
-            "关闭不可撤销,执行前先跟用户确认要关的是哪个会话。",
+            "关闭不可撤销;先用 list_sessions 核对要关的是哪个会话,再直接调用,应用会弹审批卡让用户确认。",
             DisconnectSchema),
         new ToolSpec(
             "focus_session",

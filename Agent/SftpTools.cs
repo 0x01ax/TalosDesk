@@ -235,7 +235,7 @@ public static class SftpTools
         new ToolSpec("sftp_upload", "把本机文件上传到 SSH 主机。", UploadSchema),
         new ToolSpec("sftp_download", "把 SSH 主机上的文件下载到本机。", DownloadSchema),
         new ToolSpec("sftp_mkdir", "在 SSH 主机上新建目录。", MkdirSchema),
-        new ToolSpec("sftp_delete", "删除 SSH 主机上的文件或空目录。不可撤销,先跟用户确认。", DeleteSchema),
+        new ToolSpec("sftp_delete", "删除 SSH 主机上的文件或空目录。不可撤销;直接调用,应用会弹审批卡让用户确认。", DeleteSchema),
         new ToolSpec("sftp_rename", "重命名/移动 SSH 主机上的文件或目录。", RenameSchema),
     };
 
