@@ -113,16 +113,24 @@ public sealed class SshPrivateKey : ISshSigningKey
                 var q = priv.Mpint();
 
                 var rsa = RSA.Create();
+                var modulus = SshWriter.UnsignedBytes(n);
+
+                // CNG 对 RSAParameters 的长度是死要求:D 必须正好等于模长,
+                // P/Q/DP/DQ/InverseQ 必须正好是模长的一半(向上取整)。
+                // 这些都是随机大数,最高字节恰好是 0 的概率约 1/256 ——
+                // 不补零,上百把 RSA 私钥里就有几把随机加载失败(报
+                // "The specified RSA parameters are not valid")。
+                var halfLength = (modulus.Length + 1) / 2;
                 rsa.ImportParameters(new RSAParameters
                 {
-                    Modulus = SshWriter.UnsignedBytes(n),
+                    Modulus = modulus,
                     Exponent = SshWriter.UnsignedBytes(e),
-                    D = SshWriter.UnsignedBytes(d),
-                    P = SshWriter.UnsignedBytes(p),
-                    Q = SshWriter.UnsignedBytes(q),
-                    DP = SshWriter.UnsignedBytes(d % (p - 1)),
-                    DQ = SshWriter.UnsignedBytes(d % (q - 1)),
-                    InverseQ = SshWriter.UnsignedBytes(ModInverse(q, p)),
+                    D = PadRsa(d, modulus.Length),
+                    P = PadRsa(p, halfLength),
+                    Q = PadRsa(q, halfLength),
+                    DP = PadRsa(d % (p - 1), halfLength),
+                    DQ = PadRsa(d % (q - 1), halfLength),
+                    InverseQ = PadRsa(ModInverse(q, p), halfLength),
                 });
 
                 key._rsa = rsa;
@@ -141,7 +149,9 @@ public sealed class SshPrivateKey : ISshSigningKey
 
                 var (ec, fieldSize, hash) = ImportEc(curve, point);
                 var parameters = ec.ExportParameters(false);
-                parameters.D = SshWriter.UnsignedBytes(d);
+
+                // 同一个坑:CNG 要求私钥标量正好是域长,少一个字节就当参数非法。
+                parameters.D = LeftPad(SshWriter.UnsignedBytes(d), fieldSize);
 
                 var withKey = ECDsa.Create();
                 withKey.ImportParameters(parameters);
@@ -541,6 +551,17 @@ public sealed class SshPrivateKey : ISshSigningKey
         var padded = new byte[size];
         Buffer.BlockCopy(value, 0, padded, size - value.Length, value.Length);
         return padded;
+    }
+
+    /// <summary>
+    /// 大数转成 CNG 要的固定长度字节串:一个前导零都要补齐。
+    /// CNG 只认「D 等于模长、其余 CRT 参数等于半数模长」，
+    /// 少一个字节就整把钥匙被拒，而以最小长度输出时随机大数偶有短一字节的情况。
+    /// </summary>
+    internal static byte[] PadRsa(System.Numerics.BigInteger value, int size)
+    {
+        var raw = SshWriter.UnsignedBytes(value);
+        return raw.Length >= size ? raw : LeftPad(raw, size);
     }
 
     /// <summary>RSA 的 CRT 参数缺 iqmp,这里按 q^-1 mod p 自己算。</summary>

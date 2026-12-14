@@ -50,6 +50,24 @@ public class BCryptPbkdfTests
         Assert.Throws<ArgumentException>(() => BCryptPbkdf.Derive(pass, Array.Empty<byte>(), 48, 4));
     }
 
+    // ---- RSA 参数补零 ----
+
+    [Fact]
+    public void RsaParametersPaddedToCngLengths()
+    {
+        // 按最小长度输出时,随机大数偶尔会短一个字节(最高字节恰好是 0)。
+        // CNG 只认死长度,不补零就是千分之几的私钥随机加载失败。
+        var shortD = System.Numerics.BigInteger.One << 2032;    // 255 字节
+        var padded = SshPrivateKey.PadRsa(shortD, 256);
+        Assert.Equal(256, padded.Length);
+        Assert.Equal((byte)0x00, padded[0]);
+        Assert.Equal((byte)0x01, padded[1]);                     // 原值右对齐,只补前面
+
+        var full = SshPrivateKey.PadRsa(System.Numerics.BigInteger.One << 2040, 256);
+        Assert.Equal(256, full.Length);
+        Assert.Equal((byte)0x01, full[0]);                       // 本来就够长的不动
+    }
+
     // ---- 端到端:ssh-keygen 现生成的加密私钥 ----
 
     private const string Passphrase = "talos-口令-123";
@@ -100,6 +118,7 @@ public class BCryptPbkdfTests
     [Theory]
     [InlineData("ed25519")]
     [InlineData("rsa")]
+    [InlineData("ecdsa")]
     public void EncryptedOpenSshKeyLoadsWithPassphrase(string type)
     {
         var path = GenerateKey(type);

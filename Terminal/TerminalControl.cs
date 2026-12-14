@@ -21,6 +21,7 @@ namespace TalosDesk.Terminal;
 public sealed class TerminalControl : FrameworkElement
 {
     private readonly VtScreen _screen;
+    private readonly ImeComposition _ime;
     private readonly DispatcherTimer _renderTimer;
     private readonly DispatcherTimer _blinkTimer;
     private readonly Dictionary<uint, SolidColorBrush> _brushes = new(64);
@@ -94,6 +95,11 @@ public sealed class TerminalControl : FrameworkElement
         _typefaceItalic = BuildTypeface(MonoFont, style: FontStyles.Italic);
         _typefaceBoldItalic = BuildTypeface(MonoFont, FontWeights.Bold, FontStyles.Italic);
         _screen = new VtScreen(80, 24);
+
+        // 自绘控件拿不到 WPF 的组字,IME 由我们自己接(见 ImeComposition)。
+        // 挂载要等控件连上窗口句柄,Loaded 是最早的稳妥点。
+        _ime = new ImeComposition(this);
+        Loaded += (_, _) => _ime.Attach();
 
         // 对端查询(CPR/DA/颜色/DECRQSS)的应答直接上线:vim 启动会连发一串,
         // 不应答它的真彩/光标形状探测只能干等超时,表现出来就是「进 vim 卡一下」。
@@ -650,7 +656,22 @@ public sealed class TerminalControl : FrameworkElement
                 Flush(x);
                 var glyph = new FormattedText(cell.Ch.ToString(), CultureInfo.CurrentUICulture,
                     FlowDirection.LeftToRight, face, _fontSize, BrushOf(color), dpi);
-                dc.DrawText(glyph, new Point(x * _cellWidth, top));
+
+                // 兜底字体给的汉字可能比两格宽:照原样画会压到右边那一格上,
+                // 整行看起来就是「字挤在一起」。超宽就按比例压回两格里。
+                var slot = 2 * _cellWidth;
+                if (glyph.Width > slot && slot > 0)
+                {
+                    var scale = slot / glyph.Width;
+                    dc.PushTransform(new ScaleTransform(scale, scale, x * _cellWidth, top));
+                    dc.DrawText(glyph, new Point(x * _cellWidth, top));
+                    dc.Pop();
+                }
+                else
+                {
+                    dc.DrawText(glyph, new Point(x * _cellWidth, top));
+                }
+
                 continue;
             }
 
@@ -1451,6 +1472,12 @@ public sealed class TerminalControl : FrameworkElement
     {
         base.OnKeyDown(e);
 
+        // 输入法正在组字时键归候选框(Shift 翻页、空格/数字选字、Esc 取消),
+        // 终端一个字节都不该发 —— 真键藏在 ImeProcessedKey 里,发出去只会污染命令行。
+        // 选完的字由 ImeComposition 走 OnImeCommit 一次性送进来。
+        if (e.Key == Key.ImeProcessed)
+            return;
+
         var ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
         var shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
 
@@ -1527,6 +1554,29 @@ public sealed class TerminalControl : FrameworkElement
 
         Send(seq);
         e.Handled = true;
+    }
+
+    /// <summary>
+    /// 输入法选完字:整串中文一次写下。
+    ///
+    /// 与粘贴同一条路 —— 远端收到的就是 UTF-8 字节,不需要额外转码。
+    /// </summary>
+    internal void OnImeCommit(string text) => Send(text);
+
+    /// <summary>
+    /// 终端光标在窗口客户区里的设备像素坐标,给输入法定位组字窗/候选窗用。
+    ///
+    /// imm32 要的是物理像素,而 WPF 的坐标是 DIP,所以最后按当前 DPI 折算 ——
+    /// 高分屏下不折算,候选框会明显偏到光标左上方去。
+    /// </summary>
+    internal (int X, int Y) CaretPointInWindow()
+    {
+        var point = new Point(_screen.CursorX * _cellWidth, _screen.CursorY * _cellHeight);
+        if (PresentationSource.FromVisual(this)?.RootVisual is { } root)
+            point = TransformToAncestor(root).Transform(point);
+
+        var dpi = VisualTreeHelper.GetDpi(this);
+        return ((int)(point.X * dpi.DpiScaleX), (int)(point.Y * dpi.DpiScaleY));
     }
 
     /// <summary>输入即回到底部:用户打字时不该还停在历史里。</summary>
