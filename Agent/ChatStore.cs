@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -42,6 +43,16 @@ public static class ChatStore
     private static readonly object CacheGate = new();
     private static readonly Dictionary<string, (DateTime Stamp, long Length, ChatSummary Summary)> SummaryCache = new();
 
+    /// <summary>
+    /// 正文索引:搜索框每敲一个字都要扫一遍全部存档,而完整反序列化 JSON 比扫字符串贵一个量级。
+    /// 只收对话正文(用户/助手/摘要),跳过 tool 结果 —— 那里是日志与文件内容,
+    /// 体积大且通常不是用户要找的东西。与摘要共用时间戳+长度认新鲜度。
+    /// </summary>
+    private static readonly Dictionary<string, (DateTime Stamp, long Length, string Text)> TextCache = new();
+
+    /// <summary>单个存档的索引上限:正文再长也不必把几十万字全留内存。</summary>
+    private const int MaxIndexChars = 400_000;
+
     /// <summary>全部存档摘要,按更新时间倒序。读坏的单个文件跳过,不拖垮整列表。</summary>
     public static IReadOnlyList<ChatSummary> List()
     {
@@ -70,8 +81,12 @@ public static class ChatStore
                 if (session is null || string.IsNullOrEmpty(session.Id))
                     continue;
                 var summary = new ChatSummary(session.Id, session.Title, session.UpdatedUtc, session.Messages.Count);
+                var text = BuildSearchText(session);
                 lock (CacheGate)
+                {
                     SummaryCache[file] = (info.LastWriteTimeUtc, info.Length, summary);
+                    TextCache[file] = (info.LastWriteTimeUtc, info.Length, text);
+                }
                 summaries.Add(summary);
             }
             catch (Exception ex)
@@ -85,9 +100,64 @@ public static class ChatStore
         {
             foreach (var key in SummaryCache.Keys.Where(k => !seen.Contains(k)).ToList())
                 SummaryCache.Remove(key);
+            foreach (var key in TextCache.Keys.Where(k => !seen.Contains(k)).ToList())
+                TextCache.Remove(key);
         }
 
         return summaries.OrderByDescending(s => s.UpdatedUtc).ToList();
+    }
+
+    /// <summary>
+    /// 按标题与正文索引过滤存档(调用方在后台线程跑)。
+    /// 索引由 List() 顺手建立 —— 同一个文件只要没变过就不重复读盘。
+    /// </summary>
+    public static IReadOnlyList<ChatSummary> Search(string query)
+    {
+        var all = List();
+        var needle = query.Trim();
+        if (needle.Length == 0)
+            return all;
+
+        var lower = needle.ToLowerInvariant();
+        var hits = new List<ChatSummary>();
+        foreach (var summary in all)
+        {
+            if (summary.Title.Contains(needle, StringComparison.OrdinalIgnoreCase))
+            {
+                hits.Add(summary);
+                continue;
+            }
+
+            lock (CacheGate)
+            {
+                if (TextCache.TryGetValue(PathOf(summary.Id), out var hit)
+                    && hit.Text.Contains(lower, StringComparison.Ordinal))
+                    hits.Add(summary);
+            }
+        }
+
+        return hits;
+    }
+
+    /// <summary>索引只留对话正文:用户说的话、模型的结论、上下文摘要。</summary>
+    private static string BuildSearchText(ChatSession session)
+    {
+        var text = new StringBuilder();
+        foreach (var message in session.Messages)
+        {
+            if (message.Role == "tool")
+                continue;
+            if (!string.IsNullOrEmpty(message.Content))
+                text.Append(message.Content).Append('\n');
+            if (!string.IsNullOrEmpty(message.Display))
+                text.Append(message.Display).Append('\n');
+            if (text.Length >= MaxIndexChars)
+                break;
+        }
+
+        return text.Length <= MaxIndexChars
+            ? text.ToString().ToLowerInvariant()
+            : text.ToString(0, MaxIndexChars).ToLowerInvariant();
     }
 
     public static ChatSession? Load(string id)
@@ -119,7 +189,10 @@ public static class ChatStore
             File.WriteAllText(tmp, JsonSerializer.Serialize(session, JsonOptions));
             File.Move(tmp, path, overwrite: true);
             lock (CacheGate)
+            {
                 SummaryCache.Remove(path);
+                TextCache.Remove(path);
+            }
         }
         catch (Exception ex)
         {
@@ -136,7 +209,10 @@ public static class ChatStore
             if (File.Exists(path))
                 File.Delete(path);
             lock (CacheGate)
+            {
                 SummaryCache.Remove(path);
+                TextCache.Remove(path);
+            }
         }
         catch (Exception ex)
         {

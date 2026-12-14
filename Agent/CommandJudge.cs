@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 
 namespace TalosDesk.Agent;
@@ -6,6 +7,11 @@ namespace TalosDesk.Agent;
 public sealed record CommandVerdict(string Class, string Reason)
 {
     public bool IsReadOnly => Class == "read";
+
+    /// <summary>可逆写:改文件/配置/服务但能改回来。智能档据此放行,只留不可逆给人。</summary>
+    public bool IsReversible => Class == "write";
+
+    public bool IsDestructive => Class == "destructive";
 }
 
 /// <summary>
@@ -20,30 +26,47 @@ public sealed record CommandVerdict(string Class, string Reason)
 public static class CommandJudge
 {
     public const string SystemPrompt = """
-        你是命令安全裁判。把用户给的 shell 命令归且仅归入三类之一:
-        - read:纯查询/看状态/列清单,不改变任何文件、配置、服务或网络状态;
-        - write:会改文件/配置/服务状态,但可逆(能改回、能重启恢复);
-        - destructive:不可逆或高危(删数据、格式化、重启关机、改权限属主、杀进程等)。
+        你是命令安全裁判,负责判断一条 shell 命令能不能自动放行。
+        只依据给出的命令与现场信息,不要脑补没有出现的上下文。
+
+        三档:
+        - read:纯查询。看文件内容、列目录、查进程/日志/服务/网络/磁盘状态,不改变任何状态。
+        - write:改变状态但可逆。建目录、写/覆盖临时文件、装或停服务、改配置、复制移动文件、
+          推送剪贴板、重启单个进程 —— 做错了能用反向操作或重启恢复。
+        - destructive:不可逆或会中断在用链路。删文件数据、格式化、清空/截断、drop 表、
+          重启关机、杀关键进程、改密码、改属主、防火墙封堵、卸载软件、覆盖非临时文件。
+
+        现场信息只用于消除歧义,不改变命令自身的影响;用户明确要求做某件事并不让破坏性命令变安全。
         拿不准就往严了一档归(read→write,write→destructive)。
+
         只回一个 JSON 对象,不要任何其他文字:
-        {"class":"read","reason":"一句话说明命令做什么、影响什么"}
+        {"class":"read","reason":"40 字以内,说清这条命令做什么、影响什么"}
         class 取值 read / write / destructive。
         """;
 
     /// <summary>
     /// 整包短请求问一次裁判。onDelta 传 null 走非流式,单请求单响应。
     /// 10 秒超时;用户主动停止时把取消抛回主流程。失败返回 null(调用方回落确认)。
+    /// context 是现场信息(会话协议/主机名/用户本轮请求),用来消除命令歧义 ——
+    /// 同一条 `docker restart` 在「重启网关服务」的请求下是有据可依的写,
+    /// 在「看看日志」的请求下就是意外的副作用。
     /// </summary>
-    public static async Task<CommandVerdict?> JudgeAsync(IChatClient client, string command, CancellationToken ct)
+    public static async Task<CommandVerdict?> JudgeAsync(
+        IChatClient client, string command, CancellationToken ct, string? context = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
         try
         {
+            var user = new StringBuilder();
+            if (!string.IsNullOrWhiteSpace(context))
+                user.Append("[现场] ").Append(context.Trim().ReplaceLineEndings(" ")).Append('\n');
+            user.Append("[命令] ").Append(command);
+
             var messages = new List<ChatMessage>
             {
                 new() { Role = "system", Content = SystemPrompt },
-                new() { Role = "user", Content = command },
+                new() { Role = "user", Content = user.ToString() },
             };
             var reply = await client.ChatAsync(messages, Array.Empty<ToolSpec>(), null, timeout.Token);
             return Parse(reply.Content ?? "");

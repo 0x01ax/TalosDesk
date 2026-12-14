@@ -13,9 +13,6 @@ namespace TalosDesk.Agent;
 /// </summary>
 public static class ContextTrimmer
 {
-    /// <summary>没设最大输出时,给回复预留的余量,别把窗口全塞满输入。</summary>
-    private const int DefaultOutputReserve = 4096;
-
     /// <summary>
     /// 估算一段文本的 token 数。中日韩字符基本一字一 token,其余按 4 字符≈1 token,
     /// 宁可高估也不要低估(低估会漏裁导致真超限)。
@@ -93,36 +90,49 @@ public static class ContextTrimmer
         return i;
     }
 
+    /// <summary>一份线报文(含系统提示)的总估算 token。</summary>
+    public static int TokensOf(IReadOnlyList<ChatMessage> wire) => wire.Sum(MessageTokens);
+
+    /// <summary>类校准系数夹在合理区间内,外部传什么脏值都不会把预算算成负数。</summary>
+    internal static double NormalizeFactor(double factor) =>
+        double.IsFinite(factor) ? Math.Clamp(factor, 0.4, 2.5) : 1.0;
+
     /// <summary>
     /// 按上下文窗口裁剪历史,返回要发出去的消息(不含 system)。
     /// contextWindow 为空或 ≤0 时原样返回(不裁)。裁的时候从最前面丢可丢的纯文本消息,
     /// 碰到工具块整块跳过继续往后裁,直到落进「窗口 − 输出预留」的预算;
-    /// 最后一条永远保留。
-    /// 丢完仍超预算(头部就是一大块工具结果)时,把工具结果换成头尾短副本 —— 
-    /// 宁可少给几段日志,也不能把请求发成必然超限的大小。
+    /// 压缩摘要那类 system 消息永远留着(丢了等于把被摘要掉的历史彻底忘光),
+    /// 最后一条也永远保留。
+    /// tokenFactor 是校准系数:各家 tokenizer 对中英文的折算差得远,
+    /// 拿模型回报的真实用量反推一系数,总比硬估准。
     /// </summary>
     public static List<ChatMessage> Apply(
-        IReadOnlyList<ChatMessage> history, string systemPrompt, int? contextWindow, int? maxOutputTokens)
+        IReadOnlyList<ChatMessage> history, string systemPrompt, int? contextWindow, int? maxOutputTokens,
+        double tokenFactor = 1.0)
     {
         var list = history.ToList();
-        if (contextWindow is not { } window || window <= 0)
-            return list;
-
-        var reserve = maxOutputTokens is > 0 ? maxOutputTokens.Value : DefaultOutputReserve;
-        var budget = window - reserve;
+        var budget = ContextBudget.Budget(contextWindow, maxOutputTokens);
         if (budget <= 0)
             return list;
 
+        var factor = NormalizeFactor(tokenFactor);
         var systemTokens = PromptTokens(systemPrompt);
         var total = systemTokens + list.Sum(MessageTokens);
-        if (total <= budget)
+        if (total * factor <= budget)
             return list;
 
         var drop = new bool[list.Count];
         var any = false;
         var head = 0;
-        while (total > budget && head < list.Count - 1)
+        while (total * factor > budget && head < list.Count - 1)
         {
+            // 系统消息(压缩摘要)跳过但不清:后续消息仍可丢。
+            if (list[head].Role == "system")
+            {
+                head++;
+                continue;
+            }
+
             if (Trimmable(list[head]))
             {
                 total -= MessageTokens(list[head]);
@@ -138,15 +148,15 @@ public static class ContextTrimmer
             head = next;
         }
 
-        if (!any && total <= budget)
+        if (!any && total * factor <= budget)
             return list;
 
         var kept = any ? list.Where((_, i) => !drop[i]).ToList() : list;
-        if (total <= budget)
+        if (total * factor <= budget)
             return kept;
 
         // 二次兜底:丢不掉工具块又超预算时,压结果正文而不是硬发超限请求。
-        return ShrinkToolResults(kept, total, budget);
+        return ShrinkToolResults(kept, total, budget, factor);
     }
 
     /// <summary>兜底压缩时保留的头尾字符数(截断标记行另计)。</summary>
@@ -158,9 +168,9 @@ public static class ContextTrimmer
     /// 只复制消息、不改原对象 —— 历史与存档里的原文照样完整,模型要全文可以分段再读。
     /// 消息一条不删,所以 tool_call 与结果的配对不会散;最后一条永远不动。
     /// </summary>
-    private static List<ChatMessage> ShrinkToolResults(List<ChatMessage> list, int total, int budget)
+    private static List<ChatMessage> ShrinkToolResults(List<ChatMessage> list, int total, int budget, double factor)
     {
-        for (var i = 0; i < list.Count - 1 && total > budget; i++)
+        for (var i = 0; i < list.Count - 1 && total * factor > budget; i++)
         {
             var message = list[i];
             if (message.Role != "tool"

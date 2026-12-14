@@ -60,13 +60,72 @@ public sealed class LessonStore
         return store;
     }
 
-    /// <summary>启用中的守则条数(提示词是否注入用,不加载全文)。</summary>
+    private static readonly object SharedGate = new();
+    private static LessonStore? _shared;
+    private static DateTime _sharedStamp;
+    private static string _sharedSection = "";
+
+    /// <summary>
+    /// 提示词用的共享实例:按文件时间戳失效。
+    /// 系统提示每一步对话(含每一步工具往返)都要拼一次,不能每次都读盘一遍。
+    /// 写入路径(Add/Remove/SetEnabled)落盘后主动失效。
+    /// </summary>
+    public static LessonStore LoadShared()
+    {
+        var stamp = Stamp();
+        lock (SharedGate)
+        {
+            if (_shared is not null && _sharedStamp == stamp)
+                return _shared;
+        }
+
+        var store = Load();
+        lock (SharedGate)
+        {
+            _shared = store;
+            _sharedStamp = stamp;
+            _sharedSection = store.BuildPromptSection();
+        }
+        return store;
+    }
+
+    /// <summary>注入系统提示的那段共享缓存(与 LoadShared 同一份新鲜度)。</summary>
+    public static string SharedPromptSection()
+    {
+        LoadShared();
+        lock (SharedGate)
+            return _sharedSection;
+    }
+
+    private static DateTime Stamp()
+    {
+        try
+        {
+            return File.Exists(FilePath) ? File.GetLastWriteTimeUtc(FilePath) : DateTime.MinValue;
+        }
+        catch
+        {
+            return DateTime.MinValue;
+        }
+    }
+
+    private static void InvalidateShared()
+    {
+        lock (SharedGate)
+        {
+            _shared = null;
+            _sharedStamp = DateTime.MinValue;
+            _sharedSection = "";
+        }
+    }
+
+    /// <summary>启用中的守则条数(提示词是否注入用,共享实例不重复读盘)。</summary>
     public static bool HasActive()
     {
         try
         {
             // 文件存在且含有启用的守则就算有;此处只读头不够(要判 enabled),文件很小,整读。
-            return File.Exists(FilePath) && Load().Lessons.Any(l => l.Enabled && l.Text.Trim().Length > 0);
+            return File.Exists(FilePath) && LoadShared().Lessons.Any(l => l.Enabled && l.Text.Trim().Length > 0);
         }
         catch
         {
@@ -90,6 +149,11 @@ public sealed class LessonStore
         catch (Exception ex)
         {
             AppLog.Write($"保存习得守则失败: {ex.Message}");
+        }
+        finally
+        {
+            // 写完立刻让提示词缓存失效:下一步就该看到新守则。
+            InvalidateShared();
         }
     }
 

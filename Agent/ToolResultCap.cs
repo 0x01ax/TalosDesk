@@ -7,25 +7,37 @@ namespace TalosDesk.Agent;
 /// (会拆散 tool_call 对),这种大结果会一直占着窗口反复触发压缩。
 /// 所以在入历史前就截:留头留尾,中间标注省略 —— 模型要全文可以分段再读。
 ///
+/// 上限不是固定的 32K:32K/64K 窗口的模型上一次读文件就吃掉半个窗口。
+/// 按窗口取 1/8(见 ContextBudget.ToolResultChars)大小窗口都合适。
+///
 /// 纯函数,钉测试。
 /// </summary>
 public static class ToolResultCap
 {
-    /// <summary>超过这个长度才截。32K 字符:英文日志≈8k token,纯中文也就占默认窗口一成多,
-    /// 单条不会撑爆窗口;日常命令输出远到不了,只拦大文件/超长日志。</summary>
-    public const int MaxChars = 32_000;
+    /// <summary>默认上限(窗口未知或未设时)。</summary>
+    public const int MaxChars = ContextBudget.MaxToolResultChars;
 
     public const int HeadChars = 24_000;
-    public const int TailChars = 7_500;
+    public const int TailChars = 7_680;
 
-    public static string Apply(string? result)
+    /// <summary>按默认上限截(窗口未知的调用方与测试用)。</summary>
+    public static string Apply(string? result) => Apply(result, null);
+
+    /// <summary>按模型窗口截:上限取窗口的 1/8,夹在 4K~32K。</summary>
+    public static string Apply(string? result, int? contextWindow)
     {
-        if (string.IsNullOrEmpty(result) || result.Length <= MaxChars)
+        if (string.IsNullOrEmpty(result))
             return result ?? "";
 
-        var omitted = result.Length - HeadChars - TailChars;
-        return result[..HeadChars]
+        var max = ContextBudget.ToolResultChars(contextWindow);
+        if (result.Length <= max)
+            return result;
+
+        var head = (int)(max * 0.75);
+        var tail = (int)(max * 0.24);
+        var omitted = result.Length - head - tail;
+        return result[..head]
             + $"\n…(中间省略 {omitted} 字符,共 {result.Length} 字符;需要全文请用行范围/偏移分段读取)…\n"
-            + result[^TailChars..];
+            + result[^tail..];
     }
 }

@@ -28,6 +28,8 @@ public class CommandJudgeTests
         Assert.NotNull(v);
         Assert.Equal("write", v!.Class);
         Assert.False(v.IsReadOnly);
+        Assert.True(v.IsReversible);
+        Assert.False(v.IsDestructive);
     }
 
     [Theory]
@@ -50,6 +52,9 @@ public class CommandJudgeTests
         var v = CommandJudge.Parse(reply);
         Assert.NotNull(v);
         Assert.Equal(expected, v!.Class);
+        Assert.Equal(expected == "read", v.IsReadOnly);
+        Assert.Equal(expected == "write", v.IsReversible);
+        Assert.Equal(expected == "destructive", v.IsDestructive);
     }
 
     [Fact]
@@ -58,6 +63,9 @@ public class CommandJudgeTests
         // 同时提到 read 和 destructive 时往严了归。
         var v = CommandJudge.Parse("not read, it is destructive");
         Assert.Equal("destructive", v!.Class);
+        Assert.True(v.IsDestructive);
+        Assert.False(v.IsReversible);
+        Assert.False(v.IsReadOnly);
     }
 
     [Theory]

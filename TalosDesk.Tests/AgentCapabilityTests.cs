@@ -134,9 +134,11 @@ public class AgentCapabilityTests
     [InlineData("start_forward")]
     [InlineData("set_clipboard")]
     [InlineData("remote_set_clipboard")]
+    [InlineData("save_host")]
+    [InlineData("add_forward")]
     public void NewLightTouchToolsPassSmart(string tool)
     {
-        // 切前台/滚轮/拖拽/起隧道/剪贴板:看得见、可逆或走应用凭据框,智能档不逐条问。
+        // 切前台/滚轮/拖拽/起隧道/剪贴板/存主机/加转发:看得见、可逆或走应用凭据框,智能档不逐条问。
         Assert.False(ApprovalPolicy.NeedsApproval(ApprovalMode.Smart, tool, "{}"));
         Assert.True(ApprovalPolicy.NeedsApproval(ApprovalMode.Manual, tool, "{}"));
     }
@@ -146,8 +148,6 @@ public class AgentCapabilityTests
     [InlineData("remove_forward")]
     [InlineData("stop_forward")]
     [InlineData("sftp_delete")]
-    [InlineData("save_host")]
-    [InlineData("add_forward")]
     public void NewDestructiveOrConfigWritesConfirmInSmart(string tool)
     {
         Assert.True(ApprovalPolicy.NeedsApproval(ApprovalMode.Smart, tool, "{}"));

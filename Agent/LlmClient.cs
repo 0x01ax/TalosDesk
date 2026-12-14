@@ -44,8 +44,28 @@ public sealed class FunctionCall
     public string Arguments { get; set; } = "";
 }
 
-/// <summary>给模型看的工具声明。ParametersJson 是 JSON Schema。</summary>
-public sealed record ToolSpec(string Name, string Description, string ParametersJson);
+/// <summary>给模型看的工具声明。ParametersJson 是紧凑格式的 JSON Schema。</summary>
+public sealed record ToolSpec(string Name, string Description, string Schema)
+{
+    /// <summary>
+    /// 参数 schema。工具声明每一步请求都要重发,而源码里的原文带缩进与换行 ——
+    /// 构造时压成一行,一次对话几十步省下的都是白发的字节。
+    /// </summary>
+    public string ParametersJson { get; } = CompactSchema(Schema);
+
+    private static string CompactSchema(string schema)
+    {
+        try
+        {
+            return JsonNode.Parse(string.IsNullOrWhiteSpace(schema) ? "{}" : schema)?.ToJsonString() ?? "{}";
+        }
+        catch (JsonException)
+        {
+            // 写错的 schema 留给发请求时暴露,不在这里默默吞成空对象。
+            return schema;
+        }
+    }
+}
 
 /// <summary>
 /// OpenAI 兼容的 Chat Completions 客户端。

@@ -5,14 +5,34 @@ namespace TalosDesk.Agent;
 /// <summary>审批三档。措辞面向用户:人工确认 / 智能确认 / 自动执行。</summary>
 public enum ApprovalMode
 {
-    /// <summary>写操作逐条确认,只读工具放行。</summary>
+    /// <summary>只读工具放行,其余逐条确认。</summary>
     Manual,
 
-    /// <summary>只读命令、屏幕操作与发起连接自动放行;写命令与断开会话确认。</summary>
+    /// <summary>只读与可逆操作放行;不可逆操作、认不出是否只读的命令确认。</summary>
     Smart,
 
-    /// <summary>全部放行,危险模式仍强制确认。</summary>
+    /// <summary>全部放行,不可逆(含危险命令)仍强制确认。</summary>
     Auto,
+}
+
+/// <summary>一次操作的风险档。</summary>
+public enum RiskClass
+{
+    /// <summary>只读:看状态、列清单、截图。任何档位都不拦。</summary>
+    ReadOnly,
+
+    /// <summary>可逆:改得回来,或只影响看得见、随时能停的界面状态。</summary>
+    Reversible,
+
+    /// <summary>不可逆:删数据、断活链路、系统级动作。任何档位都要人点头。</summary>
+    Destructive,
+}
+
+/// <summary>结构化风险评估。Reason 直接上审批卡,让用户知道助手凭什么认为它安全/危险。</summary>
+public sealed record RiskAssessment(RiskClass Class, string Reason)
+{
+    public bool IsReadOnly => Class == RiskClass.ReadOnly;
+    public bool IsDestructive => Class == RiskClass.Destructive;
 }
 
 /// <summary>
@@ -36,65 +56,130 @@ public static class ApprovalPolicy
     };
 
     /// <summary>这些工具天生只读,任何模式下都不拦。</summary>
-    public static bool IsReadOnlyTool(string name) => name is
-        "read_terminal" or "list_sessions" or "sftp_list" or "sftp_read"
-        or "remote_screenshot" or "search_knowledge" or "list_knowledge"
-        or "list_hosts" or "get_host" or "list_forwards"
-        or "get_clipboard" or "read_app_log" or "app_info" or "probe_connection"
-        // 自我升级的沉淀只写本地知识库/守则库,不碰任何远端状态,
-        // 风险等同写日志 —— 放行才能让助手在自动档下自主沉淀经验。
-        or "save_knowledge" or "save_lesson";
+    private static readonly HashSet<string> ReadOnlyTools = new(StringComparer.Ordinal)
+    {
+        "read_terminal", "list_sessions", "sftp_list", "sftp_read", "remote_screenshot",
+        "search_knowledge", "list_knowledge", "list_hosts", "get_host", "list_forwards",
+        "get_clipboard", "read_app_log", "app_info", "probe_connection",
+        // 自我升级的沉淀只写本地知识库/守则库,不碰任何远端状态,风险等同写日志。
+        "save_knowledge", "save_lesson",
+    };
+
+    /// <summary>
+    /// 可逆的低风险动作:智能档与自动档直接放行,人工档仍逐条确认。
+    /// 入选条件 — 要么改得回来(建目录/改名/下载),要么只影响看得见、随时能停的界面状态。
+    /// </summary>
+    private static readonly HashSet<string> ReversibleTools = new(StringComparer.Ordinal)
+    {
+        // 屏幕操作 = 替用户动手:敲的东西在屏幕上看得见,随时能停。
+        "remote_click", "remote_type", "remote_scroll", "remote_drag",
+        // 剪贴板推给远程会覆盖远端剪贴板,但再推一次就恢复。
+        "set_clipboard", "remote_set_clipboard",
+        // 发起连接走应用自己的凭据弹窗;新增隧道/保存主机随时可改回。
+        "connect_session", "focus_session", "start_forward", "add_forward", "save_host",
+        // 远端文件:建目录、改名、下载到本地都能再改回来。
+        "sftp_mkdir", "sftp_rename", "sftp_download",
+    };
+
+    /// <summary>不可逆或影响在用链路:所有档位都要人点头。</summary>
+    private static readonly HashSet<string> DestructiveTools = new(StringComparer.Ordinal)
+    {
+        "disconnect_session", "delete_host", "remove_forward", "stop_forward",
+        "sftp_write", "sftp_upload", "sftp_delete",
+    };
+
+    /// <summary>天然只读的工具(不含命令类,命令要看具体文本)。</summary>
+    public static bool IsReadOnlyTool(string name) => ReadOnlyTools.Contains(name);
 
     /// <summary>
     /// 同一步里可以并行跑的工具:只读且不共享可变状态。
-    /// sftp_read 内部有锁,并发安全;sftp_list/read_terminal/list_* 没锁或读 UI 线程状态,不并行。
+    /// sftp_read 内部有锁,并发安全;list_* / read_terminal 读 UI 线程状态,不并行。
     /// </summary>
     public static bool IsParallelSafeTool(string name) => name is
         "sftp_read" or "search_knowledge" or "read_app_log" or "app_info" or "probe_connection";
 
     /// <summary>
-    /// 这次调用要不要人确认。payload 是命令文本或写入内容(危险模式用它判)。
+    /// 这次调用要不要人确认。
+    /// 先定风险档(Assess),再按档位策略:
+    /// 人工档 = 只读以外全问;智能档 = 只问不可逆与「认不出是不是只读」的命令;
+    /// 自动档 = 只问不可逆。危险命令在任何档位都强制确认。
     /// </summary>
-    public static bool NeedsApproval(ApprovalMode mode, string toolName, string? payload)
+    public static bool NeedsApproval(ApprovalMode mode, string toolName, string? payload) => mode switch
     {
-        if (IsReadOnlyTool(toolName))
-            return false;
+        // 人工档:命令逐条看原文,其余非只读工具照问。
+        ApprovalMode.Manual => toolName == "run_command" || !Assess(toolName, payload).IsReadOnly,
+        ApprovalMode.Smart => SmartNeedsHuman(toolName, payload),
+        ApprovalMode.Auto => Assess(toolName, payload).IsDestructive,
+        _ => true,
+    };
 
-        // SFTP 是结构化文件操作,不套 shell 危险正则;除列目录/读文本外,三档一律人工确认。
-        if (toolName.StartsWith("sftp_", StringComparison.Ordinal))
-            return true;
-
-        return mode switch
+    /// <summary>
+    /// 智能档判定:只读与可逆的界面/应用内操作放行;不可逆操作与
+    /// 白名单认不出的 shell 命令交给人或模型裁判。
+    /// 命令类的「可逆写」也不自动放行 —— 白名单没认出它是写,不等于它安全,
+    /// 让裁判看过语义再决定(见 CommandJudge)。
+    /// </summary>
+    private static bool SmartNeedsHuman(string toolName, string? payload)
+    {
+        var risk = Assess(toolName, payload);
+        return risk.Class switch
         {
-            ApprovalMode.Manual => true,
-            ApprovalMode.Smart => NeedsApprovalSmart(toolName, payload),
-            ApprovalMode.Auto => IsDangerous(payload ?? ""),
+            RiskClass.ReadOnly => false,
+            RiskClass.Reversible => toolName == "run_command",
             _ => true,
         };
     }
 
     /// <summary>
-    /// 助手代替用户的手操作已有屏幕:敲的东西屏幕上看得见、随时能停;
-    /// 发起连接走应用自己的凭据弹窗,最坏不过多开一个标签。
-    /// 智能档放过这些;人工档照旧逐条确认。
+    /// 风险定档。命令类看白名单与危险正则;其余工具查表,
+    /// 表外的按不可逆处理(fail-closed:不认识的工具不该被自动放行)。
     /// </summary>
-    public static bool IsLightTouchTool(string name) => name is
-        "remote_key" or "remote_type" or "remote_click" or "connect_session"
-        or "remote_scroll" or "remote_drag" or "focus_session" or "start_forward"
-        or "set_clipboard" or "remote_set_clipboard";
+    public static RiskAssessment Assess(string toolName, string? payload)
+    {
+        if (toolName == "run_command")
+        {
+            var command = payload ?? "";
+            if (IsDangerous(command))
+                return new RiskAssessment(RiskClass.Destructive, "命中危险命令");
+            return IsReadOnlyCommand(command)
+                ? new RiskAssessment(RiskClass.ReadOnly, "只读命令")
+                : new RiskAssessment(RiskClass.Reversible, "未识别为只读的命令");
+        }
+
+        if (ReadOnlyTools.Contains(toolName))
+            return new RiskAssessment(RiskClass.ReadOnly, "只读");
+
+        // 往终端敲字就是替人下命令:内容里有危险命令,风险等同于直接执行。
+        if (toolName == "remote_type" && IsDangerous(payload ?? ""))
+            return new RiskAssessment(RiskClass.Destructive, "输入内容含危险命令");
+
+        // 组合键要按具体键位定档:Ctrl+Alt+Del 一下就把现场锁死了。
+        if (toolName == "remote_key")
+            return IsDangerousKeyCombo(payload)
+                ? new RiskAssessment(RiskClass.Destructive, "系统级组合键")
+                : new RiskAssessment(RiskClass.Reversible, "普通按键");
+
+        if (DestructiveTools.Contains(toolName))
+            return new RiskAssessment(RiskClass.Destructive, "不可逆操作");
+
+        if (ReversibleTools.Contains(toolName))
+            return new RiskAssessment(RiskClass.Reversible, "可逆操作");
+
+        return new RiskAssessment(RiskClass.Destructive, "未登记的工具");
+    }
 
     /// <summary>
-    /// 智能档判定:只读命令与轻操作放行;写命令、断开会话、不认识的工具都要确认。
-    /// 断开不可撤销,智能档也拦一道。
+    /// 系统级组合键:交给远端等于按电源/锁屏/任务管理器,一步就丢现场。
+    /// 其余字母键、方向键都可逆,不拦。
     /// </summary>
-    private static bool NeedsApprovalSmart(string toolName, string? payload) => toolName switch
+    private static bool IsDangerousKeyCombo(string? payload)
     {
-        "run_command" => !IsReadOnlyCommand(payload ?? ""),
-        "disconnect_session" => true,
-        // 删主机/删规则/停隧道都不可撤销或影响在用的链路,智能档也拦一道。
-        "delete_host" or "remove_forward" or "stop_forward" => true,
-        _ => !IsLightTouchTool(toolName),
-    };
+        var text = (payload ?? "").ToLowerInvariant();
+        return text.Contains("ctrl+alt+del") || text.Contains("ctrl-alt-del")
+            || text.Contains("ctrl+alt+delete")
+            || text.Contains("alt+f4") || text.Contains("win+l") || text.Contains("win+r")
+            || text.Contains("meta+l") || text.Contains("meta+r");
+    }
 
     // ---- 只读命令判定 ----
 
@@ -263,6 +348,15 @@ public static class ApprovalPolicy
         new Regex(@":\(\)\s*\{", RegexOptions.Compiled),
         new Regex(@"\bkill\s+-9\s+1\b", RegexOptions.Compiled),
         new Regex(@">\s*/dev/sd", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        // 直接重定向进系统目录:一条 echo 就能让机器下次起不来,不可逆。
+        new Regex(@">>?\s*/(etc|boot|usr|bin|sbin|lib|lib64|opt|var/lib)/",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        // 管道直接把下载内容交给解释器执行(curl x | bash 这一类):执行什么完全不可预知。
+        new Regex(@"\|\s*(sudo\s+)?(ba|z|k|da)?sh\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        new Regex(@"\|\s*(python[23]?|perl|ruby|node|powershell|pwsh|iex)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        // PowerShell 把字符串当代码跑:下载即执行常写成 iex(new-object net.webclient)...
+        new Regex(@"\b(iex|invoke-expression)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
     };
 
     /// <summary>命中任一危险模式就强制确认,自动执行模式也不例外。</summary>

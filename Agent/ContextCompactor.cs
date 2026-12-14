@@ -23,24 +23,21 @@ public static class ContextCompactor
     private const int MaxCharsPerMessage = 1200;
 
     /// <summary>
-    /// 是否需要压缩:估算 token 超过 budget × Threshold 就返回 true。
+    /// 是否需要压缩:已用 token(含系统提示,乘校准系数)超过预算 × Threshold 就返回 true。
     /// contextWindow 为空或 ≤0 时不压缩(用户没设窗口=不限)。
     /// </summary>
     public static bool ShouldCompact(
-        IReadOnlyList<ChatMessage> history, string systemPrompt, int? contextWindow, int? maxOutputTokens)
+        IReadOnlyList<ChatMessage> history, string systemPrompt, int? contextWindow, int? maxOutputTokens,
+        double tokenFactor = 1.0)
     {
-        if (contextWindow is not { } window || window <= 0)
-            return false;
-
-        var reserve = maxOutputTokens is > 0 ? maxOutputTokens.Value : 4096;
-        var budget = window - reserve;
+        var budget = ContextBudget.Budget(contextWindow, maxOutputTokens);
         if (budget <= 0)
             return false;
 
         var used = ContextTrimmer.PromptTokens(systemPrompt)
             + history.Sum(ContextTrimmer.MessageTokens);
 
-        return used > budget * Threshold;
+        return used * ContextTrimmer.NormalizeFactor(tokenFactor) > budget * Threshold;
     }
 
     /// <summary>
@@ -49,14 +46,17 @@ public static class ContextCompactor
     /// 且切分点不落在 tool_call 序列的中间。
     /// </summary>
     public static (List<ChatMessage> Old, List<ChatMessage> Recent) Split(
-        IReadOnlyList<ChatMessage> history, int? contextWindow, int? maxOutputTokens)
+        IReadOnlyList<ChatMessage> history, int? contextWindow, int? maxOutputTokens, double tokenFactor = 1.0)
     {
         if (history.Count <= 2)
             return (new(), history.ToList());
 
-        var reserve = maxOutputTokens is > 0 ? maxOutputTokens.Value : 4096;
-        var budget = (contextWindow ?? 200_000) - reserve;
-        var keepBudget = (int)(budget * KeepRatio);
+        var budget = ContextBudget.Budget(contextWindow ?? Settings.DefaultContextWindow, maxOutputTokens);
+        if (budget <= 0)
+            return (new(), history.ToList());
+
+        // 近段预算同样按校准系数换算:估算偏高时少留、偏低时多留。
+        var keepBudget = (int)(budget * KeepRatio / ContextTrimmer.NormalizeFactor(tokenFactor));
 
         // 从尾部往前扫,累积 token 直到超 keepBudget
         var splitIndex = history.Count;
@@ -127,6 +127,7 @@ public static class ContextCompactor
                 "user" => "用户",
                 "assistant" => "助手",
                 "tool" => $"工具({m.ToolCallId})",
+                "system" => "系统(早先的压缩摘要)",
                 _ => m.Role,
             };
 
