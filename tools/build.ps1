@@ -72,7 +72,13 @@ if (Test-Path $publish) { Remove-Item $publish -Recurse -Force }
 # '-p:Version=' + (数组) —— 数组被 ToString 拼成 "1.0.13 -p:X=false",
 # 两个参数粘成一个,MSBuild 于是把 "1.0.13 -p:X=false" 当版本号,直接报
 # 「不是有效的版本字符串」。
-$verArgs = @(('-p:Version=' + $Version), '-p:IncludeSourceRevisionInInformationalVersion=false')
+$verArgs = @(
+    ('-p:Version=' + $Version),
+    '-p:IncludeSourceRevisionInInformationalVersion=false',
+    # 发布包不带调试符号:托管 pdb 不生成,原生库自带的 pdb 在组装时一并清掉。
+    '-p:DebugType=None',
+    '-p:DebugSymbols=false'
+)
 
 if ($SingleFile) {
     & dotnet publish $appProject -c Release -r win-x64 --self-contained true `
@@ -87,7 +93,8 @@ Write-Host "== 组装 $name" -ForegroundColor Cyan
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Path $out | Out-Null
 Copy-Item (Join-Path $publish '*') $out -Force
-Get-ChildItem $out -Filter 'TalosDesk.*.pdb' | Remove-Item -Force -ErrorAction SilentlyContinue
+# 安装包/免安装目录都不需要调试符号:SkiaSharp / HarfBuzzSharp 原生库自带的 pdb 单个就几十 MB。
+Get-ChildItem $out -Filter '*.pdb' -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
 
 # 发行物清洁门禁:参考源码与第三方客户端不许随包走(理由见 tools\check-release-clean.ps1)。
 & (Join-Path $PSScriptRoot 'check-release-clean.ps1') -Dir $out

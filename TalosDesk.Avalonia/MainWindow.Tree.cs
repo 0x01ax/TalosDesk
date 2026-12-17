@@ -31,9 +31,6 @@ public partial class MainWindow
         _tree.CloseRequested += CloseTab;
         _tree.FilterChanged += OnTreeFilterChanged;
         SessionsPaneHost.Children.Add(_tree);
-
-        if (_vaultView is not null)
-            _vaultView.HostsChanged += RefreshHosts;
     }
 
     /// <summary>会话或设备清单变了:重画左树。</summary>

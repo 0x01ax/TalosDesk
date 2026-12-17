@@ -22,10 +22,14 @@ public partial class MainWindow
     private Button? _agentToolButton;
 
     /// <summary>
-    /// 助手面板:构造一次就留着,关掉只是收列宽 —— 对话状态不该跟着开关丢。
+    /// 助手面板懒创建:首次打开才建,建一次就留着。
+    /// 关掉只是收列宽 —— 对话状态不该跟着开关丢;启动时不显示就不必先铺一套隐藏控件。
     /// </summary>
-    private void InitAgent()
+    private AgentPanel EnsureAgentPanel()
     {
+        if (_agentPanel is { } existing)
+            return existing;
+
         var panel = new AgentPanel();
 
         // 智能体只认当前活动的窗格:切标签、分屏之后不用再通知它。
@@ -79,7 +83,12 @@ public partial class MainWindow
 
         AgentHost.Children.Add(panel);
         _agentPanel = panel;
+        return panel;
+    }
 
+    /// <summary>构造时只接好开关,面板本体等首次打开再建。</summary>
+    private void InitAgent()
+    {
         // 顶栏那个小塔键:与工具栏、菜单、快捷键同一个出口。
         AgentToggleButton.Click += (_, _) => ToggleAgent();
 
@@ -98,7 +107,11 @@ public partial class MainWindow
 
         _agentOpen = !_agentOpen;
         if (_agentOpen)
+        {
+            EnsureAgentPanel();
             EnsureAgentPanelHosted();
+        }
+
         ApplyAgentLayout();
         // 菜单里的勾选状态跟着变。
         BuildMenuBar();

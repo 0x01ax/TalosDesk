@@ -29,11 +29,14 @@ public enum CellFlags : byte
 /// </summary>
 public readonly struct Cell
 {
-    public readonly char Ch;
+    // 【字段按对齐大小排列】uint 在前、char/byte 在后,整个结构 12 字节。
+    // 原来 char 在头会多出 2 字节对齐填充变成 16 字节:回滚历史每行一个数组,
+    // 200 列时一整屏 102KB 还会落进 LOH;缩到 12 字节后省 1/4 且回到小对象堆。
     public readonly uint Fg;
     public readonly uint Bg;
-    public readonly bool Inverse;
+    public readonly char Ch;
     public readonly CellFlags Flags;
+    public readonly bool Inverse;
 
     public Cell(char ch, uint fg = 0, uint bg = 0, bool inverse = false, CellFlags flags = CellFlags.None)
     {

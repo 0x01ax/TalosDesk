@@ -40,7 +40,9 @@ $source = Join-Path $work 'Setup.cs'
 (Get-Content (Join-Path $PSScriptRoot 'installer\Setup.cs') -Raw -Encoding UTF8).Replace('__VERSION__', $Version).Replace('__EXENAME__', $ExeName) |
     Set-Content $source -Encoding UTF8
 
-& $csc /nologo /target:winexe /platform:anycpu /optimize+ /out:$stub `
+# 安装器自身也带上新图标,下载到本地/资源管理器里看到的都是蓝底终端标
+$appIcon = Join-Path $desk 'Assets\TalosDesk.ico'
+& $csc /nologo /target:winexe /platform:anycpu /optimize+ /win32icon:$appIcon /out:$stub `
     /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll `
     /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll `
     /reference:System.IO.Compression.FileSystem.dll $source

@@ -43,6 +43,12 @@
   <ItemGroup>
     <!-- 窗口/任务栏图标与 WPF 主工程共用同一个文件 -->
     <AvaloniaResource Include="..\Assets\TalosDesk.ico" Link="Assets\TalosDesk.ico" />
+    <!-- 同时拷一份到输出/发布目录:安装器把它落到安装目录并按版本改名,快捷方式直接引它,
+         换图标不会撞上系统图标缓存里同一路径的旧图。 -->
+    <Content Include="..\Assets\TalosDesk.ico" Link="TalosDesk.ico">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
 
   <ItemGroup>

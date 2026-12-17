@@ -10,6 +10,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -21,6 +22,7 @@ internal static class Setup
     private const string PayloadMark = "TALOSDESKPAYLOAD";
     private const string ExeName = "__EXENAME__";
     private const string UninstallName = "uninstall.cmd";
+    private const string IconName = "TalosDesk.ico";
 
     private static readonly string InstallDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -77,6 +79,8 @@ internal static class Setup
         form.BackColor = System.Drawing.Color.FromArgb(32, 34, 38);
         form.ForeColor = System.Drawing.Color.FromArgb(226, 228, 232);
         form.Font = new System.Drawing.Font("Microsoft YaHei UI", 9f);
+        try { form.Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+        catch (Exception) { }
 
         var label = new Label();
         label.Text = "正在安装 " + AppName + " " + Version;
@@ -138,13 +142,23 @@ internal static class Setup
         File.WriteAllText(Path.Combine(InstallDir, "version.txt"), Version + Environment.NewLine);
 
         var exe = Path.Combine(InstallDir, ExeName);
-        Shortcut(Path.Combine(DesktopDir(), AppName + ".lnk"), exe, InstallDir);
+        // 图标单独落一份,文件名带版本号:快捷方式直接引它,换了新图标也不会
+        // 撞上系统图标缓存里同一路径的旧图(覆盖安装 exe 时缓存常常不刷新)。
+        var icon = Path.Combine(InstallDir, "TalosDesk-" + Version + ".ico");
+        var payloadIcon = Path.Combine(InstallDir, IconName);
+        if (File.Exists(payloadIcon)) File.Move(payloadIcon, icon);
+        var iconLocation = (File.Exists(icon) ? icon : exe) + ",0";
+
+        var desktopLink = Path.Combine(DesktopDir(), AppName + ".lnk");
+        Shortcut(desktopLink, exe, InstallDir, iconLocation);
 
         var programs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName);
         Directory.CreateDirectory(programs);
-        Shortcut(Path.Combine(programs, AppName + ".lnk"), exe, InstallDir);
+        var programsLink = Path.Combine(programs, AppName + ".lnk");
+        Shortcut(programsLink, exe, InstallDir, iconLocation);
 
-        Register(TotalSize(InstallDir));
+        NotifyShell(desktopLink, programsLink);
+        Register(TotalSize(InstallDir), iconLocation);
         form.Refresh();
     }
 
@@ -191,8 +205,12 @@ internal static class Setup
         return Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
     }
 
-    private static void Shortcut(string linkPath, string target, string workDir)
+    private static void Shortcut(string linkPath, string target, string workDir, string iconLocation)
     {
+        // 旧快捷方式先删掉再重建,让外壳把它当成新文件重新取图标
+        try { if (File.Exists(linkPath)) File.Delete(linkPath); }
+        catch (IOException) { }
+
         var shellType = Type.GetTypeFromProgID("WScript.Shell");
         if (shellType == null) return;
 
@@ -202,11 +220,34 @@ internal static class Setup
         var linkType = link.GetType();
         linkType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, link, new object[] { target });
         linkType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link, new object[] { workDir });
-        linkType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, link, new object[] { target + ",0" });
+        linkType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, link, new object[] { iconLocation });
         linkType.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, new object[0]);
     }
 
-    private static void Register(int sizeKb)
+    private const int SHCNE_ASSOCCHANGED = 0x08000000;
+    private const int SHCNE_UPDATEITEM = 0x00002000;
+    private const uint SHCNF_PATHW = 0x0005;
+    private const uint SHCNF_IDLIST = 0x0000;
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern void SHChangeNotify(int eventId, uint flags, string item1, string item2);
+
+    private static void NotifyShell(params string[] linkPaths)
+    {
+        // 通知外壳这些快捷方式变了,再广播一次关联变化,桌面/开始菜单才会立刻重取图标
+        try
+        {
+            foreach (var path in linkPaths)
+                SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, path, null);
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null, null);
+        }
+        catch (Exception)
+        {
+            // 刷新失败不影响安装结果,重启资源管理器后自然恢复
+        }
+    }
+
+    private static void Register(int sizeKb, string displayIcon)
     {
         using (var key = Registry.CurrentUser.CreateSubKey(
             @"Software\Microsoft\Windows\CurrentVersion\Uninstall\TalosDesk"))
@@ -214,7 +255,7 @@ internal static class Setup
             key.SetValue("DisplayName", AppName);
             key.SetValue("DisplayVersion", Version);
             key.SetValue("Publisher", "Talos");
-            key.SetValue("DisplayIcon", Path.Combine(InstallDir, ExeName) + ",0");
+            key.SetValue("DisplayIcon", displayIcon);
             key.SetValue("InstallLocation", InstallDir);
             key.SetValue("UninstallString", "\"" + Path.Combine(InstallDir, UninstallName) + "\"");
             key.SetValue("NoModify", 1, RegistryValueKind.DWord);

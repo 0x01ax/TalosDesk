@@ -16,16 +16,9 @@ public partial class MainWindow
     private ToolKind? _tool;
     private Button? _sftpButton;
 
-    /// <summary>构造时挂好三块宿主:工作区视图 / 工具清单 / 传输流水。</summary>
+    /// <summary>构造时只挂工具清单与传输流水;工作区视图 / 文件传输视图首次打开时再建。</summary>
     private void InitTools()
     {
-        _vaultView = new VaultView();
-        _vaultView.CloseRequested += ClosePage;
-        VaultViewHost.Children.Add(_vaultView);
-
-        _sftpView = new SftpView();
-        SftpViewHost.Children.Add(_sftpView);
-
         _toolsPanel = new ToolsPanel();
         _toolsPanel.SetItems(ToolCatalog.All
             .Select(e => new ToolsPanel.ToolItem(e.Label, e.IconKey, e.Kind))
@@ -35,6 +28,34 @@ public partial class MainWindow
 
         _transfersPanel = new TransfersPanel();
         TransfersPaneHost.Children.Add(_transfersPanel);
+    }
+
+    /// <summary>
+    /// 工作区视图懒创建。构造即渲染监控页并在后台读本机信息,启动时不显示就白占一堆控件与内存。
+    /// </summary>
+    private VaultView EnsureVaultView()
+    {
+        if (_vaultView is null)
+        {
+            _vaultView = new VaultView();
+            _vaultView.CloseRequested += ClosePage;
+            _vaultView.HostsChanged += RefreshHosts;
+            VaultViewHost.Children.Add(_vaultView);
+        }
+
+        return _vaultView;
+    }
+
+    /// <summary>文件传输视图懒创建。构造即枚举本机用户目录生成列表,首次打开才值当。</summary>
+    private SftpView EnsureSftpView()
+    {
+        if (_sftpView is null)
+        {
+            _sftpView = new SftpView();
+            SftpViewHost.Children.Add(_sftpView);
+        }
+
+        return _sftpView;
     }
 
     /// <summary>切到某个工具页面:左栏跟着内容走 —— 工具页 → 工具清单,文件传输 → 传输清单。</summary>
@@ -49,11 +70,12 @@ public partial class MainWindow
 
         if (kind == ToolKind.Sftp)
         {
+            EnsureSftpView();
             ShowView(AppViewKind.Sftp);
             return;
         }
 
-        _vaultView?.ShowSection(ToolCatalog.ToVaultSection(kind));
+        EnsureVaultView().ShowSection(ToolCatalog.ToVaultSection(kind));
         ShowView(AppViewKind.Vault);
     }
 
