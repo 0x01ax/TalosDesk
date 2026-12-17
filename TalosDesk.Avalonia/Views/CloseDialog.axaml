@@ -4,7 +4,7 @@
         x:Class="TalosDesk.Views.CloseDialog"
         x:CompileBindings="False"
         Title="关闭 Talos Desk"
-        Width="430"
+        Width="310"
         SizeToContent="Height"
         CanResize="False"
         ShowInTaskbar="False"
@@ -15,12 +15,7 @@
         ExtendClientAreaTitleBarHeightHint="40"
         WindowDecorations="BorderOnly">
 
-  <!--
-    点 × 时问的那一句:退出,还是收进状态栏图标。
-
-    为什么不用通用确认框:「是 / 否」说不清「是」到底是退出还是收起 ——
-    一个要命的选择不能靠用户猜按钮含义,所以按钮上写的就是那两件事本身。
-  -->
+  <!-- 点 × 时的三个选择:取消 / 最小化到托盘 / 退出。 -->
   <Grid>
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" />
@@ -29,16 +24,13 @@
 
     <ctrl:ChromeBar Grid.Row="0" ShowMaximize="False" />
 
-    <StackPanel Grid.Row="1" Margin="20,18,20,16">
-      <TextBox x:Name="BodyText" Classes="selectable" TextWrapping="Wrap"
-               FontSize="11" Foreground="{DynamicResource TextBrush}" />
-
-      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+    <StackPanel Grid.Row="1" Margin="20,14,20,16">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
         <Button Classes="dialog" Content="取消" Click="OnCancel" Margin="0,0,6,0" />
-        <Button Classes="dialog" Content="退出" Click="OnExit" Margin="0,0,6,0" />
-        <!-- 默认按钮是「收起」:这一下来的多是手滑关窗,会话不能就这么断了。 -->
-        <Button x:Name="TrayButton" Classes="primary" Content="收起到状态栏图标"
-                Click="OnTray" />
+        <!-- 默认按钮是「最小化到托盘」:这一下来的多是手滑关窗,会话不能就这么断了。 -->
+        <Button x:Name="TrayButton" Classes="primary" Content="最小化到托盘"
+                Click="OnTray" Margin="0,0,6,0" />
+        <Button Classes="dialog" Content="退出" Click="OnExit" />
       </StackPanel>
     </StackPanel>
   </Grid>

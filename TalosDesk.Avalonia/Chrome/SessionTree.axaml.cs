@@ -189,6 +189,21 @@ public partial class SessionTree : UserControl
     }
 
     /// <summary>
+    /// 只同步会话部分(切换激活会话 / 标签增删 / 分离状态变化)。
+    ///
+    /// 主机清单与这些操作无关 —— 每次都重画整棵树会让主机列表整块销毁重建,
+    /// 视觉上就是切标签时左栏闪一下,悬停浮层和滚动位置也会被重置。
+    /// </summary>
+    public void SyncSessions(IReadOnlyList<SessionTab> tabs, IReadOnlyCollection<SessionTab> detached, SessionTab? active)
+    {
+        _tabs = tabs;
+        _detached = detached;
+        _active = active;
+
+        BuildSessionRows();
+    }
+
+    /// <summary>
     /// 设置搜索关键词。
     ///
     /// 过滤的是主机组 —— 会话不受影响:用户搜的是「找一台机器」,

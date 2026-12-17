@@ -40,6 +40,12 @@ public partial class MainWindow
     private void RebuildTree() => _tree?.Rebuild(_tabs, _detached.Keys.ToList(), _active);
 
     /// <summary>
+    /// 只是会话这边变了(切标签 / 开关会话 / 分离):只刷会话行。
+    /// 主机清单不受影响,不跟着重画 —— 否则每切一次标签主机区就闪一下。
+    /// </summary>
+    private void RebuildSessionTree() => _tree?.SyncSessions(_tabs, _detached.Keys.ToList(), _active);
+
+    /// <summary>
     /// 树上点了一个会话:已分离到独立窗口的就把它收回来一起看
     /// (对齐 WPF 壳 OnTreeSelectionChanged 的 TreeSelection.Session 分支)。
     /// </summary>

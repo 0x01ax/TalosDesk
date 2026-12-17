@@ -11,6 +11,7 @@ using Avalonia.Media;
 using Avalonia.Threading;
 using TalosDesk.Agent.Knowledge;
 using TalosDesk.Theming;
+using TalosDesk.Views;
 using Path = Avalonia.Controls.Shapes.Path;
 
 namespace TalosDesk.Agent;
@@ -134,6 +135,7 @@ internal sealed partial class AgentPanel : UserControl
     private StackPanel _dialog = null!;
     internal StackPanel Dialog => _dialog;
 
+    private StackPanel _emptyState = null!;
     private ScrollViewer _dialogScroll = null!;
     private ScrollViewer _railScroll = null!;
     private StackPanel _turnRail = null!;
@@ -165,6 +167,7 @@ internal sealed partial class AgentPanel : UserControl
     public AgentPanel()
     {
         BuildUi();
+        SyncApprovalCombo();
 
         // 剪贴板与密码框要宿主窗口,面板自己不持有窗口引用,取 TopLevel 现算。
         ClipboardTools.TopLevelProvider = () => TopLevel.GetTopLevel(this);
@@ -225,6 +228,14 @@ internal sealed partial class AgentPanel : UserControl
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         Content = root;
 
+        // 左缘细线:浅色主题下面板与内容区同色,给一道分隔线划出边界。
+        root.Children.Add(new Border
+        {
+            Width = 1,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Background = ThemeLookup.Brush("LineBrush"),
+        });
+
         var grip = new Border
         {
             Background = Brushes.Transparent,
@@ -258,7 +269,16 @@ internal sealed partial class AgentPanel : UserControl
         {
             BorderBrush = ThemeLookup.Brush("LineBrush"),
             BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(14, 10),
+            Padding = new Thickness(12, 8),
+        };
+
+        var title = new TextBlock
+        {
+            Text = "大模型助手",
+            FontSize = 11,
+            FontWeight = FontWeight.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextBrush"),
         };
 
         var buttons = new StackPanel
@@ -281,7 +301,10 @@ internal sealed partial class AgentPanel : UserControl
         model.Click += (_, _) => ShowSettingsDialog(modelPage: true);
         buttons.Children.Add(model);
 
-        header.Child = buttons;
+        var head = new Grid();
+        head.Children.Add(title);
+        head.Children.Add(buttons);
+        header.Child = head;
         return header;
     }
 
@@ -338,6 +361,13 @@ internal sealed partial class AgentPanel : UserControl
         _dialogScroll.ScrollChanged += OnDialogScrollChanged;
         Grid.SetColumn(_dialogScroll, 1);
         middle.Children.Add(_dialogScroll);
+
+        // 空会话时的居中落款:对话区有内容(消息/提示)就收起。
+        _emptyState = BuildEmptyState();
+        Grid.SetColumn(_emptyState, 1);
+        middle.Children.Add(_emptyState);
+        _dialog.Children.CollectionChanged += (_, _) => UpdateEmptyState();
+        UpdateEmptyState();
 
         // 历史抽屉:盖在对话区上,搜索 + 列表 + 关闭。
         _historyDrawer = new Border
@@ -399,14 +429,60 @@ internal sealed partial class AgentPanel : UserControl
         return middle;
     }
 
+    private StackPanel BuildEmptyState()
+    {
+        var tile = new Border
+        {
+            Width = 42,
+            Height = 42,
+            CornerRadius = new CornerRadius(12),
+            Background = ThemeLookup.Brush("BrandTileBrush"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Child = new Path
+            {
+                Data = ThemeLookup.IconGeometry("IconBrand"),
+                Width = 20,
+                Height = 20,
+                Stretch = Stretch.Uniform,
+                Stroke = ThemeLookup.Brush("OnAccentBrush"),
+                StrokeThickness = 1.4,
+                StrokeLineCap = PenLineCap.Round,
+                StrokeJoin = PenLineJoin.Round,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+
+        var label = ViewText.Plain("大模型助手", 10.5, "TextDimBrush", wrap: false);
+        label.FontWeight = FontWeight.SemiBold;
+        label.HorizontalAlignment = HorizontalAlignment.Center;
+        label.Margin = new Thickness(0, 10, 0, 0);
+
+        var stack = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
+            Margin = new Thickness(0, 0, 0, 18),
+        };
+        stack.Children.Add(tile);
+        stack.Children.Add(label);
+        return stack;
+    }
+
+    private void UpdateEmptyState() =>
+        _emptyState.IsVisible = _dialog.Children.Count == 0;
+
     private Control BuildInputBox()
     {
         _inputBox = new Border
         {
             Margin = new Thickness(10, 8, 10, 10),
             Background = ThemeLookup.Brush("BgInsetBrush"),
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(8, 6),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(10, 8, 8, 8),
         };
         Grid.SetRow(_inputBox, 2);
 
@@ -434,6 +510,9 @@ internal sealed partial class AgentPanel : UserControl
         };
         _input.AddHandler(InputElement.KeyDownEvent, OnInputKeyDown, RoutingStrategies.Tunnel);
         _input.TextChanged += (_, _) => UpdateActionButton();
+        // 聚焦时描边提亮成强调色,和卡片其余部分区分开。
+        _input.GotFocus += (_, _) => _inputBox.BorderBrush = ThemeLookup.Brush("AccentLineBrush");
+        _input.LostFocus += (_, _) => _inputBox.BorderBrush = ThemeLookup.Brush("LineBrush");
         Grid.SetRow(_input, 1);
         grid.Children.Add(_input);
 
@@ -451,8 +530,13 @@ internal sealed partial class AgentPanel : UserControl
         _approvalCombo = new ComboBox
         {
             Classes = { "fieldCombo" },
-            Width = 104,
+            Width = 92,
+            Height = 26,
             FontSize = 10.5,
+            Padding = new Thickness(6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = ThemeLookup.Brush("Surface2Brush"),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
         };
         _approvalCombo.Items.Add(new ComboBoxItem { Content = "人工确认", Tag = "manual" });
         _approvalCombo.Items.Add(new ComboBoxItem { Content = "智能确认", Tag = "smart" });
@@ -464,15 +548,32 @@ internal sealed partial class AgentPanel : UserControl
         {
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
+        var pickChevron = new Path
+        {
+            Classes = { "glyph", "glyphFit" },
+            Width = 8,
+            Height = 8,
+            Margin = new Thickness(4, 1, 0, 0),
+            Fill = Brushes.Transparent,
+            Stroke = ThemeLookup.Brush("TextFaintBrush"),
+            Data = ThemeLookup.IconGeometry("IconChevronDown"),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var pickContent = new StackPanel { Orientation = Orientation.Horizontal };
+        pickContent.Children.Add(_modelPickLabel);
+        pickContent.Children.Add(pickChevron);
         _modelPickButton = new Button
         {
             Classes = { "flat" },
-            Margin = new Thickness(8, 0, 0, 0),
+            Margin = new Thickness(6, 0, 0, 0),
             FontSize = 10.5,
             MaxWidth = 180,
+            Padding = new Thickness(6, 4),
+            VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
-            Content = _modelPickLabel,
+            Content = pickContent,
         };
         _modelPickButton.Click += (_, _) => OnOpenModelPick();
         left.Children.Add(_modelPickButton);
@@ -496,11 +597,11 @@ internal sealed partial class AgentPanel : UserControl
         _usageButton.Click += (_, _) => OnUsageClick();
         _barRightHost.Children.Add(_usageButton);
 
-        _attachButton = IconButton("附件", "▧", 13);
+        _attachButton = IconButton("附件", "IconAttach");
         _attachButton.Click += (_, _) => OnAttachClick();
         _barRightHost.Children.Add(_attachButton);
 
-        _optimizeButton = IconButton("优化提示词", "✦", 14);
+        _optimizeButton = IconButton("优化提示词", "IconSparkle");
         _optimizeButton.Click += (_, _) => OnOptimizePrompt();
         _barRightHost.Children.Add(_optimizeButton);
 
@@ -508,12 +609,14 @@ internal sealed partial class AgentPanel : UserControl
         {
             Classes = { "flat" },
             Content = "↑",
-            Width = 32,
-            Height = 26,
-            FontSize = 12.5,
+            Width = 30,
+            Height = 28,
+            FontSize = 13,
+            FontWeight = FontWeight.SemiBold,
             Padding = new Thickness(0),
-            Background = ThemeLookup.Brush("AccentFillBrush"),
-            Foreground = ThemeLookup.Brush("TextBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = ThemeLookup.Brush("AccentBrush"),
+            Foreground = ThemeLookup.Brush("OnAccentBrush"),
         };
         ToolTip.SetTip(_actionButton, "发送");
         AutomationProperties.SetName(_actionButton, "发送");
@@ -528,18 +631,25 @@ internal sealed partial class AgentPanel : UserControl
         return _inputBox;
     }
 
-    private static Button IconButton(string tip, string glyph, double fontSize)
+    private static Button IconButton(string tip, string iconKey)
     {
         var button = new Button
         {
             Classes = { "flat" },
-            Content = glyph,
-            Width = 28,
-            Height = 28,
-            FontSize = fontSize,
+            Width = 26,
+            Height = 26,
             Padding = new Thickness(0),
-            Margin = new Thickness(0, 0, 6, 0),
-            Foreground = ThemeLookup.Brush("TextDimBrush"),
+            Margin = new Thickness(0, 0, 4, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        button.Content = new Path
+        {
+            Classes = { "glyph", "glyphFit" },
+            Width = 13,
+            Height = 13,
+            Fill = Brushes.Transparent,
+            Stroke = ThemeLookup.Brush("TextDimBrush"),
+            Data = ThemeLookup.IconGeometry(iconKey),
         };
         ToolTip.SetTip(button, tip);
         AutomationProperties.SetName(button, tip);
@@ -678,7 +788,7 @@ internal sealed partial class AgentPanel : UserControl
         var ep = _settings.ActiveEndpoint();
         var configured = _settings.ProviderOf(_settings.ActiveProviderId).Enabled && ep.IsConfigured;
         var label = configured ? ep.Model : "选择模型";
-        _modelPickLabel.Text = label + "  ▾";
+        _modelPickLabel.Text = label;
         ToolTip.SetTip(_modelPickButton, label);
         RefreshUsageLabel();
     }

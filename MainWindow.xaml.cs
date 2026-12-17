@@ -892,7 +892,7 @@ public partial class MainWindow : Window
     private void ShowAboutDialog()
     {
         MessageBox.Show(this,
-            $"TalosDesk {AppVersion()}\n\nSSH / Telnet / 串口 / RDP / VNC 多协议运维终端。",
+            $"TalosDesk {AppVersion()}\n\nSSH / Telnet / 串口 / RDP / VNC 多协议运维终端。\n\nGitHub: https://github.com/0x01ax/TalosDesk\nGitee: https://gitee.com/zhq0201/talos-desk\n合作邮箱: zhqaqaqq@163.com",
             "关于 TalosDesk", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 

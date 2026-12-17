@@ -25,36 +25,37 @@ internal sealed partial class AgentPanel
         // 读附件期间这颗键就是「取消读附件」:视觉端点卡住时不能让人被锁到超时。
         if (_composing)
         {
-            SetAction("■", "取消", "LineStrongBrush");
+            SetAction("■", "取消", "LineStrongBrush", "TextBrush");
             return;
         }
         if (_optimizing)
         {
-            SetAction("■", "取消优化", "LineStrongBrush");
+            SetAction("■", "取消优化", "LineStrongBrush", "TextBrush");
             return;
         }
         if (!_busy)
         {
-            SetAction("↑", "发送", "AccentFillBrush");
+            SetAction("↑", "发送", "AccentBrush", "OnAccentBrush");
             return;
         }
 
         // 运行中且已经敲了字:这颗键变成「加入排队」,点完入队输入框清空,自然变回停止。
         if ((_input.Text ?? "").Trim().Length > 0)
         {
-            SetAction("↪", "加入排队", "AccentFillBrush");
+            SetAction("↪", "加入排队", "AccentFillBrush", "TextBrush");
             return;
         }
 
-        SetAction("■", _queue.Count > 0 ? $"停止 · 排队 {_queue.Count}" : "停止", "LineStrongBrush");
+        SetAction("■", _queue.Count > 0 ? $"停止 · 排队 {_queue.Count}" : "停止", "LineStrongBrush", "TextBrush");
     }
 
-    private void SetAction(string glyph, string tip, string backgroundKey)
+    private void SetAction(string glyph, string tip, string backgroundKey, string foregroundKey)
     {
         _actionButton.IsEnabled = true;
         _actionButton.Content = glyph;
         ToolTip.SetTip(_actionButton, tip);
         _actionButton.Background = ThemeLookup.Brush(backgroundKey);
+        _actionButton.Foreground = ThemeLookup.Brush(foregroundKey);
     }
 
     // ---- 排队清单 ----

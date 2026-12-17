@@ -464,7 +464,7 @@ public partial class MainWindow
         foreach (var tab in _tabs)
             tab.IsSplit = multi;
 
-        RebuildTree();
+        RebuildSessionTree();
     }
 
     private Button BuildAddButton()
@@ -862,7 +862,14 @@ public partial class MainWindow
 
         // 两点都走同一个连接中枢:已保存的那台原样去连(清单里那一条不动),
         // 新填的这台先落盘再连,下次就能在清单里点一下直接进。
-        var device = dialog.SelectedDevice ?? dialog.Save();
+        var device = dialog.SelectedDevice;
+        if (device is null)
+        {
+            device = dialog.Save();
+            // 新落盘的主机要单独刷一下左树 —— 切标签只刷会话行,不再顺带重画主机清单。
+            RefreshHosts();
+        }
+
         await ConnectDeviceAsync(device);
     }
 

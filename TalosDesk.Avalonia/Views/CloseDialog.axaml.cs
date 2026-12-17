@@ -33,10 +33,6 @@ public sealed partial class CloseDialog : Window
     {
         InitializeComponent();
 
-        BodyText.Text =
-            "退出会关掉全部会话、隧道和文件传输;" +
-            "收起到状态栏图标则让它们继续在后台跑,桌面上只留分离出去的会话窗口。";
-
         // Esc 等于取消:关窗这件事本来就需要一次明确的表态。
         AddHandler(KeyDownEvent, OnDialogKeyDown, RoutingStrategies.Tunnel);
 
