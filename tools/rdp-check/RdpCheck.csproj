@@ -15,8 +15,6 @@
     <RootNamespace>RdpCheck</RootNamespace>
     <AssemblyName>rdpcheck</AssemblyName>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
-    <!-- present 探针要跑真实的 WPF 渲染路径。 -->
-    <UseWPF>true</UseWPF>
     <!-- H.264 解码诊断要直接摸 Media Foundation 的 COM 接口(指针传参)。 -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
@@ -29,13 +27,14 @@
   </ItemGroup>
 
   <!--
-    直接引用主工程:探针调的就是产品代码本身(RdpClient / RemotePane / ProxyConnector …)。
-    以前是把需要的 .cs 一个个 Link 进来,主工程每新增一个类型(Net\HostLink、
-    Rdp\RdpDiagnostics、Remote\PlaceholderDetector …)这里就编不过一次 ——
-    链接清单永远追不上主工程。
+    直接引用核心协议层与 Windows 平台实现:探针调的就是产品代码本身(RdpClient /
+    ProxyConnector / Media Foundation 解码 …)。WPF 兼容壳已停用,不再引用根工程。
   -->
   <ItemGroup>
-    <ProjectReference Include="..\..\TalosDesk.csproj" />
+    <ProjectReference Include="..\..\Core\TalosDesk.Core.csproj" />
+    <ProjectReference Include="..\..\Platform.Windows\TalosDesk.Platform.Windows.csproj" />
+    <!-- 原先经 WPF 框架间接带进来,System.Drawing.Bitmap 用于 AvcMatch / PngStats 的对照读图 -->
+    <PackageReference Include="System.Drawing.Common" Version="9.0.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -53,14 +52,15 @@
     <Compile Include="ResizeRepro.cs" />
     <Compile Include="TileProbe.cs" />
     <Compile Include="BurstProbe.cs" />
-    <Compile Include="AlphaCheck.cs" />
-    <Compile Include="FrameSnap.cs" />
     <Compile Include="TileAudit.cs" />
     <Compile Include="PlanarProbe.cs" />
     <Compile Include="TileTimeline.cs" />
     <Compile Include="AlphaTile.cs" />
     <Compile Include="UpdateTimeline.cs" />
-    <Compile Include="PresentProbe.cs" />
+    <!--
+      WPF 壳专属探针(PresentProbe / FrameSnap / AlphaCheck)依赖已停用的 WPF 兼容壳
+      (WPF RemotePane 离屏渲染),移出编译但文件保留。
+    -->
     <Compile Include="TileDump.cs" />
     <Compile Include="Twice.cs" />
     <Compile Include="PointerDump.cs" />
@@ -127,8 +127,4 @@
     <Compile Include="Program.cs" />
   </ItemGroup>
 
-  <!--
-    present 探针要跑真实的 RemotePane 渲染路径(离屏 WPF 窗口)。RemotePane 现在
-    从主工程的程序集里来(见上面的 ProjectReference),不再逐文件链接。
-  -->
 </Project>

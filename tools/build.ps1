@@ -45,7 +45,7 @@ $publish = Join-Path $artifacts 'publish'
 $name = "TalosDesk-$Version-win-x64"
 $out = Join-Path $artifacts $name
 $zip = Join-Path $artifacts "$name.zip"
-# 桌面主线是 Avalonia 壳(WPF 工程仅保留兼容,不再出包)。
+# 桌面主线是 Avalonia 壳(WPF 兼容壳已停用,仅保留源码,不参与构建与出包)。
 $appProject = Join-Path $desk 'TalosDesk.Avalonia\TalosDesk.Avalonia.csproj'
 $exeName = 'TalosDesk.Avalonia.exe'
 

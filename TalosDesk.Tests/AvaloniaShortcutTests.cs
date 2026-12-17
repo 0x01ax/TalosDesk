@@ -1,9 +1,7 @@
-extern alias avalonia;
-
 using Xunit;
 using Avalonia.Input;
-using AvaloniaKeyNames = avalonia::TalosDesk.AvaloniaKeyNames;
-using AppPreferencesAvalonia = avalonia::TalosDesk.AppPreferencesAvalonia;
+using AvaloniaKeyNames = TalosDesk.AvaloniaKeyNames;
+using AppPreferencesAvalonia = TalosDesk.AppPreferencesAvalonia;
 
 namespace TalosDesk.Tests;
 

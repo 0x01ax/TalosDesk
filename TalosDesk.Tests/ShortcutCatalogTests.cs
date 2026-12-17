@@ -4,7 +4,7 @@ using Xunit;
 namespace TalosDesk.Tests;
 
 /// <summary>
-/// 快捷键目录(Core 的 <see cref="ShortcutCatalog"/> 与 WPF 壳的包装)。
+/// 快捷键目录(Core 的 <see cref="ShortcutCatalog"/>)。
 ///
 /// 【为什么钉这些】设置页显示什么、按下去触发什么、落进 preferences.json 的键位文本,
 /// 全靠这份清单。id 重复会让两个动作抢同一个覆盖项;默认键位写成解析不了的文本,
@@ -56,27 +56,10 @@ public class ShortcutCatalogTests
     }
 
     [Fact]
-    public void EveryDefaultGestureParsesOnWpf()
+    public void EveryDefaultGestureParses()
     {
         Assert.All(ShortcutCatalog.All, d =>
             Assert.NotNull(AppPreferences.ParseGesture(d.DefaultGesture)));
-    }
-
-    [Fact]
-    public void WpfCatalogMirrorsCoreDefinitions()
-    {
-        var core = ShortcutCatalog.All;
-        var wpf = WpfShortcutCatalog.All;
-
-        Assert.Equal(core.Count, wpf.Count);
-        for (var i = 0; i < core.Count; i++)
-        {
-            Assert.Equal(core[i].Id, wpf[i].Id);
-            Assert.Equal(core[i].Name, wpf[i].Name);
-            Assert.Equal(core[i].Category, wpf[i].Category);
-            Assert.Equal(core[i].DefaultGesture, wpf[i].DefaultGesture);
-            Assert.NotNull(WpfShortcutCatalog.Find(core[i].Id));
-        }
     }
 
     [Fact]

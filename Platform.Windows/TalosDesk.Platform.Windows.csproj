@@ -33,6 +33,10 @@
     <InternalsVisibleTo Include="TalosDesk.Avalonia" />
     <InternalsVisibleTo Include="TalosDesk.Tests" />
     <InternalsVisibleTo Include="rdpcheck" />
+    <!-- 独立探针只取 WindowsPlatform.RegisterCoreServices() 注册 DPAPI/Media Foundation/路径 -->
+    <InternalsVisibleTo Include="sshprobe" />
+    <InternalsVisibleTo Include="subprobe" />
+    <InternalsVisibleTo Include="hy2probe" />
   </ItemGroup>
 
 </Project>

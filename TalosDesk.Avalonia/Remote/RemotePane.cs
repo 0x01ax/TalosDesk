@@ -305,6 +305,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             _vncCaps = (GetAsyncKeyState(0x14) & 1) != 0;
             _bakedDown.Clear();
             Activated?.Invoke(this);
+            // 激活回调里可能重建了布局、把焦点清掉:已经没有焦点了就别再挂键盘托管。
+            if (!IsFocused)
+                return;
             KeyboardGrab.Attach(this);
         };
 
@@ -859,6 +862,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             return;
 
         var rebuilt = false;
+        var presented = false;
         lock (_gate)
         {
             try
@@ -900,12 +904,18 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 _dirty.Clear();
                 _lastPresentTicks = Stopwatch.GetTimestamp();
                 Presents++;
+                presented = true;
             }
             finally
             {
                 _drainScheduled = false;
             }
         }
+
+        // 像素是直接写进 WriteableBitmap 的,Image 不会因为位图变化自动重绘 ——
+        // 不主动失效的话,局部脏区可能停在旧画面上直到下次别的布局刷新。
+        if (presented)
+            _view.InvalidateVisual();
 
         if (rebuilt)
         {

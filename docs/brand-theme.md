@@ -193,8 +193,6 @@ single bronze accent dot at its center (#D8A657).
 | 顶栏品牌块 | `MainWindow.xaml` | `BrandTile` 样式 + `IconBrand` 几何 |
 | 主机卡片 | `Themes/Dark.xaml` + `Views/VaultView.Hosts.cs` | `HostCard` |
 | 详情面板 | `Themes/Dark.xaml` | `AsidePanel` |
-| 窗口图标 | `TalosDesk.csproj` 的 `ApplicationIcon` | 待生成后接入 |
+| 窗口图标 | `Assets/TalosDesk.ico` + `TalosDesk.Avalonia.csproj` 的 `ApplicationIcon` / `AvaloniaResource` | 已接入 |
 
-图标的 1024 母版到手后，把 64 与 16 两档导出成 `app.ico` 放到工程根目录，
-在 `.csproj` 里加 `<ApplicationIcon>app.ico</ApplicationIcon>`，窗口标题栏与任务栏
-就会自动换成新标识；这一步等图确定后再做，避免每改一次图标就重打包。
+图标已生成并接在 Avalonia 主线壳上；WPF 兼容壳已停用，仅保留源码，不再维护其主题样式。

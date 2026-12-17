@@ -1,4 +1,4 @@
-using System.Windows.Input;
+using Avalonia.Input;
 using TalosDesk.Remote;
 using Xunit;
 
@@ -15,7 +15,7 @@ public class RemoteKeysTests
     [Fact]
     public void FromKeyPutsModifiersFirstInFixedOrder()
     {
-        var command = RemoteKeys.FromKey(Key.F5, ModifierKeys.Control | ModifierKeys.Alt);
+        var command = RemoteKeys.FromKey(Key.F5, KeyModifiers.Control | KeyModifiers.Alt);
 
         Assert.NotNull(command);
         Assert.Equal("Ctrl+Alt+F5", command!.Label);
@@ -26,7 +26,7 @@ public class RemoteKeysTests
     public void FromKeyKeepsShiftBeforeAlt()
     {
         // 修饰键顺序固定 Ctrl/Shift/Alt/Win,不跟着系统报的先后变。
-        var command = RemoteKeys.FromKey(Key.Tab, ModifierKeys.Alt | ModifierKeys.Shift);
+        var command = RemoteKeys.FromKey(Key.Tab, KeyModifiers.Alt | KeyModifiers.Shift);
 
         Assert.Equal("Shift+Alt+Tab", command!.Label);
         Assert.Equal(new[] { 0xFFE1, 0xFFE9, 0xFF09 }, command.Keysyms);
@@ -35,7 +35,7 @@ public class RemoteKeysTests
     [Fact]
     public void FromKeySendsSingleWinAsItself()
     {
-        var command = RemoteKeys.FromKey(Key.LWin, ModifierKeys.None);
+        var command = RemoteKeys.FromKey(Key.LWin, KeyModifiers.None);
 
         Assert.Equal("Win", command!.Label);
         Assert.Equal(new[] { 0xFFEB }, command.Keysyms);
@@ -44,7 +44,7 @@ public class RemoteKeysTests
     [Fact]
     public void FromKeyRejectsKeysWithoutKeysym()
     {
-        Assert.Null(RemoteKeys.FromKey(Key.F24, ModifierKeys.None));
+        Assert.Null(RemoteKeys.FromKey(Key.F24, KeyModifiers.None));
     }
 
     [Fact]

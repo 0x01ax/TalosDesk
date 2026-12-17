@@ -26,8 +26,8 @@ Console.OutputEncoding = Encoding.UTF8;
 // 探针的日志也和产品隔离:不往用户真实日志里塞调试输出。
 AppLog.Redirect(Path.Combine(Path.GetTempPath(), "talos-subprobe.log"));
 
-// 协议层已移入 Core:系统代理偏好、主机密钥确认等能力需先注册 Windows 实现(幂等)。
-TalosDesk.PlatformSupport.PlatformBootstrap.Register();
+// 协议层已移入 Core:凭据保护(DPAPI)、路径等能力需先注册 Windows 平台实现(幂等)。
+TalosDesk.PlatformSupport.WindowsPlatform.RegisterCoreServices();
 
 // ---- ClientHello 体检:把「我们自己拼出来的 ClientHello」直接发给真实站点 ----
 // 设 TALOS_HELLO_SNI=<伪装域名>(可加 TALOS_HELLO_FP=ios、TALOS_HELLO_PORT=443)。

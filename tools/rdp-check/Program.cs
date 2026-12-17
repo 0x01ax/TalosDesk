@@ -18,7 +18,7 @@ internal static class Program
     private static int Main(string[] args)
     {
         // 协议层已移入 Core:H.264 解码等能力经平台服务注册后才有实现。
-        TalosDesk.PlatformSupport.PlatformBootstrap.Register();
+        TalosDesk.PlatformSupport.WindowsPlatform.RegisterCoreServices();
 
         // --gfxparse <目录>:离线把一个 gfxdump 目录里落盘的 CA_PROGRESSIVE 报文拆开,
         // 不联网。用来验证 RdpGfxProgressive 的容器解析认不认得全服务端的字节。
@@ -966,74 +966,16 @@ internal static class Program
 
         if (args.Length >= 1 && args[0] == "--present")
         {
-            // 用法: rdpcheck --present <host> <port> <user> <password> [宽] [高] [秒]
-            //   —— 走真实的 RemotePane 渲染路径,量「上屏次数 vs 贴片数」,
-            //      确认贴片被合并成了整块上屏(而不是一块块爬)。
-            if (args.Length < 5)
-            {
-                Console.Error.WriteLine("用法: rdpcheck --present <host> <port> <user> <password> [宽] [高] [秒]");
-                return 2;
-            }
-
-            var presentHost = args[1];
-            var presentUser = args[3];
-            var presentPassword = args[4];
-            if (presentPassword == "-")
-            {
-                if (!StoredCredential.TryGet(presentHost, out var presentStoredUser, out var presentStoredPassword))
-                {
-                    Console.Error.WriteLine($"设备清单里没有 {presentHost} 的账号密码。");
-                    return 2;
-                }
-                if (string.IsNullOrEmpty(presentUser) || presentUser == "-")
-                    presentUser = presentStoredUser;
-                presentPassword = presentStoredPassword;
-            }
-
-            return PresentProbe.Run(presentHost, int.Parse(args[2]), presentUser, presentPassword,
-                args.Length > 5 ? int.Parse(args[5]) : 1444,
-                args.Length > 6 ? int.Parse(args[6]) : 810,
-                args.Length > 7 ? int.Parse(args[7]) : 6);
+            // 依赖 WPF 壳的 RemotePane 离屏渲染,壳已停用,探针文件保留但不再编译。
+            Console.Error.WriteLine("--present 依赖已停用的 WPF 兼容壳(RemotePane 离屏渲染),不再可用。");
+            return 2;
         }
 
         if (args.Length >= 1 && args[0] == "--present2")
         {
-            // 用法: rdpcheck --present2 <host> <port> <user> <password> [宽] [高] [秒] [gfx|bitmap]
-            //   —— --present 的加强版:能显式指定走哪条渲染路径,并落一张截图。
-            //
-            //   为什么需要它:GFX 开关原本只认环境变量 TALOS_GFX_OFF,
-            //   而同一台机器上反复跑对照时,上一个命令残留的环境变量会毒化
-            //   下一个命令(上一次就因此把「服务端放弃 GFX」误判成了
-            //   「报 AVC 会让服务端退回位图」)。参数化就没有这个坑。
-            if (args.Length < 5)
-            {
-                Console.Error.WriteLine("用法: rdpcheck --present2 <host> <port> <user> <password> [宽] [高] [秒] [gfx|bitmap]");
-                return 2;
-            }
-
-            var p2Host = args[1];
-            var p2User = args[3];
-            var p2Password = args[4];
-            if (p2Password == "-")
-            {
-                if (!StoredCredential.TryGet(p2Host, out var p2StoredUser, out var p2StoredPassword))
-                {
-                    Console.Error.WriteLine($"设备清单里没有 {p2Host} 的账号密码。");
-                    return 2;
-                }
-                if (string.IsNullOrEmpty(p2User) || p2User == "-")
-                    p2User = p2StoredUser;
-                p2Password = p2StoredPassword;
-            }
-
-            var p2Path = args.Length > 8 ? args[8] : "gfx";
-            var p2Shot = args.Length > 9 ? args[9] : null;
-            return PresentProbe.Run(p2Host, int.Parse(args[2]), p2User, p2Password,
-                args.Length > 5 ? int.Parse(args[5]) : 1460,
-                args.Length > 6 ? int.Parse(args[6]) : 850,
-                args.Length > 7 ? int.Parse(args[7]) : 8,
-                p2Path,
-                p2Shot);
+            // 同上:展示路径探针依赖 WPF 壳 RemotePane。
+            Console.Error.WriteLine("--present2 依赖已停用的 WPF 兼容壳(RemotePane 离屏渲染),不再可用。");
+            return 2;
         }
 
         if (args.Length >= 1 && args[0] == "--tileprobe")
@@ -1224,42 +1166,16 @@ internal static class Program
 
         if (args.Length >= 1 && args[0] == "--framesnap")
         {
-            // 用法: rdpcheck --framesnap <host> <port> <user> <password> [宽] [高] [秒] [输出目录]
-            //   —— 抓 GUI 渲染路径每一帧的快照,统计「最大同色块占比」。
-            //      一大片纯色就是用户说的「一块一块/中间态」,和协议层数据对照即可定位。
-            if (args.Length < 5)
-            {
-                Console.Error.WriteLine("用法: rdpcheck --framesnap <host> <port> <user> <password> [宽] [高] [秒] [输出目录]");
-                return 2;
-            }
-
-            var snapHost = args[1];
-            var snapUser = args[3];
-            var snapPassword = args[4];
-            if (snapPassword == "-")
-            {
-                if (!StoredCredential.TryGet(snapHost, out var snapStoredUser, out var snapStoredPassword))
-                {
-                    Console.Error.WriteLine($"设备清单里没有 {snapHost} 的账号密码。");
-                    return 2;
-                }
-                if (string.IsNullOrEmpty(snapUser) || snapUser == "-")
-                    snapUser = snapStoredUser;
-                snapPassword = snapStoredPassword;
-            }
-
-            return FrameSnap.Run(snapHost, int.Parse(args[2]), snapUser, snapPassword,
-                args.Length > 5 ? int.Parse(args[5]) : 1444,
-                args.Length > 6 ? int.Parse(args[6]) : 810,
-                args.Length > 7 ? int.Parse(args[7]) : 10,
-                args.Length > 8 ? args[8] : "snap");
+            // 依赖 WPF 壳 RemotePane 的帧快照探针,壳已停用,文件保留但不再编译。
+            Console.Error.WriteLine("--framesnap 依赖已停用的 WPF 兼容壳(RemotePane 离屏渲染),不再可用。");
+            return 2;
         }
 
         if (args.Length >= 1 && args[0] == "--alphacheck")
         {
-            // 验证:WPF 把 alpha=0 的 WriteableBitmap 渲染成什么颜色。
-            // 用户截图里 74% 的像素是同一个 (0,91,158),真实远端桌面里 0 个。
-            return AlphaCheck.Run();
+            // 验证 WPF WriteableBitmap 透明像素渲染行为的探针,壳已停用。
+            Console.Error.WriteLine("--alphacheck 依赖已停用的 WPF 兼容壳,不再可用。");
+            return 2;
         }
 
         if (args.Length >= 1 && args[0] == "--burstprobe")

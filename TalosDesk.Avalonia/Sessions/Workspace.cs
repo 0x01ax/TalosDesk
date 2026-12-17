@@ -56,6 +56,13 @@ public sealed class Workspace
     private Block _root;
     private readonly List<GridSplitter> _splitters = new();
 
+    /// <summary>树结构版本:分屏 / 拆屏时递增。结构没变就不重建布局。</summary>
+    private int _layoutVersion;
+
+    /// <summary>上一次铺布局的宿主和当时的版本号。</summary>
+    private Grid? _laidHost;
+    private int _laidVersion = -1;
+
     /// <summary>工作区的根块。</summary>
     public Block Root => _root;
 
@@ -114,6 +121,7 @@ public sealed class Workspace
         newGroup.Changed += () => Changed?.Invoke();
 
         _root = SplitBlock(_root, target, newGroup, direction);
+        _layoutVersion++;
         Changed?.Invoke();
         return newGroup;
     }
@@ -122,6 +130,7 @@ public sealed class Workspace
     public void Remove(TabGroup target)
     {
         _root = RemoveBlock(_root, target);
+        _layoutVersion++;
         Changed?.Invoke();
     }
 
@@ -208,9 +217,20 @@ public sealed class Workspace
     /// </summary>
     public void LayoutInto(Grid host)
     {
+        // 【树没变、宿主没变、上一轮布局还在:原地不动】
+        // 每次 Children.Clear() 重建会把带焦点的窗格从可视树上摘下来,
+        // Avalonia 会立刻清掉焦点 —— 远程窗格的键盘托管随之释放,
+        // 按键就掉回本机了(激活窗格 → 刷标签条 → 重铺布局就是这条链)。
+        if (ReferenceEquals(_laidHost, host) &&
+            _laidVersion == _layoutVersion &&
+            host.Children.Count > 0)
+            return;
+
         host.Children.Clear();
         _splitters.Clear();
         LayoutBlock(_root, host, 0);
+        _laidHost = host;
+        _laidVersion = _layoutVersion;
     }
 
     private void LayoutBlock(Block block, Grid parent, int index)

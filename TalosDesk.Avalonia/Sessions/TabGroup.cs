@@ -137,16 +137,23 @@ public sealed class TabGroup
     /// <summary>
     /// 把当前显示的画面换成这个标签的。
     /// 一个 UI 元素同时只能有一个父节点:跨组挪动时先从旧父节点摘下来。
+    ///
+    /// 【已经是同一个画面时原地不动】不能无脑 Clear 再挂回去:
+    /// 把含焦点的窗格从可视树上摘下来,Avalonia 会立刻清掉焦点,
+    /// 远程窗格的键盘托管跟着释放 —— 表现就是点进远程画面后按键掉回本机。
     /// </summary>
     public void ShowContent(Predicate<SessionTab>? isVisible = null)
     {
+        if (Active is not { } tab || (isVisible is not null && !isVisible(tab)))
+        {
+            ContentHost.Children.Clear();
+            return;
+        }
+
+        if (ContentHost.Children.Count == 1 && ReferenceEquals(ContentHost.Children[0], tab.Root))
+            return;
+
         ContentHost.Children.Clear();
-
-        if (Active is not { } tab)
-            return;
-
-        if (isVisible is not null && !isVisible(tab))
-            return;
 
         // 先从旧父节点摘下来 —— 跨组拖拽标签时,它还挂在原来那组的显示区里。
         if (tab.Root.Parent is Panel old)

@@ -1,5 +1,4 @@
 using TalosDesk;
-using TalosDesk.Chrome;
 using TalosDesk.Views;
 using Xunit;
 
@@ -22,16 +21,16 @@ public class ToolCatalogTests
     public void SftpHasNoSectionAndFallsBackToLogs()
     {
         // Sftp 走独立视图,没有工作区分区 → 映射回 Logs,与旧 switch 行为一致。
-        Assert.Null(ToolCatalog.All.Single(e => e.Kind == SessionTree.ToolKind.Sftp).Section);
-        Assert.Equal(VaultSection.Logs, ToolCatalog.ToVaultSection(SessionTree.ToolKind.Sftp));
+        Assert.Null(ToolCatalog.All.Single(e => e.Kind == ToolKind.Sftp).Section);
+        Assert.Equal(VaultSection.Logs, ToolCatalog.ToVaultSection(ToolKind.Sftp));
     }
 
     [Fact]
     public void LabelsComeFromTheSingleTable()
     {
-        Assert.Equal("密钥", ToolCatalog.PageName(SessionTree.ToolKind.Keys));
-        Assert.Equal("网络诊断", ToolCatalog.PageName(SessionTree.ToolKind.NetworkDiagnostics));
-        Assert.Equal("文件传输", ToolCatalog.PageName(SessionTree.ToolKind.Sftp));
+        Assert.Equal("密钥", ToolCatalog.PageName(ToolKind.Keys));
+        Assert.Equal("网络诊断", ToolCatalog.PageName(ToolKind.NetworkDiagnostics));
+        Assert.Equal("文件传输", ToolCatalog.PageName(ToolKind.Sftp));
         Assert.Equal("运行日志", ToolCatalog.SectionTitle(VaultSection.Logs));
         Assert.Equal("网络诊断", ToolCatalog.SectionTitle(VaultSection.NetworkDiagnostics));
     }

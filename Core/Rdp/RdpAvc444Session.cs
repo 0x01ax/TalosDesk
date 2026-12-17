@@ -355,11 +355,15 @@ internal sealed class RdpAvc444Session : IDisposable
     private void EnsurePlanes(int width, int height)
     {
         var need = width * height;
-        if (_y444 is null || _y444.Length != need)
+        // 尺寸变了(改分辨率)要连同 _hasLuma 一起清掉 —— 新缓冲是空的,
+        // 跟旧分辨率的主视图拼不成 YUV444;只改宽高而面积碰巧相等也要重分。
+        if (_y444 is null || _planeWidth != width || _planeHeight != height ||
+            _y444.Length != need)
         {
             _y444 = new byte[need];
             _u444 = new byte[need];
             _v444 = new byte[need];
+            _hasLuma = false;
         }
 
         _planeWidth = width;
@@ -369,12 +373,12 @@ internal sealed class RdpAvc444Session : IDisposable
     /// <summary>
     /// 解一个 RFX_AVC420_BITMAP_STREAM(元数据 + 码流),输出 NV12。
     ///
-    /// 【注意:元数据里的 regionRects 只是「哪些区域变了」的提示,
-    /// 不是要贴的矩形。】AVC444v2 的辅助视图布局是按**整个帧宽**算的
-    /// (FreeRDP 的 detect_changes 注释写得很清楚:
-    /// "in AVC444v2 the auxiliary view is laid out by the frame width, not by screen position"),
-    /// 所以只贴 regionRects 会漏掉画面。
-    /// 因此这里只取元数据做诊断,实际贴图时用整块。
+    /// 【regionRects 要原样带出去】规范 2.2.4.4:码流「MUST 被 regionRects
+    /// 指定的区域掩码裁剪」,destRect 只是包围盒。包围盒内、regionRects 之外的
+    /// 像素是解码参考帧里的陈旧内容,不能贴到桌面(否则半透明浮层底下会透出
+    /// 旧画面,即「重影」)。矩形列表交回调用方,由贴图那一步逐块贴。
+    /// AVC444v2 的辅助视图是按整个帧宽布局的,但色度已经合成为全分辨率的
+    /// YUV444 平面,像素坐标与主视图一致,不影响逐块贴。
     /// </summary>
     private bool TryDecodeSubStream(
         IH264Session? session,

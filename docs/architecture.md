@@ -1,5 +1,10 @@
 # 结构与分层
 
+> 主线壳是 Avalonia 工程(`TalosDesk.Avalonia/`,与 Core 共用 `TalosDesk` 命名空间)。
+> 根目录 `TalosDesk.csproj` 与 WPF 界面源码(WPF 兼容壳)已停用,仅留存源码,
+> 不参与构建、测试与出包;下面的目录清单是协议层与旧 WPF 壳的历史结构,
+> 新增界面代码一律写在 `TalosDesk.Avalonia/`。
+
 ## 目录
 
 ```

@@ -1,4 +1,4 @@
-using System.Windows.Input;
+using Avalonia.Input;
 using TalosDesk;
 using Xunit;
 
@@ -26,7 +26,7 @@ public class KeyNamesTests
     [InlineData("0", Key.D0)]
     public void DigitsMapToDKeys(string text, Key expected)
     {
-        Assert.True(KeyNames.TryParse(text, out var key));
+        Assert.True(AvaloniaKeyNames.TryParse(text, out var key));
         Assert.Equal(expected, key);
     }
 
@@ -43,7 +43,7 @@ public class KeyNamesTests
     [InlineData("=", Key.OemPlus)]
     public void PunctuationMapsToOemKeys(string text, Key expected)
     {
-        Assert.True(KeyNames.TryParse(text, out var key));
+        Assert.True(AvaloniaKeyNames.TryParse(text, out var key));
         Assert.Equal(expected, key);
     }
 
@@ -55,7 +55,7 @@ public class KeyNamesTests
     [InlineData("PageUp")]
     public void NamedKeysStillParse(string text)
     {
-        Assert.True(KeyNames.TryParse(text, out _));
+        Assert.True(AvaloniaKeyNames.TryParse(text, out _));
     }
 
     [Fact]
@@ -63,7 +63,7 @@ public class KeyNamesTests
     {
         // 「3」在 Key 枚举里按数值是 Key.Tab —— 这就是原来的 bug。
         // 白名单必须先把它截住。
-        Assert.True(KeyNames.TryParse("3", out var key));
+        Assert.True(AvaloniaKeyNames.TryParse("3", out var key));
         Assert.Equal(Key.D3, key);
         Assert.NotEqual(Key.Tab, key);
     }
@@ -76,7 +76,7 @@ public class KeyNamesTests
     [InlineData("不存在的键")]
     public void GarbageIsRejected(string text)
     {
-        Assert.False(KeyNames.TryParse(text, out _));
+        Assert.False(AvaloniaKeyNames.TryParse(text, out _));
     }
 
     [Fact]
@@ -85,7 +85,7 @@ public class KeyNamesTests
         var gesture = AppPreferences.ParseGesture("Ctrl+3");
         Assert.NotNull(gesture);
         Assert.Equal(Key.D3, gesture!.Key);
-        Assert.Equal(ModifierKeys.Control, gesture.Modifiers);
+        Assert.Equal(KeyModifiers.Control, gesture.KeyModifiers);
     }
 
     [Fact]
@@ -94,7 +94,7 @@ public class KeyNamesTests
         var gesture = AppPreferences.ParseGesture("Ctrl+,");
         Assert.NotNull(gesture);
         Assert.Equal(Key.OemComma, gesture!.Key);
-        Assert.Equal(ModifierKeys.Control, gesture.Modifiers);
+        Assert.Equal(KeyModifiers.Control, gesture.KeyModifiers);
     }
 
     [Fact]
@@ -103,7 +103,7 @@ public class KeyNamesTests
         var gesture = AppPreferences.ParseGesture("Ctrl+Shift+D");
         Assert.NotNull(gesture);
         Assert.Equal(Key.D, gesture!.Key);
-        Assert.Equal(ModifierKeys.Control | ModifierKeys.Shift, gesture.Modifiers);
+        Assert.Equal(KeyModifiers.Control | KeyModifiers.Shift, gesture.KeyModifiers);
     }
 
     [Fact]

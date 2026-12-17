@@ -2,7 +2,6 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
@@ -11,8 +10,9 @@
     <BaseOutputPath>bin\</BaseOutputPath>
   </PropertyGroup>
   <ItemGroup>
-    <!-- 直接链主工程:Ssh 层依赖 Hosts/Net(代理档/连路),源码链接式早就追不上了 -->
-    <ProjectReference Include="..\..\TalosDesk.csproj" />
+    <!-- 直接链核心协议层与 Windows 平台实现(DPAPI 等):WPF 兼容壳已停用 -->
+    <ProjectReference Include="..\..\Core\TalosDesk.Core.csproj" />
+    <ProjectReference Include="..\..\Platform.Windows\TalosDesk.Platform.Windows.csproj" />
     <Compile Include="Program.cs" />
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
   </ItemGroup>

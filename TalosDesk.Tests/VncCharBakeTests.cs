@@ -1,4 +1,3 @@
-using System.Windows.Input;
 using TalosDesk.Remote;
 using Xunit;
 
@@ -39,15 +38,16 @@ public class VncCharBakeTests
     [Fact]
     public void PrintableSetMatchesKeyMapLettersDigitsSpaceOem()
     {
-        Assert.True(VncCharBake.IsPrintable(Key.A));
-        Assert.True(VncCharBake.IsPrintable(Key.Z));
-        Assert.True(VncCharBake.IsPrintable(Key.D0));
-        Assert.True(VncCharBake.IsPrintable(Key.D9));
-        Assert.True(VncCharBake.IsPrintable(Key.Space));
-        Assert.True(VncCharBake.IsPrintable(Key.OemPlus));
-        Assert.False(VncCharBake.IsPrintable(Key.Left));
-        Assert.False(VncCharBake.IsPrintable(Key.F1));
-        Assert.False(VncCharBake.IsPrintable(Key.Enter));
-        Assert.False(VncCharBake.IsPrintable(Key.NumPad5));
+        // Avalonia 版 IsPrintable 收的是虚拟键码(低层键盘钩子只有 vk/scan)。
+        Assert.True(VncCharBake.IsPrintable(0x41)); // A
+        Assert.True(VncCharBake.IsPrintable(0x5A)); // Z
+        Assert.True(VncCharBake.IsPrintable(0x30)); // 0
+        Assert.True(VncCharBake.IsPrintable(0x39)); // 9
+        Assert.True(VncCharBake.IsPrintable(0x20)); // Space
+        Assert.True(VncCharBake.IsPrintable(0xBB)); // OemPlus
+        Assert.False(VncCharBake.IsPrintable(0x25)); // Left
+        Assert.False(VncCharBake.IsPrintable(0x70)); // F1
+        Assert.False(VncCharBake.IsPrintable(0x0D)); // Enter
+        Assert.False(VncCharBake.IsPrintable(0x65)); // NumPad5
     }
 }

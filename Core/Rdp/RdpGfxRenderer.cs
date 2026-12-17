@@ -735,15 +735,19 @@ public sealed class RdpGfxRenderer
         {
             foreach (var region in regions)
             {
-                // 源坐标 = 目标坐标(都在解码帧的坐标系里)。
-                // 解码帧的原点对应 destRect 的原点(left, top),
-                // 所以帧内坐标 = region 坐标 - destRect 原点。
-                var srcX = region.X - left;
-                var srcY = region.Y - top;
-                if (srcX < 0 || srcY < 0 || srcX + region.Width > drawW || srcY + region.Height > drawH)
+                // regionRects 是 surface 绝对坐标,解码帧与 surface 同坐标系
+                // (见 IronRDP #2042 / FreeRDP:帧不是按 destRect 裁的) —— 源=目标。
+                // 不能减 destRect 原点:partial 更新的 destRect 不在 (0,0) 时
+                // 会把帧里错位的像素贴到别处,或者整块被跳过。
+                if (region.X < 0 || region.Y < 0 || region.X >= drawW || region.Y >= drawH)
                     continue;
 
-                surface.BlitBgraRegion(bgra, drawW, srcX, srcY, region.Width, region.Height, region.X, region.Y);
+                var w = Math.Min(region.Width, drawW - region.X);
+                var h = Math.Min(region.Height, drawH - region.Y);
+                if (w <= 0 || h <= 0)
+                    continue;
+
+                surface.BlitBgraRegion(bgra, drawW, region.X, region.Y, w, h, region.X, region.Y);
             }
         }
 
@@ -797,7 +801,7 @@ public sealed class RdpGfxRenderer
         }
 
         if (!session.TryDecode(
-                body.Slice(header, dataLength), width, height, out var bgra, out _))
+                body.Slice(header, dataLength), width, height, out var bgra, out var regions))
         {
             Stats.AvcFailures++;
             Stats.AvcNote = $"{Name(v2)} {width}x{height}@{left},{top}: {session.LastStop}";
@@ -814,24 +818,79 @@ public sealed class RdpGfxRenderer
         // **表现就是满屏噪点**,而且解码统计显示「零失败」,
         // 数据全对、只是贴错了行距,极难定位。
         //
-        // 所以这里分两步:
-        //   1. 用 Stride(对齐宽度)当行距把整块搬过去;
-        //   2. 只画真实画幅(Width×Height)那部分,多出来的对齐边不要。
+        // 贴图按 regionRects 逐块贴(与 AVC420 同一条规范 2.2.4.4):
+        // destRect 只是包围盒,包围盒内不在 regionRects 里的像素是解码帧里
+        // 没刷新的旧参考内容 —— 整块贴会把陈旧像素盖到桌面上,
+        // 半透明窗口(输入框/菜单)把它透出来,看上去就是整段旧文字的「重影」。
         var stride = session.Stride > 0 ? session.Stride : width;
-        var drawW = session.Width > 0 ? session.Width : width;
-        var drawH = session.Height > 0 ? session.Height : height;
+        var frameH = session.DecodedHeight > 0 ? session.DecodedHeight : height;
 
-        if (stride == drawW && drawW == drawH)
-        {
-            // 不用裁剪(对齐值刚好等于真实值)。
-            surface.BlitBgra(bgra, stride, drawH, left, top);
-        }
-        else
-        {
-            surface.BlitBgraCrop(bgra, stride, drawW, drawH, left, top);
-        }
+        BlitDecodedRegions(
+            surface, bgra, stride, stride, frameH, width, height, left, top, regions);
 
         Stats.AvcBlocks++;
+    }
+
+    /// <summary>
+    /// 把一块解码好的 BGRA 按 regionRects 贴到 surface(源 = 目标坐标)。
+    ///
+    /// 【为什么必须逐块贴】规范 2.2.2.1 / 2.2.4.4:AVC 编码块给了 destRect 时,
+    /// destRect 只是边界框,真正有效的内容由 regionRects 掩码裁出。
+    /// 解码帧里区域之外的像素可能是参考帧里的陈旧画面(码流甚至没编码那里),
+    /// 整块贴过去就把桌面原本正确的内容覆盖成旧画面 —— 落在半透明浮层底下
+    /// 就是「重影」。没有 regionRects(服务端没给)时才退回整块贴包围盒。
+    ///
+    /// 【坐标系】解码帧与 surface 同坐标系:Windows 实测 H.264 更新总是整幅
+    /// surface 大小的帧,destRect 只是变化区域的包围盒;regionRects 用 surface
+    /// 绝对坐标。所以源坐标 = 目标坐标,既不能加也不能减 destRect 原点。
+    /// </summary>
+    /// <param name="stride">解码帧行距(像素)。</param>
+    /// <param name="frameW">解码帧实际宽(像素)。</param>
+    /// <param name="frameH">解码帧实际高(像素)。</param>
+    /// <param name="destW">没给 regionRects 时按 destRect 包围盒贴的宽。</param>
+    /// <param name="destH">没给 regionRects 时按 destRect 包围盒贴的高。</param>
+    internal static void BlitDecodedRegions(
+        RdpGfxSurface surface, ReadOnlySpan<byte> bgra,
+        int stride, int frameW, int frameH,
+        int destW, int destH, int left, int top,
+        List<GfxRect> regions)
+    {
+        if (stride <= 0 || frameW <= 0 || frameH <= 0)
+            return;
+
+        if (regions.Count == 0)
+        {
+            var drawW = Math.Min(destW > 0 ? destW : frameW, frameW);
+            var drawH = Math.Min(destH > 0 ? destH : frameH, frameH);
+            if (drawW <= 0 || drawH <= 0)
+                return;
+
+            if (stride == drawW)
+                surface.BlitBgra(bgra, stride, drawH, left, top);
+            else
+                surface.BlitBgraCrop(bgra, stride, drawW, drawH, left, top);
+            return;
+        }
+
+        // 源宽不能超过行距,源高不能超过解码帧实际行数 —— 边界区域要裁掉,不能整块丢。
+        var limitW = Math.Min(frameW, stride);
+        var limitH = Math.Min(frameH, bgra.Length / (stride * 4));
+        if (limitW <= 0 || limitH <= 0)
+            return;
+
+        foreach (var region in regions)
+        {
+            // 源 = 目标(都是 surface 坐标)。
+            if (region.X < 0 || region.Y < 0 || region.X >= limitW || region.Y >= limitH)
+                continue;
+
+            var w = Math.Min(region.Width, limitW - region.X);
+            var h = Math.Min(region.Height, limitH - region.Y);
+            if (w <= 0 || h <= 0)
+                continue;
+
+            surface.BlitBgraRegion(bgra, stride, region.X, region.Y, w, h, region.X, region.Y);
+        }
     }
 
     /// <summary>AVC444v2 的会话和 AVC444 的不同(辅助视图布局不一样),要分开。.</summary>

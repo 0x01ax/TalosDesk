@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0-windows</TargetFramework>
+    <!-- 只为 PlatformTestBootstrap 的 WPF BitmapDecoder JPEG 解码器引入成像库;测试不再引用 WPF 壳工程。 -->
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -21,7 +22,7 @@
   </ItemGroup>
 
   <!--
-    【注意:这里不启用 CsWin32】测试工程通过 ProjectReference 引用主工程,
+    【注意:这里不启用 CsWin32】测试工程通过 ProjectReference 引用 Avalonia 主线壳,
     Windows.Win32.* 互操作类型全部由 Platform.Windows 工程生成,
     它是 internal 的,且有 <InternalsVisibleTo Include="TalosDesk.Tests" />,
     所以测试代码直接用那一份即可。
@@ -34,16 +35,38 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- 引用的是 WinExe 主工程:测试要碰 Ssh/VtScreen/Store 这些内部实现,链接源文件只会带来两套编译 -->
-    <ProjectReference Include="..\TalosDesk.csproj" />
     <!--
-      Avalonia 壳新主线:只给纯逻辑测试用(键位解析等)。
-      RootNamespace 与 WPF 壳同为 TalosDesk,两边有同名类型(ThemePalette/MainWindow 等),
-      所以挂别名 avalonia,测试文件写 extern alias avalonia; 后用 avalonia::TalosDesk.XXX 调用。
+      WPF 兼容壳已停用(见 docs/architecture.md),测试不再引用它。
+      Avalonia 是唯一主线壳:直接引用,不再需要 extern alias。
     -->
-    <ProjectReference Include="..\TalosDesk.Avalonia\TalosDesk.Avalonia.csproj">
-      <Aliases>avalonia</Aliases>
-    </ProjectReference>
+    <ProjectReference Include="..\TalosDesk.Avalonia\TalosDesk.Avalonia.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      WPF 兼容壳已停用,只测 WPF 壳界面的用例先移出编译(文件保留在目录里,以后真要删再删)。
+    -->
+    <Compile Remove="AgentToolGroupTests.cs" />
+    <Compile Remove="DialogConstructionTests.cs" />
+    <Compile Remove="KeyboardGrabTests.cs" />
+    <Compile Remove="LocalPageTests.cs" />
+    <Compile Remove="ManualConnectDialogTests.cs" />
+    <Compile Remove="MarkdownLiteTests.cs" />
+    <Compile Remove="NetworkDiagnosticsViewTests.cs" />
+    <Compile Remove="PasswordPromptTests.cs" />
+    <Compile Remove="ProviderBoxDisplayTests.cs" />
+    <Compile Remove="SessionTreeSearchTests.cs" />
+    <Compile Remove="SubscriptionDialogTests.cs" />
+    <Compile Remove="TerminalColorRenderTests.cs" />
+    <Compile Remove="TerminalColorSchemeTests.cs" />
+    <Compile Remove="TerminalContextMenuTests.cs" />
+    <Compile Remove="TerminalImeTests.cs" />
+    <Compile Remove="TerminalPaneReconnectTests.cs" />
+    <Compile Remove="TerminalScrollGeometryTests.cs" />
+    <Compile Remove="ThemeProbeTests.cs" />
+    <Compile Remove="TransferThreadingTests.cs" />
+    <Compile Remove="VaultPageCloseTests.cs" />
+    <Compile Remove="WorkspaceTests.cs" />
   </ItemGroup>
 
   <!--

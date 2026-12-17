@@ -10,7 +10,6 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
@@ -19,6 +18,8 @@
     <BaseOutputPath>bin\</BaseOutputPath>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\TalosDesk.csproj" />
+    <!-- 直接链核心协议层与 Windows 平台实现:WPF 兼容壳已停用 -->
+    <ProjectReference Include="..\..\Core\TalosDesk.Core.csproj" />
+    <ProjectReference Include="..\..\Platform.Windows\TalosDesk.Platform.Windows.csproj" />
   </ItemGroup>
 </Project>

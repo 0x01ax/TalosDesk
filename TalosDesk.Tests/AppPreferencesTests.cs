@@ -1,5 +1,5 @@
 using System.IO;
-using System.Windows.Input;
+using Avalonia.Input;
 using TalosDesk;
 using TalosDesk.Sessions;
 using TalosDesk.Ssh;
@@ -172,17 +172,17 @@ public class AppPreferencesTests
     }
 
     [Theory]
-    [InlineData("Ctrl+F", Key.F, ModifierKeys.Control)]
-    [InlineData("Ctrl+Shift+F", Key.F, ModifierKeys.Control | ModifierKeys.Shift)]
-    [InlineData("Alt+Shift+Delete", Key.Delete, ModifierKeys.Alt | ModifierKeys.Shift)]
-    [InlineData("F5", Key.F5, ModifierKeys.None)]
-    public void ParsesGestureText(string text, Key key, ModifierKeys modifiers)
+    [InlineData("Ctrl+F", Key.F, KeyModifiers.Control)]
+    [InlineData("Ctrl+Shift+F", Key.F, KeyModifiers.Control | KeyModifiers.Shift)]
+    [InlineData("Alt+Shift+Delete", Key.Delete, KeyModifiers.Alt | KeyModifiers.Shift)]
+    [InlineData("F5", Key.F5, KeyModifiers.None)]
+    public void ParsesGestureText(string text, Key key, KeyModifiers modifiers)
     {
         var gesture = AppPreferences.ParseGesture(text);
 
         Assert.NotNull(gesture);
         Assert.Equal(key, gesture.Key);
-        Assert.Equal(modifiers, gesture.Modifiers);
+        Assert.Equal(modifiers, gesture.KeyModifiers);
     }
 
     [Theory]
@@ -281,7 +281,7 @@ public class AppPreferencesTests
         Assert.NotNull(gesture);
 
         Assert.Equal(Key.P, gesture.Key);
-        Assert.Equal(ModifierKeys.Control | ModifierKeys.Shift, gesture.Modifiers);
+        Assert.Equal(KeyModifiers.Control | KeyModifiers.Shift, gesture.KeyModifiers);
     }
 }
 

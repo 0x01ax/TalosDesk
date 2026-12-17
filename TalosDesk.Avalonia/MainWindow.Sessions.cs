@@ -178,8 +178,10 @@ public partial class MainWindow
         };
         tab.PaneActivated += (_, _) =>
         {
+            // 【只刷状态栏,不重铺标签条/布局】
+            // 同 RemoteActivated:激活窗格不改变结构,重铺会把含焦点的窗格
+            // 从可视树上摘下来 → Avalonia 清焦点 → 键盘托管释放、按键掉回本机。
             UpdateStatus();
-            RebuildTabStrip();
         };
         tab.PaneGridChanged += (t, _) =>
         {

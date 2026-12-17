@@ -20,7 +20,8 @@
 
 免安装目录是真自包含发布(`dotnet publish -r win-x64 --self-contained true`):
 运行时、Avalonia 框架程序集、`hostfxr` 连同 `TalosDesk.Avalonia.deps.json` 一起进目录,目标机不需要
-预装 .NET 10。打包目标是 Avalonia 主线工程(`TalosDesk.Avalonia`),WPF 工程仅保留兼容不再出包。
+预装 .NET 10。打包目标是 Avalonia 主线工程(`TalosDesk.Avalonia`);WPF 兼容壳已停用，
+源码暂留仓库，不参与构建、测试与出包。
 
 早先为了免下 runtime pack,做过「框架依赖发布 + 拷本机 shared 运行时 + 把 runtimeconfig
 写成 includedFrameworks + 删 deps.json」的取巧布局。那套布局的 exe 仍是框架依赖版
