@@ -10,13 +10,13 @@
         Icon="/Assets/TalosDesk.ico"
         Background="{DynamicResource BgBrush}"
         ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaTitleBarHeightHint="40"
+        ExtendClientAreaTitleBarHeightHint="32"
         WindowDecorations="BorderOnly">
 
   <!--
     独立出来的会话窗口:自绘标题栏 + 会话画面。
     画面是从主窗口搬过来的同一个 SessionTab.Root,连接与缓冲区都不重建。
-    点标题栏 × = 连会话一起关;不关会话、只想把画面搬回主窗口,点「收回主窗口」。
+    点标题栏 × = 连会话一起关;不关会话、只想把画面搬回主窗口,点标题栏的收回图标(悬停提示「收回主窗口」)。
   -->
   <Grid>
     <Grid.RowDefinitions>
@@ -26,13 +26,14 @@
 
     <ctrl:ChromeBar x:Name="Chrome" Grid.Row="0">
       <ctrl:ChromeBar.Extra>
-        <Button x:Name="BackButton" Classes="flat chrome"
-                Content="收回主窗口"
-                Foreground="{DynamicResource TextDimBrush}"
-                Margin="0,0,12,0"
-                VerticalAlignment="Center"
-                ToolTip.Tip="不关闭会话,把画面搬回主窗口标签栏"
-                Click="OnReattach" />
+        <Button x:Name="BackButton" Classes="caption" Width="46" Height="32"
+                ToolTip.Tip="收回主窗口(不关闭会话,把画面搬回主窗口标签栏)"
+                AutomationProperties.Name="收回主窗口"
+                Click="OnReattach">
+          <Path Classes="glyph" Width="12" Height="12" StrokeThickness="1.25" Fill="Transparent"
+                Stroke="{Binding $parent[Button].Foreground}"
+                Data="{StaticResource IconWinReattach}" />
+        </Button>
       </ctrl:ChromeBar.Extra>
     </ctrl:ChromeBar>
 

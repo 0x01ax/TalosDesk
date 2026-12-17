@@ -2,19 +2,20 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="TalosDesk.Controls.ChromeBar"
              x:CompileBindings="False"
-             Height="40"
+             Height="32"
              Background="Transparent"
              Focusable="False">
 
   <!--
     一层标题栏:标题 + 可选页签 + 最小化/最大化/关闭。
+    尺寸按 Windows 11 标准标题栏:高 32,窗口按钮 46x32。
     宿主窗口设 ExtendClientAreaToDecorationsHint 并配上同高的 ExtendClientAreaTitleBarHeightHint,
     标题栏上按钮之外的空白区就是拖动/双击最大化区域。
   -->
   <Border Background="{DynamicResource BgElevBrush}"
           BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1"
           PointerPressed="OnBarPointerPressed">
-    <Grid Margin="8,0,0,0">
+    <Grid Margin="12,0,0,0">
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="Auto" />
         <ColumnDefinition Width="*" />
@@ -23,27 +24,27 @@
       </Grid.ColumnDefinitions>
 
       <TextBlock x:Name="TitleText" Grid.Column="0"
-                 FontSize="11.5" FontWeight="SemiBold"
+                 FontSize="12" FontWeight="Normal"
                  Foreground="{DynamicResource TextBrush}"
-                 VerticalAlignment="Center" Margin="5,0,12,0" />
+                 VerticalAlignment="Center" Margin="0,0,12,0" />
 
       <ContentPresenter x:Name="ExtraHost" Grid.Column="2"
                         VerticalAlignment="Center" HorizontalAlignment="Right" />
 
       <StackPanel Grid.Column="3" Orientation="Horizontal">
-        <Button x:Name="MinimizeButton" Classes="caption" Width="34" Height="40"
+        <Button x:Name="MinimizeButton" Classes="caption" Width="46" Height="32"
                 Click="OnMinimize" ToolTip.Tip="最小化">
           <Path Classes="glyph" Width="12" Height="12" StrokeThickness="1.25" Fill="Transparent"
                 Stroke="{Binding $parent[Button].Foreground}"
                 Data="{StaticResource IconWinMin}" />
         </Button>
-        <Button x:Name="MaximizeButton" Classes="caption" Width="34" Height="40"
+        <Button x:Name="MaximizeButton" Classes="caption" Width="46" Height="32"
                 Click="OnToggleMaximize" ToolTip.Tip="最大化">
           <Path x:Name="MaximizeGlyph" Classes="glyph" Width="12" Height="12" StrokeThickness="1.25" Fill="Transparent"
                 Stroke="{Binding $parent[Button].Foreground}"
                 Data="{StaticResource IconWinMax}" />
         </Button>
-        <Button x:Name="CloseButton" Classes="caption" Tag="close" Width="34" Height="40"
+        <Button x:Name="CloseButton" Classes="caption" Tag="close" Width="46" Height="32"
                 Click="OnClose" ToolTip.Tip="关闭">
           <Path Classes="glyph" Width="12" Height="12" StrokeThickness="1.25" Fill="Transparent"
                 Stroke="{Binding $parent[Button].Foreground}"

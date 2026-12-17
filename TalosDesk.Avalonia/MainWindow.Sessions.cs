@@ -594,6 +594,7 @@ public partial class MainWindow
             });
 
         var entries = new List<MenuEntry>();
+        entries.Add(Item("分离到独立窗口", () => DetachTab(tab)));
         if (tab.ActivePane is { } logPane)
         {
             if (logPane.IsRecording)

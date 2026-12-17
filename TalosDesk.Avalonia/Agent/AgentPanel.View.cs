@@ -16,7 +16,7 @@ namespace TalosDesk.Agent;
 /// </summary>
 internal sealed partial class AgentPanel
 {
-    /// <summary>单一形态按钮:发送(↑) / 加入排队(↪) / 停止(■)。纯图标,排队数在清单里看。</summary>
+    /// <summary>单一形态按钮:发送 / 加入排队 / 停止。纯图标,排队数在清单里看。</summary>
     private void UpdateActionButton()
     {
         // 新对话会清空输入与当前会话:读附件与跑轮次期间都会丢状态,统一置灰。
@@ -25,35 +25,37 @@ internal sealed partial class AgentPanel
         // 读附件期间这颗键就是「取消读附件」:视觉端点卡住时不能让人被锁到超时。
         if (_composing)
         {
-            SetAction("■", "取消", "LineStrongBrush", "TextBrush");
+            SetAction("IconStop", "取消", "LineStrongBrush", "TextBrush", fill: true);
             return;
         }
         if (_optimizing)
         {
-            SetAction("■", "取消优化", "LineStrongBrush", "TextBrush");
+            SetAction("IconStop", "取消优化", "LineStrongBrush", "TextBrush", fill: true);
             return;
         }
         if (!_busy)
         {
-            SetAction("↑", "发送", "AccentBrush", "OnAccentBrush");
+            SetAction("IconSend", "发送", "AccentBrush", "OnAccentBrush");
             return;
         }
 
         // 运行中且已经敲了字:这颗键变成「加入排队」,点完入队输入框清空,自然变回停止。
         if ((_input.Text ?? "").Trim().Length > 0)
         {
-            SetAction("↪", "加入排队", "AccentFillBrush", "TextBrush");
+            SetAction("IconQueue", "加入排队", "AccentFillBrush", "TextBrush");
             return;
         }
 
-        SetAction("■", _queue.Count > 0 ? $"停止 · 排队 {_queue.Count}" : "停止", "LineStrongBrush", "TextBrush");
+        SetAction("IconStop", _queue.Count > 0 ? $"停止 · 排队 {_queue.Count}" : "停止",
+            "LineStrongBrush", "TextBrush", fill: true);
     }
 
-    private void SetAction(string glyph, string tip, string backgroundKey, string foregroundKey)
+    private void SetAction(string iconKey, string tip, string backgroundKey, string foregroundKey, bool fill = false)
     {
         _actionButton.IsEnabled = true;
-        _actionButton.Content = glyph;
+        _actionButton.Content = BoundGlyph(_actionButton, iconKey, 14, 1.6, fill);
         ToolTip.SetTip(_actionButton, tip);
+        AutomationProperties.SetName(_actionButton, tip);
         _actionButton.Background = ThemeLookup.Brush(backgroundKey);
         _actionButton.Foreground = ThemeLookup.Brush(foregroundKey);
     }
@@ -94,15 +96,15 @@ internal sealed partial class AgentPanel
         grid.Children.Add(summary);
 
         // 编辑/插队/删除三个引导按钮:插队是排到队首,等当前这轮跑完第一个发。
-        var edit = MakeQueueButton("编辑", "编辑", () => EditQueueItem(index));
+        var edit = MakeQueueButton("IconEdit", "编辑", () => EditQueueItem(index));
         Grid.SetColumn(edit, 1);
         grid.Children.Add(edit);
 
-        var send = MakeQueueButton("↑", index == 0 ? "发送" : "提到队首", () => SendFirst(index));
+        var send = MakeQueueButton("IconSend", index == 0 ? "发送" : "提到队首", () => SendFirst(index));
         Grid.SetColumn(send, 2);
         grid.Children.Add(send);
 
-        var del = MakeQueueButton("×", "移除", () => RemoveQueued(index));
+        var del = MakeQueueButton("IconX", "移除", () => RemoveQueued(index));
         Grid.SetColumn(del, 3);
         grid.Children.Add(del);
 
@@ -124,20 +126,23 @@ internal sealed partial class AgentPanel
         return row;
     }
 
-    private static Button MakeQueueButton(string glyph, string tooltip, Action onClick)
+    private static Button MakeQueueButton(string iconKey, string tooltip, Action onClick)
     {
         var button = new Button
         {
             Classes = { "flat" },
-            Content = glyph,
-            FontSize = 10.5,
-            Padding = new Thickness(4, 2),
-            Margin = new Thickness(4, 0, 0, 0),
+            Width = 24,
+            Height = 22,
+            Padding = new Thickness(0),
+            Margin = new Thickness(2, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = new Cursor(StandardCursorType.Hand),
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
+        button.Content = BoundGlyph(button, iconKey, 12, 1.25);
+        BrightenOnHover(button);
         ToolTip.SetTip(button, tooltip);
+        AutomationProperties.SetName(button, tooltip);
         button.Click += (_, _) => onClick();
         return button;
     }
@@ -397,7 +402,7 @@ internal sealed partial class AgentPanel
 
     /// <summary>
     /// 消息收尾的一行动作:每条可「复制」;用户消息可「重发」;只有最后一轮的回答可「重新生成」。
-    /// 用文字按钮而非字形:不赌 Segoe MDL2 是否在,意思也不用悬停才知道。
+    /// 纯图标按钮,悬停提示与无障碍名称说清各自意思。
     /// </summary>
     internal void AddMessageActions(ChatMessage message, bool allowRegenerate)
     {
@@ -414,14 +419,14 @@ internal sealed partial class AgentPanel
         };
 
         Button? copy = null;
-        copy = MakeAction("复制", "复制", () => CopyWithEcho(copy!, message.Content!));
+        copy = MakeAction("IconCopy", "复制", () => CopyWithEcho(copy!, message.Content!));
         row.Children.Add(copy);
 
         Button? second = null;
         if (mine)
-            second = MakeAction("重发", "重发", () => ResendAsync(message));
+            second = MakeAction("IconRetry", "重发", () => ResendAsync(message));
         else if (allowRegenerate)
-            second = MakeAction("重新生成", "重新生成", () => RegenerateAsync());
+            second = MakeAction("IconRetry", "重新生成", () => RegenerateAsync());
         if (second is not null)
         {
             second.Margin = new Thickness(2, 0, 0, 0);
@@ -434,18 +439,19 @@ internal sealed partial class AgentPanel
             ScrollToEnd(force: true);
     }
 
-    private Button MakeAction(string glyph, string name, Func<Task> action)
+    private Button MakeAction(string iconKey, string name, Func<Task> action)
     {
         var button = new Button
         {
             Classes = { "flat" },
-            Content = glyph,
-            FontSize = 10.5,
+            Width = 24,
             Height = 22,
-            Padding = new Thickness(5, 0),
+            Padding = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
+        button.Content = BoundGlyph(button, iconKey, 12, 1.25);
+        ToolTip.SetTip(button, name);
         AutomationProperties.SetName(button, name);
         // 悬停提亮到正文色:平时安静,指上去才浮现。
         button.PointerEntered += (_, _) =>
@@ -462,7 +468,7 @@ internal sealed partial class AgentPanel
         return button;
     }
 
-    /// <summary>复制到剪贴板,按钮短暂换成「已复制」作回显;剪贴板被占就不叮扰。</summary>
+    /// <summary>复制到剪贴板,按钮短暂换成勾作回显;剪贴板被占就不叮扰。</summary>
     private async Task CopyWithEcho(Button button, string text)
     {
         try
@@ -482,13 +488,13 @@ internal sealed partial class AgentPanel
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
         button.Tag = timer;
-        button.Content = "已复制";
+        button.Content = BoundGlyph(button, "IconCheck", 12, 1.6);
         button.Foreground = ThemeLookup.Brush("OkBrush");
         timer.Tick += (_, _) =>
         {
             timer.Stop();
             button.Tag = null;
-            button.Content = "复制";
+            button.Content = BoundGlyph(button, "IconCopy", 12, 1.25);
             button.Foreground = ThemeLookup.Brush(button.IsPointerOver ? "TextBrush" : "TextDimBrush");
         };
         timer.Start();

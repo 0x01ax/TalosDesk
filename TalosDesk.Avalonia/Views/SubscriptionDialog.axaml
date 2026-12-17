@@ -11,7 +11,7 @@
         Icon="/Assets/TalosDesk.ico"
         Background="{DynamicResource BgBrush}"
         ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaTitleBarHeightHint="40"
+        ExtendClientAreaTitleBarHeightHint="32"
         WindowDecorations="BorderOnly">
 
   <!-- 订阅导入:贴地址(或粘内容) → 解析 → 预览勾选 → 入库。同一个窗口也用来改订阅源本身。 -->

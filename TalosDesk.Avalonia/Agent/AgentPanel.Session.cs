@@ -345,8 +345,6 @@ internal sealed partial class AgentPanel
         var remove = new Button
         {
             Classes = { "flat" },
-            Content = "×",
-            FontSize = 11,
             Width = 26,
             Height = 24,
             Padding = new Thickness(0),
@@ -354,6 +352,8 @@ internal sealed partial class AgentPanel
             Cursor = new Cursor(StandardCursorType.Hand),
             Foreground = Theming.ThemeLookup.Brush("TextDimBrush"),
         };
+        remove.Content = BoundGlyph(remove, "IconX", 11, 1.25);
+        BrightenOnHover(remove);
         ToolTip.SetTip(remove, "删除");
         Avalonia.Automation.AutomationProperties.SetName(remove, "删除对话");
         remove.Click += (_, _) => OnDeleteChat(summary.Id);

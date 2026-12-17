@@ -1,0 +1,42 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctrl="clr-namespace:TalosDesk.Controls"
+        x:Class="TalosDesk.Agent.AgentWindow"
+        x:CompileBindings="False"
+        Title="小塔"
+        Width="368" Height="720"
+        MinWidth="320" MinHeight="420"
+        WindowStartupLocation="CenterScreen"
+        Icon="/Assets/TalosDesk.ico"
+        Background="{DynamicResource BgElevBrush}"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="32"
+        WindowDecorations="BorderOnly">
+
+  <!--
+    脱离主窗口后的助手窗口(对齐会话标签分离出来的独立窗口)。
+    搬的是主窗口右列里同一个 AgentPanel 实例,对话/流式/审批状态都不重建。
+    点标题栏 × = 收起助手(对话不丢);收回主窗口点标题栏的收回图标(悬停提示「收回主窗口」)。
+  -->
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+
+    <ctrl:ChromeBar x:Name="Chrome" Grid.Row="0">
+      <ctrl:ChromeBar.Extra>
+        <Button x:Name="BackButton" Classes="caption" Width="46" Height="32"
+                ToolTip.Tip="收回主窗口(不销毁对话,把小塔放回主窗口右列)"
+                AutomationProperties.Name="收回主窗口"
+                Click="OnReattach">
+          <Path Classes="glyph" Width="12" Height="12" StrokeThickness="1.25" Fill="Transparent"
+                Stroke="{Binding $parent[Button].Foreground}"
+                Data="{StaticResource IconWinReattach}" />
+        </Button>
+      </ctrl:ChromeBar.Extra>
+    </ctrl:ChromeBar>
+
+    <Grid x:Name="PanelHost" Grid.Row="1" />
+  </Grid>
+</Window>

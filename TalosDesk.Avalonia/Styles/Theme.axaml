@@ -1187,6 +1187,38 @@
     <Setter Property="BorderBrush" Value="Transparent" />
   </Style>
 
+  <!-- 颜色选择块:整条色样,点开调色板直接挑;右端小箭头提示可展开。 -->
+  <Style Selector="Button.colorWell">
+    <Setter Property="Height" Value="26" />
+    <Setter Property="Padding" Value="7,0" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="Cursor" Value="Hand" />
+    <Setter Property="Background" Value="{DynamicResource BgInsetBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+    <Setter Property="HorizontalContentAlignment" Value="Right" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Name="Bd" Background="{TemplateBinding Background}"
+                BorderBrush="{DynamicResource LineStrongBrush}"
+                BorderThickness="1" CornerRadius="7"
+                Padding="{TemplateBinding Padding}">
+          <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                            VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                            Content="{TemplateBinding Content}"
+                            ContentTemplate="{TemplateBinding ContentTemplate}"
+                            Foreground="{TemplateBinding Foreground}" />
+        </Border>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+  <Style Selector="Button.colorWell:pointerover /template/ Border#Bd">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+  <Style Selector="Button.colorWell.open /template/ Border#Bd">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+
   <!-- ================= 复选框 ================= -->
 
   <Style Selector="CheckBox.checkItem">

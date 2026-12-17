@@ -12,7 +12,7 @@
         Icon="/Assets/TalosDesk.ico"
         Background="{DynamicResource BgBrush}"
         ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaTitleBarHeightHint="40"
+        ExtendClientAreaTitleBarHeightHint="32"
         WindowDecorations="BorderOnly">
 
   <!-- 新建 / 编辑一条转发规则:只选方向和两端,保存后由列表上的「启动」去连。 -->

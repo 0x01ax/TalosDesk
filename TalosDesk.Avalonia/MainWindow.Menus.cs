@@ -92,7 +92,7 @@ public partial class MainWindow
                 new("最大化 / 还原", Action: ToggleMaximize),
                 new(""),
                 new("收回当前会话到主窗口", Action: ReattachActiveTab),
-                new("大模型助手", IsCheckable: true, IsChecked: _agentOpen, Action: ToggleAgent),
+                new("小塔", IsCheckable: true, IsChecked: _agentOpen || _agentWindow is not null, Action: ToggleAgent),
             }),
             new("帮助", new MenuEntry[]
             {

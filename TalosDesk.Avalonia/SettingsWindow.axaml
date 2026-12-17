@@ -10,7 +10,7 @@
         Background="{DynamicResource DialogBrush}"
         CanResize="False"
         ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaTitleBarHeightHint="40"
+        ExtendClientAreaTitleBarHeightHint="32"
         WindowDecorations="BorderOnly">
 
     <!--
@@ -46,33 +46,29 @@
         <TextBlock Text="终端配色" Classes="sectionLabel" Margin="0,12,0,7" />
         <StackPanel x:Name="SchemeList" />
 
-        <!-- 自定义前景/背景色:在任一颜色框里改了值就切到「自定义」方案。 -->
+        <!-- 自定义前景/背景色:点色块弹调色板直接挑,改了自动切到「自定义」方案。 -->
         <StackPanel Margin="0,3,0,0">
           <Grid>
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="58" />
-              <ColumnDefinition Width="Auto" />
               <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <TextBlock Text="字体颜色" Classes="caption" VerticalAlignment="Center" />
-            <Border x:Name="TermFgSwatch" Grid.Column="1" Width="18" Height="18"
-                    CornerRadius="4" BorderBrush="{DynamicResource LineStrongBrush}"
-                    BorderThickness="1" Margin="0,0,7,0" VerticalAlignment="Center" />
-            <TextBox x:Name="TermFgBox" Grid.Column="2" Classes="field" Height="26"
-                     Tag="fg" TextChanged="OnTerminalColorChanged" />
+            <Button x:Name="TermFgWell" Grid.Column="1" Classes="colorWell"
+                    Tag="fg" Click="OnTerminalColorWellClick">
+              <TextBlock Text="▾" FontSize="10" />
+            </Button>
           </Grid>
           <Grid Margin="0,6,0,0">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="58" />
-              <ColumnDefinition Width="Auto" />
               <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <TextBlock Text="背景颜色" Classes="caption" VerticalAlignment="Center" />
-            <Border x:Name="TermBgSwatch" Grid.Column="1" Width="18" Height="18"
-                    CornerRadius="4" BorderBrush="{DynamicResource LineStrongBrush}"
-                    BorderThickness="1" Margin="0,0,7,0" VerticalAlignment="Center" />
-            <TextBox x:Name="TermBgBox" Grid.Column="2" Classes="field" Height="26"
-                     Tag="bg" TextChanged="OnTerminalColorChanged" />
+            <Button x:Name="TermBgWell" Grid.Column="1" Classes="colorWell"
+                    Tag="bg" Click="OnTerminalColorWellClick">
+              <TextBlock Text="▾" FontSize="10" />
+            </Button>
           </Grid>
         </StackPanel>
 
@@ -254,5 +250,8 @@
         <Button Classes="primary" Content="保存" Click="OnSave" />
       </StackPanel>
     </Border>
+
+    <!-- 调色板弹层宿主 -->
+    <Panel x:Name="PopupHost" Grid.RowSpan="3" />
   </Grid>
 </Window>

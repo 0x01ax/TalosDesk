@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Shapes;
 using Avalonia.Data;
@@ -39,7 +40,7 @@ public partial class MainWindow
 
         _sftpButton = AddToolButton("IconSftp", "文件传输", () => ShowTool(ToolKind.Sftp));
         AddToolButton("IconFolder", "会话文件面板", ToggleActiveFilePane);
-        AddToolButton("IconBolt", "大模型助手", ToggleAgent);
+        _agentToolButton = AddToolButton("IconAgent", "小塔", ToggleAgent);
         AddToolButton("IconSliders", "设置", OpenSettingsDialog);
     }
 
@@ -54,6 +55,7 @@ public partial class MainWindow
             button.Width = 30;
 
         ToolTip.SetTip(button, label);
+        AutomationProperties.SetName(button, label);
 
         var icon = MakeToolIcon(button, iconKey, 12);
 

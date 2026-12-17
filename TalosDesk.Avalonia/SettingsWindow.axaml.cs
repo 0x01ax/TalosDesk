@@ -418,6 +418,7 @@ public partial class SettingsWindow : Window
     private void ApplyTheme(ThemePalette palette)
     {
         _prefs.Theme = palette.Id;
+        ClosePalettePopup();
 
         // 主题写进应用级资源,所有窗口即时更新。
         ThemeController.Apply(palette);
@@ -469,51 +470,7 @@ public partial class SettingsWindow : Window
         UiFontScale.Apply(value);
     }
 
-    /// <summary>在色值框里改了合法颜色就切到自定义方案;正在编辑的框不回写,免得光标跳。</summary>
-    private void OnTerminalColorChanged(object? sender, TextChangedEventArgs e)
-    {
-        if (_loading || _syncing)
-            return;
-
-        var box = (TextBox)sender!;
-        if (!TerminalColorScheme.TryParseHex(box.Text, out var rgb))
-            return;
-
-        var isForeground = (box.Tag as string) == "fg";
-        var (currentFg, currentBg) = EffectiveSchemeColors();
-
-        // 从预设/跟随主题切到自定义时,没改的那一端沿用当前方案的有效色。
-        if (!TerminalColorScheme.IsCustom(_prefs.TerminalScheme))
-        {
-            _prefs.TerminalForeground = TerminalColorScheme.ToHex(currentFg);
-            _prefs.TerminalBackground = TerminalColorScheme.ToHex(currentBg);
-        }
-
-        var hex = TerminalColorScheme.ToHex(rgb);
-        if (isForeground)
-            _prefs.TerminalForeground = hex;
-        else
-            _prefs.TerminalBackground = hex;
-        _prefs.TerminalScheme = TerminalColorScheme.CustomId;
-
-        _syncing = true;
-        try
-        {
-            var otherBox = isForeground ? TermBgBox : TermFgBox;
-            otherBox.Text = TerminalColorScheme.ToHex(isForeground ? currentBg : currentFg);
-        }
-        finally
-        {
-            _syncing = false;
-        }
-
-        UpdateColorSwatches();
-        BuildSchemeList();
-        UpdateFontPreview();
-        AppearanceChanged?.Invoke();
-    }
-
-    /// <summary>把当前方案的有效前景/背景色刷到两个色块和色值框上。</summary>
+    /// <summary>把当前方案的有效前景/背景色刷到两个色块上。</summary>
     private void SyncColorControls()
     {
         _syncing = true;
@@ -530,17 +487,27 @@ public partial class SettingsWindow : Window
     private void SyncColorControlsCore()
     {
         var (fg, bg) = EffectiveSchemeColors();
-        TermFgBox.Text = TerminalColorScheme.ToHex(fg);
-        TermBgBox.Text = TerminalColorScheme.ToHex(bg);
-        UpdateColorSwatches();
+        UpdateColorWells(fg, bg);
     }
 
-    private void UpdateColorSwatches()
+    private void UpdateColorWells()
     {
         var (fg, bg) = EffectiveSchemeColors();
-        TermFgSwatch.Background = new SolidColorBrush(FromRgb(fg));
-        TermBgSwatch.Background = new SolidColorBrush(FromRgb(bg));
+        UpdateColorWells(fg, bg);
     }
+
+    private void UpdateColorWells(uint fg, uint bg)
+    {
+        TermFgWell.Background = new SolidColorBrush(FromRgb(fg));
+        TermBgWell.Background = new SolidColorBrush(FromRgb(bg));
+        // 色块上的小箭头按底色明暗取对比色,深浅底都看得清。
+        TermFgWell.Foreground = new SolidColorBrush(ContrastOn(fg));
+        TermBgWell.Foreground = new SolidColorBrush(ContrastOn(bg));
+    }
+
+    private static Color ContrastOn(uint rgb) => IsLightColor(rgb)
+        ? Color.FromArgb(0x99, 0x00, 0x00, 0x00)
+        : Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF);
 
     /// <summary>当前生效的终端前景/背景色:自定义取偏好,预设取方案,跟随主题取主题的终端色。</summary>
     private (uint Fg, uint Bg) EffectiveSchemeColors()
@@ -797,6 +764,7 @@ public partial class SettingsWindow : Window
     private void OnSave(object? sender, RoutedEventArgs e)
     {
         // 模型配置走「保存才生效」;外观与快捷键本来就是即时的,这里只是补一次落盘。
+        FlushPendingPaletteApply();
         SaveModelPage();
         _settings.Save();
         _prefs.Save();

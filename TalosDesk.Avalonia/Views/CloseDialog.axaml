@@ -4,7 +4,7 @@
         x:Class="TalosDesk.Views.CloseDialog"
         x:CompileBindings="False"
         Title="关闭 Talos Desk"
-        Width="310"
+        Width="344"
         SizeToContent="Height"
         CanResize="False"
         ShowInTaskbar="False"
@@ -12,26 +12,120 @@
         Icon="/Assets/TalosDesk.ico"
         Background="{DynamicResource BgBrush}"
         ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaTitleBarHeightHint="40"
+        ExtendClientAreaTitleBarHeightHint="32"
         WindowDecorations="BorderOnly">
 
-  <!-- 点 × 时的三个选择:取消 / 最小化到托盘 / 退出。 -->
+  <Window.Styles>
+    <!-- 三个选择等宽并排:灰=退一步,红字=真退出,蓝=留着(主操作)。 -->
+    <Style Selector="Button.choice">
+      <Setter Property="FontFamily" Value="{DynamicResource UiFont}" />
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+      <Setter Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Height" Value="32" />
+      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Name="Bd" Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}"
+                  CornerRadius="8" Padding="6,0">
+            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                              Content="{TemplateBinding Content}"
+                              Foreground="{TemplateBinding Foreground}" />
+          </Border>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="Button.choice:pointerover /template/ Border#Bd">
+      <Setter Property="Background" Value="{DynamicResource ButtonFaceHoverBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource TextFaintBrush}" />
+    </Style>
+    <Style Selector="Button.choice:pressed /template/ Border#Bd">
+      <Setter Property="Background" Value="{DynamicResource ButtonFacePressedBrush}" />
+    </Style>
+    <Style Selector="Button.choice:focus-visible /template/ Border#Bd">
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    </Style>
+
+    <Style Selector="Button.choice.primary">
+      <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}" />
+      <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    </Style>
+    <Style Selector="Button.choice.primary:pointerover /template/ Border#Bd">
+      <Setter Property="Background" Value="{DynamicResource AccentHoverBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentHoverBrush}" />
+    </Style>
+    <Style Selector="Button.choice.primary:pressed /template/ Border#Bd">
+      <Setter Property="Background" Value="{DynamicResource AccentHoverBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource OnAccentBrush}" />
+    </Style>
+    <Style Selector="Button.choice.primary:focus-visible /template/ Border#Bd">
+      <Setter Property="BorderBrush" Value="{DynamicResource OnAccentBrush}" />
+    </Style>
+
+    <Style Selector="Button.choice.danger">
+      <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+    </Style>
+    <Style Selector="Button.choice.danger:pointerover /template/ Border#Bd">
+      <Setter Property="Background" Value="{DynamicResource ButtonFaceHoverBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
+    </Style>
+    <Style Selector="Button.choice.danger:pressed /template/ Border#Bd">
+      <Setter Property="Background" Value="{DynamicResource ButtonFacePressedBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
+    </Style>
+    <Style Selector="Button.choice.danger:focus-visible /template/ Border#Bd">
+      <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
+    </Style>
+  </Window.Styles>
+
+  <!-- 点 × 时的三个选择:退出 / 取消 / 最小化到托盘(主操作在右)。 -->
   <Grid>
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" />
       <RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
 
-    <ctrl:ChromeBar Grid.Row="0" ShowMaximize="False" />
+    <!-- 正文自带大标题,标题栏只留关闭键,上面那条空白区仍可拖动。 -->
+    <ctrl:ChromeBar Grid.Row="0" ShowMaximize="False" ShowMinimize="False" ShowTitle="False" />
 
-    <StackPanel Grid.Row="1" Margin="20,14,20,16">
-      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-        <Button Classes="dialog" Content="取消" Click="OnCancel" Margin="0,0,6,0" />
+    <StackPanel Grid.Row="1" Margin="24,8,24,24">
+      <!-- 品牌标:同小塔空状态那枚蓝渐变终端方块,外圈淡强调色晕。 -->
+      <Grid Width="60" Height="60" HorizontalAlignment="Center">
+        <Border Background="{DynamicResource AccentFillBrush}" CornerRadius="20" />
+        <Border Width="44" Height="44" CornerRadius="13"
+                Background="{DynamicResource BrandTileBrush}"
+                HorizontalAlignment="Center" VerticalAlignment="Center">
+          <Path Data="{StaticResource IconBrand}" Width="24" Height="24" Stretch="Uniform"
+                Fill="Transparent" Stroke="{DynamicResource OnAccentBrush}"
+                StrokeThickness="1.5" StrokeLineCap="Round" StrokeJoin="Round"
+                HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </Border>
+      </Grid>
+
+      <TextBlock Text="关闭 Talos Desk？"
+                 FontSize="14.5" FontWeight="SemiBold"
+                 Foreground="{DynamicResource TextBrush}"
+                 HorizontalAlignment="Center" Margin="0,14,0,0" />
+
+      <Grid Margin="0,20,0,0" ColumnDefinitions="*,*,*">
+        <Button Grid.Column="0" Classes="choice danger" Content="退出"
+                Click="OnExit" Margin="0,0,4,0" />
+        <Button Grid.Column="1" Classes="choice" Content="取消"
+                Click="OnCancel" Margin="4,0,4,0" />
         <!-- 默认按钮是「最小化到托盘」:这一下来的多是手滑关窗,会话不能就这么断了。 -->
-        <Button x:Name="TrayButton" Classes="primary" Content="最小化到托盘"
-                Click="OnTray" Margin="0,0,6,0" />
-        <Button Classes="dialog" Content="退出" Click="OnExit" />
-      </StackPanel>
+        <Button Grid.Column="2" x:Name="TrayButton" Classes="choice primary"
+                Content="最小化到托盘" IsDefault="True" Click="OnTray" Margin="4,0,0,0" />
+      </Grid>
     </StackPanel>
   </Grid>
 </Window>

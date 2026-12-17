@@ -187,7 +187,7 @@ internal sealed partial class AgentPanel
         RefreshAttachUi();
     }
 
-    /// <summary>附件条:每项一个淡框胶囊,右侧 × 摘掉。</summary>
+    /// <summary>附件条:每项一个淡框胶囊,右侧叉号摘掉。</summary>
     private void RefreshAttachUi()
     {
         _attachPanel.Children.Clear();
@@ -216,15 +216,18 @@ internal sealed partial class AgentPanel
             var close = new Button
             {
                 Classes = { "flat" },
-                Content = "×",
-                FontSize = 10,
-                Padding = new Thickness(5, 0, 0, 0),
-                Margin = new Thickness(0),
+                Width = 20,
+                Height = 20,
+                Padding = new Thickness(0),
+                Margin = new Thickness(2, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Cursor = new Cursor(StandardCursorType.Hand),
                 Foreground = ThemeLookup.Brush("TextFaintBrush"),
             };
+            close.Content = BoundGlyph(close, "IconX", 9, 1.3);
+            BrightenOnHover(close);
             ToolTip.SetTip(close, "移除附件");
+            Avalonia.Automation.AutomationProperties.SetName(close, "移除附件");
             close.Click += (_, _) => OnRemoveAttachment(index);
 
             var chip = new StackPanel { Orientation = Orientation.Horizontal };

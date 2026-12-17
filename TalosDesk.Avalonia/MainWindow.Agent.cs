@@ -7,13 +7,19 @@ using TalosDesk.Hosts;
 namespace TalosDesk;
 
 /// <summary>
-/// 右栏大模型助手:面板构造、三个工具回调、开关与列宽。
+/// 右栏小塔:面板构造、三个工具回调、开关与列宽。
 /// 与 WPF 壳同一条接线:助手只认当前活动窗格,分离出去的会话不在清单里。
 /// </summary>
 public partial class MainWindow
 {
     private AgentPanel? _agentPanel;
     private bool _agentOpen;
+
+    /// <summary>脱离到独立窗口的助手窗口;null 表示没脱离。</summary>
+    private AgentWindow? _agentWindow;
+
+    /// <summary>工具栏里的小塔按钮:开关状态跟顶栏按钮一起点亮。</summary>
+    private Button? _agentToolButton;
 
     /// <summary>
     /// 助手面板:构造一次就留着,关掉只是收列宽 —— 对话状态不该跟着开关丢。
@@ -68,10 +74,13 @@ public partial class MainWindow
         panel.WidthRequested = width =>
             WorkArea.ColumnDefinitions[3].Width = new GridLength(width);
 
+        // 面板头上的脱离键:搬进独立窗口,右列让位。
+        panel.DetachRequested = DetachAgent;
+
         AgentHost.Children.Add(panel);
         _agentPanel = panel;
 
-        // 顶栏那个闪电键:与工具栏、菜单、快捷键同一个出口。
+        // 顶栏那个小塔键:与工具栏、菜单、快捷键同一个出口。
         AgentToggleButton.Click += (_, _) => ToggleAgent();
 
         ApplyAgentLayout();
@@ -80,10 +89,35 @@ public partial class MainWindow
     /// <summary>开/关助手面板。菜单项、工具栏按钮与快捷键都走这里。</summary>
     private void ToggleAgent()
     {
+        // 独立窗口开着时这颗键收起浮窗(对话不丢),再点会落回右列。
+        if (_agentWindow is not null)
+        {
+            _agentWindow.Close();
+            return;
+        }
+
         _agentOpen = !_agentOpen;
+        if (_agentOpen)
+            EnsureAgentPanelHosted();
         ApplyAgentLayout();
         // 菜单里的勾选状态跟着变。
         BuildMenuBar();
+    }
+
+    /// <summary>
+    /// 把面板实例挂回主窗口右列。脱离窗关掉后内容已从窗口摘走,
+    /// 面板不在任何父节点下 —— 再点小塔键时必须先挂回来,否则右列只是一块空白。
+    /// </summary>
+    private void EnsureAgentPanelHosted()
+    {
+        if (_agentPanel is not { } panel)
+            return;
+        if (ReferenceEquals(panel.Parent, AgentHost))
+            return;
+
+        if (panel.Parent is Panel old)
+            old.Children.Remove(panel);
+        AgentHost.Children.Add(panel);
     }
 
     /// <summary>助手面板在所有视图里都能开:开着就占右列(宽度由用户拖拽决定)。</summary>
@@ -93,7 +127,84 @@ public partial class MainWindow
             ? new GridLength(AppPreferences.Instance.AgentPanelWidth)
             : new GridLength(0);
         AgentHost.IsVisible = _agentOpen;
-        AgentToggleButton.Tag = _agentOpen ? "active" : null;
+        var active = _agentOpen || _agentWindow is not null ? "active" : null;
+        AgentToggleButton.Tag = active;
+        if (_agentToolButton is not null)
+            _agentToolButton.Tag = active;
+    }
+
+    /// <summary>
+    /// 把助手面板脱离主窗口,做成独立窗口(与标签页分离同一手感)。
+    /// 搬的是同一个面板实例,对话/流式/排队状态都不重建;右列让位不再挤占画面。
+    /// </summary>
+    private void DetachAgent()
+    {
+        if (_agentPanel is not { } panel || _agentWindow is not null)
+            return;
+
+        // 一个 UI 元素同时只能有一个父节点:先从右列摘掉,再交给独立窗口。
+        if (ReferenceEquals(panel.Parent, AgentHost))
+            AgentHost.Children.Remove(panel);
+
+        _agentOpen = false;
+        ApplyAgentLayout();
+        panel.SetDetached(true);
+
+        var window = new AgentWindow();
+        window.ReattachRequested += ReattachAgent;
+        window.Closed += (_, _) =>
+        {
+            // 收回路径先清登记再关窗,这里只处理用户直接关窗(× / Alt+F4):
+            // 收起助手,对话仍在面板实例里,下次点亮小塔键会落回右列。
+            if (!ReferenceEquals(_agentWindow, window))
+                return;
+
+            _agentWindow = null;
+            window.DetachContent();
+            panel.SetDetached(false);
+            ApplyAgentLayout();
+            BuildMenuBar();
+        };
+
+        _agentWindow = window;
+        window.Attach(panel);
+        window.Show();
+        window.Activate();
+
+        BuildMenuBar();
+    }
+
+    /// <summary>把独立窗口里的助手收回主窗口右列。</summary>
+    private void ReattachAgent()
+    {
+        if (_agentWindow is not { } window)
+            return;
+
+        // 先清登记再关窗:关窗回调看到没登记就不会当作用户关窗再收一遍。
+        _agentWindow = null;
+        window.DetachContent();
+        window.Close();
+
+        if (_agentPanel is not { } panel)
+            return;
+
+        EnsureAgentPanelHosted();
+        panel.SetDetached(false);
+        _agentOpen = true;
+        ApplyAgentLayout();
+        BuildMenuBar();
+        Activate();
+    }
+
+    /// <summary>退出主窗口时连独立助手窗口一并收掉,否则进程会因它还在而留在后台。</summary>
+    private void CloseAgentOnExit()
+    {
+        if (_agentWindow is not { } window)
+            return;
+
+        _agentWindow = null;
+        window.DetachContent();
+        window.Close();
     }
 
     /// <summary>

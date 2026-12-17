@@ -4,6 +4,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Shapes;
+using Avalonia.Data;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
@@ -128,6 +129,9 @@ internal sealed partial class AgentPanel : UserControl
     /// <summary>左缘拖宽:面板自己算目标宽度,列宽由主窗口改(它持有 WorkArea)。</summary>
     public Action<double>? WidthRequested { get; set; }
 
+    /// <summary>脱离为独立窗口:主窗口把面板搬进浮窗,右列让位。</summary>
+    public Action? DetachRequested { get; set; }
+
     /// <summary>模型配置。设置窗口要改的就是这一份 —— 别处再 Load 一份就成了两份了。</summary>
     public Settings ModelSettings => _settings;
 
@@ -155,6 +159,12 @@ internal sealed partial class AgentPanel : UserControl
     private Button _optimizeButton = null!;
     private Button _attachButton = null!;
     private Button _newChatButton = null!;
+    private Button _detachButton = null!;
+    private StackPanel _headerTitleHost = null!;
+    private ColumnDefinition _resizeColumn = null!;
+    private Border _resizeLine = null!;
+    private Border _resizeGrip = null!;
+    private bool _detached;
     private StackPanel _barRightHost = null!;
     private Panel _popupHost = null!;
     private Popup? _usagePopup;
@@ -192,6 +202,25 @@ internal sealed partial class AgentPanel : UserControl
         RefreshModelPickLabel();
     }
 
+    /// <summary>
+    /// 脱离/收回时切换形态:独立窗口里不摆脱离键和左缘拖宽条(窗宽由窗口自己管),
+    /// 标题也归窗口标题栏,面板头只留动作键。
+    /// </summary>
+    public void SetDetached(bool detached)
+    {
+        _detached = detached;
+        ApplyDetachedLayout();
+    }
+
+    private void ApplyDetachedLayout()
+    {
+        _resizeColumn.Width = new GridLength(_detached ? 0 : 5);
+        _resizeLine.IsVisible = !_detached;
+        _resizeGrip.IsVisible = !_detached;
+        _headerTitleHost.IsVisible = !_detached;
+        _detachButton.IsVisible = !_detached;
+    }
+
     /// <summary>换主题:抓草稿、重建、回填 —— 快照色不能留。</summary>
     public void RefreshTheme()
     {
@@ -224,27 +253,29 @@ internal sealed partial class AgentPanel : UserControl
         Background = ThemeLookup.Brush("BgElevBrush");
 
         var root = new Grid();
-        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
+        _resizeColumn = new ColumnDefinition { Width = new GridLength(5) };
+        root.ColumnDefinitions.Add(_resizeColumn);
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         Content = root;
 
         // 左缘细线:浅色主题下面板与内容区同色,给一道分隔线划出边界。
-        root.Children.Add(new Border
+        _resizeLine = new Border
         {
             Width = 1,
             HorizontalAlignment = HorizontalAlignment.Left,
             Background = ThemeLookup.Brush("LineBrush"),
-        });
+        };
+        root.Children.Add(_resizeLine);
 
-        var grip = new Border
+        _resizeGrip = new Border
         {
             Background = Brushes.Transparent,
             Cursor = new Cursor(StandardCursorType.SizeWestEast),
         };
-        grip.PointerPressed += OnResizeStart;
-        grip.PointerMoved += OnResizeMove;
-        grip.PointerReleased += OnResizeEnd;
-        root.Children.Add(grip);
+        _resizeGrip.PointerPressed += OnResizeStart;
+        _resizeGrip.PointerMoved += OnResizeMove;
+        _resizeGrip.PointerReleased += OnResizeEnd;
+        root.Children.Add(_resizeGrip);
 
         var content = new Grid();
         content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -261,6 +292,8 @@ internal sealed partial class AgentPanel : UserControl
         Grid.SetColumn(_popupHost, 1);
         content.Children.Add(_popupHost);
         BuildPopups();
+        ApplyDetachedLayout();
+        UpdateActionButton();
     }
 
     private Control BuildHeader()
@@ -272,37 +305,61 @@ internal sealed partial class AgentPanel : UserControl
             Padding = new Thickness(12, 8),
         };
 
+        var mark = new Path
+        {
+            Classes = { "glyph", "glyphFit" },
+            Width = 13,
+            Height = 13,
+            Fill = Brushes.Transparent,
+            Stroke = ThemeLookup.Brush("AccentBrush"),
+            StrokeThickness = 1.25,
+            Data = ThemeLookup.IconGeometry("IconAgent"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 5, 0),
+        };
+
         var title = new TextBlock
         {
-            Text = "大模型助手",
+            Text = "小塔",
             FontSize = 11,
             FontWeight = FontWeight.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextBrush"),
         };
 
+        _headerTitleHost = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        _headerTitleHost.Children.Add(mark);
+        _headerTitleHost.Children.Add(title);
+
         var buttons = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 4,
         };
 
-        _newChatButton = HeaderButton("IconPlus", "新对话");
+        _newChatButton = HeaderButton("IconCompose", "新对话");
         _newChatButton.Click += (_, _) => OnNewChat();
         buttons.Children.Add(_newChatButton);
 
-        var history = HeaderButton("IconList", "历史");
-        history.Margin = new Thickness(2, 0, 0, 0);
+        var history = HeaderButton("IconHistory", "历史");
         history.Click += (_, _) => OnToggleHistory();
         buttons.Children.Add(history);
 
         var model = HeaderButton("IconSliders", "模型设置");
-        model.Margin = new Thickness(2, 0, 0, 0);
         model.Click += (_, _) => ShowSettingsDialog(modelPage: true);
         buttons.Children.Add(model);
 
+        _detachButton = HeaderButton("IconDetach", "脱离为独立窗口");
+        _detachButton.Click += (_, _) => DetachRequested?.Invoke();
+        buttons.Children.Add(_detachButton);
+
         var head = new Grid();
-        head.Children.Add(title);
+        head.Children.Add(_headerTitleHost);
         head.Children.Add(buttons);
         header.Child = head;
         return header;
@@ -316,20 +373,39 @@ internal sealed partial class AgentPanel : UserControl
             Width = 28,
             Height = 26,
             Padding = new Thickness(0),
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
         ToolTip.SetTip(button, tip);
         AutomationProperties.SetName(button, tip);
+        button.Content = BoundGlyph(button, iconKey, 15, 1.35);
+        BrightenOnHover(button);
+        return button;
+    }
 
-        button.Content = new Path
+    /// <summary>图标描边(与填充)跟随按钮前景:状态变了图标自动换色。</summary>
+    private static Path BoundGlyph(Button owner, string iconKey, double size, double thickness, bool fill = false)
+    {
+        var path = new Path
         {
             Classes = { "glyph", "glyphFit" },
-            Width = 13,
-            Height = 13,
+            Width = size,
+            Height = size,
             Fill = Brushes.Transparent,
-            Stroke = ThemeLookup.Brush("TextDimBrush"),
+            StrokeThickness = thickness,
             Data = ThemeLookup.IconGeometry(iconKey),
         };
-        return button;
+        path.Bind(Shape.StrokeProperty, new Binding(nameof(Foreground)) { Source = owner });
+        if (fill)
+            path.Bind(Shape.FillProperty, new Binding(nameof(Foreground)) { Source = owner });
+        return path;
+    }
+
+    /// <summary>图标按钮悬停提亮,移开回到原来的淡色。</summary>
+    private static void BrightenOnHover(Button button)
+    {
+        var idle = button.Foreground;
+        button.PointerEntered += (_, _) => button.Foreground = ThemeLookup.Brush("TextBrush");
+        button.PointerExited += (_, _) => button.Foreground = idle;
     }
 
     private Control BuildMiddle()
@@ -397,7 +473,7 @@ internal sealed partial class AgentPanel : UserControl
         };
         drawerHead.Children.Add(title);
 
-        var close = HeaderButton("IconClose", "关闭");
+        var close = HeaderButton("IconX", "关闭");
         close.HorizontalAlignment = HorizontalAlignment.Right;
         close.Click += (_, _) => OnCloseHistory();
         drawerHead.Children.Add(close);
@@ -433,19 +509,20 @@ internal sealed partial class AgentPanel : UserControl
     {
         var tile = new Border
         {
-            Width = 42,
-            Height = 42,
-            CornerRadius = new CornerRadius(12),
+            Width = 44,
+            Height = 44,
+            CornerRadius = new CornerRadius(13),
             Background = ThemeLookup.Brush("BrandTileBrush"),
             HorizontalAlignment = HorizontalAlignment.Center,
             Child = new Path
             {
-                Data = ThemeLookup.IconGeometry("IconBrand"),
-                Width = 20,
-                Height = 20,
+                Data = ThemeLookup.IconGeometry("IconAgent"),
+                Width = 23,
+                Height = 23,
                 Stretch = Stretch.Uniform,
+                Fill = ThemeLookup.Brush("OnAccentBrush"),
                 Stroke = ThemeLookup.Brush("OnAccentBrush"),
-                StrokeThickness = 1.4,
+                StrokeThickness = 1.2,
                 StrokeLineCap = PenLineCap.Round,
                 StrokeJoin = PenLineJoin.Round,
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -453,7 +530,7 @@ internal sealed partial class AgentPanel : UserControl
             },
         };
 
-        var label = ViewText.Plain("大模型助手", 10.5, "TextDimBrush", wrap: false);
+        var label = ViewText.Plain("小塔", 10.5, "TextDimBrush", wrap: false);
         label.FontWeight = FontWeight.SemiBold;
         label.HorizontalAlignment = HorizontalAlignment.Center;
         label.Margin = new Thickness(0, 10, 0, 0);
@@ -506,7 +583,7 @@ internal sealed partial class AgentPanel : UserControl
             MaxHeight = 140,
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
-            PlaceholderText = "给助手发消息…",
+            PlaceholderText = "给小塔发消息…",
         };
         _input.AddHandler(InputElement.KeyDownEvent, OnInputKeyDown, RoutingStrategies.Tunnel);
         _input.TextChanged += (_, _) => UpdateActionButton();
@@ -517,23 +594,18 @@ internal sealed partial class AgentPanel : UserControl
         grid.Children.Add(_input);
 
         var bar = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        // 底栏左侧:审批模式 + 模型选择器。
-        var left = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Left,
-        };
-
+        // 底栏左:审批模式。
         _approvalCombo = new ComboBox
         {
             Classes = { "fieldCombo" },
-            Width = 92,
+            Width = 88,
             Height = 26,
             FontSize = 10.5,
-            Padding = new Thickness(6, 0),
+            Padding = new Thickness(5, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Background = ThemeLookup.Brush("Surface2Brush"),
             BorderBrush = ThemeLookup.Brush("LineBrush"),
@@ -542,8 +614,9 @@ internal sealed partial class AgentPanel : UserControl
         _approvalCombo.Items.Add(new ComboBoxItem { Content = "智能确认", Tag = "smart" });
         _approvalCombo.Items.Add(new ComboBoxItem { Content = "自动执行", Tag = "auto" });
         _approvalCombo.SelectionChanged += OnApprovalChanged;
-        left.Children.Add(_approvalCombo);
+        bar.Children.Add(_approvalCombo);
 
+        // 底栏中:模型选择器占满剩余宽度,名字过长时省略,窄面板不挤出底栏。
         _modelPickLabel = new TextBlock
         {
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -555,41 +628,50 @@ internal sealed partial class AgentPanel : UserControl
             Classes = { "glyph", "glyphFit" },
             Width = 8,
             Height = 8,
-            Margin = new Thickness(4, 1, 0, 0),
+            Margin = new Thickness(4, 0, 0, 0),
             Fill = Brushes.Transparent,
             Stroke = ThemeLookup.Brush("TextFaintBrush"),
             Data = ThemeLookup.IconGeometry("IconChevronDown"),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        var pickContent = new StackPanel { Orientation = Orientation.Horizontal };
+        var pickContent = new Grid();
+        pickContent.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        pickContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         pickContent.Children.Add(_modelPickLabel);
+        Grid.SetColumn(pickChevron, 1);
         pickContent.Children.Add(pickChevron);
         _modelPickButton = new Button
         {
             Classes = { "flat" },
-            Margin = new Thickness(6, 0, 0, 0),
+            Margin = new Thickness(4, 0, 4, 0),
             FontSize = 10.5,
-            MaxWidth = 180,
             Padding = new Thickness(6, 4),
             VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
             Content = pickContent,
         };
         _modelPickButton.Click += (_, _) => OnOpenModelPick();
-        left.Children.Add(_modelPickButton);
-        bar.Children.Add(left);
+        Grid.SetColumn(_modelPickButton, 1);
+        bar.Children.Add(_modelPickButton);
 
-        // 底栏右侧:用量芯片 + 附件 + 优化提示词 + 形态随状态变的动作键。
-        _barRightHost = new StackPanel { Orientation = Orientation.Horizontal };
-        Grid.SetColumn(_barRightHost, 1);
+        // 底栏右:用量芯片 + 附件 + 优化提示词 + 形态随状态变的动作键。
+        _barRightHost = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(_barRightHost, 2);
 
         _usageLabel = new TextBlock { Text = "--", VerticalAlignment = VerticalAlignment.Center };
         _usageButton = new Button
         {
             Classes = { "flat" },
             FontSize = 11,
-            Padding = new Thickness(4, 2),
-            Margin = new Thickness(0, 0, 6, 0),
+            Padding = new Thickness(3, 2),
+            Margin = new Thickness(0, 0, 4, 0),
+            VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextFaintBrush"),
             Content = _usageLabel,
         };
@@ -601,29 +683,27 @@ internal sealed partial class AgentPanel : UserControl
         _attachButton.Click += (_, _) => OnAttachClick();
         _barRightHost.Children.Add(_attachButton);
 
-        _optimizeButton = IconButton("优化提示词", "IconSparkle");
+        _optimizeButton = IconButton("优化提示词", "IconWand");
         _optimizeButton.Click += (_, _) => OnOptimizePrompt();
         _barRightHost.Children.Add(_optimizeButton);
 
         _actionButton = new Button
         {
             Classes = { "flat" },
-            Content = "↑",
-            Width = 30,
-            Height = 28,
-            FontSize = 13,
-            FontWeight = FontWeight.SemiBold,
+            Width = 28,
+            Height = 26,
             Padding = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
             Background = ThemeLookup.Brush("AccentBrush"),
             Foreground = ThemeLookup.Brush("OnAccentBrush"),
         };
+        _actionButton.Content = BoundGlyph(_actionButton, "IconSend", 14, 1.6);
         ToolTip.SetTip(_actionButton, "发送");
         AutomationProperties.SetName(_actionButton, "发送");
         _actionButton.Click += (_, _) => OnAction();
         _barRightHost.Children.Add(_actionButton);
-
         bar.Children.Add(_barRightHost);
+
         Grid.SetRow(bar, 2);
         grid.Children.Add(bar);
 
@@ -636,21 +716,15 @@ internal sealed partial class AgentPanel : UserControl
         var button = new Button
         {
             Classes = { "flat" },
-            Width = 26,
-            Height = 26,
+            Width = 24,
+            Height = 24,
             Padding = new Thickness(0),
-            Margin = new Thickness(0, 0, 4, 0),
+            Margin = new Thickness(0, 0, 2, 0),
             VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
-        button.Content = new Path
-        {
-            Classes = { "glyph", "glyphFit" },
-            Width = 13,
-            Height = 13,
-            Fill = Brushes.Transparent,
-            Stroke = ThemeLookup.Brush("TextDimBrush"),
-            Data = ThemeLookup.IconGeometry(iconKey),
-        };
+        button.Content = BoundGlyph(button, iconKey, 13, 1.3);
+        BrightenOnHover(button);
         ToolTip.SetTip(button, tip);
         AutomationProperties.SetName(button, tip);
         return button;
@@ -908,11 +982,30 @@ internal sealed partial class AgentPanel : UserControl
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var namePanel = new StackPanel { Orientation = Orientation.Horizontal };
         var active = view.Id == _settings.ActiveProviderId && model == currentModel;
+        var namePanel = new StackPanel { Orientation = Orientation.Horizontal };
+        // 当前在用的那行打勾;勾位固定占宽,没勾的行文字也不左右跳。
+        namePanel.Children.Add(new Border
+        {
+            Width = 14,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new Path
+            {
+                Classes = { "glyph", "glyphFit" },
+                Width = 10,
+                Height = 10,
+                Fill = Brushes.Transparent,
+                Stroke = ThemeLookup.Brush("AccentBrush"),
+                StrokeThickness = 1.5,
+                Data = ThemeLookup.IconGeometry("IconCheck"),
+                IsVisible = active,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        });
         namePanel.Children.Add(new TextBlock
         {
-            Text = (active ? "✓ " : "   ") + model,
+            Text = model,
             FontSize = 11,
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextBrush"),
@@ -921,13 +1014,17 @@ internal sealed partial class AgentPanel : UserControl
         // 只展关键标记:支持视觉的给小眼睛,不支持就什么都不加。
         if (ModelCapabilities.SupportsVision(view.Id, model))
         {
-            var eye = new TextBlock
+            var eye = new Path
             {
-                Text = "◉",
-                FontSize = 10,
-                Margin = new Thickness(8, 0, 0, 0),
+                Classes = { "glyph", "glyphFit" },
+                Width = 12,
+                Height = 12,
+                Margin = new Thickness(6, 0, 0, 0),
+                Fill = Brushes.Transparent,
+                Stroke = ThemeLookup.Brush("TextDimBrush"),
+                StrokeThickness = 1.2,
+                Data = ThemeLookup.IconGeometry("IconEye"),
                 VerticalAlignment = VerticalAlignment.Center,
-                Foreground = ThemeLookup.Brush("TextDimBrush"),
             };
             ToolTip.SetTip(eye, "视觉");
             namePanel.Children.Add(eye);
@@ -935,17 +1032,19 @@ internal sealed partial class AgentPanel : UserControl
         Grid.SetColumn(namePanel, 0);
         grid.Children.Add(namePanel);
 
-        // 每个模型后面的修改按钮:改上下文窗口 / 最大输出。
+        // 每个模型后面的编辑按钮:改上下文窗口 / 最大输出。
         var edit = new Button
         {
             Classes = { "flat" },
-            Content = "✎",
-            FontSize = 11,
-            Padding = new Thickness(6, 2),
+            Width = 24,
+            Height = 22,
+            Padding = new Thickness(0),
             Margin = new Thickness(6, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
+        edit.Content = BoundGlyph(edit, "IconEdit", 12, 1.25);
+        BrightenOnHover(edit);
         ToolTip.SetTip(edit, "模型参数");
         AutomationProperties.SetName(edit, "模型参数");
         edit.Click += (_, _) => OnEditModelParams(view.Id, view.Name, model);
@@ -1009,7 +1108,7 @@ internal sealed partial class AgentPanel : UserControl
         return sb.ToString();
     }
 
-    /// <summary>点模型行的 ✎:开弹框改这个模型的上下文窗口 / 最大输出,保存即落盘。</summary>
+    /// <summary>点模型行的编辑图标:开弹框改这个模型的上下文窗口 / 最大输出,保存即落盘。</summary>
     private async void OnEditModelParams(string id, string providerName, string model)
     {
         // 开模态框前先收弹层,免得弹层盖在框上。
@@ -1038,7 +1137,7 @@ internal sealed partial class AgentPanel : UserControl
 
     private void OnResizeStart(object? sender, PointerPressedEventArgs e)
     {
-        if (sender is not Border grip || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        if (_detached || sender is not Border grip || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
             return;
         if (TopLevel.GetTopLevel(this) is not { } top)
             return;

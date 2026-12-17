@@ -12,7 +12,7 @@
         Icon="/Assets/TalosDesk.ico"
         Background="{DynamicResource BgBrush}"
         ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaTitleBarHeightHint="40"
+        ExtendClientAreaTitleBarHeightHint="32"
         WindowDecorations="BorderOnly">
 
   <!-- 新建 / 编辑一份代理设置:四种中间站共用一个窗口,按类型只显示用得上的字段。 -->

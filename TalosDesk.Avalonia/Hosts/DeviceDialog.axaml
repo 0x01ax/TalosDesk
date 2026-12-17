@@ -11,7 +11,7 @@
         CanResize="False"
         Background="{DynamicResource BgBrush}"
         ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaTitleBarHeightHint="40"
+        ExtendClientAreaTitleBarHeightHint="32"
         WindowDecorations="BorderOnly">
 
   <!-- 单层外壳:自绘标题栏 + 内容。 -->

@@ -75,10 +75,10 @@
                     Stroke="{Binding $parent[Button].Foreground}"
                     Data="{StaticResource IconSliders}" />
             </Button>
-            <Button x:Name="AgentToggleButton" Classes="topTool" ToolTip.Tip="大模型助手">
+            <Button x:Name="AgentToggleButton" Classes="topTool" ToolTip.Tip="小塔">
               <Path Classes="glyph glyphFit" Width="12" Height="12" Fill="Transparent"
                     Stroke="{Binding $parent[Button].Foreground}"
-                    Data="{StaticResource IconBolt}" />
+                    Data="{StaticResource IconAgent}" />
             </Button>
           </StackPanel>
 

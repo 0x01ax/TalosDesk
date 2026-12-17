@@ -36,6 +36,26 @@ public partial class ChromeBar : UserControl
         set => SetValue(ShowMaximizeProperty, value);
     }
 
+    /// <summary>要不要显示最小化按钮。轻量提示框(关闭确认/消息框)不要。</summary>
+    public static readonly StyledProperty<bool> ShowMinimizeProperty =
+        AvaloniaProperty.Register<ChromeBar, bool>(nameof(ShowMinimize), defaultValue: true);
+
+    public bool ShowMinimize
+    {
+        get => GetValue(ShowMinimizeProperty);
+        set => SetValue(ShowMinimizeProperty, value);
+    }
+
+    /// <summary>要不要在标题栏显示标题文字。提醒框正文自带大标题,标题栏只留关闭键。</summary>
+    public static readonly StyledProperty<bool> ShowTitleProperty =
+        AvaloniaProperty.Register<ChromeBar, bool>(nameof(ShowTitle), defaultValue: true);
+
+    public bool ShowTitle
+    {
+        get => GetValue(ShowTitleProperty);
+        set => SetValue(ShowTitleProperty, value);
+    }
+
     private Window? _host;
 
     public ChromeBar()
@@ -51,6 +71,10 @@ public partial class ChromeBar : UserControl
             ExtraHost.Content = Extra;
         else if (change.Property == ShowMaximizeProperty && MaximizeButton is not null)
             MaximizeButton.IsVisible = ShowMaximize;
+        else if (change.Property == ShowMinimizeProperty && MinimizeButton is not null)
+            MinimizeButton.IsVisible = ShowMinimize;
+        else if (change.Property == ShowTitleProperty && TitleText is not null)
+            TitleText.IsVisible = ShowTitle;
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
@@ -89,6 +113,7 @@ public partial class ChromeBar : UserControl
         _host = host;
         _host.PropertyChanged += OnHostPropertyChanged;
 
+        TitleText.IsVisible = ShowTitle;
         SyncTitle(host);
         UpdateMaximizeVisual();
     }

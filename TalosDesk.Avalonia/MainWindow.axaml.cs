@@ -62,6 +62,7 @@ public partial class MainWindow : Window
         {
             CancelAllSftpProbes();
             _sftpView?.Dispose();
+            CloseAgentOnExit();
             CloseAllTabs();
             ForwardRunner.Instance.StopAll();
             ShutdownRemote();
@@ -297,6 +298,8 @@ public partial class MainWindow : Window
             AppLog.Write("打开设置窗口");
 
             // 模型配置用助手面板那一份:设置页存的就是助手正读的那本账。
+            // 助手脱离成独立窗口且正有焦点时,设置窗压在它上面,不藏到主窗口后面。
+            Window owner = _agentWindow is { IsActive: true } ? _agentWindow : this;
             var window = new SettingsWindow(
                 _agentPanel?.ModelSettings ?? Settings.Load(),
                 AppPreferences.Instance,
@@ -305,7 +308,7 @@ public partial class MainWindow : Window
                 AppearanceChanged = ApplyAppearanceToTerminals,
                 ShortcutsChanged = ApplyShortcuts,
             };
-            await window.ShowDialog(this);
+            await window.ShowDialog(owner);
 
             _agentPanel?.ReloadModelSettings();
         }

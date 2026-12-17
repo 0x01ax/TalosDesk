@@ -448,7 +448,7 @@ public partial class SessionTree : UserControl
             Height = 9,
             Stretch = Stretch.Uniform,
             Fill = Brushes.Transparent,
-            Data = ThemeLookup.IconGeometry("IconDetach"),
+            Data = ThemeLookup.IconGeometry(detached ? "IconReattach" : "IconDetach"),
             Stroke = ThemeLookup.Brush("TextFaintBrush"),
             StrokeThickness = 1.3,
             StrokeLineCap = PenLineCap.Round,
