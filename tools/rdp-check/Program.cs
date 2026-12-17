@@ -17,6 +17,9 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
+        // 协议层已移入 Core:H.264 解码等能力经平台服务注册后才有实现。
+        TalosDesk.PlatformSupport.PlatformBootstrap.Register();
+
         // --gfxparse <目录>:离线把一个 gfxdump 目录里落盘的 CA_PROGRESSIVE 报文拆开,
         // 不联网。用来验证 RdpGfxProgressive 的容器解析认不认得全服务端的字节。
         if (args.Length >= 2 && args[0] == "--gfxparse")

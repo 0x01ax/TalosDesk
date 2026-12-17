@@ -1,0 +1,42 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctrl="clr-namespace:TalosDesk.Controls"
+        x:Class="TalosDesk.Controls.PromptDialog"
+        x:CompileBindings="False"
+        Title="输入"
+        Width="400"
+        SizeToContent="Height"
+        CanResize="False"
+        WindowStartupLocation="CenterOwner"
+        Icon="/Assets/TalosDesk.ico"
+        Background="{DynamicResource BgBrush}"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="40"
+        WindowDecorations="BorderOnly">
+
+  <!--
+    只要一个字符串的模态框:新建分组、重命名分组、给转发规则起名都走这里。
+    确定按钮只在非空时可点,不靠调用方再校验一遍。
+  -->
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+
+    <ctrl:ChromeBar Grid.Row="0" ShowMaximize="False" />
+
+    <StackPanel Grid.Row="1" Margin="20,18,20,16">
+      <TextBox x:Name="CaptionText" Classes="selectable" FontSize="11.5"
+               Foreground="{DynamicResource TextDimBrush}" Margin="0,0,0,8" />
+      <TextBox x:Name="Input" Classes="field" />
+      <TextBox x:Name="HintText" Classes="selectable" FontSize="11"
+               Foreground="{DynamicResource TextFaintBrush}" Margin="0,8,0,0" />
+
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+        <Button Classes="dialog" Content="取消" Click="OnCancel" Margin="0,0,6,0" />
+        <Button x:Name="OkButton" Classes="primary" Content="确定" Click="OnConfirm" />
+      </StackPanel>
+    </StackPanel>
+  </Grid>
+</Window>

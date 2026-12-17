@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using TalosDesk.Agent;
 using TalosDesk.Chrome;
 using TalosDesk.Net;
@@ -238,7 +239,11 @@ public partial class ManualConnectDialog : Window
         HostBox.Focus();
     }
 
-    private void OnPickTextChanged(object sender, TextChangedEventArgs e) => FilterPicker(PickBox.Text);
+    private void OnPickTextChanged(object sender, TextChangedEventArgs e)
+    {
+        PickHint.Visibility = PickBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        FilterPicker(PickBox.Text);
+    }
 
     private void OnPickKeyDown(object sender, KeyEventArgs e)
     {
@@ -332,8 +337,8 @@ public partial class ManualConnectDialog : Window
         // 一台都没有也要有个落点:空白一片会让人以为窗口没画完。
         if (_pickMatches.Count == 0)
         {
-            var empty = SelectableText.Plain("没有匹配的主机", 11.5, "TextFaintBrush");
-            empty.Margin = new Thickness(8, 8, 8, 8);
+            var empty = SelectableText.Plain("没有匹配的主机", 12.5, "TextDimBrush");
+            empty.Margin = new Thickness(10, 12, 10, 12);
             PickRows.Children.Add(empty);
             return;
         }
@@ -353,16 +358,30 @@ public partial class ManualConnectDialog : Window
 
     private static void HighlightPickRow(Border row, bool on)
     {
-        row.SetResourceReference(Border.BackgroundProperty, on ? "AccentFillBrush" : "BgElevBrush");
-        row.SetResourceReference(Border.BorderBrushProperty, on ? "AccentBrush" : "BgElevBrush");
+        row.SetResourceReference(Border.BackgroundProperty, on ? "AccentFillBrush" : "ButtonFaceBrush");
+        row.SetResourceReference(Border.BorderBrushProperty, on ? "AccentLineBrush" : "Transparent");
     }
 
+    /// <summary>已保存主机行:参考图式的卡片行 —— 蓝底首字母块 + 名称/副标题 + 右箭头。</summary>
     private Border BuildPickRow(DeviceRecord device)
     {
+        var avatar = new Border
+        {
+            Style = (Style)FindResource("HostAvatarBox"),
+            Margin = new Thickness(0, 0, 11, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = device.Initial,
+                Style = (Style)FindResource("HostAvatarText"),
+            },
+        };
+
         var title = new TextBlock
         {
             Text = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name,
-            FontSize = 12,
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
         title.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
@@ -370,25 +389,51 @@ public partial class ManualConnectDialog : Window
         var meta = new TextBlock
         {
             Text = PickMeta(device),
-            FontSize = 10.5,
+            FontSize = 12,
             Margin = new Thickness(0, 2, 0, 0),
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
-        meta.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+        meta.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
 
-        var texts = new StackPanel();
+        var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         texts.Children.Add(title);
         texts.Children.Add(meta);
 
-        return new Border
+        var chevron = new System.Windows.Shapes.Path
         {
-            CornerRadius = new CornerRadius(5),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(8, 5, 8, 5),
-            Margin = new Thickness(2, 1, 2, 1),
-            Cursor = Cursors.Hand,
-            Child = texts,
+            Style = (Style)FindResource("GlyphFit"),
+            Width = 11,
+            Height = 11,
+            Margin = new Thickness(8, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Fill = Brushes.Transparent,
         };
+        chevron.SetResourceReference(System.Windows.Shapes.Path.DataProperty, "IconChevronRight");
+        chevron.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "TextFaintBrush");
+
+        var content = new Grid();
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(avatar, 0);
+        Grid.SetColumn(texts, 1);
+        Grid.SetColumn(chevron, 2);
+        content.Children.Add(avatar);
+        content.Children.Add(texts);
+        content.Children.Add(chevron);
+
+        var row = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(9, 9, 11, 9),
+            Margin = new Thickness(0, 3, 2, 3),
+            Cursor = Cursors.Hand,
+            Child = content,
+        };
+        row.SetResourceReference(Border.BackgroundProperty, "ButtonFaceBrush");
+        row.SetResourceReference(Border.BorderBrushProperty, "Transparent");
+        return row;
     }
 
     private static string PickMeta(DeviceRecord device)
@@ -417,7 +462,7 @@ public partial class ManualConnectDialog : Window
 
         if (ports.Length == 0)
         {
-            var empty = SelectableText.Plain("没检测到串口", 11, "TextFaintBrush", wrap: false);
+            var empty = SelectableText.Plain("没检测到串口", 12.5, "TextDimBrush", wrap: false);
             SerialListPanel.Children.Add(empty);
             return;
         }

@@ -1,0 +1,258 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctrl="clr-namespace:TalosDesk.Controls"
+        x:Class="TalosDesk.SettingsWindow"
+        x:CompileBindings="False"
+        Title="设置"
+        Width="486" Height="600"
+        Icon="/Assets/TalosDesk.ico"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource DialogBrush}"
+        CanResize="False"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="40"
+        WindowDecorations="BorderOnly">
+
+    <!--
+    单窗口外壳:ChromeBar(标题 + 外观/快捷键/模型页签 + 关闭) + 内容页 + 底部按钮。
+    外观与快捷键即时生效;模型页在「保存」之前不落地 —— 免得填到一半就去试助手。
+  -->
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+
+    <ctrl:ChromeBar x:Name="Chrome" Grid.Row="0" ShowMaximize="False" />
+
+    <!-- ================= 外观 ================= -->
+    <ScrollViewer x:Name="AppearanceScroll" Grid.Row="1"
+                  VerticalScrollBarVisibility="Auto" Padding="12,12,14,0">
+      <StackPanel>
+        <TextBlock Text="配色主题" Classes="sectionLabel" Margin="0,0,0,7" />
+        <UniformGrid x:Name="ThemeList" Columns="3" />
+
+        <TextBlock Text="界面字号" Classes="sectionLabel" Margin="0,12,0,7" />
+        <StackPanel Orientation="Horizontal">
+          <Slider x:Name="UiFontSizeSlider" Width="180" Minimum="9" Maximum="18"
+                  TickFrequency="0.5" IsSnapToTickEnabled="True"
+                  VerticalAlignment="Center" ValueChanged="OnUiFontSizeChanged" />
+          <TextBox x:Name="UiFontSizeValue" Width="36" Margin="10,0,0,0"
+                   VerticalAlignment="Center" Classes="selectable"
+                   FontSize="10.5" Foreground="{DynamicResource TextBrush}" />
+        </StackPanel>
+
+        <TextBlock Text="终端配色" Classes="sectionLabel" Margin="0,12,0,7" />
+        <StackPanel x:Name="SchemeList" />
+
+        <!-- 自定义前景/背景色:在任一颜色框里改了值就切到「自定义」方案。 -->
+        <StackPanel Margin="0,3,0,0">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="58" />
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="字体颜色" Classes="caption" VerticalAlignment="Center" />
+            <Border x:Name="TermFgSwatch" Grid.Column="1" Width="18" Height="18"
+                    CornerRadius="4" BorderBrush="{DynamicResource LineStrongBrush}"
+                    BorderThickness="1" Margin="0,0,7,0" VerticalAlignment="Center" />
+            <TextBox x:Name="TermFgBox" Grid.Column="2" Classes="field" Height="26"
+                     Tag="fg" TextChanged="OnTerminalColorChanged" />
+          </Grid>
+          <Grid Margin="0,6,0,0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="58" />
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="背景颜色" Classes="caption" VerticalAlignment="Center" />
+            <Border x:Name="TermBgSwatch" Grid.Column="1" Width="18" Height="18"
+                    CornerRadius="4" BorderBrush="{DynamicResource LineStrongBrush}"
+                    BorderThickness="1" Margin="0,0,7,0" VerticalAlignment="Center" />
+            <TextBox x:Name="TermBgBox" Grid.Column="2" Classes="field" Height="26"
+                     Tag="bg" TextChanged="OnTerminalColorChanged" />
+          </Grid>
+        </StackPanel>
+
+        <TextBlock Text="终端字体" Classes="sectionLabel" Margin="0,12,0,7" />
+        <ComboBox x:Name="FontFamilyBox" Classes="fieldCombo"
+                  Height="26" SelectionChanged="OnFontFamilyChanged" />
+
+        <TextBlock Text="终端字号（SSH / Telnet / 串口）" Classes="sectionLabel" Margin="0,12,0,7" />
+        <StackPanel Orientation="Horizontal">
+          <Slider x:Name="FontSizeSlider" Width="180" Minimum="9" Maximum="28"
+                  TickFrequency="1" IsSnapToTickEnabled="True"
+                  VerticalAlignment="Center" ValueChanged="OnFontSizeChanged" />
+          <TextBox x:Name="FontSizeValue" Width="36" Margin="10,0,0,0"
+                   VerticalAlignment="Center" Classes="selectable"
+                   FontSize="10.5" Foreground="{DynamicResource TextBrush}" />
+        </StackPanel>
+
+        <!-- 预览:改字号时这里跟着变,不用真去终端里试。 -->
+        <Border x:Name="FontPreviewBox" Background="{DynamicResource BgInsetBrush}"
+                BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                CornerRadius="5" Margin="0,10,0,0" Padding="9,7" Height="48">
+          <TextBox x:Name="FontPreview" Classes="selectable noUiScale"
+                   Text="ls -la  /var/log&#10;user@host:~$ tail -f syslog"
+                   VerticalAlignment="Center" />
+        </Border>
+      </StackPanel>
+    </ScrollViewer>
+
+    <!-- ================= 快捷键 ================= -->
+    <ScrollViewer x:Name="ShortcutPanelHost" Grid.Row="1"
+                  IsVisible="False" VerticalScrollBarVisibility="Auto" Padding="12,10,14,8">
+      <StackPanel x:Name="ShortcutList" />
+    </ScrollViewer>
+
+    <!-- ================= 模型 ================= -->
+    <ScrollViewer x:Name="ModelScroll" Grid.Row="1" IsVisible="False"
+                  VerticalScrollBarVisibility="Auto" Padding="12,12,14,8">
+      <StackPanel>
+        <TextBlock Text="厂商" Classes="sectionLabel" Margin="0,0,0,6" />
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <ComboBox x:Name="ProviderBox" Classes="fieldCombo" Height="26"
+                    SelectionChanged="OnProviderChanged" />
+          <Button x:Name="AddCustomButton" Grid.Column="1" Classes="flat" Content="＋"
+                  Width="32" Margin="6,0,0,0" Padding="0"
+                  Click="OnAddCustom" ToolTip.Tip="添加自定义厂商" />
+          <Button x:Name="RemoveCustomButton" Grid.Column="2" Classes="flat" Content="删除"
+                  Margin="6,0,0,0" Padding="8,0"
+                  Click="OnRemoveCustom" ToolTip.Tip="删除当前自定义厂商" />
+        </Grid>
+        <TextBox x:Name="ProviderNote" Classes="selectable" FontSize="11"
+                 Margin="0,5,0,0" TextWrapping="Wrap"
+                 Foreground="{DynamicResource TextFaintBrush}" />
+
+        <StackPanel x:Name="NamePanel" IsVisible="False">
+          <TextBlock Text="厂商名字" Classes="sectionLabel" Margin="0,10,0,6" />
+          <TextBox x:Name="NameBox" Classes="field" />
+        </StackPanel>
+        <CheckBox x:Name="EnableCheck" Classes="checkItem" Margin="0,10,0,0"
+                  Content="启用此厂商" />
+
+        <TextBlock Text="接口地址" Classes="sectionLabel" Margin="0,14,0,6" />
+        <TextBox x:Name="BaseUrlBox" Classes="field" />
+
+        <StackPanel x:Name="FormatPanel" IsVisible="False">
+          <TextBlock Text="协议格式" Classes="sectionLabel" Margin="0,14,0,6" />
+          <ComboBox x:Name="FormatBox" Classes="fieldCombo" Height="26" Width="220"
+                    HorizontalAlignment="Left" SelectionChanged="OnFormatChanged">
+            <ComboBoxItem Content="OpenAI 兼容" Tag="openai" />
+            <ComboBoxItem Content="Anthropic 协议" Tag="anthropic" />
+          </ComboBox>
+        </StackPanel>
+
+        <TextBlock Text="API Key" Classes="sectionLabel" Margin="0,14,0,6" />
+        <Grid>
+          <TextBox x:Name="ApiKeyBox" Classes="field password" />
+          <Button x:Name="ApiKeyReveal" Classes="flat" Content="显示" FontSize="11"
+                  Tag="Api" HorizontalAlignment="Right" VerticalAlignment="Center"
+                  Margin="0,0,6,0" Padding="8,0" Click="OnToggleKeyReveal" />
+        </Grid>
+
+        <TextBlock Text="模型" Classes="sectionLabel" Margin="0,14,0,6" />
+        <!-- 可编辑下拉:候选从厂商接口 /models 拉,拉不到也能手填一个兜底。 -->
+        <ComboBox x:Name="ModelCombo" Classes="fieldCombo" Height="26"
+                  IsEditable="True" SelectionChanged="OnModelChanged" />
+        <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+          <Button x:Name="FetchModelsButton" Classes="dialog" Content="从接口获取"
+                  Click="OnFetchModels" />
+          <TextBox x:Name="FetchStateText" Classes="selectable" FontSize="11"
+                   VerticalAlignment="Center" Margin="10,0,0,0" MaxWidth="400"
+                   TextWrapping="Wrap"
+                   Foreground="{DynamicResource TextFaintBrush}" />
+        </StackPanel>
+
+        <TextBlock Text="对话思考" Classes="sectionLabel" Margin="0,14,0,6" />
+        <StackPanel Orientation="Horizontal">
+          <CheckBox x:Name="ThinkingCheck" Classes="checkItem" Content="启用思考"
+                    VerticalAlignment="Center" />
+          <ComboBox x:Name="ThinkingLevelBox" Classes="fieldCombo" Height="26"
+                    Width="90" Margin="16,0,0,0">
+            <ComboBoxItem Content="低" Tag="low" />
+            <ComboBoxItem Content="中" Tag="medium" />
+            <ComboBoxItem Content="高" Tag="high" />
+          </ComboBox>
+        </StackPanel>
+
+        <!-- 出网代理:海外中转站往往要经代理,国内厂商直连更快,所以厂商级能单独覆盖全局。 -->
+        <TextBlock Text="这家走哪条代理" Classes="sectionLabel" Margin="0,14,0,6" />
+        <ComboBox x:Name="ProviderProxyBox" Classes="fieldCombo" Height="26"
+                  SelectionChanged="OnProviderProxyChanged" />
+
+        <TextBlock Text="审批模式" Classes="sectionLabel" Margin="0,14,0,6" />
+        <ComboBox x:Name="ApprovalBox" Classes="fieldCombo" Height="26" Width="220"
+                  HorizontalAlignment="Left" SelectionChanged="OnApprovalModeChanged">
+          <ComboBoxItem Content="人工确认" Tag="manual" />
+          <ComboBoxItem Content="智能确认" Tag="smart" />
+          <ComboBoxItem Content="自动执行" Tag="auto" />
+        </ComboBox>
+
+        <TextBlock Text="单轮最多工具往返次数" Classes="sectionLabel" Margin="0,14,0,6" />
+        <TextBox x:Name="StepsBox" Classes="field" Width="90" HorizontalAlignment="Left" />
+
+        <TextBlock Text="模型请求的默认代理" Classes="sectionLabel" Margin="0,18,0,6" />
+        <ComboBox x:Name="GlobalProxyBox" Classes="fieldCombo" Height="26"
+                  SelectionChanged="OnGlobalProxyChanged" />
+
+        <!-- 视觉模型:可折叠,不配则 RDP/VNC 操作工具禁用 -->
+        <TextBlock x:Name="VisionHeader" Text="视觉模型 ▾" Classes="sectionLabel"
+                   Margin="0,18,0,6" Cursor="Hand" PointerPressed="OnToggleVision" />
+        <StackPanel x:Name="VisionPanel" Margin="0,8,0,0" IsVisible="False">
+          <TextBlock Text="接口地址" Classes="sectionLabel" Margin="0,0,0,6" />
+          <TextBox x:Name="VisionBaseUrlBox" Classes="field" />
+          <TextBlock Text="模型名" Classes="sectionLabel" Margin="0,10,0,6" />
+          <TextBox x:Name="VisionModelBox" Classes="field" />
+          <TextBlock Text="协议格式" Classes="sectionLabel" Margin="0,10,0,6" />
+          <ComboBox x:Name="VisionFormatBox" Classes="fieldCombo" Height="26" Width="220"
+                    HorizontalAlignment="Left">
+            <ComboBoxItem Content="OpenAI 兼容" Tag="openai" />
+            <ComboBoxItem Content="Anthropic 协议" Tag="anthropic" />
+          </ComboBox>
+          <TextBlock Text="API Key" Classes="sectionLabel" Margin="0,10,0,6" />
+          <Grid>
+            <TextBox x:Name="VisionKeyBox" Classes="field password" />
+            <Button x:Name="VisionKeyReveal" Classes="flat" Content="显示" FontSize="11"
+                    Tag="Vision" HorizontalAlignment="Right" VerticalAlignment="Center"
+                    Margin="0,0,6,0" Padding="8,0" Click="OnToggleKeyReveal" />
+          </Grid>
+        </StackPanel>
+
+        <!-- Embedding:可折叠,不配则知识库走本地检索 -->
+        <TextBlock x:Name="EmbedHeader" Text="知识库 Embedding ▾" Classes="sectionLabel"
+                   Margin="0,18,0,6" Cursor="Hand" PointerPressed="OnToggleEmbed" />
+        <StackPanel x:Name="EmbedPanel" Margin="0,8,0,0" IsVisible="False">
+          <TextBlock Text="接口地址" Classes="sectionLabel" Margin="0,0,0,6" />
+          <TextBox x:Name="EmbeddingBaseUrlBox" Classes="field" />
+          <TextBlock Text="模型名" Classes="sectionLabel" Margin="0,10,0,6" />
+          <TextBox x:Name="EmbeddingModelBox" Classes="field" />
+          <TextBlock Text="API Key" Classes="sectionLabel" Margin="0,10,0,6" />
+          <Grid>
+            <TextBox x:Name="EmbedKeyBox" Classes="field password" />
+            <Button x:Name="EmbedKeyReveal" Classes="flat" Content="显示" FontSize="11"
+                    Tag="Embed" HorizontalAlignment="Right" VerticalAlignment="Center"
+                    Margin="0,0,6,0" Padding="8,0" Click="OnToggleKeyReveal" />
+          </Grid>
+        </StackPanel>
+      </StackPanel>
+    </ScrollViewer>
+
+    <!-- 底部按钮 -->
+    <Border Grid.Row="2" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0"
+            Padding="12,8,12,8">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button Classes="dialog" Content="恢复默认" Click="OnResetDefaults" Margin="0,0,6,0" />
+        <Button Classes="dialog" Content="取消" Click="OnCancel" Margin="0,0,6,0" />
+        <Button Classes="primary" Content="保存" Click="OnSave" />
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>

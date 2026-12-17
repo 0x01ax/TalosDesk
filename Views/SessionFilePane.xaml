@@ -54,23 +54,27 @@
                           Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
                 </Button>
                 <Button x:Name="RefreshButton" Style="{StaticResource ChromeButton}" Click="OnRefresh"
-                        ToolTip="刷新" Padding="6,1">
-                    <TextBlock Text="刷新" FontSize="11" VerticalAlignment="Center"
+                        ToolTip="刷新" AutomationProperties.Name="刷新" Padding="6,2">
+                    <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                               VerticalAlignment="Center"
                                Foreground="{DynamicResource TextFaintBrush}" />
                 </Button>
                 <Button x:Name="UploadButton" Style="{StaticResource ChromeButton}" Click="OnUpload"
-                        ToolTip="把左边选中的文件传到远端" Padding="6,1">
-                    <TextBlock Text="上传" FontSize="11" VerticalAlignment="Center"
+                        ToolTip="上传" AutomationProperties.Name="上传" Padding="6,2">
+                    <TextBlock Text="&#xE898;" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                               VerticalAlignment="Center"
                                Foreground="{DynamicResource TextFaintBrush}" />
                 </Button>
                 <Button x:Name="DownloadButton" Style="{StaticResource ChromeButton}" Click="OnDownload"
-                        ToolTip="把右边选中的文件拉到本机" Padding="6,1">
-                    <TextBlock Text="下载" FontSize="11" VerticalAlignment="Center"
+                        ToolTip="下载" AutomationProperties.Name="下载" Padding="6,2">
+                    <TextBlock Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                               VerticalAlignment="Center"
                                Foreground="{DynamicResource TextFaintBrush}" />
                 </Button>
                 <Button x:Name="CancelButton" Style="{StaticResource ChromeButton}" Click="OnCancel"
-                        ToolTip="取消并作废当前连接;未连接时可重连" Padding="6,1" IsEnabled="False">
-                    <TextBlock Text="取消" FontSize="11" VerticalAlignment="Center"
+                        ToolTip="取消" AutomationProperties.Name="取消" Padding="6,2" IsEnabled="False">
+                    <TextBlock Text="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                               VerticalAlignment="Center"
                                Foreground="{DynamicResource TextFaintBrush}" />
                 </Button>
             </StackPanel>

@@ -1,0 +1,84 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!--
+    默认配色令牌(暗色玻璃 A)。运行时 ThemeController.Apply 会把 Application.Resources
+    里的同名键替换成当前主题的画刷;这里只作启动前默认与设计期兜底。
+    色值必须与 Theming/ThemePalette.cs 的 Glass() 一致。
+  -->
+  <SolidColorBrush x:Key="BgBrush" Color="#1C1C1F" />
+  <SolidColorBrush x:Key="WindowBgBrush" Color="#1C1C1F" />
+  <SolidColorBrush x:Key="BgElevBrush" Color="#232326" />
+  <SolidColorBrush x:Key="BgInsetBrush" Color="#151517" />
+  <SolidColorBrush x:Key="TermBgBrush" Color="#161618" />
+  <SolidColorBrush x:Key="Surface2Brush" Color="#2C2C30" />
+  <SolidColorBrush x:Key="MenuBarBrush" Color="#C7222226" />
+  <SolidColorBrush x:Key="ToolbarBrush" Color="#AD1E1E22" />
+  <SolidColorBrush x:Key="RailBrush" Color="#B8242429" />
+  <SolidColorBrush x:Key="MenuGlassBrush" Color="#F52B2B2E" />
+  <SolidColorBrush x:Key="MenuGlassBorderBrush" Color="#2EFFFFFF" />
+  <SolidColorBrush x:Key="LineBrush" Color="#13FFFFFF" />
+  <SolidColorBrush x:Key="LineStrongBrush" Color="#1AFFFFFF" />
+  <SolidColorBrush x:Key="TextBrush" Color="#F5F5F7" />
+  <SolidColorBrush x:Key="TextDimBrush" Color="#B0B0B8" />
+  <SolidColorBrush x:Key="TextFaintBrush" Color="#86868F" />
+  <SolidColorBrush x:Key="AccentBrush" Color="#0A84FF" />
+  <SolidColorBrush x:Key="AccentFillBrush" Color="#380A84FF" />
+  <SolidColorBrush x:Key="AccentLineBrush" Color="#660A84FF" />
+  <SolidColorBrush x:Key="AccentHoverBrush" Color="#409CFF" />
+  <SolidColorBrush x:Key="OnAccentBrush" Color="#FFFFFF" />
+  <SolidColorBrush x:Key="HoverFillBrush" Color="#14FFFFFF" />
+  <SolidColorBrush x:Key="ButtonFaceBrush" Color="#14FFFFFF" />
+  <SolidColorBrush x:Key="ButtonFaceHoverBrush" Color="#21FFFFFF" />
+  <SolidColorBrush x:Key="ButtonFacePressedBrush" Color="#0FFFFFFF" />
+  <SolidColorBrush x:Key="BrandBronzeBrush" Color="#FFB84D" />
+  <LinearGradientBrush x:Key="BrandTileBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+    <GradientStop Color="#2F9BFF" Offset="0" />
+    <GradientStop Color="#107CE0" Offset="1" />
+  </LinearGradientBrush>
+  <SolidColorBrush x:Key="TermCursorBrush" Color="#9E0A84FF" />
+  <SolidColorBrush x:Key="TermSelectionBrush" Color="#3D0A84FF" />
+  <SolidColorBrush x:Key="OkBrush" Color="#30D158" />
+  <SolidColorBrush x:Key="WarnBrush" Color="#FFD60A" />
+  <SolidColorBrush x:Key="DangerBrush" Color="#FF453A" />
+
+  <!-- 方案级语义键(默认取 A 暗色玻璃的值) -->
+  <SolidColorBrush x:Key="WindowBackdropBrush" Color="#1C1C1F" />
+  <RadialGradientBrush x:Key="RailGlowBrush" Center="0%,0%" GradientOrigin="0%,0%" RadiusX="1" RadiusY="0.6">
+    <GradientStop Color="#290A84FF" Offset="0" />
+    <GradientStop Color="#000A84FF" Offset="0.7" />
+  </RadialGradientBrush>
+  <LinearGradientBrush x:Key="AvatarBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+    <GradientStop Color="#2B97FF" Offset="0" />
+    <GradientStop Color="#0060DF" Offset="1" />
+  </LinearGradientBrush>
+  <SolidColorBrush x:Key="TabStripBrush" Color="#1C1C1F" />
+  <SolidColorBrush x:Key="StatusBarBrush" Color="#1A1A1D" />
+  <SolidColorBrush x:Key="DialogBrush" Color="#E62C2C30" />
+  <SolidColorBrush x:Key="DialogLineBrush" Color="#24FFFFFF" />
+  <SolidColorBrush x:Key="SegTrackBrush" Color="#52000000" />
+  <SolidColorBrush x:Key="SegActiveBrush" Color="#4D4D54" />
+  <SolidColorBrush x:Key="SegActiveForeBrush" Color="#FFFFFF" />
+  <SolidColorBrush x:Key="TabActiveBrush" Color="#17FFFFFF" />
+  <SolidColorBrush x:Key="TabActiveLineBrush" Color="Transparent" />
+  <SolidColorBrush x:Key="InputBrush" Color="#42000000" />
+  <SolidColorBrush x:Key="InputLineBrush" Color="#17FFFFFF" />
+  <SolidColorBrush x:Key="CardBrush" Color="#0EFFFFFF" />
+  <SolidColorBrush x:Key="CardLineBrush" Color="#12FFFFFF" />
+  <SolidColorBrush x:Key="CardActiveBrush" Color="#1F0A84FF" />
+  <SolidColorBrush x:Key="HostCardBrush" Color="Transparent" />
+  <SolidColorBrush x:Key="HostCardLineBrush" Color="Transparent" />
+  <SolidColorBrush x:Key="HostCardHoverBrush" Color="#14FFFFFF" />
+  <SolidColorBrush x:Key="CountBadgeBrush" Color="#14FFFFFF" />
+  <SolidColorBrush x:Key="AvatarForeBrush" Color="#FFFFFF" />
+  <SolidColorBrush x:Key="AvatarLineBrush" Color="Transparent" />
+
+  <!-- 标题栏关闭按钮悬停色:不随主题变,固定用系统语义的红色。 -->
+  <SolidColorBrush x:Key="CaptionCloseHoverBrush" Color="#C42B1C" />
+  <SolidColorBrush x:Key="CaptionCloseHoverForeBrush" Color="#FFFFFF" />
+
+  <!-- 字体回退:中文优先落到系统自带的黑体,等宽优先 Cascadia Mono。 -->
+  <FontFamily x:Key="UiFont">Segoe UI, PingFang SC, Noto Sans CJK SC, sans-serif</FontFamily>
+  <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Menlo, DejaVu Sans Mono, monospace</FontFamily>
+
+</ResourceDictionary>

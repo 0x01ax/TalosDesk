@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
-using System.Windows;
 using TalosDesk.Hosts;
 using TalosDesk.Ssh;
 

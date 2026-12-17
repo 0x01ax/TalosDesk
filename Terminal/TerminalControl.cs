@@ -1490,11 +1490,12 @@ public sealed class TerminalControl : FrameworkElement
         }
 
         // Ctrl+C:有选中就复制,没选中才是中断 —— 与常见终端一致。
+        // Ctrl+Shift+C 只复制,没选中也不发 ^C(避免误中断正在跑的命令)。
         if (ctrl && e.Key == Key.C)
         {
             if (_hasSelection)
                 CopySelection();
-            else
+            else if (!shift)
                 Send("\x03");
             e.Handled = true;
             return;

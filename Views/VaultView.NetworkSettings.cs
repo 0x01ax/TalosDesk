@@ -41,7 +41,6 @@ public partial class VaultView
     }
 
     private NetworkPane _networkPane = NetworkPane.Routes;
-    private bool _networkShowOnLink;
     private StackPanel? _networkBody;
     private TextBox? _networkFlash;
 
@@ -347,38 +346,11 @@ public partial class VaultView
             return LocalCard(stack);
         }
 
-        var visible = _networkShowOnLink ? all : all.Where(route => !route.OnLink).ToList();
+        stack.Children.Add(CardHeader("路由表", all.Count > 0 ? $"{all.Count} 条" : null));
 
-        var note = all.Count > 0
-            ? _networkShowOnLink ? $"{all.Count} 条" : $"{visible.Count} / {all.Count} 条"
-            : null;
-        stack.Children.Add(CardHeader("路由表", note));
-
-        var toggle = new CheckBox
+        if (all.Count == 0)
         {
-            Style = (Style)FindResource("CheckBoxItem"),
-            Content = "显示直连路由（由系统按网卡地址自动维护）",
-            IsChecked = _networkShowOnLink,
-            FontSize = 11,
-            Margin = new Thickness(0, 0, 0, 6),
-        };
-        AutomationProperties.SetName(toggle, "显示直连路由");
-        toggle.Checked += (_, _) =>
-        {
-            _networkShowOnLink = true;
-            RenderNetworkBody();
-        };
-        toggle.Unchecked += (_, _) =>
-        {
-            _networkShowOnLink = false;
-            RenderNetworkBody();
-        };
-        stack.Children.Add(toggle);
-
-        if (visible.Count == 0)
-        {
-            stack.Children.Add(FactLine(
-                all.Count == 0 ? "读不到路由表" : "除直连路由外没有其它路由", "TextFaintBrush"));
+            stack.Children.Add(FactLine("读不到路由表", "TextFaintBrush"));
             return LocalCard(stack);
         }
 
@@ -387,7 +359,7 @@ public partial class VaultView
         // 路由表能长到几十条:给高度上限,超出就在卡内滚动。
         // 否则一张表把下面所有内容往下顶,用户得滚过整屏路由才看得到别的东西。
         var rows = new StackPanel();
-        foreach (var route in visible)
+        foreach (var route in all)
             rows.Children.Add(RouteDataRow(route));
 
         stack.Children.Add(new ScrollViewer
@@ -429,7 +401,7 @@ public partial class VaultView
         var grid = RouteGrid();
         grid.Margin = new Thickness(0, 0, 0, 2);
         RouteCell(grid, "目的网络", 0, "TextFaintBrush", 10.5, mono: false);
-        RouteCell(grid, "掩码", 1, "TextFaintBrush", 10.5, mono: false);
+        RouteCell(grid, "掩码 / 前缀", 1, "TextFaintBrush", 10.5, mono: false);
         RouteCell(grid, "网关", 2, "TextFaintBrush", 10.5, mono: false);
         RouteCell(grid, "接口", 3, "TextFaintBrush", 10.5, mono: false);
         RouteCell(grid, "跃点", 4, "TextFaintBrush", 10.5, mono: false);
@@ -450,7 +422,8 @@ public partial class VaultView
         RouteCell(grid, kind, 5, "TextFaintBrush", 10.5);
 
         // 直连路由由系统维护,不给删除入口 —— 按钮置灰比删了又蹦回来更诚实。
-        if (!route.OnLink)
+        // IPv6 路由只读展示,也不给删除入口。
+        if (!route.OnLink && !route.Ipv6)
         {
             var remove = new Button
             {
@@ -564,6 +537,9 @@ public partial class VaultView
         var detail = SelectableText.Plain(AdapterDetail(adapter), 10.5, "TextDimBrush", mono: true, wrap: false);
         detail.Margin = new Thickness(0, 5, 0, 0);
 
+        var detail6 = SelectableText.Plain(AdapterIpv6Detail(adapter), 10.5, "TextDimBrush", mono: true);
+        detail6.Margin = new Thickness(0, 3, 0, 0);
+
         var sub = SelectableText.Plain(AdapterSubLine(adapter), 10.5, "TextFaintBrush", mono: true, wrap: false);
         sub.Margin = new Thickness(0, 3, 0, 0);
 
@@ -571,6 +547,7 @@ public partial class VaultView
         texts.Children.Add(nameRow);
         texts.Children.Add(description);
         texts.Children.Add(detail);
+        texts.Children.Add(detail6);
         texts.Children.Add(sub);
 
         var buttons = new StackPanel
@@ -620,6 +597,19 @@ public partial class VaultView
             parts.Add($"网关 {adapter.Gateway}");
         if (adapter.Dns.Length > 0)
             parts.Add($"DNS {adapter.Dns}");
+        return string.Join(" · ", parts);
+    }
+
+    private static string AdapterIpv6Detail(AdapterRow adapter)
+    {
+        var parts = new List<string>
+        {
+            adapter.Ipv6.Length > 0 ? $"IPv6 {adapter.Ipv6}" : "未配置 IPv6",
+        };
+        if (adapter.Ipv6Gateway.Length > 0)
+            parts.Add($"网关 {adapter.Ipv6Gateway}");
+        if (adapter.Ipv6Dns.Length > 0)
+            parts.Add($"DNS {adapter.Ipv6Dns}");
         return string.Join(" · ", parts);
     }
 

@@ -128,7 +128,6 @@
                         <StackPanel Margin="10,0,0,0" VerticalAlignment="Bottom">
                             <CheckBox x:Name="MtuCheck" Style="{StaticResource CheckBoxItem}" IsChecked="True"
                                       Height="30" Content="同时探测路径 MTU"
-                                      ToolTip="到达目的地后用不分片的大包二分出路径 MTU"
                                       AutomationProperties.Name="Tracepath 探测路径 MTU" />
                         </StackPanel>
                     </StackPanel>
@@ -186,7 +185,7 @@
                                      AutomationProperties.Name="UDP 端口" />
                         </StackPanel>
                         <StackPanel Margin="10,0,0,0">
-                            <TextBlock Text="载荷(可空)" FontSize="11" Margin="0,0,0,6"
+                            <TextBlock Text="载荷" FontSize="11" Margin="0,0,0,6"
                                        Foreground="{DynamicResource TextFaintBrush}" />
                             <TextBox x:Name="UdpPayloadBox" Style="{StaticResource DiagField}" Width="160"
                                      AutomationProperties.Name="UDP 载荷" />

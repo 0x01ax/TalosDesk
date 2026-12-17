@@ -23,7 +23,7 @@
                    FontSize="11.5" Margin="0,0,0,6" />
         <TextBox x:Name="NameBox" Style="{StaticResource FieldBox}" />
 
-        <TextBlock Text="经由设备(SSH)" Foreground="{DynamicResource TextDimBrush}"
+        <TextBlock Text="经由设备" Foreground="{DynamicResource TextDimBrush}"
                    FontSize="11.5" Margin="0,14,0,6" />
         <Button x:Name="DeviceButton" Style="{StaticResource OutlineButton}" Height="32"
                 HorizontalContentAlignment="Left" HorizontalAlignment="Stretch"

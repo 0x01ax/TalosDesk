@@ -8,7 +8,8 @@
 #   .\tools\make-setup.ps1          假设免安装目录已经存在
 param(
     [string]$Version = '1.0.0',
-    [string]$SourceDir = ''
+    [string]$SourceDir = '',
+    [string]$ExeName = 'TalosDesk.Avalonia.exe'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,7 +28,7 @@ $target = Join-Path $artifacts "TalosDesk-$Version-setup.exe"
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 
 if (-not $SourceDir) { $SourceDir = Join-Path $artifacts "TalosDesk-$Version-win-x64" }
-if (-not (Test-Path (Join-Path $SourceDir 'TalosDesk.exe'))) { throw "没找到 $SourceDir\TalosDesk.exe,先跑 tools\build.ps1" }
+if (-not (Test-Path (Join-Path $SourceDir $ExeName))) { throw "没找到 $SourceDir\$ExeName,先跑 tools\build.ps1" }
 if (-not (Test-Path $csc)) { throw "没找到 csc.exe: $csc" }
 
 if (Test-Path $work) { Remove-Item $work -Recurse -Force }
@@ -36,7 +37,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 Write-Host "== 编译安装器" -ForegroundColor Cyan
 # 版本号写进源码,编译完就把临时源码删掉
 $source = Join-Path $work 'Setup.cs'
-(Get-Content (Join-Path $PSScriptRoot 'installer\Setup.cs') -Raw -Encoding UTF8).Replace('__VERSION__', $Version) |
+(Get-Content (Join-Path $PSScriptRoot 'installer\Setup.cs') -Raw -Encoding UTF8).Replace('__VERSION__', $Version).Replace('__EXENAME__', $ExeName) |
     Set-Content $source -Encoding UTF8
 
 & $csc /nologo /target:winexe /platform:anycpu /optimize+ /out:$stub `

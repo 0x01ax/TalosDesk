@@ -22,7 +22,7 @@ namespace TalosDesk.Remote;
 /// 和 TerminalPane 是兄弟关系:终端窗格收字节吐字符,这里收脏矩形吐像素,
 /// 键盘鼠标按远端坐标换算后交给会话。会话自己管连接生死,窗格只管画。
 /// </summary>
-public sealed class RemotePane : Grid, IDisposable
+public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 {
     /// <summary>窗格还没量出尺寸时先按这个连,布局定下来再改成真实大小。</summary>
     private const int FallbackWidth = 1280;
@@ -929,6 +929,43 @@ public sealed class RemotePane : Grid, IDisposable
         using var stream = new System.IO.MemoryStream();
         encoder.Save(stream);
         return stream.ToArray();
+    }
+
+    // ---- IAgentRemote:UI 线程调度与截屏 ----
+
+    public void RunOnUi(Action action) => Dispatcher.Invoke(action);
+
+    public T RunOnUi<T>(Func<T> func) => Dispatcher.Invoke(func);
+
+    public Task RunOnUiAsync(Action action) => Dispatcher.InvokeAsync(action).Task;
+
+    public Task<T> RunOnUiAsync<T>(Func<T> func) => Dispatcher.InvokeAsync(func).Task;
+
+    /// <summary>
+    /// 截屏并按宽等比缩到 maxWidth 以内(未超宽就原样返回)。
+    /// 必须在 UI 线程调 —— 位图只在这一侧。
+    /// </summary>
+    public AgentShot? CaptureShot(int maxWidth)
+    {
+        var png = CapturePng();
+        if (png is null)
+            return null;
+
+        var decoder = BitmapDecoder.Create(
+            new System.IO.MemoryStream(png), BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+        var frame = decoder.Frames[0];
+        var width = frame.PixelWidth;
+        var height = frame.PixelHeight;
+        if (maxWidth <= 0 || width <= maxWidth)
+            return new AgentShot(png, width, height, 1);
+
+        var scale = (double)maxWidth / width;
+        var scaled = new TransformedBitmap(frame, new ScaleTransform(scale, scale));
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(scaled));
+        using var stream = new System.IO.MemoryStream();
+        encoder.Save(stream);
+        return new AgentShot(stream.ToArray(), scaled.PixelWidth, scaled.PixelHeight, scale);
     }
 
     /// <summary>按远端像素坐标发鼠标。buttons 是 X11 掩码:1 左、2 中、4 右。越界拒绝。</summary>

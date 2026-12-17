@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
 using TalosDesk.Terminal;
+using TalosDesk.Theming;
 
 namespace TalosDesk;
 
@@ -50,6 +51,13 @@ public static class ThemeController
         window.Resources.MergedDictionaries.Add(dict);
 
         _current.ApplyTo(dict);
+
+        // 毛玻璃材质要等窗口句柄建好才能挂。Attach 常在构造期调用(句柄还没有),
+        // 所以订阅 SourceInitialized;已经建过句柄的(先显示后 Attach)就直接挂。
+        if (new System.Windows.Interop.WindowInteropHelper(window).Handle != IntPtr.Zero)
+            WindowGlass.Apply(window, _current);
+        else
+            window.SourceInitialized += (_, _) => WindowGlass.Apply(window, _current);
 
         lock (Windows)
         {
@@ -99,6 +107,7 @@ public static class ThemeController
             }
 
             palette.ApplyTo(dict);
+            WindowGlass.Apply(window, palette);
         }
 
         if (pump)

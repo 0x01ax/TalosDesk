@@ -88,10 +88,5 @@ internal static class KeyMap
     /// 在 VNC 里只能这样送,服务端会把它映射到对应字符。
     /// 控制字符返回 0:它们该走键位通道(Enter/Tab),不能当文本再发一遍。
     /// </summary>
-    public static int FromChar(int codepoint)
-    {
-        if (codepoint < 0x20 || codepoint is >= 0x7F and <= 0x9F)
-            return 0;
-        return codepoint <= 0xFF ? codepoint : 0x01000000 | codepoint;
-    }
+    public static int FromChar(int codepoint) => UnicodeKeysym.FromChar(codepoint);
 }

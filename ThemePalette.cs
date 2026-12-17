@@ -51,12 +51,27 @@ public sealed class ThemePalette
         HighContrast(),
     };
 
-    public static ThemePalette ById(string? id) =>
-        All.FirstOrDefault(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase))
-        ?? All[0];
+    public static ThemePalette ById(string? id)
+    {
+        var match = All.FirstOrDefault(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (match is not null)
+            return match;
 
-    public static bool IsKnown(string? id) =>
-        All.Any(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
+        // 新主题目录(glass/linear/mica/paper)在旧 WPF 壳里按明暗回退到 dark/light,
+        // 旧壳不改界面也能把偏好显示成对应的明暗套。
+        var canonical = ThemeCatalog.Normalize(id);
+        var fallbackId = canonical switch
+        {
+            null => null,
+            ThemeCatalog.Paper => "light",
+            _ => "dark",
+        };
+        return fallbackId is null
+            ? All[0]
+            : All.FirstOrDefault(p => string.Equals(p.Id, fallbackId, StringComparison.OrdinalIgnoreCase)) ?? All[0];
+    }
+
+    public static bool IsKnown(string? id) => ThemeCatalog.IsKnown(id);
 
     /// <summary>取某个键的颜色。键不存在返回 null。</summary>
     public Color? ColorOf(string key) => _colors.TryGetValue(key, out var c) ? c : null;
@@ -115,82 +130,93 @@ public sealed class ThemePalette
 
     // ---- 三套配色 ----
 
-    /// <summary>默认深色。与原来的 <c>Themes/Dark.xaml</c> 完全一致,别改。</summary>
+    /// <summary>
+    /// Apple 毛玻璃深色。窗口级底色带透明度,毛玻璃从底下透出;面板与浮层
+    /// 用更高不透明度叠在上面,保证文字可读。细亮描边(白低透明度)勾出边界。
+    /// </summary>
     private static ThemePalette Dark() => new(
         "dark",
         "深色",
         new Dictionary<string, Color>
         {
-            ["BgBrush"] = Color.FromRgb(0x11, 0x13, 0x18),
-            ["BgElevBrush"] = Color.FromRgb(0x17, 0x1A, 0x21),
-            ["BgInsetBrush"] = Color.FromRgb(0x0C, 0x0E, 0x13),
-            ["TermBgBrush"] = Color.FromRgb(0x0B, 0x0D, 0x12),
-            ["Surface2Brush"] = Color.FromRgb(0x1D, 0x22, 0x2C),
-            // 主流客户端式 chrome 的两层:菜单栏 / 工具栏,依次下沉。
-            ["MenuBarBrush"] = Color.FromRgb(0x17, 0x1A, 0x21),
-            ["ToolbarBrush"] = Color.FromRgb(0x14, 0x17, 0x1E),
-            ["RailBrush"] = Color.FromRgb(0x0C, 0x0E, 0x13),
-            ["LineBrush"] = Color.FromRgb(0x23, 0x28, 0x33),
-            ["LineStrongBrush"] = Color.FromRgb(0x33, 0x3B, 0x4A),
-            ["TextBrush"] = Color.FromRgb(0xDC, 0xDF, 0xE6),
-            ["TextDimBrush"] = Color.FromRgb(0x8B, 0x93, 0xA3),
-            ["TextFaintBrush"] = Color.FromRgb(0x5C, 0x64, 0x74),
-            ["AccentBrush"] = Color.FromRgb(0x5B, 0x8C, 0xFF),
-            ["AccentFillBrush"] = Color.FromRgb(0x24, 0x30, 0x4B),
-            ["AccentLineBrush"] = Color.FromRgb(0x37, 0x50, 0x7F),
-            ["AccentHoverBrush"] = Color.FromRgb(0x70, 0x99, 0xFF),
-            ["OnAccentBrush"] = Color.FromRgb(0x0E, 0x12, 0x20),
-            ["HoverFillBrush"] = Color.FromRgb(0x1E, 0x23, 0x2C),
-            // 经典按钮面三档:面 / 悬停提亮 / 按下沉底。
-            ["ButtonFaceBrush"] = Color.FromRgb(0x23, 0x28, 0x33),
-            ["ButtonFaceHoverBrush"] = Color.FromRgb(0x2C, 0x32, 0x3E),
-            ["ButtonFacePressedBrush"] = Color.FromRgb(0x16, 0x1B, 0x24),
-            ["BrandBronzeBrush"] = Color.FromRgb(0xD8, 0xA6, 0x57),
-            ["BrandTileBrush"] = Color.FromRgb(0x3C, 0x63, 0xB8),
-            ["TermCursorBrush"] = Color.FromArgb(0x9E, 0x5B, 0x8C, 0xFF),
-            ["TermSelectionBrush"] = Color.FromArgb(0x3D, 0x5B, 0x8C, 0xFF),
-            ["OkBrush"] = Color.FromRgb(0x4C, 0xC3, 0x8A),
-            ["WarnBrush"] = Color.FromRgb(0xE5, 0xA4, 0x45),
-            ["DangerBrush"] = Color.FromRgb(0xEF, 0x6B, 0x6B),
+            // 主窗口根底不透明:WPF 非分层窗口的透明底会被画成黑,浅色主题下会把玻璃色压暗。
+            ["BgBrush"] = Color.FromRgb(0x17, 0x17, 0x19),
+            ["WindowBgBrush"] = Color.FromRgb(0x17, 0x17, 0x19),
+            ["BgElevBrush"] = Color.FromRgb(0x20, 0x20, 0x23),
+            ["BgInsetBrush"] = Color.FromRgb(0x11, 0x11, 0x13),
+            ["TermBgBrush"] = Color.FromRgb(0x0C, 0x0C, 0x0E),
+            ["Surface2Brush"] = Color.FromRgb(0x2C, 0x2C, 0x2E),
+            // 顶层 chrome:macOS Big Sur 式毛玻璃条。半透明蓝灰着色叠在窗口底上混合,
+            // 标题栏/菜单/工具栏共用同一档近色。
+            ["MenuBarBrush"] = Color.FromArgb(0x59, 0x31, 0x3A, 0x4E),
+            ["ToolbarBrush"] = Color.FromArgb(0x4D, 0x2A, 0x31, 0x40),
+            ["RailBrush"] = Color.FromArgb(0xCC, 0x1E, 0x20, 0x26),
+            // 下拉菜单/右键菜单的浮层玻璃。
+            ["MenuGlassBrush"] = Color.FromArgb(0xFA, 0x2A, 0x2E, 0x36),
+            ["MenuGlassBorderBrush"] = Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF),
+            ["LineBrush"] = Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF),
+            ["LineStrongBrush"] = Color.FromArgb(0x3A, 0xFF, 0xFF, 0xFF),
+            ["TextBrush"] = Color.FromRgb(0xF5, 0xF5, 0xF7),
+            ["TextDimBrush"] = Color.FromRgb(0xAE, 0xAE, 0xB2),
+            ["TextFaintBrush"] = Color.FromRgb(0x8E, 0x8E, 0x93),
+            ["AccentBrush"] = Color.FromRgb(0x0A, 0x84, 0xFF),
+            ["AccentFillBrush"] = Color.FromArgb(0x38, 0x0A, 0x84, 0xFF),
+            ["AccentLineBrush"] = Color.FromArgb(0x80, 0x0A, 0x84, 0xFF),
+            ["AccentHoverBrush"] = Color.FromRgb(0x40, 0x9C, 0xFF),
+            ["OnAccentBrush"] = Color.FromRgb(0xFF, 0xFF, 0xFF),
+            ["HoverFillBrush"] = Color.FromArgb(0x16, 0xFF, 0xFF, 0xFF),
+            ["ButtonFaceBrush"] = Color.FromRgb(0x2C, 0x2C, 0x2E),
+            ["ButtonFaceHoverBrush"] = Color.FromRgb(0x3A, 0x3A, 0x3C),
+            ["ButtonFacePressedBrush"] = Color.FromRgb(0x24, 0x24, 0x26),
+            ["BrandBronzeBrush"] = Color.FromRgb(0xFF, 0xB8, 0x4D),
+            ["BrandTileBrush"] = Color.FromRgb(0x0A, 0x84, 0xFF),
+            ["TermCursorBrush"] = Color.FromArgb(0x9E, 0x0A, 0x84, 0xFF),
+            ["TermSelectionBrush"] = Color.FromArgb(0x3D, 0x0A, 0x84, 0xFF),
+            ["OkBrush"] = Color.FromRgb(0x30, 0xD1, 0x58),
+            ["WarnBrush"] = Color.FromRgb(0xFF, 0xD6, 0x0A),
+            ["DangerBrush"] = Color.FromRgb(0xFF, 0x45, 0x3A),
         });
 
-    /// <summary>浅色。给在亮环境里长时间盯着屏幕的人。</summary>
+    /// <summary>Apple 毛玻璃浅色。半透明亮底,深色文字配 Apple 浅色描边。</summary>
     private static ThemePalette Light() => new(
         "light",
         "浅色",
         new Dictionary<string, Color>
         {
-            ["BgBrush"] = Color.FromRgb(0xF7, 0xF8, 0xFA),
+            // 浅色:内容卡片纯白托起层次;chrome 叠浅蓝毛玻璃色,
+            // 对应 Big Sur 浅色菜单栏的蓝调半透明。
+            ["BgBrush"] = Color.FromRgb(0xF2, 0xF2, 0xF7),
+            ["WindowBgBrush"] = Color.FromRgb(0xF2, 0xF2, 0xF7),
             ["BgElevBrush"] = Color.FromRgb(0xFF, 0xFF, 0xFF),
-            ["BgInsetBrush"] = Color.FromRgb(0xEE, 0xF0, 0xF4),
-            ["TermBgBrush"] = Color.FromRgb(0xFC, 0xFC, 0xFD),
-            ["Surface2Brush"] = Color.FromRgb(0xE9, 0xEC, 0xF1),
-            // 浅色下 chrome 两层要比内容区略深,才看得出「上面是壳」。
-            ["MenuBarBrush"] = Color.FromRgb(0xF2, 0xF3, 0xF6),
-            ["ToolbarBrush"] = Color.FromRgb(0xF7, 0xF8, 0xFA),
-            ["RailBrush"] = Color.FromRgb(0xEC, 0xEE, 0xF2),
-            ["LineBrush"] = Color.FromRgb(0xDC, 0xE0, 0xE7),
-            ["LineStrongBrush"] = Color.FromRgb(0xC2, 0xC8, 0xD2),
-            ["TextBrush"] = Color.FromRgb(0x1E, 0x22, 0x2A),
-            ["TextDimBrush"] = Color.FromRgb(0x5A, 0x62, 0x70),
-            ["TextFaintBrush"] = Color.FromRgb(0x8A, 0x92, 0xA0),
-            ["AccentBrush"] = Color.FromRgb(0x2F, 0x5F, 0xD8),
-            ["AccentFillBrush"] = Color.FromRgb(0xDC, 0xE5, 0xFA),
-            ["AccentLineBrush"] = Color.FromRgb(0xA8, 0xBE, 0xEE),
-            ["AccentHoverBrush"] = Color.FromRgb(0x1E, 0x4C, 0xC0),
+            ["BgInsetBrush"] = Color.FromRgb(0xE5, 0xE5, 0xEA),
+            ["TermBgBrush"] = Color.FromRgb(0xFF, 0xFF, 0xFF),
+            ["Surface2Brush"] = Color.FromRgb(0xE5, 0xE5, 0xEA),
+            ["MenuBarBrush"] = Color.FromArgb(0xCC, 0xC2, 0xDB, 0xF4),
+            ["ToolbarBrush"] = Color.FromArgb(0xCC, 0xDC, 0xE9, 0xF6),
+            ["RailBrush"] = Color.FromArgb(0xCC, 0xE3, 0xE9, 0xF2),
+            ["MenuGlassBrush"] = Color.FromArgb(0xFA, 0xEE, 0xF5, 0xFC),
+            ["MenuGlassBorderBrush"] = Color.FromArgb(0x26, 0x00, 0x00, 0x00),
+            ["LineBrush"] = Color.FromRgb(0xE3, 0xE3, 0xE8),
+            ["LineStrongBrush"] = Color.FromRgb(0xC7, 0xC7, 0xCC),
+            ["TextBrush"] = Color.FromRgb(0x1C, 0x1C, 0x1E),
+            ["TextDimBrush"] = Color.FromRgb(0x6E, 0x6E, 0x73),
+            ["TextFaintBrush"] = Color.FromRgb(0x8E, 0x8E, 0x93),
+            ["AccentBrush"] = Color.FromRgb(0x00, 0x7A, 0xFF),
+            ["AccentFillBrush"] = Color.FromArgb(0x1F, 0x00, 0x7A, 0xFF),
+            ["AccentLineBrush"] = Color.FromArgb(0x70, 0x00, 0x7A, 0xFF),
+            ["AccentHoverBrush"] = Color.FromRgb(0x00, 0x71, 0xE3),
             ["OnAccentBrush"] = Color.FromRgb(0xFF, 0xFF, 0xFF),
-            ["HoverFillBrush"] = Color.FromRgb(0xEC, 0xEF, 0xF4),
-            // 浅色下是 Win32 那种浅灰按钮面:比窗口底略深,悬停提亮、按下沉底。
-            ["ButtonFaceBrush"] = Color.FromRgb(0xF0, 0xF1, 0xF4),
-            ["ButtonFaceHoverBrush"] = Color.FromRgb(0xFA, 0xFB, 0xFC),
-            ["ButtonFacePressedBrush"] = Color.FromRgb(0xDC, 0xDF, 0xE4),
+            ["HoverFillBrush"] = Color.FromArgb(0x10, 0x00, 0x00, 0x00),
+            ["ButtonFaceBrush"] = Color.FromRgb(0xFF, 0xFF, 0xFF),
+            ["ButtonFaceHoverBrush"] = Color.FromRgb(0xF2, 0xF2, 0xF7),
+            ["ButtonFacePressedBrush"] = Color.FromRgb(0xE5, 0xE5, 0xEA),
             ["BrandBronzeBrush"] = Color.FromRgb(0xA8, 0x76, 0x2C),
-            ["BrandTileBrush"] = Color.FromRgb(0x2F, 0x5F, 0xD8),
-            ["TermCursorBrush"] = Color.FromArgb(0x9E, 0x2F, 0x5F, 0xD8),
-            ["TermSelectionBrush"] = Color.FromArgb(0x40, 0x2F, 0x5F, 0xD8),
-            ["OkBrush"] = Color.FromRgb(0x1E, 0x8E, 0x54),
-            ["WarnBrush"] = Color.FromRgb(0xB4, 0x74, 0x0A),
-            ["DangerBrush"] = Color.FromRgb(0xC8, 0x37, 0x37),
+            ["BrandTileBrush"] = Color.FromRgb(0x00, 0x7A, 0xFF),
+            ["TermCursorBrush"] = Color.FromArgb(0x9E, 0x00, 0x7A, 0xFF),
+            ["TermSelectionBrush"] = Color.FromArgb(0x40, 0x00, 0x7A, 0xFF),
+            ["OkBrush"] = Color.FromRgb(0x34, 0xC7, 0x59),
+            ["WarnBrush"] = Color.FromRgb(0xFF, 0x95, 0x00),
+            ["DangerBrush"] = Color.FromRgb(0xFF, 0x3B, 0x30),
         });
 
     /// <summary>高对比。给眼神不好或者强光下用的人。</summary>
@@ -200,6 +226,8 @@ public sealed class ThemePalette
         new Dictionary<string, Color>
         {
             ["BgBrush"] = Color.FromRgb(0x00, 0x00, 0x00),
+            // 高对比不启用毛玻璃,根底纯黑不透明。
+            ["WindowBgBrush"] = Color.FromRgb(0x00, 0x00, 0x00),
             ["BgElevBrush"] = Color.FromRgb(0x0A, 0x0A, 0x0A),
             ["BgInsetBrush"] = Color.FromRgb(0x00, 0x00, 0x00),
             ["TermBgBrush"] = Color.FromRgb(0x00, 0x00, 0x00),
@@ -208,6 +236,8 @@ public sealed class ThemePalette
             ["MenuBarBrush"] = Color.FromRgb(0x14, 0x14, 0x14),
             ["ToolbarBrush"] = Color.FromRgb(0x0A, 0x0A, 0x0A),
             ["RailBrush"] = Color.FromRgb(0x00, 0x00, 0x00),
+            ["MenuGlassBrush"] = Color.FromRgb(0x14, 0x14, 0x14),
+            ["MenuGlassBorderBrush"] = Color.FromRgb(0x80, 0x80, 0x80),
             ["LineBrush"] = Color.FromRgb(0x50, 0x50, 0x50),
             ["LineStrongBrush"] = Color.FromRgb(0x80, 0x80, 0x80),
             ["TextBrush"] = Color.FromRgb(0xFF, 0xFF, 0xFF),

@@ -3,61 +3,65 @@
                     xmlns:chrome="clr-namespace:TalosDesk.Chrome">
 
     <!-- 颜色集中在这里:XAML 里只许引用键名,不许写十六进制。换主题只改这一个文件。 -->
-    <SolidColorBrush x:Key="BgBrush" Color="#111318" />
-    <SolidColorBrush x:Key="BgElevBrush" Color="#171A21" />
-    <SolidColorBrush x:Key="BgInsetBrush" Color="#0C0E13" />
-    <SolidColorBrush x:Key="TermBgBrush" Color="#0B0D12" />
+    <SolidColorBrush x:Key="BgBrush" Color="#171719" />
+    <!-- 主窗口根底。和各主题 BgBrush 同值;chrome 的半透明玻璃色叠在它上面混合。 -->
+    <SolidColorBrush x:Key="WindowBgBrush" Color="#171719" />
+    <SolidColorBrush x:Key="BgElevBrush" Color="#202023" />
+    <SolidColorBrush x:Key="BgInsetBrush" Color="#111113" />
+    <SolidColorBrush x:Key="TermBgBrush" Color="#0C0C0E" />
     <!-- 再抬升一层面:hover、选中底、悬浮层。层级靠底色差 + 1px 描边,不用阴影。 -->
-    <SolidColorBrush x:Key="Surface2Brush" Color="#1D222C" />
+    <SolidColorBrush x:Key="Surface2Brush" Color="#2C2C2E" />
 
     <!--
-        主流客户端式 chrome 的三层底色:菜单栏 / 工具栏 / 快捷连接条,外加左侧竖条。
-        三层依次略微下沉,跟窗口内容区拉开 —— 顶上一眼能看出「这几行是壳,
-        下面那块是干活的地方」。
+        顶层 chrome:macOS Big Sur 式半透明毛玻璃条。
+        着色叠在窗口底上混合,偏蓝的灰调跟浅色菜单栏的蓝调呼应;
         浅色和高对比主题下由 ThemePalette 换成对应的一套值。
     -->
-    <SolidColorBrush x:Key="MenuBarBrush" Color="#171A21" />
-    <SolidColorBrush x:Key="ToolbarBrush" Color="#14171E" />
-    <SolidColorBrush x:Key="RailBrush" Color="#0C0E13" />
+    <SolidColorBrush x:Key="MenuBarBrush" Color="#59313A4E" />
+    <SolidColorBrush x:Key="ToolbarBrush" Color="#4D2A3140" />
+    <SolidColorBrush x:Key="RailBrush" Color="#CC1E2026" />
+    <!-- 下拉/右键菜单的浮层玻璃。 -->
+    <SolidColorBrush x:Key="MenuGlassBrush" Color="#FA2A2E36" />
+    <SolidColorBrush x:Key="MenuGlassBorderBrush" Color="#30FFFFFF" />
 
-    <SolidColorBrush x:Key="LineBrush" Color="#232833" />
-    <SolidColorBrush x:Key="LineStrongBrush" Color="#333B4A" />
+    <SolidColorBrush x:Key="LineBrush" Color="#22FFFFFF" />
+    <SolidColorBrush x:Key="LineStrongBrush" Color="#3AFFFFFF" />
 
-    <SolidColorBrush x:Key="TextBrush" Color="#DCDFE6" />
-    <SolidColorBrush x:Key="TextDimBrush" Color="#8B93A3" />
-    <SolidColorBrush x:Key="TextFaintBrush" Color="#5C6474" />
+    <SolidColorBrush x:Key="TextBrush" Color="#F5F5F7" />
+    <SolidColorBrush x:Key="TextDimBrush" Color="#AEAEB2" />
+    <SolidColorBrush x:Key="TextFaintBrush" Color="#8E8E93" />
 
-    <SolidColorBrush x:Key="AccentBrush" Color="#5B8CFF" />
-    <SolidColorBrush x:Key="AccentFillBrush" Color="#24304B" />
-    <SolidColorBrush x:Key="AccentLineBrush" Color="#37507F" />
-    <SolidColorBrush x:Key="AccentHoverBrush" Color="#7099FF" />
+    <SolidColorBrush x:Key="AccentBrush" Color="#0A84FF" />
+    <SolidColorBrush x:Key="AccentFillBrush" Color="#380A84FF" />
+    <SolidColorBrush x:Key="AccentLineBrush" Color="#800A84FF" />
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#409CFF" />
     <!-- 实心强调色底上的字:不能用白,会抢。 -->
-    <SolidColorBrush x:Key="OnAccentBrush" Color="#0E1220" />
-    <SolidColorBrush x:Key="HoverFillBrush" Color="#1E232C" />
+    <SolidColorBrush x:Key="OnAccentBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="HoverFillBrush" Color="#16FFFFFF" />
 
     <!--
         经典按钮面(主流客户端那种灰底描边按钮):面 / 悬停 / 按下三档。
         对话框按钮不再透明 —— 透明底是工具栏的语言,对话框里按钮必须「看得出是按钮」。
         浅色主题下由 ThemePalette 换成 Win32 式的浅灰面。
     -->
-    <SolidColorBrush x:Key="ButtonFaceBrush" Color="#232833" />
-    <SolidColorBrush x:Key="ButtonFaceHoverBrush" Color="#2C323E" />
-    <SolidColorBrush x:Key="ButtonFacePressedBrush" Color="#161B24" />
+    <SolidColorBrush x:Key="ButtonFaceBrush" Color="#2C2C2E" />
+    <SolidColorBrush x:Key="ButtonFaceHoverBrush" Color="#3A3A3C" />
+    <SolidColorBrush x:Key="ButtonFacePressedBrush" Color="#242426" />
 
     <!-- 品牌青铜色:只给标识和「值守中」状态点用,不进功能区。 -->
-    <SolidColorBrush x:Key="BrandBronzeBrush" Color="#D8A657" />
+    <SolidColorBrush x:Key="BrandBronzeBrush" Color="#FFB84D" />
     <LinearGradientBrush x:Key="BrandTileBrush" StartPoint="0,0" EndPoint="1,1">
-        <GradientStop Color="#3C63B8" Offset="0" />
-        <GradientStop Color="#25407A" Offset="1" />
+        <GradientStop Color="#0A84FF" Offset="0" />
+        <GradientStop Color="#0968CC" Offset="1" />
     </LinearGradientBrush>
 
     <!-- 光标是半透明色块:盖在字符上还要能看见字。选中同色系,但更淡。 -->
-    <SolidColorBrush x:Key="TermCursorBrush" Color="#9E5B8CFF" />
-    <SolidColorBrush x:Key="TermSelectionBrush" Color="#3D5B8CFF" />
+    <SolidColorBrush x:Key="TermCursorBrush" Color="#9E0A84FF" />
+    <SolidColorBrush x:Key="TermSelectionBrush" Color="#3D0A84FF" />
 
-    <SolidColorBrush x:Key="OkBrush" Color="#4CC38A" />
-    <SolidColorBrush x:Key="WarnBrush" Color="#E5A445" />
-    <SolidColorBrush x:Key="DangerBrush" Color="#EF6B6B" />
+    <SolidColorBrush x:Key="OkBrush" Color="#30D158" />
+    <SolidColorBrush x:Key="WarnBrush" Color="#FFD60A" />
+    <SolidColorBrush x:Key="DangerBrush" Color="#FF453A" />
 
     <FontFamily x:Key="UiFont">Microsoft YaHei UI, Segoe UI</FontFamily>
     <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Courier New</FontFamily>
@@ -69,7 +73,7 @@
          圆角节奏(Apple 手法):小控件 5~6、按钮/卡片 7~8、浮层/提示 10。 -->
     <Style x:Key="FlatButton" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="12.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
         <Setter Property="Padding" Value="10,5" />
         <Setter Property="Cursor" Value="Hand" />
@@ -83,7 +87,7 @@
                     <Border x:Name="Bd" Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            CornerRadius="8" Padding="{TemplateBinding Padding}">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
@@ -109,13 +113,15 @@
     -->
     <Style x:Key="DialogButton" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="12.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
-        <Setter Property="Padding" Value="16,6" />
-        <Setter Property="MinWidth" Value="78" />
+        <Setter Property="Padding" Value="18,0" />
+        <Setter Property="Height" Value="38" />
+        <Setter Property="MinWidth" Value="88" />
+        <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="Template">
             <Setter.Value>
@@ -123,7 +129,7 @@
                     <Border x:Name="Bd" Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            CornerRadius="19" Padding="{TemplateBinding Padding}">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
@@ -167,20 +173,22 @@
     <!-- 表单输入:设置窗口用。和终端里的 GhostText 不同,它需要边框表达可编辑区域。 -->
     <Style x:Key="FieldBox" TargetType="TextBox">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
         <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
-        <Setter Property="Background" Value="{DynamicResource BgElevBrush}" />
+        <Setter Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="Padding" Value="6,3" />
+        <Setter Property="Padding" Value="12,0" />
+        <Setter Property="Height" Value="38" />
+        <Setter Property="MinHeight" Value="38" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="TextBox">
                     <Border Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="6">
+                            CornerRadius="12">
                         <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"
                                       VerticalAlignment="Center" />
                     </Border>
@@ -197,20 +205,22 @@
     <!-- 密钥掩码输入:外壳与 FieldBox 同壳,字符不显;配「显示」按钮临时切换明文。 -->
     <Style x:Key="FieldPassword" TargetType="PasswordBox">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
         <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
-        <Setter Property="Background" Value="{DynamicResource BgElevBrush}" />
+        <Setter Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="Padding" Value="6,3" />
+        <Setter Property="Padding" Value="12,0" />
+        <Setter Property="Height" Value="38" />
+        <Setter Property="MinHeight" Value="38" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="PasswordBox">
                     <Border Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="6">
+                            CornerRadius="12">
                         <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"
                                       VerticalAlignment="Center" />
                     </Border>
@@ -226,7 +236,7 @@
 
     <Style x:Key="SectionLabel" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="10.5" />
+        <Setter Property="FontSize" Value="11.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
         <Setter Property="Margin" Value="10,10,10,4" />
     </Style>
@@ -234,28 +244,30 @@
     <!-- 密码框:FieldBox 的 PasswordBox 版,壳子完全一样,只是内容不显形。 -->
     <Style x:Key="TreeSectionLabel" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="10" />
+        <Setter Property="FontSize" Value="12" />
         <Setter Property="FontWeight" Value="SemiBold" />
-        <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
-        <Setter Property="Margin" Value="0,14,0,4" />
+        <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
+        <Setter Property="Margin" Value="0" />
     </Style>
 
     <Style x:Key="SecretBox" TargetType="PasswordBox">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
         <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
-        <Setter Property="Background" Value="{DynamicResource BgElevBrush}" />
+        <Setter Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="Padding" Value="6,3" />
+        <Setter Property="Padding" Value="12,0" />
+        <Setter Property="Height" Value="38" />
+        <Setter Property="MinHeight" Value="38" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="PasswordBox">
                     <Border Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="6">
+                            CornerRadius="12">
                         <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"
                                       VerticalAlignment="Center" />
                     </Border>
@@ -272,26 +284,28 @@
     <!-- 勾选框:默认外观是系统浅色的,放在深色表单里很跳,所以自己画一个。 -->
     <Style x:Key="CheckBoxItem" TargetType="CheckBox">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13" />
         <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="CheckBox">
                     <StackPanel Orientation="Horizontal" Background="Transparent">
-                        <Border x:Name="Box" Width="13" Height="13" CornerRadius="4"
+                        <Border x:Name="Box" Width="15" Height="15" CornerRadius="5"
                                 BorderThickness="1" VerticalAlignment="Center"
                                 BorderBrush="{DynamicResource LineStrongBrush}"
-                                Background="{DynamicResource BgInsetBrush}">
-                            <Path x:Name="Tick" Data="M 2,6 L 5,9 L 10,2" Visibility="Collapsed"
+                                Background="{DynamicResource ButtonFaceBrush}">
+                            <Path x:Name="Tick" Data="M 2.5,7 L 5.5,10 L 11,3" Visibility="Collapsed"
                                   Stroke="{DynamicResource AccentBrush}" StrokeThickness="1.6"
                                   StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
                         </Border>
-                        <ContentPresenter Margin="7,0,0,0" VerticalAlignment="Center" />
+                        <ContentPresenter Margin="8,0,0,0" VerticalAlignment="Center" />
                     </StackPanel>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
                             <Setter TargetName="Tick" Property="Visibility" Value="Visible" />
+                            <Setter TargetName="Tick" Property="Stroke" Value="{DynamicResource OnAccentBrush}" />
+                            <Setter TargetName="Box" Property="Background" Value="{DynamicResource AccentBrush}" />
                             <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
                         </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
@@ -304,9 +318,9 @@
     </Style>
 
     <Style x:Key="MenuDark" TargetType="ContextMenu">
-        <Setter Property="Background" Value="{DynamicResource BgElevBrush}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
-        <Setter Property="Padding" Value="4" />
+        <Setter Property="Background" Value="{DynamicResource MenuGlassBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource MenuGlassBorderBrush}" />
+        <Setter Property="Padding" Value="6" />
         <Setter Property="ItemsPanel">
             <Setter.Value>
                 <ItemsPanelTemplate>
@@ -319,8 +333,12 @@
                 <ControlTemplate TargetType="ContextMenu">
                     <Border Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
-                            BorderThickness="1" CornerRadius="8"
+                            BorderThickness="1" CornerRadius="12"
                             Padding="{TemplateBinding Padding}">
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="26" ShadowDepth="8" Direction="270"
+                                              Opacity="0.32" Color="#000000" />
+                        </Border.Effect>
                         <ItemsPresenter />
                     </Border>
                 </ControlTemplate>
@@ -330,18 +348,19 @@
 
     <Style x:Key="MenuItemDark" TargetType="MenuItem">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="14.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="MenuItem">
-                    <Border x:Name="Bd" Background="Transparent" CornerRadius="5" Margin="0,1" Padding="10,4">
+                    <Border x:Name="Bd" Background="Transparent" CornerRadius="7" Margin="0,1" Padding="9,8">
                         <ContentPresenter ContentSource="Header" VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsHighlighted" Value="True">
-                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverFillBrush}" />
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -376,6 +395,7 @@
     <Geometry x:Key="IconBrand">M2.6,2.8 H13.4 V13.2 H2.6 Z M5.6,6.2 L7.7,8.1 L5.6,10 M9,10.1 H11.2</Geometry>
     <Geometry x:Key="IconArrowRight">M4,8 H11.4 M8.4,5 L11.6,8 L8.4,11</Geometry>
     <Geometry x:Key="IconChevronDown">M4.6,6.6 L8,10 L11.4,6.6</Geometry>
+        <Geometry x:Key="IconChevronRight">M6,3.5 L10.5,8 L6,12.5</Geometry>
 
     <!--
         「分离到独立窗口」:一个方框从另一个方框里斜着拉出来。
@@ -452,7 +472,7 @@
                         <Border Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="6">
+                                CornerRadius="8">
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -520,10 +540,10 @@
 
     <Style x:Key="NavItem" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12.5" />
+        <Setter Property="FontSize" Value="13.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
         <Setter Property="Cursor" Value="Hand" />
-        <Setter Property="Height" Value="28" />
+        <Setter Property="Height" Value="32" />
         <Setter Property="Margin" Value="4,1" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -556,17 +576,17 @@
         </Setter>
     </Style>
 
-    <!-- 段落标题(主机区顶部那种)。 -->
+    <!-- 会话行(树里那种轻量项)。 -->
     <Style x:Key="TreeItem" TargetType="Button" BasedOn="{StaticResource NavItem}">
-        <Setter Property="FontSize" Value="12.5" />
-        <Setter Property="Height" Value="24" />
-        <Setter Property="Margin" Value="0" />
+        <Setter Property="FontSize" Value="13.5" />
+        <Setter Property="Height" Value="38" />
+        <Setter Property="Margin" Value="0,1" />
         <Setter Property="Padding" Value="0" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="5">
-                        <ContentPresenter Margin="8,0,8,0" VerticalAlignment="Center" />
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="12">
+                        <ContentPresenter Margin="12,0,12,0" VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
@@ -585,9 +605,37 @@
         </Setter>
     </Style>
 
+    <!-- 主机行:分组列表里的卡片行 —— 实心蓝图标块 + 名称/副标题 + 右箭头。 -->
+    <Style x:Key="HostCardItem" TargetType="Button">
+        <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
+        <Setter Property="FontSize" Value="13.5" />
+        <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Height" Value="50" />
+        <Setter Property="Margin" Value="0,2" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bd" Background="{DynamicResource ButtonFaceBrush}" CornerRadius="12">
+                        <ContentPresenter Margin="8,0,10,0" VerticalAlignment="Center" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonFaceHoverBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonFacePressedBrush}" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <Style x:Key="Caption" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="FontSize" Value="12" />
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
     </Style>
 
@@ -596,8 +644,8 @@
         <Setter Property="Background" Value="{DynamicResource BgElevBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="CornerRadius" Value="8" />
-        <Setter Property="Padding" Value="10,8" />
+        <Setter Property="CornerRadius" Value="12" />
+        <Setter Property="Padding" Value="12,10" />
         <Setter Property="Margin" Value="0,0,8,8" />
         <Setter Property="Width" Value="248" />
         <Setter Property="Cursor" Value="Hand" />
@@ -611,32 +659,43 @@
 
     <!-- 方色块头像:主机名首字母。 -->
     <Style x:Key="AvatarBox" TargetType="Border">
-        <Setter Property="Width" Value="26" />
-        <Setter Property="Height" Value="26" />
-        <Setter Property="CornerRadius" Value="7" />
-        <Setter Property="Background" Value="{DynamicResource AccentFillBrush}" />
+        <Setter Property="Width" Value="30" />
+        <Setter Property="Height" Value="30" />
+        <Setter Property="CornerRadius" Value="9" />
+        <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+    </Style>
+
+    <!-- 主机行里那个 34px 的图标块(参考图里的蓝底圆角方块)。 -->
+    <Style x:Key="HostAvatarBox" TargetType="Border" BasedOn="{StaticResource AvatarBox}">
+        <Setter Property="Width" Value="34" />
+        <Setter Property="Height" Value="34" />
+        <Setter Property="CornerRadius" Value="10" />
     </Style>
 
     <Style x:Key="AvatarText" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="13" />
+        <Setter Property="FontSize" Value="12" />
         <Setter Property="FontWeight" Value="SemiBold" />
-        <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+        <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}" />
         <Setter Property="HorizontalAlignment" Value="Center" />
         <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <Style x:Key="HostAvatarText" TargetType="TextBlock" BasedOn="{StaticResource AvatarText}">
+        <Setter Property="FontSize" Value="14" />
     </Style>
 
     <!-- 小圆角标签(分组名、协议等)。 -->
     <Style x:Key="ChipBorder" TargetType="Border">
         <Setter Property="Background" Value="{DynamicResource BgInsetBrush}" />
-        <Setter Property="CornerRadius" Value="5" />
-        <Setter Property="Padding" Value="6,2" />
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="Padding" Value="8,3" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
 
     <Style x:Key="ChipText" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="10.5" />
+        <Setter Property="FontSize" Value="11.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
     </Style>
 
@@ -654,7 +713,7 @@
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Padding" Value="0" />
         <Setter Property="Margin" Value="0" />
-        <Setter Property="FontSize" Value="12.5" />
+        <Setter Property="FontSize" Value="13" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
         <Setter Property="TextWrapping" Value="Wrap" />
         <Setter Property="VerticalContentAlignment" Value="Top" />
@@ -665,7 +724,7 @@
     <!-- ChipText 的可选中版:胶囊里的值(用户名、内存、IP)也要能拖选复制。 -->
     <Style x:Key="ChipTextBox" TargetType="TextBox" BasedOn="{StaticResource SelectableText}">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="10.5" />
+        <Setter Property="FontSize" Value="11.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
@@ -682,8 +741,8 @@
         也只有"关闭"会在悬停时变红;别的颜色一多,右上角就像一排普通工具按钮。
     -->    <Style x:Key="CaptionButton" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="Width" Value="44" />
-        <Setter Property="Height" Value="36" />
+        <Setter Property="Width" Value="46" />
+        <Setter Property="Height" Value="34" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
         <Setter Property="Cursor" Value="Arrow" />
@@ -712,22 +771,23 @@
         </Setter>
     </Style>
 
-    <!-- 顶栏视图切换:工作区 / 终端 / SFTP。选中靠 Tag=active,文字跟着变亮。 -->
+    <!-- 顶栏视图切换:工作区 / 终端 / SFTP。选中靠 Tag=active,实心强调色胶囊。 -->
     <Style x:Key="ViewTab" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13.5" />
+        <Setter Property="FontWeight" Value="Medium" />
         <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
         <Setter Property="Cursor" Value="Hand" />
-        <Setter Property="Height" Value="24" />
-        <Setter Property="Margin" Value="0,0,4,0" />
-        <Setter Property="Padding" Value="10,0,12,0" />
+        <Setter Property="Height" Value="34" />
+        <Setter Property="Margin" Value="0,0,8,0" />
+        <Setter Property="Padding" Value="16,0" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6"
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="17"
                             Padding="{TemplateBinding Padding}">
-                        <ContentPresenter VerticalAlignment="Center" />
+                        <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
@@ -738,8 +798,8 @@
                             <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgInsetBrush}" />
                         </Trigger>
                         <Trigger Property="Tag" Value="active">
-                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentFillBrush}" />
-                            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -749,6 +809,9 @@
 
     <!-- 顶栏工具按钮:开着的时候用 Tag=active 把底色点亮。 -->
     <Style x:Key="TopToolButton" TargetType="Button" BasedOn="{StaticResource ChromeButton}">
+        <Setter Property="Width" Value="34" />
+        <Setter Property="Height" Value="34" />
+        <Setter Property="Padding" Value="0" />
         <Style.Triggers>
             <Trigger Property="Tag" Value="active">
                 <Setter Property="Background" Value="{DynamicResource AccentFillBrush}" />
@@ -768,14 +831,14 @@
         【选中态】当前正在看的那一页用 Tag=active 点亮 —— 跟顶栏其他按钮同一套语言。
     -->
     <Style x:Key="TopToolIcon" TargetType="Button" BasedOn="{StaticResource FlatButton}">
-        <Setter Property="Width" Value="26" />
-        <Setter Property="Height" Value="26" />
+        <Setter Property="Width" Value="28" />
+        <Setter Property="Height" Value="28" />
         <Setter Property="Padding" Value="0" />
         <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6">
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="8">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
@@ -808,14 +871,14 @@
         【默认藏着】平时不显示(免得一行三个字挤不下),悬停那一行才浮出来。
     -->
     <Style x:Key="RowActionButton" TargetType="Button" BasedOn="{StaticResource FlatButton}">
-        <Setter Property="Width" Value="22" />
-        <Setter Property="Height" Value="22" />
+        <Setter Property="Width" Value="28" />
+        <Setter Property="Height" Value="28" />
         <Setter Property="Padding" Value="0" />
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="5">
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
@@ -831,8 +894,8 @@
 
     <!-- 视图切换(网格/列表/树)的小方块按钮,选中用 Tag=active。图标随前景色走。 -->
     <Style x:Key="SegButton" TargetType="Button">
-        <Setter Property="Width" Value="27" />
-        <Setter Property="Height" Value="22" />
+        <Setter Property="Width" Value="28" />
+        <Setter Property="Height" Value="24" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
         <Setter Property="Background" Value="Transparent" />
@@ -862,8 +925,8 @@
     <!-- 分段控件外壳:把几个 SegButton 包成一组。 -->
     <Style x:Key="SegGroup" TargetType="Border">
         <Setter Property="Background" Value="{DynamicResource BgInsetBrush}" />
-        <Setter Property="CornerRadius" Value="6" />
-        <Setter Property="Padding" Value="2" />
+        <Setter Property="CornerRadius" Value="8" />
+        <Setter Property="Padding" Value="3" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
 
@@ -898,6 +961,87 @@
         </Setter>
     </Style>
 
+    <!-- 全局细滚动条:无箭头、圆角滑块,悬停/拖动时加深。横竖共用一套。 -->
+    <Style TargetType="{x:Type ScrollBar}">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Width" Value="10" />
+        <Setter Property="MinWidth" Value="10" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type ScrollBar}">
+                    <Grid Background="Transparent">
+                        <Track x:Name="PART_Track" IsDirectionReversed="True">
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton Command="{x:Static ScrollBar.PageUpCommand}" Opacity="0" Focusable="False" IsTabStop="False" />
+                            </Track.DecreaseRepeatButton>
+                            <Track.Thumb>
+                                <Thumb>
+                                    <Thumb.Template>
+                                        <ControlTemplate TargetType="Thumb">
+                                            <Border x:Name="ThumbBd" Background="{DynamicResource LineStrongBrush}" CornerRadius="4" Margin="2" />
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource TextFaintBrush}" />
+                                                </Trigger>
+                                                <Trigger Property="IsDragging" Value="True">
+                                                    <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource TextDimBrush}" />
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Thumb.Template>
+                                </Thumb>
+                            </Track.Thumb>
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton Command="{x:Static ScrollBar.PageDownCommand}" Opacity="0" Focusable="False" IsTabStop="False" />
+                            </Track.IncreaseRepeatButton>
+                        </Track>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <Trigger Property="Orientation" Value="Horizontal">
+                <Setter Property="Width" Value="Auto" />
+                <Setter Property="MinWidth" Value="0" />
+                <Setter Property="Height" Value="10" />
+                <Setter Property="MinHeight" Value="10" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="{x:Type ScrollBar}">
+                            <Grid Background="Transparent">
+                                <Track x:Name="PART_Track" IsDirectionReversed="False">
+                                    <Track.DecreaseRepeatButton>
+                                        <RepeatButton Command="{x:Static ScrollBar.PageLeftCommand}" Opacity="0" Focusable="False" IsTabStop="False" />
+                                    </Track.DecreaseRepeatButton>
+                                    <Track.Thumb>
+                                        <Thumb>
+                                            <Thumb.Template>
+                                                <ControlTemplate TargetType="Thumb">
+                                                    <Border x:Name="ThumbBd" Background="{DynamicResource LineStrongBrush}" CornerRadius="4" Margin="2" />
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource TextFaintBrush}" />
+                                                        </Trigger>
+                                                        <Trigger Property="IsDragging" Value="True">
+                                                            <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource TextDimBrush}" />
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </Thumb.Template>
+                                        </Thumb>
+                                    </Track.Thumb>
+                                    <Track.IncreaseRepeatButton>
+                                        <RepeatButton Command="{x:Static ScrollBar.PageRightCommand}" Opacity="0" Focusable="False" IsTabStop="False" />
+                                    </Track.IncreaseRepeatButton>
+                                </Track>
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
     <!-- 侧边详情面板(Netcatty 的 AsidePanel):右侧 380,实色底,左侧一条分割线。 -->
     <Style x:Key="AsidePanel" TargetType="Border">
         <Setter Property="Width" Value="380" />
@@ -911,9 +1055,9 @@
 
     <!-- 品牌方块:顶栏左侧 22px,里面放 IconBrand。 -->
     <Style x:Key="BrandTile" TargetType="Border">
-        <Setter Property="Width" Value="22" />
-        <Setter Property="Height" Value="22" />
-        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="Width" Value="28" />
+        <Setter Property="Height" Value="28" />
+        <Setter Property="CornerRadius" Value="8" />
         <Setter Property="Background" Value="{DynamicResource BrandTileBrush}" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
@@ -921,7 +1065,7 @@
     <!-- 工具栏里的页面标题。 -->
     <Style x:Key="PageHeading" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="13" />
+        <Setter Property="FontSize" Value="15" />
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
         <Setter Property="VerticalAlignment" Value="Center" />
@@ -930,15 +1074,15 @@
     <!-- 计数胶囊:标题右侧那个灰底小数字。 -->
     <Style x:Key="CountPill" TargetType="Border">
         <Setter Property="Background" Value="{DynamicResource BgInsetBrush}" />
-        <Setter Property="CornerRadius" Value="8" />
-        <Setter Property="Padding" Value="7,1" />
+        <Setter Property="CornerRadius" Value="9" />
+        <Setter Property="Padding" Value="8,2" />
         <Setter Property="Margin" Value="9,0,0,0" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
 
     <Style x:Key="CountPillText" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource MonoFont}" />
-        <Setter Property="FontSize" Value="10.5" />
+        <Setter Property="FontSize" Value="11" />
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
     </Style>
 
@@ -952,19 +1096,20 @@
     </Style>
 
     <!--
-        主操作按钮 = 经典「默认按钮」:跟 DialogButton 同一个灰面,
-        靠强调色描边认(主流客户端里回车触发的那个就是描边深一圈)。
-        不再用实心强调色块 —— 那是现代网页的语言,不是终端客户端的。
+        主操作按钮 = Apple 风格实心强调色:蓝底白字,圆角 8。
+        对话框里的「连接/保存」、空状态的启动按钮都用它,一眼能认出来。
     -->
     <Style x:Key="PrimaryButton" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
-        <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
-        <Setter Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
+        <Setter Property="FontSize" Value="13.5" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}" />
+        <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="Padding" Value="16,6" />
-        <Setter Property="MinWidth" Value="78" />
+        <Setter Property="Padding" Value="18,0" />
+        <Setter Property="Height" Value="38" />
+        <Setter Property="MinWidth" Value="92" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
             <Setter.Value>
@@ -972,19 +1117,21 @@
                     <Border x:Name="Bd" Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            CornerRadius="19" Padding="{TemplateBinding Padding}">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonFaceHoverBrush}" />
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentHoverBrush}" />
                             <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentHoverBrush}" />
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonFacePressedBrush}" />
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentHoverBrush}" />
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
                             <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource LineBrush}" />
                         </Trigger>
                     </ControlTemplate.Triggers>
@@ -1000,13 +1147,15 @@
     -->
     <Style x:Key="AccentButton" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13.5" />
+        <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}" />
         <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="Padding" Value="16,6" />
-        <Setter Property="MinWidth" Value="78" />
+        <Setter Property="Padding" Value="18,0" />
+        <Setter Property="Height" Value="38" />
+        <Setter Property="MinWidth" Value="92" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
             <Setter.Value>
@@ -1014,7 +1163,7 @@
                     <Border x:Name="Bd" Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            CornerRadius="19" Padding="{TemplateBinding Padding}">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
@@ -1040,25 +1189,31 @@
     <!-- 次操作按钮:透明底 + 1px 描边。 -->
     <Style x:Key="OutlineButton" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13.5" />
+        <Setter Property="FontWeight" Value="Medium" />
         <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
         <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Padding" Value="14,0" />
+        <Setter Property="Height" Value="38" />
         <!-- 默认仍居中;需要整行铺满的场合(比如下拉式选择框)由使用方改成本地 Left。 -->
         <Setter Property="HorizontalContentAlignment" Value="Center" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Bd" CornerRadius="7" BorderThickness="1"
-                            BorderBrush="{DynamicResource LineBrush}" Background="Transparent"
-                            Padding="10,5">
+                    <Border x:Name="Bd" CornerRadius="19" BorderThickness="1"
+                            BorderBrush="{DynamicResource LineBrush}" Background="{DynamicResource ButtonFaceBrush}"
+                            Padding="{TemplateBinding Padding}">
                         <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                           VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
-                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverFillBrush}" />
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonFaceHoverBrush}" />
                             <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ButtonFacePressedBrush}" />
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
@@ -1081,7 +1236,7 @@
     <!-- 等宽元信息:地址、端口、指纹、耗时。 -->
     <Style x:Key="MonoMeta" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource MonoFont}" />
-        <Setter Property="FontSize" Value="11" />
+        <Setter Property="FontSize" Value="11.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
@@ -1096,8 +1251,8 @@
         <Setter Property="Background" Value="{DynamicResource BgElevBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="CornerRadius" Value="10" />
-        <Setter Property="Padding" Value="13,10,13,10" />
+        <Setter Property="CornerRadius" Value="14" />
+        <Setter Property="Padding" Value="14,12,14,12" />
         <Setter Property="Margin" Value="0,0,0,8" />
         <Setter Property="MaxWidth" Value="380" />
         <Setter Property="Cursor" Value="Hand" />
@@ -1105,14 +1260,14 @@
 
     <Style x:Key="ToastTitle" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12.5" />
+        <Setter Property="FontSize" Value="13.5" />
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
     </Style>
 
     <Style x:Key="ToastBody" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="FontSize" Value="12.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
         <Setter Property="TextWrapping" Value="Wrap" />
         <Setter Property="Margin" Value="0,3,0,0" />
@@ -1138,15 +1293,17 @@
     -->
     <Style x:Key="MenuBarItem" TargetType="Button" BasedOn="{StaticResource FlatButton}">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
-        <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
-        <Setter Property="Padding" Value="8,0" />
-        <Setter Property="Height" Value="22" />
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="FontWeight" Value="Medium" />
+        <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+        <Setter Property="Padding" Value="10,0" />
+        <Setter Property="Margin" Value="1,0" />
+        <Setter Property="Height" Value="28" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6"
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="7"
                             Padding="{TemplateBinding Padding}">
                         <ContentPresenter VerticalAlignment="Center" />
                     </Border>
@@ -1156,7 +1313,7 @@
                             <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgInsetBrush}" />
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentFillBrush}" />
                         </Trigger>
                         <Trigger Property="Tag" Value="open">
                             <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentFillBrush}" />
@@ -1175,14 +1332,14 @@
         工具栏这一行本来就窄,再 28px 一格就放不下十几个动作了。
     -->
     <Style x:Key="ToolbarIcon" TargetType="Button" BasedOn="{StaticResource FlatButton}">
-        <Setter Property="Width" Value="26" />
-        <Setter Property="Height" Value="24" />
+        <Setter Property="Width" Value="32" />
+        <Setter Property="Height" Value="32" />
         <Setter Property="Padding" Value="0" />
         <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6">
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="9">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                     </Border>
                     <ControlTemplate.Triggers>
@@ -1209,13 +1366,13 @@
     <!-- 搜索输入框的基础样式(树顶上那个搜索框就是基于它的)。 -->
     <Style x:Key="SearchBoxBase" TargetType="TextBox">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13.5" />
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
         <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
-        <Setter Property="Background" Value="{DynamicResource BgElevBrush}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+        <Setter Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
         <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="Padding" Value="6,3" />
+        <Setter Property="Padding" Value="8,0" />
         <Setter Property="SelectionBrush" Value="{DynamicResource AccentBrush}" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
         <Setter Property="Template">
@@ -1224,7 +1381,7 @@
                     <Border Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="6">
+                            CornerRadius="8">
                         <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"
                                       VerticalAlignment="Center" />
                     </Border>
@@ -1250,48 +1407,43 @@
         让外壳透出来 —— 两层底色叠在一起会显得脏。
     -->
     <Style x:Key="TreeSearchBox" TargetType="TextBox" BasedOn="{StaticResource SearchBoxBase}">
-        <Setter Property="Height" Value="24" />
+        <Setter Property="Height" Value="36" />
         <Setter Property="Padding" Value="4,0,4,0" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13.5" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
     </Style>
 
     <!--
-        左栏顶部的横向分段标签(会话/工具/传输)。
-
-        旧的 32px 竖条整列撤了:纯图标格认不出、还白占一列。
-        现在切换器放在它所控制的栏的头顶,图标 + 文字,
-        选中态 = 强调色文字 + 底下一道横条,跟标签条同一套语言。
+        左栏顶部的分段标签(会话/工具/传输)。
+        选中态 = 实心蓝色胶囊(白字),和快速连接的协议切换同一套语言。
     -->
     <Style x:Key="PaneTabButton" TargetType="Button">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="Height" Value="26" />
-        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="Height" Value="34" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="FontWeight" Value="Medium" />
         <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Cursor" Value="Hand" />
-        <Setter Property="Padding" Value="9,0" />
+        <Setter Property="Padding" Value="8,0" />
+        <Setter Property="Margin" Value="0,0,1,0" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Grid Background="{TemplateBinding Background}">
-                        <!-- 选中标记:底下一道 2px 横条 -->
-                        <Border x:Name="Mark" Height="2" VerticalAlignment="Bottom"
-                                CornerRadius="1" Margin="4,0"
-                                Background="{DynamicResource AccentBrush}" Visibility="Collapsed" />
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="17">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
                                           Margin="{TemplateBinding Padding}" />
-                    </Grid>
+                    </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
-                            <Setter Property="Background" Value="{DynamicResource HoverFillBrush}" />
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverFillBrush}" />
                         </Trigger>
                         <Trigger Property="Tag" Value="active">
-                            <Setter TargetName="Mark" Property="Visibility" Value="Visible" />
-                            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentBrush}" />
+                            <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -1302,15 +1454,15 @@
     <!-- 标签组里那条标签条:每个组一条。 -->
     <Style x:Key="GroupTabChip" TargetType="Button" BasedOn="{StaticResource FlatButton}">
         <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13" />
         <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
-        <Setter Property="Padding" Value="10,0" />
-        <Setter Property="Height" Value="24" />
+        <Setter Property="Padding" Value="12,0" />
+        <Setter Property="Height" Value="28" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6"
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="14"
                             Padding="{TemplateBinding Padding}">
                         <ContentPresenter VerticalAlignment="Center" />
                     </Border>

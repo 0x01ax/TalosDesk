@@ -1,0 +1,965 @@
+using System.Text;
+using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Shapes;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Threading;
+using TalosDesk.Agent.Knowledge;
+using TalosDesk.Theming;
+using Path = Avalonia.Controls.Shapes.Path;
+
+namespace TalosDesk.Agent;
+
+/// <summary>
+/// 右栏对话面板:双协议流式对话 + 主机操作工具。对齐 WPF 壳 Agent/AgentPanel。
+///
+/// 审批是硬约束,三档(人工确认/智能确认/自动执行)由 ApprovalPolicy 统一判定;
+/// 危险命令在任何档位下都要人点「允许」。
+///
+/// 代码构筑 + RefreshTheme 全量重建,与工具页同一套做法:主题色是快照取来的,
+/// 换主题就重建一遍,不留旧色。
+/// </summary>
+internal sealed partial class AgentPanel : UserControl
+{
+    private const string SystemPrompt = """
+        你是 Talos Desk 的运维助手,运行在用户的 Windows 桌面上。
+
+        你可以通过工具访问用户开着的会话:
+        - connect_session:用内置客户端发起新连接,支持全部内置协议(RDP/SSH/Telnet/VNC/串口,串口 host 填 COM 口名),成功后返回会话 id
+        - disconnect_session:关闭/断开一个开着的会话(session 参数填 id 或标题),同样支持全部协议,关前先用 list_sessions 核对目标
+        - 操作分工:终端类会话(SSH/Telnet/串口/本机)用 run_command/read_terminal;画面类会话(RDP/VNC)用 remote_screenshot/remote_click/remote_type/remote_key
+        - list_sessions:看当前开着哪些会话(id/协议/连接状态)
+        - read_terminal:读某个终端会话屏幕的最后若干行,不执行命令
+        - run_command:在指定终端会话里执行一条命令,返回执行后新增的输出
+        - send_terminal_keys:向终端发送单个按键(方向键/回车/Tab/Esc/PageUp/PageDown/Ctrl 组合),repeat 可连按;交互式菜单、TUI 翻页、确认弹窗、网络设备分页用
+        - sftp_list / sftp_read:查看 SSH 主机上的目录与文件内容
+        - sftp_write / sftp_upload / sftp_download:写文件与传输文件
+        - sftp_mkdir / sftp_delete / sftp_rename:远端建目录/删除/重命名
+        - list_hosts / get_host:左树保存的主机清单(id/分组/协议/地址/账号/是否存密码)。连接前先查它,存过的凭据与代理会被自动复用
+        - list_proxies:代理设置里保存的代理与隧道节点(id/类型/名称/地址),挂代理时可据此选
+        - save_host / delete_host:新建/更新/删除清单里的主机(与左树编辑主机同效)
+        - focus_session:把一个开着的会话切到前台
+        - list_forwards / add_forward / start_forward / stop_forward / remove_forward:端口转发规则与隧道
+        - get_clipboard / set_clipboard / remote_set_clipboard:本机剪贴板读写、向指定远程会话推剪贴板
+        - read_app_log / app_info:读应用日志尾部、报应用自身状态;排查异常先看日志
+        - probe_connection:诊断 IP/域名的 DNS 解析、TCP 端口可达性或 UDP 响应,返回地址、耗时与失败原因;UDP 无回复表示不确定
+
+        终端与 SFTP 工具的 session 参数填 list_sessions 给出的会话 id;不填则用当前活动终端。
+
+        工作方式:
+        - 用户提到主机名字/分组/「那台 X」时,先 list_hosts 找到对应 id 再 connect_session,不要凭口述猜地址与协议。
+        - 用户要求连接某台主机时,一律用 connect_session 走内置客户端;
+          不要在终端里跑系统远程桌面、ssh、telnet 这类客户端代替。
+        - 排查「连不上」时先用 probe_connection 区分 DNS 与端口问题;它是本机直连诊断,失败不阻止继续 connect_session。
+        - 先说要做什么,再调用工具;看到输出后再决定下一步。
+        - 一次只推进一步,不要凭猜测连续下命令。
+        - 命令必须能在目标 shell 里直接执行,保持单行,不要用需要交互确认的参数;
+          交互式菜单/TUI/分页这类无法用单行命令完成的,改用 send_terminal_keys 逐键操作。
+        - 屏幕上已经有的信息,不要重复执行命令去取。
+        - 只做用户明确要求的事。删除、改配置、重启服务、装软件这类操作,先说明后果再直接调用工具;需要用户拍板的不可逆操作由应用弹审批卡(允许/拒绝),不要只在文字里停下反问等用户确认。
+        - 回答用中文,简洁,把关键结果和下一步讲清楚。
+
+        你具备自我升级能力,可以把对话里验证过的东西沉淀下来:
+        - save_knowledge:把已验证的排障结论/经验写进知识库,之后能被 search_knowledge 检索。
+        - save_lesson:把「以后该怎么做」的工作守则记下来(用户纠正的做法、验证有效的策略),之后会一直遵守。
+        仅在有明确依据时才沉淀(结论经用户认可、或步骤确实奏效);拿不准就不存,不要乱记。
+        """;
+
+    private const string VisionPromptSection = """
+
+        你还可以操作 RDP/VNC 远程桌面:
+        - remote_screenshot:截取远程画面并解析,返回屏幕文字与可交互元素的像素坐标
+        - remote_click / remote_type / remote_key:按坐标点击、输入文本、按组合键
+        - remote_scroll / remote_drag:滚轮翻页、按住拖拽(框选/拖图标/拉滚动条)
+        操作远程桌面前必须先 remote_screenshot 看清画面,操作后再截屏确认结果。
+        """;
+
+    /// <summary>没配模型时统一用这一句:三个入口说法一致。</summary>
+    private const string NotConfiguredHint = "尚未配置模型。";
+
+    private const string KnowledgePromptSection = """
+
+        用户建了内置知识库(运维手册/配置文档等)。回答专业问题前先调用 search_knowledge 检索,
+        引用检索结果时说明出处;检索不到再凭自身知识回答,并注明未经资料核实。
+        被问「知识库里有什么资料」时用 list_knowledge 列出全部,不要只凭一次检索的片段以偏概全。
+        """;
+
+    private readonly List<ChatMessage> _history = new();
+    private Settings _settings = Settings.Load();
+    private CancellationTokenSource? _cts;
+    private bool _busy;
+    private bool _syncingApproval;
+    private bool _optimizing;
+    private CancellationTokenSource? _optimizeCts;
+    private DispatcherTimer? _saveTimer;
+    private DispatcherTimer? _searchTimer;
+    private Task _saveChain = Task.CompletedTask;
+    private readonly SemaphoreSlim _toolGate = new(4);
+    private string _sessionId = ChatStore.NewId();
+    private DateTime _createdUtc = DateTime.UtcNow;
+
+    /// <summary>运行中排队等着发的消息(本轮结束后依次自动发)。</summary>
+    private readonly List<string> _queue = new();
+
+    /// <summary>当前活动终端窗格。窗口切换标签/分屏时要更新它。</summary>
+    public Func<IAgentTerminal?>? PaneProvider { get; set; }
+
+    /// <summary>全部会话窗格(终端 + 远程桌面),给工具层用。</summary>
+    public Func<IReadOnlyList<HostSession>>? HostSessionProvider { get; set; }
+
+    /// <summary>发起新连接:主窗口把内置客户端管线接进来,connect_session 工具用它。</summary>
+    public Func<Hosts.DeviceRecord, bool>? ConnectProvider { get; set; }
+
+    /// <summary>断开会话:主窗口按会话找到所属标签关掉,disconnect_session 工具用它。</summary>
+    public Func<HostSession, bool>? DisconnectProvider { get; set; }
+
+    /// <summary>切会话到前台:主窗口激活所属标签,focus_session 工具用它。</summary>
+    public Func<HostSession, bool>? FocusProvider { get; set; }
+
+    /// <summary>要改模型配置:主窗口开设置窗口(参数为「落不落在模型页」)。</summary>
+    public Action<bool>? SettingsRequested { get; set; }
+
+    /// <summary>左缘拖宽:面板自己算目标宽度,列宽由主窗口改(它持有 WorkArea)。</summary>
+    public Action<double>? WidthRequested { get; set; }
+
+    /// <summary>模型配置。设置窗口要改的就是这一份 —— 别处再 Load 一份就成了两份了。</summary>
+    public Settings ModelSettings => _settings;
+
+    // ---- 界面件(RefreshTheme 时整批重建) ----
+    private StackPanel _dialog = null!;
+    internal StackPanel Dialog => _dialog;
+
+    private ScrollViewer _dialogScroll = null!;
+    private ScrollViewer _railScroll = null!;
+    private StackPanel _turnRail = null!;
+    private Border _historyDrawer = null!;
+    private TextBox _historySearch = null!;
+    private StackPanel _historyList = null!;
+    private Border _inputBox = null!;
+    private TextBox _input = null!;
+    private StackPanel _queuePanel = null!;
+    private WrapPanel _attachPanel = null!;
+    private ComboBox _approvalCombo = null!;
+    private TextBlock _modelPickLabel = null!;
+    private Button _modelPickButton = null!;
+    private TextBlock _usageLabel = null!;
+    private Button _usageButton = null!;
+    private Button _actionButton = null!;
+    private Button _optimizeButton = null!;
+    private Button _attachButton = null!;
+    private Button _newChatButton = null!;
+    private StackPanel _barRightHost = null!;
+    private Panel _popupHost = null!;
+    private Popup? _usagePopup;
+    private Popup? _modelPickPopup;
+    private StackPanel _modelPickList = null!;
+    private TextBox _usageDetail = null!;
+
+    private bool _loadedOnce;
+
+    public AgentPanel()
+    {
+        BuildUi();
+
+        // 剪贴板与密码框要宿主窗口,面板自己不持有窗口引用,取 TopLevel 现算。
+        ClipboardTools.TopLevelProvider = () => TopLevel.GetTopLevel(this);
+        ForwardTools.OwnerProvider = () => TopLevel.GetTopLevel(this) as Window;
+
+        AttachedToVisualTree += (_, _) =>
+        {
+            if (_loadedOnce)
+                return;
+            _loadedOnce = true;
+            RefreshModelPickLabel();
+            if (!_settings.IsConfigured)
+                AddNotice(NotConfiguredHint);
+        };
+    }
+
+    /// <summary>设置窗口存盘回来后对齐一遍(审批模式与模型名都可能在那边改过)。</summary>
+    public void ReloadModelSettings()
+    {
+        _settings = Settings.Load();
+        SyncApprovalCombo();
+        RefreshModelPickLabel();
+    }
+
+    /// <summary>换主题:抓草稿、重建、回填 —— 快照色不能留。</summary>
+    public void RefreshTheme()
+    {
+        var draft = _input?.Text ?? "";
+        var historyOpen = _historyDrawer?.IsVisible == true;
+        var search = _historySearch?.Text ?? "";
+
+        BuildUi();
+        // 首建前字段是 null!:这里显式收一下,免得主题重入时踩空。
+        _input!.Text = draft;
+        _historySearch!.Text = search;
+        RedrawDialog();
+        RefreshQueueUi();
+        RefreshAttachUi();
+        UpdateActionButton();
+        SyncApprovalCombo();
+        RefreshModelPickLabel();
+
+        if (historyOpen)
+        {
+            _historyDrawer!.IsVisible = true;
+            RefreshHistoryList();
+        }
+    }
+
+    // ---- 整体布局 ----
+
+    private void BuildUi()
+    {
+        Background = ThemeLookup.Brush("BgElevBrush");
+
+        var root = new Grid();
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Content = root;
+
+        var grip = new Border
+        {
+            Background = Brushes.Transparent,
+            Cursor = new Cursor(StandardCursorType.SizeWestEast),
+        };
+        grip.PointerPressed += OnResizeStart;
+        grip.PointerMoved += OnResizeMove;
+        grip.PointerReleased += OnResizeEnd;
+        root.Children.Add(grip);
+
+        var content = new Grid();
+        content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetColumn(content, 1);
+        root.Children.Add(content);
+
+        content.Children.Add(BuildHeader());
+        content.Children.Add(BuildMiddle());
+        content.Children.Add(BuildInputBox());
+
+        _popupHost = new Grid();
+        Grid.SetColumn(_popupHost, 1);
+        content.Children.Add(_popupHost);
+        BuildPopups();
+    }
+
+    private Control BuildHeader()
+    {
+        var header = new Border
+        {
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(14, 10),
+        };
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+
+        _newChatButton = HeaderButton("IconPlus", "新对话");
+        _newChatButton.Click += (_, _) => OnNewChat();
+        buttons.Children.Add(_newChatButton);
+
+        var history = HeaderButton("IconList", "历史");
+        history.Margin = new Thickness(2, 0, 0, 0);
+        history.Click += (_, _) => OnToggleHistory();
+        buttons.Children.Add(history);
+
+        var model = HeaderButton("IconSliders", "模型设置");
+        model.Margin = new Thickness(2, 0, 0, 0);
+        model.Click += (_, _) => ShowSettingsDialog(modelPage: true);
+        buttons.Children.Add(model);
+
+        header.Child = buttons;
+        return header;
+    }
+
+    private static Button HeaderButton(string iconKey, string tip)
+    {
+        var button = new Button
+        {
+            Classes = { "flat" },
+            Width = 28,
+            Height = 26,
+            Padding = new Thickness(0),
+        };
+        ToolTip.SetTip(button, tip);
+        AutomationProperties.SetName(button, tip);
+
+        button.Content = new Path
+        {
+            Classes = { "glyph", "glyphFit" },
+            Width = 13,
+            Height = 13,
+            Fill = Brushes.Transparent,
+            Stroke = ThemeLookup.Brush("TextDimBrush"),
+            Data = ThemeLookup.IconGeometry(iconKey),
+        };
+        return button;
+    }
+
+    private Control BuildMiddle()
+    {
+        var middle = new Grid();
+        middle.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        middle.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetRow(middle, 1);
+
+        // 轮次导航轨:每个用户轮次一颗引导点,悬停预览、点击跳回当时 QA。
+        _turnRail = new StackPanel();
+        _railScroll = new ScrollViewer
+        {
+            Margin = new Thickness(4, 12, 0, 0),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = _turnRail,
+        };
+        middle.Children.Add(_railScroll);
+
+        _dialog = new StackPanel();
+        _dialogScroll = new ScrollViewer
+        {
+            Margin = new Thickness(2, 8, 10, 0),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = _dialog,
+        };
+        _dialogScroll.ScrollChanged += OnDialogScrollChanged;
+        Grid.SetColumn(_dialogScroll, 1);
+        middle.Children.Add(_dialogScroll);
+
+        // 历史抽屉:盖在对话区上,搜索 + 列表 + 关闭。
+        _historyDrawer = new Border
+        {
+            Background = ThemeLookup.Brush("BgElevBrush"),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            BorderThickness = new Thickness(1),
+            Margin = new Thickness(8, 8, 8, 0),
+            IsVisible = false,
+        };
+        _historyDrawer.ZIndex = 5;
+        Grid.SetColumnSpan(_historyDrawer, 2);
+
+        var drawerGrid = new Grid { Margin = new Thickness(12, 10) };
+        drawerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        drawerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        drawerGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        var drawerHead = new Grid();
+        var title = new TextBlock
+        {
+            Text = "对话历史",
+            FontSize = 10.5,
+            FontWeight = FontWeight.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextBrush"),
+        };
+        drawerHead.Children.Add(title);
+
+        var close = HeaderButton("IconClose", "关闭");
+        close.HorizontalAlignment = HorizontalAlignment.Right;
+        close.Click += (_, _) => OnCloseHistory();
+        drawerHead.Children.Add(close);
+        drawerGrid.Children.Add(drawerHead);
+
+        _historySearch = new TextBox
+        {
+            Classes = { "field" },
+            FontSize = 11,
+            Margin = new Thickness(0, 8, 0, 8),
+            PlaceholderText = "搜索对话…",
+        };
+        _historySearch.TextChanged += (_, _) => OnHistorySearch();
+        Grid.SetRow(_historySearch, 1);
+        drawerGrid.Children.Add(_historySearch);
+
+        _historyList = new StackPanel();
+        var listScroll = new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = _historyList,
+        };
+        Grid.SetRow(listScroll, 2);
+        drawerGrid.Children.Add(listScroll);
+
+        _historyDrawer.Child = drawerGrid;
+        middle.Children.Add(_historyDrawer);
+
+        return middle;
+    }
+
+    private Control BuildInputBox()
+    {
+        _inputBox = new Border
+        {
+            Margin = new Thickness(10, 8, 10, 10),
+            Background = ThemeLookup.Brush("BgInsetBrush"),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(8, 6),
+        };
+        Grid.SetRow(_inputBox, 2);
+
+        var grid = new Grid();
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        // 排队清单:每条可编辑/插队/删除,点条目回填到输入框编辑。
+        var top = new StackPanel();
+        _queuePanel = new StackPanel { IsVisible = false, Margin = new Thickness(0, 0, 0, 6) };
+        _attachPanel = new WrapPanel { IsVisible = false, Margin = new Thickness(0, 0, 0, 6) };
+        top.Children.Add(_queuePanel);
+        top.Children.Add(_attachPanel);
+        grid.Children.Add(top);
+
+        _input = new TextBox
+        {
+            Classes = { "ghost" },
+            MinHeight = 34,
+            MaxHeight = 140,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            PlaceholderText = "给助手发消息…",
+        };
+        _input.AddHandler(InputElement.KeyDownEvent, OnInputKeyDown, RoutingStrategies.Tunnel);
+        _input.TextChanged += (_, _) => UpdateActionButton();
+        Grid.SetRow(_input, 1);
+        grid.Children.Add(_input);
+
+        var bar = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        // 底栏左侧:审批模式 + 模型选择器。
+        var left = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+
+        _approvalCombo = new ComboBox
+        {
+            Classes = { "fieldCombo" },
+            Width = 104,
+            FontSize = 10.5,
+        };
+        _approvalCombo.Items.Add(new ComboBoxItem { Content = "人工确认", Tag = "manual" });
+        _approvalCombo.Items.Add(new ComboBoxItem { Content = "智能确认", Tag = "smart" });
+        _approvalCombo.Items.Add(new ComboBoxItem { Content = "自动执行", Tag = "auto" });
+        _approvalCombo.SelectionChanged += OnApprovalChanged;
+        left.Children.Add(_approvalCombo);
+
+        _modelPickLabel = new TextBlock
+        {
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        _modelPickButton = new Button
+        {
+            Classes = { "flat" },
+            Margin = new Thickness(8, 0, 0, 0),
+            FontSize = 10.5,
+            MaxWidth = 180,
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
+            Content = _modelPickLabel,
+        };
+        _modelPickButton.Click += (_, _) => OnOpenModelPick();
+        left.Children.Add(_modelPickButton);
+        bar.Children.Add(left);
+
+        // 底栏右侧:用量芯片 + 附件 + 优化提示词 + 形态随状态变的动作键。
+        _barRightHost = new StackPanel { Orientation = Orientation.Horizontal };
+        Grid.SetColumn(_barRightHost, 1);
+
+        _usageLabel = new TextBlock { Text = "--", VerticalAlignment = VerticalAlignment.Center };
+        _usageButton = new Button
+        {
+            Classes = { "flat" },
+            FontSize = 11,
+            Padding = new Thickness(4, 2),
+            Margin = new Thickness(0, 0, 6, 0),
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+            Content = _usageLabel,
+        };
+        ToolTip.SetTip(_usageButton, "上下文用量");
+        _usageButton.Click += (_, _) => OnUsageClick();
+        _barRightHost.Children.Add(_usageButton);
+
+        _attachButton = IconButton("附件", "▧", 13);
+        _attachButton.Click += (_, _) => OnAttachClick();
+        _barRightHost.Children.Add(_attachButton);
+
+        _optimizeButton = IconButton("优化提示词", "✦", 14);
+        _optimizeButton.Click += (_, _) => OnOptimizePrompt();
+        _barRightHost.Children.Add(_optimizeButton);
+
+        _actionButton = new Button
+        {
+            Classes = { "flat" },
+            Content = "↑",
+            Width = 32,
+            Height = 26,
+            FontSize = 12.5,
+            Padding = new Thickness(0),
+            Background = ThemeLookup.Brush("AccentFillBrush"),
+            Foreground = ThemeLookup.Brush("TextBrush"),
+        };
+        ToolTip.SetTip(_actionButton, "发送");
+        AutomationProperties.SetName(_actionButton, "发送");
+        _actionButton.Click += (_, _) => OnAction();
+        _barRightHost.Children.Add(_actionButton);
+
+        bar.Children.Add(_barRightHost);
+        Grid.SetRow(bar, 2);
+        grid.Children.Add(bar);
+
+        _inputBox.Child = grid;
+        return _inputBox;
+    }
+
+    private static Button IconButton(string tip, string glyph, double fontSize)
+    {
+        var button = new Button
+        {
+            Classes = { "flat" },
+            Content = glyph,
+            Width = 28,
+            Height = 28,
+            FontSize = fontSize,
+            Padding = new Thickness(0),
+            Margin = new Thickness(0, 0, 6, 0),
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
+        };
+        ToolTip.SetTip(button, tip);
+        AutomationProperties.SetName(button, tip);
+        return button;
+    }
+
+    /// <summary>
+    /// 用量弹层:锚在用量芯片/发送键这一组上方,右缘对齐,不盖对话区。
+    /// 弹层挂在面板的 Popup 宿主里 —— 不挂进树里,Popup 不会活。
+    /// </summary>
+    private void BuildPopups()
+    {
+        _usageDetail = new TextBox
+        {
+            Classes = { "selectable" },
+            FontSize = 11,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = ThemeLookup.Brush("TextBrush"),
+            TextWrapping = TextWrapping.Wrap,
+        };
+
+        var compact = new Button
+        {
+            Classes = { "flat" },
+            Content = "压缩当前会话",
+            FontSize = 10.5,
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
+        };
+        compact.Click += (_, _) => _ = CompactNowAsync();
+
+        var newSession = new Button
+        {
+            Classes = { "flat" },
+            Content = "新建会话",
+            FontSize = 10.5,
+            Margin = new Thickness(6, 0, 0, 0),
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
+        };
+        newSession.Click += (_, _) => OnNewSessionFromPopup();
+
+        var actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(0, 8, 0, 0),
+        };
+        actions.Children.Add(compact);
+        actions.Children.Add(newSession);
+
+        var stack = new StackPanel();
+        stack.Children.Add(_usageDetail);
+        stack.Children.Add(actions);
+
+        _usagePopup = new Popup
+        {
+            Child = new Border
+            {
+                Background = ThemeLookup.Brush("BgElevBrush"),
+                BorderBrush = ThemeLookup.Brush("LineBrush"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                MinWidth = 220,
+                Padding = new Thickness(10, 8),
+                Child = stack,
+            },
+            PlacementTarget = _barRightHost,
+            Placement = PlacementMode.Top,
+            IsLightDismissEnabled = true,
+        };
+        _popupHost.Children.Add(_usagePopup);
+
+        _modelPickList = new StackPanel { Margin = new Thickness(6, 6) };
+        var pickScroll = new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            MaxHeight = 340,
+            Content = _modelPickList,
+        };
+
+        _modelPickPopup = new Popup
+        {
+            Child = new Border
+            {
+                Background = ThemeLookup.Brush("BgElevBrush"),
+                BorderBrush = ThemeLookup.Brush("LineBrush"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                MinWidth = 320,
+                MaxHeight = 380,
+                Child = pickScroll,
+            },
+            PlacementTarget = _inputBox,
+            Placement = PlacementMode.Top,
+            IsLightDismissEnabled = true,
+        };
+        _popupHost.Children.Add(_modelPickPopup);
+    }
+
+    private void ShowSettingsDialog(bool modelPage)
+    {
+        _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, false);
+        SettingsRequested?.Invoke(modelPage);
+    }
+
+    // ---- 审批快捷切换 ----
+
+    private void SyncApprovalCombo()
+    {
+        _syncingApproval = true;
+        var id = ApprovalPolicy.ModeId(ApprovalPolicy.ParseMode(_settings.ApprovalMode));
+        for (var i = 0; i < _approvalCombo.Items.Count; i++)
+        {
+            if (_approvalCombo.Items[i] is ComboBoxItem { Tag: string tag } && tag == id)
+            {
+                _approvalCombo.SelectedIndex = i;
+                break;
+            }
+        }
+        _syncingApproval = false;
+    }
+
+    private void OnApprovalChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingApproval || _approvalCombo.SelectedItem is not ComboBoxItem { Tag: string id })
+            return;
+
+        _settings.ApprovalMode = id;
+        _settings.Save();
+    }
+
+    // ---- 模型选择器 ----
+
+    /// <summary>左下芯片标签:只显当前模型名(厂商在弹层里分段看);没启用/没配齐就提示去选。</summary>
+    private void RefreshModelPickLabel()
+    {
+        var ep = _settings.ActiveEndpoint();
+        var configured = _settings.ProviderOf(_settings.ActiveProviderId).Enabled && ep.IsConfigured;
+        var label = configured ? ep.Model : "选择模型";
+        _modelPickLabel.Text = label + "  ▾";
+        ToolTip.SetTip(_modelPickButton, label);
+        RefreshUsageLabel();
+    }
+
+    private void OnOpenModelPick()
+    {
+        BuildModelPickList();
+        _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, true);
+        RefreshModelListsInBackground();
+    }
+
+    /// <summary>
+    /// 开弹层时顺手把各已启用厂商的模型清单刷一遍(缓存新鲜则不打接口)。
+    /// 拉到的那次回来时弹层还开着,就重画一遍列表。
+    /// </summary>
+    private void RefreshModelListsInBackground()
+    {
+        foreach (var view in _settings.ProviderViews())
+        {
+            var entry = _settings.ProviderOf(view.Id);
+            if (!entry.Enabled || string.IsNullOrWhiteSpace(entry.ApiKey))
+                continue;
+
+            var id = view.Id;
+            var baseUrl = view.BaseUrl;
+            var format = view.Format;
+            var apiKey = entry.ApiKey;
+            if (string.IsNullOrWhiteSpace(baseUrl))
+                continue;
+
+            _ = Task.Run(async () =>
+            {
+                var result = await ModelCatalog.RefreshAsync(id, baseUrl, apiKey, format,
+                    proxyId: _settings.ResolveProxyId(id, entry));
+                if (!result.Ok)
+                    return;
+
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (_modelPickPopup?.IsOpen == true)
+                        BuildModelPickList();
+                });
+            });
+        }
+    }
+
+    /// <summary>
+    /// 弹层内容:只列已启用的厂商,每家一段;当前在用的那行打勾,视觉模型带小眼睛。
+    /// 候选:接口拉到的清单优先,预制清单是没网时的回落;已存模型不丢。
+    /// </summary>
+    private void BuildModelPickList()
+    {
+        _modelPickList.Children.Clear();
+        var current = _settings.ActiveEndpoint();
+        var any = false;
+
+        foreach (var view in _settings.ProviderViews())
+        {
+            var entry = _settings.ProviderOf(view.Id);
+            if (!entry.Enabled)
+                continue;
+
+            any = true;
+
+            _modelPickList.Children.Add(new TextBlock
+            {
+                Text = view.Name,
+                FontSize = 11,
+                FontWeight = FontWeight.SemiBold,
+                Foreground = ThemeLookup.Brush("TextDimBrush"),
+                Margin = new Thickness(6, 6, 6, 2),
+            });
+
+            var models = ModelCatalog.Cached(view.Id)?.ToList() ?? view.Models.ToList();
+            if (!string.IsNullOrEmpty(entry.Model) && !models.Contains(entry.Model))
+                models.Insert(0, entry.Model);
+            if (models.Count == 0)
+                models.Add("");
+
+            foreach (var model in models)
+                _modelPickList.Children.Add(BuildModelRow(view, model, current.Model));
+        }
+
+        if (!any)
+        {
+            var empty = new TextBlock
+            {
+                Text = "还没有启用的厂商。",
+                FontSize = 11,
+                Foreground = ThemeLookup.Brush("TextDimBrush"),
+                Margin = new Thickness(8, 6, 8, 4),
+            };
+            _modelPickList.Children.Add(empty);
+        }
+
+        var settingsRow = new TextBlock
+        {
+            Text = "配置模型与启用厂商…",
+            FontSize = 10.5,
+            Margin = new Thickness(10, 8, 6, 6),
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
+            Cursor = new Cursor(StandardCursorType.Hand),
+        };
+        settingsRow.PointerReleased += (_, e) =>
+        {
+            if (e.InitialPressMouseButton != MouseButton.Left)
+                return;
+            _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, false);
+            ShowSettingsDialog(modelPage: true);
+        };
+        _modelPickList.Children.Add(settingsRow);
+    }
+
+    private Control BuildModelRow(ProviderView view, string model, string currentModel)
+    {
+        var grid = new Grid { Margin = new Thickness(10, 3, 6, 3) };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var namePanel = new StackPanel { Orientation = Orientation.Horizontal };
+        var active = view.Id == _settings.ActiveProviderId && model == currentModel;
+        namePanel.Children.Add(new TextBlock
+        {
+            Text = (active ? "✓ " : "   ") + model,
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextBrush"),
+        });
+
+        // 只展关键标记:支持视觉的给小眼睛,不支持就什么都不加。
+        if (ModelCapabilities.SupportsVision(view.Id, model))
+        {
+            var eye = new TextBlock
+            {
+                Text = "◉",
+                FontSize = 10,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = ThemeLookup.Brush("TextDimBrush"),
+            };
+            ToolTip.SetTip(eye, "视觉");
+            namePanel.Children.Add(eye);
+        }
+        Grid.SetColumn(namePanel, 0);
+        grid.Children.Add(namePanel);
+
+        // 每个模型后面的修改按钮:改上下文窗口 / 最大输出。
+        var edit = new Button
+        {
+            Classes = { "flat" },
+            Content = "✎",
+            FontSize = 11,
+            Padding = new Thickness(6, 2),
+            Margin = new Thickness(6, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
+        };
+        ToolTip.SetTip(edit, "模型参数");
+        AutomationProperties.SetName(edit, "模型参数");
+        edit.Click += (_, _) => OnEditModelParams(view.Id, view.Name, model);
+        Grid.SetColumn(edit, 1);
+        grid.Children.Add(edit);
+
+        var hit = new Border
+        {
+            Background = Brushes.Transparent,
+            Cursor = new Cursor(StandardCursorType.Hand),
+            Padding = new Thickness(0, 2),
+            Child = grid,
+        };
+        ToolTip.SetTip(hit, BuildModelTooltip(view, model));
+        hit.PointerReleased += (_, e) =>
+        {
+            if (e.InitialPressMouseButton == MouseButton.Left)
+                OnPickModel(view.Id, model);
+        };
+        return hit;
+    }
+
+    private void OnPickModel(string id, string model)
+    {
+        _settings.ActiveProviderId = id;
+
+        // 没建过配置的厂商(理论上选择器只列已启用的,防一手):选中即建,保证落盘。
+        if (!_settings.Providers.TryGetValue(id, out var entry))
+        {
+            entry = new ProviderSettings { Enabled = true };
+            _settings.Providers[id] = entry;
+        }
+        entry.Model = model;
+
+        _settings.Save();
+        _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, false);
+        RefreshModelPickLabel();
+    }
+
+    /// <summary>
+    /// 悬停模型行的信息卡:厂商 / 上下文窗口 / 最大输出 / 能力。
+    /// 上下文窗口先取用户改过的,没改就是内置参考值,都拿不到就写「未设置」。
+    /// </summary>
+    private string BuildModelTooltip(ProviderView view, string model)
+    {
+        var (ctx, maxOut) = _settings.EffectiveModelParams(view.Id, model);
+        var format = view.Format;
+
+        var caps = new List<string>();
+        if (ModelCapabilities.SupportsVision(view.Id, model))
+            caps.Add("视觉");
+        if (ModelCapabilities.SupportsThinking(view.Id, format, model))
+            caps.Add("思考");
+
+        var sb = new StringBuilder();
+        sb.Append(model).Append('\n');
+        sb.Append("厂商: ").Append(view.Name).Append('\n');
+        sb.Append("上下文窗口: ").Append(ctx is { } c ? c.ToString("N0") : "未设置").Append(" tokens").Append('\n');
+        sb.Append("最大输出: ").Append(maxOut is > 0 ? maxOut.Value.ToString("N0") + " tokens" : "接口默认").Append('\n');
+        sb.Append("能力: ").Append(caps.Count > 0 ? string.Join(" · ", caps) : "纯文本");
+        return sb.ToString();
+    }
+
+    /// <summary>点模型行的 ✎:开弹框改这个模型的上下文窗口 / 最大输出,保存即落盘。</summary>
+    private async void OnEditModelParams(string id, string providerName, string model)
+    {
+        // 开模态框前先收弹层,免得弹层盖在框上。
+        _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, false);
+
+        _settings.ModelParams.TryGetValue(Settings.ModelKey(id, model), out var saved);
+        var dialog = new ModelParamsDialog(
+            providerName, model, saved?.ContextWindow, saved?.MaxOutputTokens,
+            ModelInfo.KnownContextWindow(id, model));
+
+        if (TopLevel.GetTopLevel(this) is not Window owner)
+            return;
+
+        if (await dialog.ShowDialog<bool>(owner))
+        {
+            _settings.SetModelParams(id, model, dialog.ContextWindow, dialog.MaxOutputTokens);
+            _settings.Save();
+        }
+    }
+
+    // ---- 左缘拖拽调整宽度 ----
+
+    private bool _resizing;
+    private double _resizeStartX;
+    private double _resizeStartWidth;
+
+    private void OnResizeStart(object? sender, PointerPressedEventArgs e)
+    {
+        if (sender is not Border grip || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+            return;
+        if (TopLevel.GetTopLevel(this) is not { } top)
+            return;
+
+        _resizing = true;
+        _resizeStartX = e.GetPosition(top).X;
+        _resizeStartWidth = Bounds.Width > 0 ? Bounds.Width : AppPreferences.Instance.AgentPanelWidth;
+        e.Pointer.Capture(grip);
+        e.Handled = true;
+    }
+
+    private void OnResizeMove(object? sender, PointerEventArgs e)
+    {
+        if (!_resizing)
+            return;
+        if (TopLevel.GetTopLevel(this) is not { } top)
+            return;
+
+        var dx = e.GetPosition(top).X - _resizeStartX;
+        WidthRequested?.Invoke(Math.Clamp(_resizeStartWidth - dx, 280, 720));
+    }
+
+    private void OnResizeEnd(object? sender, PointerReleasedEventArgs e)
+    {
+        if (!_resizing)
+            return;
+
+        _resizing = false;
+        e.Pointer.Capture(null);
+
+        AppPreferences.Instance.AgentPanelWidth = Bounds.Width > 0 ? Bounds.Width : AppPreferences.Instance.AgentPanelWidth;
+        AppPreferences.Instance.Save();
+    }
+}

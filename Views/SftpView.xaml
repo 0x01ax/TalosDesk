@@ -25,7 +25,7 @@
                                Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
 
                     <Button x:Name="HostPickerButton" Style="{StaticResource ChromeButton}"
-                            Margin="14,0,0,0" Height="26" Click="OnPickHost" ToolTip="选已保存的主机,或快速连接一台">
+                            Margin="14,0,0,0" Height="26" Click="OnPickHost">
                         <StackPanel Orientation="Horizontal">
                             <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconHosts}"
                                   Width="12" Height="12" Margin="0,0,6,0"
@@ -43,8 +43,7 @@
                     <Button x:Name="DisconnectButton" Style="{StaticResource OutlineButton}" Margin="4,0,0,0"
                             Click="OnDisconnect" IsEnabled="False" Content="断开" />
                     <Button x:Name="CancelButton" Style="{StaticResource OutlineButton}" Margin="4,0,0,0"
-                            Click="OnCancel" IsEnabled="False" Content="取消"
-                            ToolTip="取消当前连接或传输,并作废该客户端" />
+                            Click="OnCancel" IsEnabled="False" Content="取消" />
 
                     <TextBox x:Name="StatusText" Text="未连接" Style="{StaticResource SelectableText}"
                              FontSize="11.5" Margin="12,0,0,0" TextWrapping="NoWrap"

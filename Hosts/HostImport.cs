@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.Versioning;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
@@ -84,6 +85,9 @@ public static class HostImport
 
     private static IEnumerable<ImportCandidate> TryPuTTY()
     {
+        if (!OperatingSystem.IsWindows())
+            return Array.Empty<ImportCandidate>();
+
         try
         {
             using var root = Registry.CurrentUser.OpenSubKey(@"Software\SimonTatham\PuTTY\Sessions");
@@ -116,6 +120,7 @@ public static class HostImport
         }
     }
 
+    [SupportedOSPlatform("windows")]
     private static string Text(RegistryKey key, string name) => key.GetValue(name) as string ?? "";
 
     private static IEnumerable<ImportCandidate> TryMobaXterm()

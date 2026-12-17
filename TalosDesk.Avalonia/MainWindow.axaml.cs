@@ -1,0 +1,480 @@
+using System.Diagnostics;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Shapes;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Media;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using TalosDesk.Agent;
+using TalosDesk.Controls;
+using TalosDesk.Hosts;
+using TalosDesk.Remote;
+using TalosDesk.Sessions;
+using TalosDesk.Theming;
+using TalosDesk.Views;
+using Path = Avalonia.Controls.Shapes.Path;
+
+namespace TalosDesk;
+
+/// <summary>
+/// 主窗口外壳:顶栏 / 菜单栏 / 工具栏 / 左栏 / 内容宿主 / Toast / 状态栏 / 快捷键。
+/// 菜单、工具栏、Toast 按职责拆在同名 partial 文件里。
+/// </summary>
+public partial class MainWindow : Window
+{
+    private const double LeftColumnWidth = 208;
+
+    private Dictionary<Key, List<(KeyModifiers Mods, Action Action)>>? _shortcutMap;
+    private AppViewKind _view = AppViewKind.Terminal;
+    private LeftPane _leftPane = LeftPane.Sessions;
+    private bool _leftCollapsed;
+    private Button? _leftPaneToggle;
+    private Button? _remoteKeysButton;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+
+        ThemeController.Apply(ThemePalette.ById(AppPreferences.Instance.Theme));
+        ThemeController.Decorate(this);
+
+        // 状态栏右下角放版本号:用户确认装的是哪个包,不用去翻 exe 属性。
+        StatusVersion.Text = "v" + AppVersion();
+
+        // 隧道事件,比焦点控件先到 —— 窗口级快捷键总能抢在前面。
+        AddHandler(KeyDownEvent, OnWindowKeyDown, RoutingStrategies.Tunnel);
+
+        ApplyShortcuts();
+        BuildMenuBar();
+        BuildToolBar();
+        InitTools();
+        InitRemote();
+        UpdateWindowStateVisual();
+        ShowView(AppViewKind.Terminal);
+        ApplyLeftLayout();
+        InitSessions();
+        InitAgent();
+        InitChrome();
+
+        Closed += (_, _) =>
+        {
+            CancelAllSftpProbes();
+            _sftpView?.Dispose();
+            CloseAllTabs();
+            ForwardRunner.Instance.StopAll();
+            ShutdownRemote();
+            _shellBridge?.Dispose();
+            _shellBridge = null;
+        };
+
+        if (App.OpenSettings)
+        {
+            Opened += (_, _) => Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    OpenSettingsDialog();
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Write($"打开设置窗口失败: {ex}");
+                }
+            }, DispatcherPriority.ApplicationIdle);
+        }
+    }
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+
+        if (change.Property == WindowStateProperty)
+            UpdateWindowStateVisual();
+    }
+
+    /// <summary>
+    /// 版本号取 ProductVersion(打包脚本用 -p:Version 注入)。
+    /// informational version 默认带 +commit 后缀,这里再兜一层剥掉;取不到就显示 dev。
+    /// </summary>
+    private static string AppVersion()
+    {
+        try
+        {
+            var path = Environment.ProcessPath;
+            if (path is not null)
+            {
+                var v = FileVersionInfo.GetVersionInfo(path).ProductVersion;
+                if (!string.IsNullOrEmpty(v))
+                    return v.Split('+')[0];
+            }
+        }
+        catch
+        {
+            // 取不到版本不该影响开窗口。
+        }
+
+        return "dev";
+    }
+
+    // ---- 顶栏拖动与窗口按钮 ----
+
+    private void OnTopBarPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+            return;
+
+        if (IsInsideButton(e.Source))
+            return;
+
+        if (e.ClickCount == 2)
+        {
+            ToggleMaximize();
+            return;
+        }
+
+        if (WindowState == WindowState.Normal)
+            BeginMoveDrag(e);
+    }
+
+    private void OnMinimizeWindow(object? sender, RoutedEventArgs e) =>
+        WindowState = WindowState.Minimized;
+
+    private void OnToggleMaximize(object? sender, RoutedEventArgs e) => ToggleMaximize();
+
+    private void ToggleMaximize() =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void OnCloseWindow(object? sender, RoutedEventArgs e) => Close();
+
+    /// <summary>真的退出:放行关闭流程(不再问那一句),后面照旧走 Closed 里的收尾。</summary>
+    private void Quit()
+    {
+        _exiting = true;
+        Close();
+    }
+
+    /// <summary>最大化/还原的图标跟着状态换,提示文字一起改。</summary>
+    private void UpdateWindowStateVisual()
+    {
+        if (MaximizeGlyph is null)
+            return;
+
+        var maximized = WindowState == WindowState.Maximized;
+        MaximizeGlyph.Data = (Geometry)this.FindResource(maximized ? "IconWinRestore" : "IconWinMax")!;
+        ToolTip.SetTip(MaximizeButton, maximized ? "还原" : "最大化");
+    }
+
+    private static bool IsInsideButton(object? source)
+    {
+        var visual = source as Visual;
+        while (visual is not null)
+        {
+            if (visual is Button)
+                return true;
+
+            visual = visual.GetVisualParent();
+        }
+
+        return false;
+    }
+
+    // ---- 内容区切换 ----
+
+    /// <summary>单壳:中间那列只有一个内容区,工作区/会话/文件传输叠在一起。</summary>
+    private void ShowView(AppViewKind kind)
+    {
+        _view = kind;
+
+        VaultViewHost.IsVisible = kind == AppViewKind.Vault;
+        TerminalViewHost.IsVisible = kind == AppViewKind.Terminal;
+        SftpViewHost.IsVisible = kind == AppViewKind.Sftp;
+
+        var terminal = kind == AppViewKind.Terminal;
+
+        // 会话视图里一个会话都没有时,把新建入口露出来。
+        PaneEmpty.IsVisible = terminal && _active is null;
+
+        // 工具高亮必须跟右边显示的页面对得上。
+        _tool = kind switch
+        {
+            AppViewKind.Sftp => ToolKind.Sftp,
+            AppViewKind.Vault => _vaultView is not null ? ToolCatalog.ToToolKind(_vaultView.CurrentSection) : ToolKind.Monitor,
+            _ => null,
+        };
+        _toolsPanel?.SetActive(_tool);
+
+        UpdateStatus();
+        RefreshToolBarState();
+        RebuildTree();
+    }
+
+    private IBrush BrushOf(string key)
+    {
+        if (ThemeController.Current?.ColorOf(key) is { } color)
+            return new SolidColorBrush(color);
+
+        return (IBrush)(this.FindResource(key) ?? Brushes.Transparent);
+    }
+
+    // ---- 左栏分段标签 ----
+
+    private void OnPaneSessions(object? sender, RoutedEventArgs e) => ShowLeftPane(LeftPane.Sessions);
+
+    private void OnPaneTools(object? sender, RoutedEventArgs e) => ShowLeftPane(LeftPane.Tools);
+
+    private void OnPaneTransfers(object? sender, RoutedEventArgs e) => ShowLeftPane(LeftPane.Transfers);
+
+    private void OnCollapseLeftColumn(object? sender, RoutedEventArgs e) => ToggleLeftColumn();
+
+    private void ToggleLeftColumn()
+    {
+        _leftCollapsed = !_leftCollapsed;
+        ApplyLeftLayout();
+    }
+
+    private void ShowLeftPane(LeftPane pane)
+    {
+        _leftPane = pane;
+        _leftCollapsed = false;
+        ApplyLeftLayout();
+    }
+
+    private void ApplyLeftLayout()
+    {
+        SessionsPaneHost.IsVisible = _leftPane == LeftPane.Sessions && !_leftCollapsed;
+        ToolsPaneHost.IsVisible = _leftPane == LeftPane.Tools && !_leftCollapsed;
+        TransfersPaneHost.IsVisible = _leftPane == LeftPane.Transfers && !_leftCollapsed;
+
+        WorkArea.ColumnDefinitions[0].Width = new GridLength(_leftCollapsed ? 0 : LeftColumnWidth);
+
+        PaneSessionsButton.Tag = _leftPane == LeftPane.Sessions && !_leftCollapsed ? "active" : null;
+        PaneToolsButton.Tag = _leftPane == LeftPane.Tools && !_leftCollapsed ? "active" : null;
+        PaneTransfersButton.Tag = _leftPane == LeftPane.Transfers && !_leftCollapsed ? "active" : null;
+
+        if (_leftPaneToggle is not null)
+            _leftPaneToggle.Tag = _leftCollapsed ? null : "active";
+
+        // 换到工具清单时顺手把当前正在看的那一项点亮。
+        if (_leftPane == LeftPane.Tools && !_leftCollapsed)
+            _toolsPanel?.SetActive(_tool);
+    }
+
+    // ---- 顶部动作 ----
+
+    private void OnLocalPowerShell(object? sender, RoutedEventArgs e) => NewTab("powershell");
+
+    private void OnOpenSettings(object? sender, RoutedEventArgs e) => OpenSettingsDialog();
+
+    /// <summary>切换主题。菜单里的主题项各调一次。</summary>
+    private void SwitchTheme(string id)
+    {
+        if (!ThemePalette.IsKnown(id))
+            return;
+
+        id = ThemeCatalog.Normalize(id) ?? ThemeCatalog.Default;
+        AppPreferences.Instance.Theme = id;
+        AppPreferences.Instance.Save();
+
+        ThemeController.Apply(ThemePalette.ById(id));
+        ApplyAppearanceToTerminals();
+        UpdateStatus();
+
+        BuildMenuBar();
+    }
+
+    /// <summary>
+    /// 打开设置窗口。外观与快捷键在那边改完当场回调,关窗后再让助手对齐一遍
+    /// —— 审批模式与模型名也可能在设置页改过。
+    /// </summary>
+    private void OpenSettingsDialog() => OpenSettingsDialog(0);
+
+    /// <param name="startTab">落在第几页:0 外观、1 快捷键、2 模型(助手里的「模型设置」直接到这里)。</param>
+    private async void OpenSettingsDialog(int startTab)
+    {
+        try
+        {
+            AppLog.Write("打开设置窗口");
+
+            // 模型配置用助手面板那一份:设置页存的就是助手正读的那本账。
+            var window = new SettingsWindow(
+                _agentPanel?.ModelSettings ?? Settings.Load(),
+                AppPreferences.Instance,
+                startTab)
+            {
+                AppearanceChanged = ApplyAppearanceToTerminals,
+                ShortcutsChanged = ApplyShortcuts,
+            };
+            await window.ShowDialog(this);
+
+            _agentPanel?.ReloadModelSettings();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"打开设置窗口失败: {ex}");
+        }
+    }
+
+    /// <summary>把外观偏好套到所有开着的终端上,并刷新按主题快照着色的小件。</summary>
+    private void ApplyAppearanceToTerminals()
+    {
+        ThemeController.Decorate(this);
+
+        foreach (var tab in _tabs)
+        {
+            foreach (var pane in tab.Panes)
+                pane.ApplyAppearance();
+
+            // 文件面板也是按主题快照构筑的,一并重建。
+            if (tab.FilePane is SessionFilePane filePane)
+                filePane.RefreshTheme();
+        }
+
+        _workspace.ApplyTheme();
+        RebuildTabStrip();
+        RefreshToolsTheme();
+        _agentPanel?.RefreshTheme();
+        UpdateStatus();
+    }
+
+    /// <summary>快捷键一览。</summary>
+    private void ShowShortcutsDialog()
+    {
+        var text = string.Join(Environment.NewLine, ShortcutCatalog.All
+            .OrderBy(a => a.Category)
+            .ThenBy(a => a.Name)
+            .Select(a => $"{a.Category} · {a.Name}    {a.DefaultGesture}"));
+
+        _ = MessageDialog.ShowAsync(this, "快捷键一览", text);
+    }
+
+    /// <summary>关于对话框。</summary>
+    private void ShowAboutDialog()
+    {
+        _ = MessageDialog.ShowAsync(this,
+            "关于 TalosDesk",
+            $"TalosDesk {AppVersion()}\n\nSSH / Telnet / 串口 / RDP / VNC 多协议运维终端。");
+    }
+
+    // ---- 快捷键 ----
+
+    /// <summary>按当前偏好重新绑定快捷键。</summary>
+    private void ApplyShortcuts()
+    {
+        var prefs = AppPreferences.Instance;
+        var map = new Dictionary<Key, List<(KeyModifiers Mods, Action Action)>>();
+
+        Bind("tab.new", () => NewTab("powershell"));
+        Bind("tab.close", CloseCurrent);
+        Bind("tab.next", () => CycleTab(1));
+        Bind("tab.prev", () => CycleTab(-1));
+        Bind("tab.detach", ToggleDetachActive);
+        Bind("pane.split", () => SplitWorkspace(GroupDirection.Horizontal));
+        Bind("pane.splitv", OnSplitVertical);
+        Bind("pane.unsplit", CloseActiveGroup);
+        Bind("session.reconnect", ReconnectActivePane);
+        Bind("connect.quick", ConnectManual);
+        Bind("view.vault", () => ShowTool(ToolKind.Monitor));
+        Bind("view.terminal", () => ShowView(AppViewKind.Terminal));
+        Bind("view.sftp", () => ShowTool(ToolKind.Sftp));
+        Bind("app.agent", ToggleAgent);
+        Bind("app.settings", OpenSettingsDialog);
+
+        _shortcutMap = map;
+
+        // 终端的几个:把用户改过的键位交给终端自己。
+        var terminalShortcuts = BuildTerminalShortcuts(prefs);
+        foreach (var tab in _tabs)
+        {
+            foreach (var pane in tab.Panes)
+                pane.Terminal.SetCustomShortcuts(terminalShortcuts);
+        }
+
+        void Bind(string actionId, Action action)
+        {
+            var catalog = ShortcutCatalog.Find(actionId);
+            if (catalog is null)
+                return;
+
+            var gesture = AppPreferencesAvalonia.Parse(prefs.GetShortcut(actionId, catalog.DefaultGesture));
+            if (gesture is null)
+                return;
+
+            if (!map.TryGetValue(gesture.Key, out var list))
+            {
+                list = new List<(KeyModifiers, Action)>();
+                map[gesture.Key] = list;
+            }
+
+            list.Add((gesture.KeyModifiers, action));
+        }
+    }
+
+    private void OnWindowKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (_shortcutMap is null || e.Handled)
+            return;
+
+        // 【远端优先】焦点在远程桌面上时键归远端,本应用快捷键一律不触发。
+        // 钩子活着且闸门成立时这些键本来就到不了这里;钩子失效/闸门不成立走框架
+        // 兜底时,这里再抢一次就会把 Ctrl+T 之类留在本地、远端一个字节都收不到。
+        if (KeyboardGrab.AnyAttached)
+            return;
+
+        if (e.Key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift
+            or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin)
+            return;
+
+        // 远程窗格被键盘托管时物理修饰键按下被钩子吞了,KeyModifiers 看不到,
+        // 拿钩子记的补上(未接管时它返回 None,不影响原逻辑)。
+        var heldMods = e.KeyModifiers | KeyboardGrab.HeldModifiers;
+
+        // Ctrl+Shift+C / Ctrl+Shift+V:全局复制/粘贴。焦点在文本框里时交给它自己处理。
+        if (heldMods == (KeyModifiers.Control | KeyModifiers.Shift)
+            && FocusManager?.GetFocusedElement() is not TextBox)
+        {
+            if (e.Key == Key.C)
+            {
+                CopyFromTerminal();
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key == Key.V)
+            {
+                PasteToTerminal();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (!_shortcutMap.TryGetValue(e.Key, out var list))
+            return;
+
+        // 修饰键要**完全一致**:Ctrl+1 在 Shift 也按着的时候不该触发。
+        foreach (var (mods, action) in list)
+        {
+            if (mods != heldMods)
+                continue;
+
+            action();
+            e.Handled = true;
+            return;
+        }
+    }
+
+    private enum LeftPane
+    {
+        Sessions,
+        Tools,
+        Transfers,
+    }
+}
+
+/// <summary>内容区的三种页面。</summary>
+public enum AppViewKind
+{
+    Vault,
+    Terminal,
+    Sftp,
+}

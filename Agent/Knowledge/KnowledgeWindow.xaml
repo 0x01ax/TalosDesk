@@ -45,7 +45,7 @@
         <!-- 习得守则:助手自我升级的行为层,可停用/删除 = 可回滚 -->
         <Border x:Name="LessonSection" Grid.Row="3" Padding="16,0,16,8">
             <StackPanel>
-                <TextBlock Text="习得守则(助手自我升级)" FontSize="11.5" Margin="0,4,0,4"
+                <TextBlock Text="习得守则" FontSize="11.5" Margin="0,4,0,4"
                            Foreground="{DynamicResource TextFaintBrush}" />
                 <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto">
                     <StackPanel x:Name="LessonList" />

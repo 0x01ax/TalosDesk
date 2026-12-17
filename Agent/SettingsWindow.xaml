@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:chrome="clr-namespace:TalosDesk.Chrome"
-        Title="设置" Width="620" Height="560"
+        Title="设置" Width="620" Height="660"
         Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource BgBrush}"
@@ -68,6 +68,16 @@
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
 
+                <TextBlock Text="界面字号" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
+                <StackPanel Orientation="Horizontal">
+                    <Slider x:Name="UiFontSizeSlider" Width="240" Minimum="9" Maximum="18"
+                            TickFrequency="0.5" IsSnapToTickEnabled="True"
+                            VerticalAlignment="Center" ValueChanged="OnUiFontSizeChanged" />
+                    <TextBox x:Name="UiFontSizeValue" Width="48" Margin="12,0,0,0"
+                             VerticalAlignment="Center" Style="{StaticResource SelectableText}"
+                             FontSize="12.5" Foreground="{DynamicResource TextBrush}" />
+                </StackPanel>
+
                 <TextBlock Text="终端配色" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
                 <ItemsControl x:Name="SchemeList">
                     <ItemsControl.ItemTemplate>
@@ -109,12 +119,44 @@
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
 
+                <!-- 自定义前景/背景色:在任一颜色框里改了值就切到「自定义」方案。 -->
+                <Grid Margin="0,2,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="字体颜色" Style="{StaticResource Caption}"
+                               VerticalAlignment="Center" Margin="0,0,10,0" />
+                    <Border Grid.Column="1" x:Name="TermFgSwatch" Width="18" Height="18"
+                            CornerRadius="4" BorderBrush="{DynamicResource LineBrush}"
+                            BorderThickness="1" Margin="0,0,8,0" VerticalAlignment="Center" />
+                    <TextBox Grid.Column="2" x:Name="TermFgBox" Tag="fg"
+                             Style="{StaticResource FieldBox}" Height="30" MinHeight="30"
+                             TextChanged="OnTerminalColorChanged" />
+                </Grid>
+                <Grid Margin="0,8,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="背景颜色" Style="{StaticResource Caption}"
+                               VerticalAlignment="Center" Margin="0,0,10,0" />
+                    <Border Grid.Column="1" x:Name="TermBgSwatch" Width="18" Height="18"
+                            CornerRadius="4" BorderBrush="{DynamicResource LineBrush}"
+                            BorderThickness="1" Margin="0,0,8,0" VerticalAlignment="Center" />
+                    <TextBox Grid.Column="2" x:Name="TermBgBox" Tag="bg"
+                             Style="{StaticResource FieldBox}" Height="30" MinHeight="30"
+                             TextChanged="OnTerminalColorChanged" />
+                </Grid>
+
                 <TextBlock Text="终端字体" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
                 <ComboBox x:Name="FontFamilyBox" Style="{StaticResource FieldCombo}"
                           ItemContainerStyle="{StaticResource FieldComboItem}"
                           Height="34" SelectionChanged="OnFontFamilyChanged" />
 
-                <TextBlock Text="终端字号" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
+                <TextBlock Text="终端字号（SSH / Telnet / 串口）" Style="{StaticResource SectionLabel}" Margin="0,18,0,8" />
                 <StackPanel Orientation="Horizontal">
                     <Slider x:Name="FontSizeSlider" Width="240" Minimum="9" Maximum="28"
                             TickFrequency="1" IsSnapToTickEnabled="True"
@@ -125,10 +167,11 @@
                 </StackPanel>
 
                 <!-- 预览:改字号时这里跟着变,不用真去终端里试。 -->
-                <Border Background="{DynamicResource BgInsetBrush}"
+                <Border x:Name="FontPreviewBox" Background="{DynamicResource BgInsetBrush}"
                         BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
                         CornerRadius="6" Margin="0,14,0,0" Padding="12,10" Height="62">
                     <TextBox x:Name="FontPreview" Style="{StaticResource SelectableText}"
+                             Tag="noUiScale"
                              Text="ls -la  /var/log&#10;user@host:~$ tail -f syslog"
                              VerticalAlignment="Center" />
                 </Border>
@@ -138,15 +181,10 @@
         <!-- ================= 快捷键 ================= -->
         <Grid x:Name="ShortcutPanelHost" Grid.Row="1" Visibility="Collapsed">
             <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-            <TextBox Grid.Row="0" Style="{StaticResource SelectableText}" FontSize="11.5"
-                     Text="点右边那格,直接按下想要的组合键。按 Esc 取消录制。"
-                     Margin="20,14,20,0" Foreground="{DynamicResource TextFaintBrush}" />
-
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="20,8,20,12">
+            <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" Padding="20,14,20,12">
                 <ItemsControl x:Name="ShortcutList">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
@@ -218,9 +256,6 @@
                 <CheckBox x:Name="EnableCheck" Style="{StaticResource CheckBoxItem}" Margin="0,8,0,0"
                           Content="启用此厂商" VerticalAlignment="Center"
                           Checked="OnEnableToggled" Unchecked="OnEnableToggled" />
-                <TextBox Style="{StaticResource SelectableText}" FontSize="11"
-                         Text="启用后才会出现在对话框左下的模型选择器里;每个厂商的密钥、地址、模型各自独立保存。"
-                         Margin="0,4,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
                 <TextBlock Text="接口地址" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
                 <TextBox x:Name="BaseUrlBox" Style="{StaticResource FieldBox}" />
@@ -248,9 +283,6 @@
                             Margin="0,0,6,0" VerticalAlignment="Center" Click="OnToggleKeyReveal"
                             Foreground="{DynamicResource TextDimBrush}" />
                 </Grid>
-                <TextBox Style="{StaticResource SelectableText}" FontSize="11"
-                         Text="密钥只属于当前厂商,切换厂商不会带出其他厂商的密钥。"
-                         Margin="0,4,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
                 <TextBlock Text="模型" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
                 <!-- 可编辑下拉:候选从厂商接口 /models 拉;拉不到时允许手填一个兜底。
@@ -265,11 +297,9 @@
                                 <TextBlock Text="{Binding Name}" FontSize="12" />
                                 <TextBlock Text="&#xE7B3;" FontFamily="Segoe MDL2 Assets" FontSize="12"
                                            Margin="8,0,0,0" Foreground="{DynamicResource TextDimBrush}"
-                                           ToolTip="视觉:能读图片输入"
                                            Visibility="{Binding Vision, Converter={StaticResource BoolToVis}}" />
                                 <TextBlock Text="文本" FontSize="10.5" Margin="8,0,0,0"
                                            Foreground="{DynamicResource TextFaintBrush}"
-                                           ToolTip="纯文本模型"
                                            Visibility="{Binding Vision, Converter={StaticResource BoolToVis}, ConverterParameter=true}" />
                             </StackPanel>
                         </DataTemplate>
@@ -296,8 +326,6 @@
                         <ComboBoxItem Content="高" Tag="high" />
                     </ComboBox>
                 </StackPanel>
-                <TextBox x:Name="ThinkingHint" Style="{StaticResource SelectableText}" FontSize="11"
-                         Margin="0,5,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
                 <!-- 出网代理:海外中转站往往要经代理,国内厂商直连更快,所以厂商级能单独覆盖全局。 -->
                 <TextBlock Text="这家走哪条代理" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
@@ -310,9 +338,6 @@
                         </DataTemplate>
                     </ComboBox.ItemTemplate>
                 </ComboBox>
-                <TextBox Style="{StaticResource SelectableText}" FontSize="11"
-                         Text="海外中转站常需要经代理才能连上;国内厂商直连更快。选「跟随全局」就按下面的默认设置。"
-                         Margin="0,5,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
                 <TextBlock Text="审批模式" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
                 <ComboBox x:Name="ApprovalBox" Style="{StaticResource FieldCombo}"
@@ -323,15 +348,10 @@
                     <ComboBoxItem Content="智能确认" Tag="smart" />
                     <ComboBoxItem Content="自动执行" Tag="auto" />
                 </ComboBox>
-                <TextBox x:Name="ApprovalHint" Style="{StaticResource SelectableText}" FontSize="11"
-                         Margin="0,5,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
                 <TextBlock Text="单轮最多工具往返次数" Style="{StaticResource SectionLabel}" Margin="0,14,0,6" />
                 <TextBox x:Name="StepsBox" Style="{StaticResource FieldBox}" Width="90"
                          HorizontalAlignment="Left" />
-                <TextBox Style="{StaticResource SelectableText}" FontSize="11"
-                         Text="1–64,默认 24。耗尽时模型会总结进度收尾,不会戛然而止。"
-                         Margin="0,5,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
                 <TextBlock Text="模型请求的默认代理" Style="{StaticResource SectionLabel}" Margin="0,18,0,6" />
                 <ComboBox x:Name="GlobalProxyBox" Style="{StaticResource FieldCombo}"
@@ -343,21 +363,13 @@
                         </DataTemplate>
                     </ComboBox.ItemTemplate>
                 </ComboBox>
-                <TextBox x:Name="GlobalProxyHint" Style="{StaticResource SelectableText}" FontSize="11"
-                         Margin="0,5,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
                 <!-- 视觉模型:可折叠,不配则 RDP/VNC 操作工具禁用 -->
-                <TextBlock x:Name="VisionHeader" Text="视觉模型(可选,点击展开)"
+                <TextBlock x:Name="VisionHeader" Text="视觉模型 ▾"
                            Style="{StaticResource SectionLabel}" Margin="0,18,0,6" Cursor="Hand"
                            MouseLeftButtonUp="OnToggleVision" />
-                <TextBox Style="{StaticResource SelectableText}" FontSize="11"
-                         Text="RDP/VNC 画面操作需在这里配置视觉模型;未配置时相关工具禁用。"
-                         Margin="0,0,0,8" Foreground="{DynamicResource TextFaintBrush}" />
-                <StackPanel x:Name="VisionPanel" Visibility="Collapsed">
-                    <TextBox Style="{StaticResource SelectableText}" FontSize="11"
-                             Text="可填与主模型相同的厂商与 Key,但模型需支持图片输入(模型清单里带小眼睛的)。"
-                             Margin="0,0,0,8" Foreground="{DynamicResource TextFaintBrush}" />
-                    <TextBlock Text="接口地址" Style="{StaticResource SectionLabel}" Margin="0,4,0,6" />
+                <StackPanel x:Name="VisionPanel" Margin="0,8,0,0" Visibility="Collapsed">
+                    <TextBlock Text="接口地址" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
                     <TextBox x:Name="VisionBaseUrlBox" Style="{StaticResource FieldBox}" />
                     <TextBlock Text="模型名" Style="{StaticResource SectionLabel}" Margin="0,10,0,6" />
                     <TextBox x:Name="VisionModelBox" Style="{StaticResource FieldBox}" />
@@ -382,14 +394,11 @@
                 </StackPanel>
 
                 <!-- Embedding:可折叠,不配则知识库走本地检索 -->
-                <TextBlock x:Name="EmbedHeader" Text="知识库 Embedding(可选,点击展开)"
+                <TextBlock x:Name="EmbedHeader" Text="知识库 Embedding ▾"
                            Style="{StaticResource SectionLabel}" Margin="0,18,0,6" Cursor="Hand"
                            MouseLeftButtonUp="OnToggleEmbed" />
-                <StackPanel x:Name="EmbedPanel" Visibility="Collapsed">
-                    <TextBox Style="{StaticResource SelectableText}" FontSize="11"
-                             Text="配置后知识库检索升级为语义 + 关键词混合;不配置则走本地关键词检索。接口为 OpenAI 兼容 /embeddings。"
-                             Margin="0,0,0,8" Foreground="{DynamicResource TextFaintBrush}" />
-                    <TextBlock Text="接口地址" Style="{StaticResource SectionLabel}" Margin="0,4,0,6" />
+                <StackPanel x:Name="EmbedPanel" Margin="0,8,0,0" Visibility="Collapsed">
+                    <TextBlock Text="接口地址" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
                     <TextBox x:Name="EmbeddingBaseUrlBox" Style="{StaticResource FieldBox}" />
                     <TextBlock Text="模型名" Style="{StaticResource SectionLabel}" Margin="0,10,0,6" />
                     <TextBox x:Name="EmbeddingModelBox" Style="{StaticResource FieldBox}" />
@@ -412,9 +421,6 @@
         <Border Grid.Row="2" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0"
                 Padding="14,10,14,10">
             <Grid>
-                <TextBox x:Name="HintText" Style="{StaticResource SelectableText}" VerticalAlignment="Center"
-                         FontSize="11.5" Foreground="{DynamicResource TextFaintBrush}"
-                         HorizontalAlignment="Left" />
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                     <Button Style="{StaticResource DialogButton}" Content="恢复默认" Click="OnResetDefaults"
                             Margin="0,0,6,0" />

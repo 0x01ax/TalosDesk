@@ -52,6 +52,20 @@ public static class TerminalAppearance
 
         terminal.TerminalFontSize = prefs.TerminalFontSize;
 
+        if (TerminalColorScheme.IsCustom(prefs.TerminalScheme))
+        {
+            var fg = TerminalColorScheme.TryParseHex(prefs.TerminalForeground, out var f) ? f : 0xD3D3D3;
+            var bg = TerminalColorScheme.TryParseHex(prefs.TerminalBackground, out var b) ? b : 0x000000;
+            terminal.Background = BrushOf(bg);
+            terminal.Foreground = BrushOf(fg);
+            terminal.CursorBrush = BrushOf(fg);
+            terminal.SelectionBrush = BrushOf(fg, 0x48);
+            terminal.SetAnsiPalette(IsLight(bg)
+                ? TerminalControl.BuildLightAnsiPalette()
+                : TerminalControl.BuildDefaultAnsiPalette());
+            return;
+        }
+
         var scheme = TerminalColorScheme.ById(prefs.TerminalScheme);
         if (scheme.FollowsTheme)
         {
@@ -85,5 +99,13 @@ public static class TerminalAppearance
             alpha, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
         brush.Freeze();
         return brush;
+    }
+
+    private static bool IsLight(uint rgb)
+    {
+        var r = (rgb >> 16) & 0xFF;
+        var g = (rgb >> 8) & 0xFF;
+        var b = rgb & 0xFF;
+        return 0.299 * r + 0.587 * g + 0.114 * b > 140;
     }
 }

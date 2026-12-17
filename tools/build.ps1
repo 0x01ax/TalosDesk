@@ -1,6 +1,6 @@
 ﻿# Talos Desk 打包脚本。
 #
-#   .\tools\build.ps1              出免安装目录 + zip:自包含,目标机不用装 .NET
+#   .\tools\build.ps1              出免安装目录 + zip:自包含,目标机不用装 .NET(发布 Avalonia 主线)
 #   .\tools\build.ps1 -NoZip       只刷新免安装目录,不压缩(开发阶段用这个)
 #   .\tools\build.ps1 -Setup        顺带出安装包 exe(见 tools\make-setup.ps1)
 #   .\tools\build.ps1 -SingleFile   单文件自包含(启动先解压,慢一些)
@@ -45,10 +45,13 @@ $publish = Join-Path $artifacts 'publish'
 $name = "TalosDesk-$Version-win-x64"
 $out = Join-Path $artifacts $name
 $zip = Join-Path $artifacts "$name.zip"
+# 桌面主线是 Avalonia 壳(WPF 工程仅保留兼容,不再出包)。
+$appProject = Join-Path $desk 'TalosDesk.Avalonia\TalosDesk.Avalonia.csproj'
+$exeName = 'TalosDesk.Avalonia.exe'
 
 # 进程门禁放最前:以前放在测试+发布之后,进程没停时先白跑几分钟
 # 全量测试和自包含发布才报错 —— 现在秒报,不浪费一轮编译。
-$running = Get-Process TalosDesk -ErrorAction SilentlyContinue
+$running = Get-Process -Name 'TalosDesk','TalosDesk.Avalonia' -ErrorAction SilentlyContinue
 if ($running) {
     throw "TalosDesk 还在运行(pid=$($running.Id -join ',')),先关掉再打包:免安装目录的文件被占用会删不掉"
 }
@@ -72,11 +75,11 @@ if (Test-Path $publish) { Remove-Item $publish -Recurse -Force }
 $verArgs = @(('-p:Version=' + $Version), '-p:IncludeSourceRevisionInInformationalVersion=false')
 
 if ($SingleFile) {
-    & dotnet publish $desk -c Release -r win-x64 --self-contained true `
+    & dotnet publish $appProject -c Release -r win-x64 --self-contained true `
         -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true `
         -p:IncludeNativeLibrariesForSelfExtract=true @verArgs -o $publish --nologo
 } else {
-    & dotnet publish $desk -c Release -r win-x64 --self-contained true @verArgs -o $publish --nologo
+    & dotnet publish $appProject -c Release -r win-x64 --self-contained true @verArgs -o $publish --nologo
 }
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败,退出码 $LASTEXITCODE" }
 
@@ -84,7 +87,7 @@ Write-Host "== 组装 $name" -ForegroundColor Cyan
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Path $out | Out-Null
 Copy-Item (Join-Path $publish '*') $out -Force
-Remove-Item (Join-Path $out 'TalosDesk.pdb') -Force -ErrorAction SilentlyContinue
+Get-ChildItem $out -Filter 'TalosDesk.*.pdb' | Remove-Item -Force -ErrorAction SilentlyContinue
 
 # 发行物清洁门禁:参考源码与第三方客户端不许随包走(理由见 tools\check-release-clean.ps1)。
 & (Join-Path $PSScriptRoot 'check-release-clean.ps1') -Dir $out
@@ -102,7 +105,7 @@ if ($NoZip) {
 }
 
 if ($Setup) {
-    & (Join-Path $PSScriptRoot 'make-setup.ps1') -Version $Version -SourceDir $out
+    & (Join-Path $PSScriptRoot 'make-setup.ps1') -Version $Version -SourceDir $out -ExeName $exeName
     Set-Content -Path $versionFile -Value $Version -Encoding ascii
     Write-Host "== tools/VERSION.txt 已记为 $Version(随本次发布一起提交)" -ForegroundColor DarkGray
 }

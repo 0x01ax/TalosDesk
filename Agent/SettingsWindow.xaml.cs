@@ -37,6 +37,7 @@ public partial class SettingsWindow : Window
     public Dictionary<string, string> TerminalShortcuts { get; } = new();
 
     private bool _loading = true;
+    private bool _syncingColors;
     private string _recordingActionId = "";
 
     /// <summary>终端配色卡片。改主题时要重刷「跟随主题」那一项的色样。</summary>
@@ -179,10 +180,8 @@ public partial class SettingsWindow : Window
         var globalChoices = ProxyChoices(includeFollowGlobal: false, currentId: _settings.ProxyId);
         GlobalProxyBox.ItemsSource = globalChoices;
         GlobalProxyBox.SelectedItem = globalChoices.FirstOrDefault(c => c.Id == _settings.ProxyId) ?? globalChoices[0];
-        UpdateGlobalProxyHint();
 
         SelectByTag(ApprovalBox, ApprovalPolicy.ModeId(ApprovalPolicy.ParseMode(_settings.ApprovalMode)));
-        UpdateApprovalHint();
 
         VisionBaseUrlBox.Text = _settings.VisionBaseUrl;
         VisionModelBox.Text = _settings.VisionModel;
@@ -354,18 +353,6 @@ public partial class SettingsWindow : Window
             return;
 
         _editingGlobalProxyId = SelectedId(GlobalProxyBox);
-        UpdateGlobalProxyHint();
-    }
-
-    /// <summary>没设代理时把话说清楚:模型请求会直连,海外中转站可能就拉不到。</summary>
-    private void UpdateGlobalProxyHint()
-    {
-        if (GlobalProxyHint is null)
-            return;
-
-        GlobalProxyHint.Text = _editingGlobalProxyId.Length == 0
-            ? "直连:模型请求不经过任何代理。海外中转站连不上时,去「代理设置」导入订阅再回来选一条。"
-            : "全局生效;厂商自己选了代理的,以厂商为准。视觉与知识库 Embedding 也跟这个默认。";
     }
 
     private void OnProviderChanged(object sender, SelectionChangedEventArgs e)
@@ -554,37 +541,26 @@ public partial class SettingsWindow : Window
         var supported = SupportsThinking();
         ThinkingCheck.IsEnabled = supported;
         ThinkingLevelBox.IsEnabled = supported && ThinkingCheck.IsChecked == true;
-        ThinkingHint.Text = supported
-            ? "开启后模型先思考再回答,思考过程可在对话面板展开查看。"
-            : "当前模型不支持思考参数,开关已置灰。";
     }
 
     private void OnApprovalModeChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_loading)
             return;
-        UpdateApprovalHint();
     }
-
-    private void UpdateApprovalHint() => ApprovalHint.Text = TagOf(ApprovalBox) switch
-    {
-        "smart" => "只读命令自动放行,写操作需确认。",
-        "auto" => "全部放行;危险命令(删除/重启/格式化等)仍强制确认。",
-        _ => "写操作逐条确认,只读工具放行。",
-    };
 
     private void OnToggleVision(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         var open = VisionPanel.Visibility != Visibility.Visible;
         VisionPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        VisionHeader.Text = open ? "视觉模型(可选,点击收起)" : "视觉模型(可选,点击展开)";
+        VisionHeader.Text = open ? "视觉模型 ▴" : "视觉模型 ▾";
     }
 
     private void OnToggleEmbed(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         var open = EmbedPanel.Visibility != Visibility.Visible;
         EmbedPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        EmbedHeader.Text = open ? "知识库 Embedding(可选,点击收起)" : "知识库 Embedding(可选,点击展开)";
+        EmbedHeader.Text = open ? "知识库 Embedding ▴" : "知识库 Embedding ▾";
     }
 
     private static void SelectByTag(ComboBox combo, string tag)
@@ -633,6 +609,8 @@ public partial class SettingsWindow : Window
     private void BuildSchemeList()
     {
         _schemeItems = TerminalColorScheme.All.Select(s => new SchemeItem(s)).ToList();
+        // 预设在前当快捷设置,最后一张是用户自定义前景/背景色。
+        _schemeItems.Add(new SchemeItem(_prefs));
         SchemeList.ItemsSource = _schemeItems;
         SchemeList.PreviewMouseLeftButtonDown += OnSchemeClicked;
     }
@@ -647,8 +625,17 @@ public partial class SettingsWindow : Window
             return;
 
         // 偏好改了就通知主窗口重画终端 —— 已开的会话不重建,颜色当场变。
-        _prefs.TerminalScheme = item.Scheme.Id;
+        _prefs.TerminalScheme = item.IsCustom ? TerminalColorScheme.CustomId : item.Scheme!.Id;
+        RefreshSchemeItems();
+        SyncColorControls();
+        UpdateFontPreview();
         AppearanceChanged?.Invoke();
+    }
+
+    private void RefreshSchemeItems()
+    {
+        foreach (var item in _schemeItems)
+            item.Refresh();
     }
 
     private void BuildFontList()
@@ -671,6 +658,9 @@ public partial class SettingsWindow : Window
 
         FontSizeSlider.Value = Math.Clamp(_prefs.TerminalFontSize, FontSizeSlider.Minimum, FontSizeSlider.Maximum);
         FontSizeValue.Text = $"{FontSizeSlider.Value:0}";
+        UiFontSizeSlider.Value = Math.Clamp(_prefs.UiFontSize, UiFontSizeSlider.Minimum, UiFontSizeSlider.Maximum);
+        UiFontSizeValue.Text = $"{UiFontSizeSlider.Value:0.#}";
+        SyncColorControls();
         UpdateFontPreview();
     }
 
@@ -686,8 +676,7 @@ public partial class SettingsWindow : Window
             item.Selected = item.Palette.Id == palette.Id;
 
         // 「跟随主题」那项的色样是照当前主题算的,得重算一遍。
-        foreach (var item in _schemeItems)
-            item.Refresh();
+        RefreshSchemeItems();
 
         AppearanceChanged?.Invoke();
         UpdateFontPreview();
@@ -717,16 +706,135 @@ public partial class SettingsWindow : Window
         UpdateFontPreview();
     }
 
-    /// <summary>预览框按当前字体/字号显示,改一个字母就能看出效果。</summary>
+    private void OnUiFontSizeChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_loading)
+            return;
+
+        UiFontSizeValue.Text = $"{e.NewValue:0.#}";
+        _prefs.UiFontSize = e.NewValue;
+        WpfFontScale.Apply(e.NewValue);
+    }
+
+    /// <summary>在色值框里改了合法颜色就切到自定义方案;正在编辑的框不回写,免得光标跳。</summary>
+    private void OnTerminalColorChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_loading || _syncingColors)
+            return;
+
+        var box = (TextBox)sender;
+        if (!TerminalColorScheme.TryParseHex(box.Text, out var rgb))
+            return;
+
+        var isForeground = string.Equals(box.Tag as string, "fg", StringComparison.Ordinal);
+        var (currentFg, currentBg) = EffectiveSchemeColors();
+
+        // 从预设/跟随主题切到自定义时,没改的那一端沿用当前方案的有效色。
+        if (!TerminalColorScheme.IsCustom(_prefs.TerminalScheme))
+        {
+            _prefs.TerminalForeground = TerminalColorScheme.ToHex(currentFg);
+            _prefs.TerminalBackground = TerminalColorScheme.ToHex(currentBg);
+        }
+
+        var hex = TerminalColorScheme.ToHex(rgb);
+        if (isForeground)
+            _prefs.TerminalForeground = hex;
+        else
+            _prefs.TerminalBackground = hex;
+        _prefs.TerminalScheme = TerminalColorScheme.CustomId;
+
+        _syncingColors = true;
+        try
+        {
+            var otherBox = isForeground ? TermBgBox : TermFgBox;
+            otherBox.Text = TerminalColorScheme.ToHex(isForeground ? currentBg : currentFg);
+        }
+        finally
+        {
+            _syncingColors = false;
+        }
+
+        UpdateColorSwatches();
+        RefreshSchemeItems();
+        UpdateFontPreview();
+        AppearanceChanged?.Invoke();
+    }
+
+    /// <summary>把当前方案的有效前景/背景色刷到两个色块和色值框上。</summary>
+    private void SyncColorControls()
+    {
+        _syncingColors = true;
+        try
+        {
+            var (fg, bg) = EffectiveSchemeColors();
+            TermFgBox.Text = TerminalColorScheme.ToHex(fg);
+            TermBgBox.Text = TerminalColorScheme.ToHex(bg);
+            UpdateColorSwatches();
+        }
+        finally
+        {
+            _syncingColors = false;
+        }
+    }
+
+    private void UpdateColorSwatches()
+    {
+        var (fg, bg) = EffectiveSchemeColors();
+        TermFgSwatch.Background = FrozenBrush(fg);
+        TermBgSwatch.Background = FrozenBrush(bg);
+    }
+
+    /// <summary>当前生效的终端前景/背景色:自定义取偏好,预设取方案,跟随主题取主题的终端色。</summary>
+    private (uint Fg, uint Bg) EffectiveSchemeColors() => EffectiveSchemeColors(_prefs);
+
+    private static (uint Fg, uint Bg) EffectiveSchemeColors(AppPreferences prefs)
+    {
+        if (TerminalColorScheme.IsCustom(prefs.TerminalScheme))
+        {
+            var fg = TerminalColorScheme.TryParseHex(prefs.TerminalForeground, out var f) ? f : 0xD3D3D3;
+            var bg = TerminalColorScheme.TryParseHex(prefs.TerminalBackground, out var b) ? b : 0x000000;
+            return (fg, bg);
+        }
+
+        var scheme = TerminalColorScheme.ById(prefs.TerminalScheme);
+        if (!scheme.FollowsTheme)
+            return (scheme.Foreground, scheme.Background);
+
+        var theme = ThemeController.Current;
+        var text = theme.ColorOf("TextBrush") ?? Colors.White;
+        var termBg = theme.ColorOf("TermBgBrush") ?? Colors.Black;
+        return (RgbOf(text), RgbOf(termBg));
+    }
+
+    private static uint RgbOf(Color color) => ((uint)color.R << 16) | ((uint)color.G << 8) | color.B;
+
+    private static bool IsLightColor(uint rgb)
+    {
+        var r = (rgb >> 16) & 0xFF;
+        var g = (rgb >> 8) & 0xFF;
+        var b = rgb & 0xFF;
+        return 0.299 * r + 0.587 * g + 0.114 * b > 140;
+    }
+
+    private static Brush FrozenBrush(uint rgb)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
+        brush.Freeze();
+        return brush;
+    }
+
+    /// <summary>预览框按当前字体/字号/配色显示,改一个字母就能看出效果。</summary>
     private void UpdateFontPreview()
     {
         var family = FontFamilyBox.SelectedItem is FontItem item
             ? item.Family
             : TerminalAppearance.FontFamilies[0];
+        var (fg, bg) = EffectiveSchemeColors();
 
         FontPreview.FontFamily = new FontFamily(family);
         FontPreview.FontSize = Math.Clamp(FontSizeSlider.Value, 9, 28);
-        FontPreview.Foreground = (Brush)FindResource("TextBrush");
+        FontPreview.Foreground = FrozenBrush(fg);
+        FontPreviewBox.Background = FrozenBrush(bg);
     }
 
     // ---- 快捷键页 ----
@@ -734,7 +842,7 @@ public partial class SettingsWindow : Window
     private void BuildShortcutList()
     {
         // 动作清单来自全局登记处。设置页只负责编辑,不认识具体做什么。
-        var items = ShortcutCatalog.All.Select(a => new ShortcutItem(a)).ToList();
+        var items = WpfShortcutCatalog.All.Select(a => new ShortcutItem(a)).ToList();
         ShortcutList.ItemsSource = items;
 
         foreach (var item in items)
@@ -894,10 +1002,6 @@ public partial class SettingsWindow : Window
         _tabAppearanceButton.Tag = index == 0 ? "active" : null;
         _tabShortcutsButton.Tag = index == 1 ? "active" : null;
         _tabModelButton.Tag = index == 2 ? "active" : null;
-
-        HintText.Text = index == 2
-            ? "模型配置在保存后生效。"
-            : "外观与快捷键即时生效,取消可退回。";
     }
 
     // ---- 底部按钮 ----
@@ -906,10 +1010,14 @@ public partial class SettingsWindow : Window
     {
         _prefs.TerminalFontFamily = "";
         _prefs.TerminalFontSize = 13;
+        _prefs.UiFontSize = WpfFontScale.DefaultFontSize;
         _prefs.TerminalScheme = TerminalColorScheme.FollowThemeId;
+        _prefs.TerminalForeground = "#D3D3D3";
+        _prefs.TerminalBackground = "#000000";
         _prefs.Theme = "dark";
         _prefs.Shortcuts.Clear();
 
+        WpfFontScale.Apply(_prefs.UiFontSize);
         ApplyTheme(ThemePalette.ById("dark"));
         SyncAppearanceControls();
         RefreshShortcutItems();
@@ -965,7 +1073,10 @@ public partial class SettingsWindow : Window
     {
         _prefs.TerminalFontFamily = _snapshot.TerminalFontFamily;
         _prefs.TerminalFontSize = _snapshot.TerminalFontSize;
+        _prefs.UiFontSize = _snapshot.UiFontSize;
         _prefs.TerminalScheme = _snapshot.TerminalScheme;
+        _prefs.TerminalForeground = _snapshot.TerminalForeground;
+        _prefs.TerminalBackground = _snapshot.TerminalBackground;
         _prefs.Theme = _snapshot.Theme;
 
         _prefs.Shortcuts.Clear();
@@ -973,6 +1084,7 @@ public partial class SettingsWindow : Window
             _prefs.Shortcuts[key] = value;
 
         ApplyTheme(ThemePalette.ById(_snapshot.Theme));
+        WpfFontScale.Apply(_prefs.UiFontSize);
         SyncAppearanceControls();
         RefreshShortcutItems();
 
@@ -984,7 +1096,10 @@ public partial class SettingsWindow : Window
     {
         TerminalFontFamily = source.TerminalFontFamily,
         TerminalFontSize = source.TerminalFontSize,
+        UiFontSize = source.UiFontSize,
         TerminalScheme = source.TerminalScheme,
+        TerminalForeground = source.TerminalForeground,
+        TerminalBackground = source.TerminalBackground,
         Theme = source.Theme,
         Shortcuts = new Dictionary<string, string>(source.Shortcuts),
     };
@@ -1043,8 +1158,10 @@ public partial class SettingsWindow : Window
     /// </summary>
     private sealed class SchemeItem : System.ComponentModel.INotifyPropertyChanged
     {
-        public TerminalColorScheme Scheme { get; }
-        public string Name => Scheme.Name;
+        public TerminalColorScheme? Scheme { get; }
+        public bool IsCustom { get; }
+        private readonly AppPreferences? _prefs;
+        public string Name => IsCustom ? "自定义" : Scheme!.Name;
 
         private Brush _bg = Brushes.Black;
         private List<Brush> _swatches = new();
@@ -1077,10 +1194,29 @@ public partial class SettingsWindow : Window
             Refresh();
         }
 
+        /// <summary>自定义配色卡片:色样取偏好里的前景/背景色,改色时重算。</summary>
+        public SchemeItem(AppPreferences prefs)
+        {
+            _prefs = prefs;
+            IsCustom = true;
+        }
+
         /// <summary>重算色样。固定方案只算一次,「跟随主题」要跟着主题变。</summary>
         public void Refresh()
         {
-            if (Scheme.FollowsTheme)
+            if (IsCustom)
+            {
+                var (_, bg) = EffectiveSchemeColors(_prefs!);
+                Bg = Frozen(bg);
+                var palette = IsLightColor(bg)
+                    ? TerminalControl.BuildLightAnsiPalette()
+                    : TerminalControl.BuildDefaultAnsiPalette();
+                Swatches = palette.Select(Frozen).ToList();
+                return;
+            }
+
+            var scheme = Scheme!;
+            if (scheme.FollowsTheme)
             {
                 var theme = ThemeController.Current;
                 Bg = Frozen(theme.ColorOf("TermBgBrush") ?? Colors.Black);
@@ -1088,8 +1224,8 @@ public partial class SettingsWindow : Window
                 return;
             }
 
-            Bg = Frozen(Scheme.Background);
-            Swatches = Scheme.Ansi.ToArray().Select(Frozen).ToList();
+            Bg = Frozen(scheme.Background);
+            Swatches = scheme.Ansi.ToArray().Select(Frozen).ToList();
         }
 
         private static Brush Frozen(uint rgb) =>

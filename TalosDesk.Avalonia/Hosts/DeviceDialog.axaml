@@ -1,0 +1,125 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctrl="clr-namespace:TalosDesk.Controls"
+        x:Class="TalosDesk.Hosts.DeviceDialog"
+        x:CompileBindings="False"
+        Title="新建设备"
+        Width="430"
+        SizeToContent="Height"
+        Icon="/Assets/TalosDesk.ico"
+        WindowStartupLocation="CenterOwner"
+        CanResize="False"
+        Background="{DynamicResource BgBrush}"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="40"
+        WindowDecorations="BorderOnly">
+
+  <!-- 单层外壳:自绘标题栏 + 内容。 -->
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+
+    <ctrl:ChromeBar Grid.Row="0" ShowMaximize="False" />
+
+    <StackPanel Grid.Row="1" Margin="20,18,20,16">
+      <TextBlock Text="名称" Foreground="{DynamicResource TextDimBrush}"
+                 FontSize="10.5" Margin="0,0,0,6" />
+      <TextBox x:Name="NameBox" Classes="field" />
+
+      <TextBlock Text="协议" Foreground="{DynamicResource TextDimBrush}"
+                 FontSize="10.5" Margin="0,14,0,6" />
+      <StackPanel Orientation="Horizontal">
+        <Button x:Name="ProtoSsh" Classes="viewTab" Content="SSH" Click="OnPickSsh" Tag="active" />
+        <Button x:Name="ProtoTelnet" Classes="viewTab" Content="Telnet" Click="OnPickTelnet" />
+        <Button x:Name="ProtoSerial" Classes="viewTab" Content="串口" Click="OnPickSerial" />
+        <Button x:Name="ProtoVnc" Classes="viewTab" Content="VNC" Click="OnPickVnc" />
+        <Button x:Name="ProtoRdp" Classes="viewTab" Content="RDP" Click="OnPickRdp" />
+      </StackPanel>
+
+      <Grid Margin="0,14,0,0">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="96" />
+        </Grid.ColumnDefinitions>
+
+        <StackPanel>
+          <TextBlock x:Name="HostLabel" Text="主机" Foreground="{DynamicResource TextDimBrush}"
+                     FontSize="10.5" Margin="0,0,0,6" />
+          <TextBox x:Name="HostBox" Classes="field" />
+        </StackPanel>
+
+        <StackPanel x:Name="PortPanel" Grid.Column="1" Margin="10,0,0,0">
+          <TextBlock Text="端口" Foreground="{DynamicResource TextDimBrush}"
+                     FontSize="10.5" Margin="0,0,0,6" />
+          <TextBox x:Name="PortBox" Classes="field" Text="22" />
+        </StackPanel>
+
+        <StackPanel x:Name="BaudPanel" Grid.Column="1" Margin="10,0,0,0" IsVisible="False">
+          <TextBlock Text="波特率" Foreground="{DynamicResource TextDimBrush}"
+                     FontSize="10.5" Margin="0,0,0,6" />
+          <TextBox x:Name="BaudBox" Classes="field" Text="9600" />
+        </StackPanel>
+      </Grid>
+
+      <!-- 串口模式下把本机能看到的口列出来,点一下填进口名。 -->
+      <WrapPanel x:Name="SerialListPanel" Margin="0,8,0,0" IsVisible="False" />
+
+      <StackPanel x:Name="UserPanel">
+        <TextBlock Text="用户名" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,14,0,6" />
+        <TextBox x:Name="UserBox" Classes="field" />
+      </StackPanel>
+
+      <!-- 分组与备注都不在这里填:归组在左侧树的分组区。编辑时原有分组/备注照旧保留。 -->
+      <StackPanel x:Name="SecretPanel">
+        <TextBlock x:Name="SecretLabel" Text="密码" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,14,0,6" />
+        <TextBox x:Name="PasswordBox" Classes="field password" />
+
+        <CheckBox x:Name="RememberBox" Content="记住密码" Classes="checkItem"
+                  Margin="0,14,0,0" />
+      </StackPanel>
+
+      <StackPanel x:Name="VerifyPanel">
+        <TextBlock Text="私钥" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,14,0,6" />
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="70" />
+            <ColumnDefinition Width="74" />
+          </Grid.ColumnDefinitions>
+          <TextBox x:Name="KeyBox" Classes="field" />
+          <Button Grid.Column="1" Classes="outline" Content="浏览"
+                  Margin="8,0,0,0" Click="OnBrowseKey" />
+          <Button Grid.Column="2" Classes="outline" Content="密钥库"
+                  Margin="6,0,0,0" Click="OnPickFromKeyStore" />
+        </Grid>
+
+        <TextBlock Text="私钥口令" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,12,0,6" />
+        <TextBox x:Name="KeyPassphraseBox" Classes="field password" />
+        <CheckBox x:Name="RememberKeyPassphraseBox" Content="记住私钥口令"
+                  Classes="checkItem" Margin="0,10,0,0" />
+
+        <TextBlock Text="经由代理" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,14,0,6" />
+        <Button x:Name="ProxyButton" Classes="outline" Height="26"
+                HorizontalContentAlignment="Left" HorizontalAlignment="Stretch"
+                Click="OnPickProxy" Content="直连" />
+      </StackPanel>
+
+      <!-- 【★ 保存并连接】主按钮一步到位,刚填的密码直接用于本次连接;「保存」留给只想先攒清单的人。 -->
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+        <Button Classes="dialog" Content="取消" Click="OnCancel" Margin="0,0,6,0" />
+        <Button Classes="dialog" Content="保存" Click="OnSave" Margin="0,0,6,0" />
+        <Button Classes="primary" Content="保存并连接" Click="OnSaveAndConnect" />
+      </StackPanel>
+    </StackPanel>
+
+    <!-- 自绘下拉菜单(密钥库 / 代理)挂在这里。 -->
+    <Panel x:Name="PopupHost" Grid.RowSpan="2" IsHitTestVisible="False" />
+  </Grid>
+</Window>

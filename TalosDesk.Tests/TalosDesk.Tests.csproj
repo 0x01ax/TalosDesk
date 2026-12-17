@@ -22,12 +22,12 @@
 
   <!--
     【注意:这里不启用 CsWin32】测试工程通过 ProjectReference 引用主工程,
-    主工程生成的 Windows.Win32.* 互操作类型是 internal 的,
-    而主工程有 <InternalsVisibleTo Include="TalosDesk.Tests" />,
-    所以测试代码直接用主工程那一份即可。
+    Windows.Win32.* 互操作类型全部由 Platform.Windows 工程生成,
+    它是 internal 的,且有 <InternalsVisibleTo Include="TalosDesk.Tests" />,
+    所以测试代码直接用那一份即可。
 
-    两边都生成会出现同名的 PInvoke 类冲突(CS0436)——
-    主工程生成的那些类型本来就被测试工程看得见,没必要再生成一份。
+    再生成一份会出现同名的 PInvoke 类冲突(CS0436/CS0433)——
+    平台工程生成的那些类型本来就被测试工程看得见,没必要再生成一份。
   -->
   <PropertyGroup>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -36,6 +36,14 @@
   <ItemGroup>
     <!-- 引用的是 WinExe 主工程:测试要碰 Ssh/VtScreen/Store 这些内部实现,链接源文件只会带来两套编译 -->
     <ProjectReference Include="..\TalosDesk.csproj" />
+    <!--
+      Avalonia 壳新主线:只给纯逻辑测试用(键位解析等)。
+      RootNamespace 与 WPF 壳同为 TalosDesk,两边有同名类型(ThemePalette/MainWindow 等),
+      所以挂别名 avalonia,测试文件写 extern alias avalonia; 后用 avalonia::TalosDesk.XXX 调用。
+    -->
+    <ProjectReference Include="..\TalosDesk.Avalonia\TalosDesk.Avalonia.csproj">
+      <Aliases>avalonia</Aliases>
+    </ProjectReference>
   </ItemGroup>
 
   <!--

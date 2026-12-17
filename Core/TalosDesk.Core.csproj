@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>TalosDesk.Core</AssemblyName>
+    <RootNamespace>TalosDesk</RootNamespace>
+    <!-- 跨平台协议层:不引用 WPF / Windows SDK / CsWin32,只依赖 BCL 与少数纯托管包。
+         平台能力一律经 Platform/PlatformServices 抽象注入,由壳工程注册实现。 -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <PackageReference Include="System.IO.Ports" Version="10.0.14" />
+    <!-- 知识库 PDF 文本提取(Apache-2.0)。扫描版无文本层时明确提示,不做 OCR。 -->
+    <PackageReference Include="PdfPig" Version="0.1.9" />
+  </ItemGroup>
+
+  <!-- 主机导入(各家客户端配置解析)无界面依赖,两套壳共用同一份源码 -->
+  <ItemGroup>
+    <Compile Include="..\Hosts\HostImport.cs" Link="Hosts\HostImport.cs" />
+  </ItemGroup>
+
+  <!-- 壳工程与测试/探针直接使用 Core 的内部协议类型(与主工程此前的可见性保持一致) -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="TalosDesk" />
+    <!-- Avalonia 壳:直接使用 Core 内部类型(AppLog 等) -->
+    <InternalsVisibleTo Include="TalosDesk.Avalonia" />
+    <!-- Windows 平台实现:Media Foundation 解码器直接用作 Core 的内部码流类型(H264Bitstream/H264Nal) -->
+    <InternalsVisibleTo Include="TalosDesk.Platform.Windows" />
+    <InternalsVisibleTo Include="TalosDesk.Tests" />
+    <InternalsVisibleTo Include="rdpcheck" />
+    <InternalsVisibleTo Include="sshprobe" />
+    <InternalsVisibleTo Include="subprobe" />
+  </ItemGroup>
+
+</Project>

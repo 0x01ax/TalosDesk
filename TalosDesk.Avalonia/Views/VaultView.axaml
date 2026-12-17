@@ -1,0 +1,42 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="TalosDesk.Views.VaultView"
+             x:CompileBindings="False"
+             FontFamily="{DynamicResource UiFont}">
+
+  <!--
+      工作区:纯内容区 —— 工具栏 + 页面 + (预留)二级标签条与整页宿主。
+      布局对齐 WPF 壳 Views/VaultView.xaml;页面切换由外部调 ShowSection。
+  -->
+  <Grid Background="{DynamicResource BgBrush}">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="54" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+
+    <Border Grid.Row="0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+      <Grid x:Name="ToolbarHost" Margin="18,0" />
+    </Border>
+
+    <Grid Grid.Row="1">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="*" />
+      </Grid.RowDefinitions>
+
+      <StackPanel x:Name="PageTabsHost" Grid.Row="0" Margin="18,14,18,0"
+                  IsVisible="False" />
+
+      <Grid Grid.Row="1">
+        <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+          <StackPanel x:Name="PageHost" Margin="18,16,18,24" />
+        </ScrollViewer>
+
+        <Grid x:Name="PageFillHost" IsVisible="False" />
+      </Grid>
+    </Grid>
+
+    <Panel x:Name="PopupHost" Grid.RowSpan="2" />
+  </Grid>
+</UserControl>

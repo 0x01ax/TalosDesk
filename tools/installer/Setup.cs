@@ -19,7 +19,7 @@ internal static class Setup
     private const string AppName = "Talos Desk";
     private const string Version = "__VERSION__";
     private const string PayloadMark = "TALOSDESKPAYLOAD";
-    private const string ExeName = "TalosDesk.exe";
+    private const string ExeName = "__EXENAME__";
     private const string UninstallName = "uninstall.cmd";
 
     private static readonly string InstallDir = Path.Combine(
@@ -168,16 +168,20 @@ internal static class Setup
 
     private static void StopRunning()
     {
-        foreach (var process in Process.GetProcessesByName("TalosDesk"))
+        // 新旧壳进程名不同(旧 WPF 为 TalosDesk,现在为 TalosDesk.Avalonia),一并收掉
+        foreach (var name in new[] { "TalosDesk", "TalosDesk.Avalonia" })
         {
-            try
+            foreach (var process in Process.GetProcessesByName(name))
             {
-                process.Kill();
-                process.WaitForExit(5000);
-            }
-            catch (Exception)
-            {
-                // 进程可能已经退出,或者不是我们能动的那一个
+                try
+                {
+                    process.Kill();
+                    process.WaitForExit(5000);
+                }
+                catch (Exception)
+                {
+                    // 进程可能已经退出,或者不是我们能动的那一个
+                }
             }
         }
     }

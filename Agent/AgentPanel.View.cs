@@ -29,7 +29,7 @@ public partial class AgentPanel : UserControl
         {
             ActionButton.IsEnabled = true;
             ActionButton.Content = "■";
-            ActionButton.ToolTip = "取消读取附件";
+            ActionButton.ToolTip = "取消";
             ActionButton.SetResourceReference(Control.BackgroundProperty, "LineStrongBrush");
             return;
         }
@@ -54,7 +54,7 @@ public partial class AgentPanel : UserControl
         if (Input.Text.Trim().Length > 0)
         {
             ActionButton.Content = "↪";
-            ActionButton.ToolTip = "加入排队:本轮结束后自动发送";
+            ActionButton.ToolTip = "加入排队";
             ActionButton.SetResourceReference(Control.BackgroundProperty, "AccentFillBrush");
             return;
         }
@@ -103,12 +103,12 @@ public partial class AgentPanel : UserControl
         grid.Children.Add(summary);
 
         // 编辑/插队/删除三个引导按钮:插队是排到队首,等当前这轮跑完第一个发。
-        var edit = MakeQueueButton("\uE70F", "编辑:回填到输入框", OnQueueEditClick, index);
+        var edit = MakeQueueButton("\uE70F", "编辑", OnQueueEditClick, index);
         Grid.SetColumn(edit, 1);
         grid.Children.Add(edit);
 
         var send = MakeQueueButton("\uE74A",
-            index == 0 ? "队首:当前轮结束后第一个发送" : "插队:提到队首,当前轮结束后第一个发送",
+            index == 0 ? "发送" : "提到队首",
             OnQueueSendFirst, index);
         Grid.SetColumn(send, 2);
         grid.Children.Add(send);
@@ -126,7 +126,6 @@ public partial class AgentPanel : UserControl
             Margin = new Thickness(0, 0, 0, 4),
             Cursor = Cursors.Hand,
             Tag = index,
-            ToolTip = "点击回填到输入框编辑",
         };
         row.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
         row.MouseLeftButtonUp += OnQueueEdit;

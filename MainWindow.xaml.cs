@@ -156,6 +156,11 @@ public partial class MainWindow : Window
         // 界面偏好要早于界面创建:主题决定颜色,字号决定终端格子大小。
         AppPreferences.Load();
 
+        // 界面字号全局缩放:先装钩子再建界面,主窗口自己也直接挂上扫描。
+        WpfFontScale.Install();
+        WpfFontScale.Apply(AppPreferences.Instance.UiFontSize);
+        WpfFontScale.Attach(this);
+
         // 自定义远程组合键(内置之外的那些)从 remote-keys.json 读回来。
         RemoteKeys.Load();
 
@@ -710,7 +715,7 @@ public partial class MainWindow : Window
     private bool CloseAgentSession(HostSession session)
     {
         var tab = _tabs.FirstOrDefault(t => !_detached.ContainsKey(t)
-            && (session.Terminal is not null && t.Panes.Contains(session.Terminal)
+            && (session.Terminal is TerminalPane terminal && t.Panes.Contains(terminal)
                 || session.Remote is not null && ReferenceEquals(t.Remote, session.Remote)));
         if (tab is null)
             return false;
@@ -726,7 +731,7 @@ public partial class MainWindow : Window
     private bool FocusAgentSession(HostSession session)
     {
         var tab = _tabs.FirstOrDefault(t => !_detached.ContainsKey(t)
-            && (session.Terminal is not null && t.Panes.Contains(session.Terminal)
+            && (session.Terminal is TerminalPane terminal && t.Panes.Contains(terminal)
                 || session.Remote is not null && ReferenceEquals(t.Remote, session.Remote)));
         if (tab is null)
             return false;
@@ -841,7 +846,15 @@ public partial class MainWindow : Window
             return;
         }
 
-        Clipboard.SetText(text);
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch
+        {
+            Notify("剪贴板被占用", null, ToastKind.Info);
+            return;
+        }
         Notify("已复制", $"{text.Length} 个字符", ToastKind.Success);
     }
 
@@ -866,7 +879,7 @@ public partial class MainWindow : Window
     /// <summary>快捷键一览。</summary>
     private void ShowShortcutsDialog()
     {
-        var text = string.Join(Environment.NewLine, ShortcutCatalog.All
+        var text = string.Join(Environment.NewLine, WpfShortcutCatalog.All
             .OrderBy(a => a.Category)
             .ThenBy(a => a.Name)
             .Select(a => $"{a.Category} · {a.Name}    {a.DefaultGesture}"));
@@ -1207,13 +1220,13 @@ public partial class MainWindow : Window
             ToolTip = label,
         };
         if (dropdown)
-            button.Width = 34;
+            button.Width = 40;
 
         var icon = new System.Windows.Shapes.Path
         {
             Style = (Style)FindResource("GlyphFit"),
-            Width = 14,
-            Height = 14,
+            Width = 17,
+            Height = 17,
             // 【必须显式置空 Fill】Path 的 Fill 默认是黑色,
             // 封闭几何不置空就会被填成黑块(之前踩过这个坑)。
             Fill = Brushes.Transparent,
@@ -1231,8 +1244,8 @@ public partial class MainWindow : Window
             var chevron = new System.Windows.Shapes.Path
             {
                 Style = (Style)FindResource("GlyphFit"),
-                Width = 8,
-                Height = 8,
+                Width = 10,
+                Height = 10,
                 Margin = new Thickness(1, 2, 0, 0),
                 Fill = Brushes.Transparent,
             };
@@ -1262,8 +1275,8 @@ public partial class MainWindow : Window
         ToolBarHost.Children.Add(new Border
         {
             Style = (Style)FindResource("ToolDivider"),
-            Margin = new Thickness(6, 0, 6, 0),
-            Height = 15,
+            Margin = new Thickness(7, 0, 7, 0),
+            Height = 16,
             VerticalAlignment = VerticalAlignment.Center,
         });
     }
@@ -1280,15 +1293,15 @@ public partial class MainWindow : Window
         var button = new Button
         {
             Style = (Style)FindResource("ToolbarIcon"),
-            Width = 34,
+            Width = 36,
         };
         AutomationProperties.SetName(button, "远程按键");
 
         var keyboard = new System.Windows.Shapes.Path
         {
             Style = (Style)FindResource("GlyphFit"),
-            Width = 14,
-            Height = 14,
+            Width = 15,
+            Height = 15,
             Fill = Brushes.Transparent,
         };
         keyboard.SetResourceReference(System.Windows.Shapes.Path.DataProperty, "IconCad");
@@ -1298,8 +1311,8 @@ public partial class MainWindow : Window
         var chevron = new System.Windows.Shapes.Path
         {
             Style = (Style)FindResource("GlyphFit"),
-            Width = 8,
-            Height = 8,
+            Width = 9,
+            Height = 9,
             Margin = new Thickness(1, 2, 0, 0),
             Fill = Brushes.Transparent,
         };
@@ -1573,7 +1586,7 @@ public partial class MainWindow : Window
 
         void Bind(string actionId, Action action)
         {
-            var catalog = ShortcutCatalog.Find(actionId);
+            var catalog = WpfShortcutCatalog.Find(actionId);
             if (catalog is null)
                 return;
 
@@ -1617,13 +1630,34 @@ public partial class MainWindow : Window
             or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin)
             return;
 
+        // Ctrl+Shift+C / Ctrl+Shift+V:全局复制/粘贴。焦点在文本框里时交给它自己处理,
+        // 否则走当前终端 —— 菜单「编辑」里标的提示就是这两个键。
+        var heldMods = Keyboard.Modifiers | KeyboardGrab.HeldModifiers;
+        if (heldMods == (ModifierKeys.Control | ModifierKeys.Shift)
+            && Keyboard.FocusedElement is not System.Windows.Controls.Primitives.TextBoxBase
+            && Keyboard.FocusedElement is not System.Windows.Controls.PasswordBox)
+        {
+            if (e.Key == Key.C)
+            {
+                CopyFromTerminal();
+                e.Handled = true;
+                return;
+            }
+            if (e.Key == Key.V)
+            {
+                PasteToTerminal();
+                e.Handled = true;
+                return;
+            }
+        }
+
         if (!_shortcutMap.TryGetValue(e.Key, out var list))
             return;
 
         // 修饰键要**完全一致**:Ctrl+1 在 Shift 也按着的时候不该触发。
         // 远程窗格被键盘托管时物理修饰键按下被钩子吞了,Keyboard.Modifiers 看不到,
         // 拿钩子记的 HeldModifiers 补(未接管时它返回 None,不影响原逻辑)。
-        var held = Keyboard.Modifiers | KeyboardGrab.HeldModifiers;
+        var held = heldMods;
         foreach (var (mods, action) in list)
         {
             if (mods != held)
@@ -1657,11 +1691,11 @@ public partial class MainWindow : Window
                  {
                      ("term.copy", TerminalControl.TerminalShortcut.Copy),
                      ("term.paste", TerminalControl.TerminalShortcut.Paste),
-                     ("term.search", TerminalControl.TerminalShortcut.Search),
+                     ("pane.search", TerminalControl.TerminalShortcut.Search),
                      ("term.clear", TerminalControl.TerminalShortcut.Clear),
                  })
         {
-            var catalog = ShortcutCatalog.Find(actionId);
+            var catalog = WpfShortcutCatalog.Find(actionId);
             if (catalog is null)
                 continue;
 

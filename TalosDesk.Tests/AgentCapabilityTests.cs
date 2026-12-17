@@ -127,12 +127,78 @@ public class AgentCapabilityTests
         Assert.Equal(3389, HostTools.PickPort(3389, 3389, 3389, null));
     }
 
+    // ---- 终端按键编码 ----
+
+    [Theory]
+    [InlineData("enter", "\r")]
+    [InlineData("Return", "\r")]
+    [InlineData("tab", "\t")]
+    [InlineData("esc", "\x1b")]
+    [InlineData("space", " ")]
+    [InlineData("backspace", "\x7f")]
+    [InlineData("ctrl+c", "\x03")]
+    [InlineData("ctrl+d", "\x04")]
+    [InlineData("up", "\x1b[A")]
+    [InlineData("pagedown", "\x1b[6~")]
+    public void EncodeKeyMapsKnownNames(string key, string expected)
+    {
+        Assert.Equal(expected, TerminalTools.EncodeKey(key));
+        Assert.Equal(expected, TerminalTools.EncodeKey("  " + key.ToUpperInvariant() + "  "));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("f1")]
+    [InlineData("ctrl+shift+x")]
+    [InlineData("rm -rf /")]
+    public void EncodeKeyRejectsUnknownKeys(string? key)
+    {
+        // 认不得的键宁可拒了也不乱发字节。
+        Assert.Null(TerminalTools.EncodeKey(key));
+    }
+
+    // ---- 代理清单摘要 ----
+
+    [Fact]
+    public void ListProxiesSummarizesWithoutSecret()
+    {
+        var proxies = new[]
+        {
+            new ProxyRecord { Id = "p1", Name = "公司 SOCKS", Kind = ProxyKind.Socks5, Host = "10.0.0.5", Port = 1080 },
+            new ProxyRecord { Id = "p2", Kind = ProxyKind.Http, Host = "proxy.lab", Port = 8080, PasswordCipher = "密文不该出现" },
+        };
+
+        var text = HostTools.ListProxies(proxies, null);
+        Assert.Contains("p1 | SOCKS5 | 公司 SOCKS | 10.0.0.5:1080", text);
+        Assert.Contains("p2 | HTTP 代理 | HTTP 代理 proxy.lab:8080 | proxy.lab:8080", text);
+        Assert.DoesNotContain("密文", text);
+    }
+
+    [Fact]
+    public void ListProxiesFiltersAndReportsEmpty()
+    {
+        var proxies = new[]
+        {
+            new ProxyRecord { Id = "p1", Name = "公司 SOCKS", Kind = ProxyKind.Socks5, Host = "10.0.0.5", Port = 1080 },
+            new ProxyRecord { Id = "p2", Name = "机场节点", Kind = ProxyKind.Tunnel },
+        };
+
+        var filtered = HostTools.ListProxies(proxies, "socks");
+        Assert.Contains("p1", filtered);
+        Assert.DoesNotContain("p2", filtered);
+
+        Assert.Contains("没有匹配", HostTools.ListProxies(proxies, "不存在的"));
+        Assert.Contains("空", HostTools.ListProxies(Array.Empty<ProxyRecord>(), null));
+    }
+
     // ---- 新工具的审批口径 ----
 
     [Theory]
     [InlineData("list_hosts")]
     [InlineData("get_host")]
     [InlineData("list_forwards")]
+    [InlineData("list_proxies")]
     [InlineData("get_clipboard")]
     [InlineData("read_app_log")]
     [InlineData("app_info")]
@@ -152,6 +218,7 @@ public class AgentCapabilityTests
     [InlineData("remote_set_clipboard")]
     [InlineData("save_host")]
     [InlineData("add_forward")]
+    [InlineData("send_terminal_keys")]
     public void NewLightTouchToolsPassSmart(string tool)
     {
         // 切前台/滚轮/拖拽/起隧道/剪贴板/存主机/加转发:看得见、可逆或走应用凭据框,智能档不逐条问。

@@ -4,7 +4,9 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Shapes;
+using System.Windows.Shell;
 namespace TalosDesk.Chrome;
 
 /// <summary>
@@ -78,9 +80,12 @@ public partial class MenuBar : UserControl
             var button = new Button
             {
                 Style = (Style)FindResource("MenuBarItem"),
-                Content = new TextBlock { Text = menu.Header, FontSize = 12 },
+                Content = new TextBlock { Text = menu.Header, FontSize = 14, FontWeight = FontWeights.Medium },
                 Tag = "closed",
             };
+
+            // 菜单栏在标题栏行里,属于非客户区 —— 不标这一句点击会被当成拖窗。
+            WindowChrome.SetIsHitTestVisibleInChrome(button, true);
 
             AutomationProperties.SetName(button, menu.Header);
 
@@ -114,6 +119,9 @@ public partial class MenuBar : UserControl
             Child = panel,
             PlacementTarget = button,
             Placement = PlacementMode.Bottom,
+            // 面板外面留了一圈给阴影的透明边,往左上偏回去让菜单贴着按钮下方。
+            VerticalOffset = -6,
+            HorizontalOffset = -10,
             AllowsTransparency = true,
             PopupAnimation = PopupAnimation.Fade,
             // 点外面自动收回去。Popup 默认 StaysOpen=true,不设这个
@@ -152,8 +160,8 @@ public partial class MenuBar : UserControl
         }
     }
 
-    /// <summary>造出下拉面板:一块圆角描边的底,里面一行行菜单项。</summary>
-    private Border BuildPanel(TopMenu menu)
+    /// <summary>造出下拉面板:macOS Big Sur 式毛玻璃圆角浮层,里面一行行菜单项。</summary>
+    private FrameworkElement BuildPanel(TopMenu menu)
     {
         var stack = new StackPanel { Orientation = Orientation.Vertical };
 
@@ -161,9 +169,10 @@ public partial class MenuBar : UserControl
         {
             if (entry.Header.Length == 0)
             {
-                stack.Children.Add(new Separator
+                stack.Children.Add(new Border
                 {
-                    Margin = new Thickness(6, 2, 6, 2),
+                    Height = 1,
+                    Margin = new Thickness(10, 5, 10, 5),
                     Background = (Brush)FindResource("LineBrush"),
                 });
                 continue;
@@ -172,44 +181,65 @@ public partial class MenuBar : UserControl
             stack.Children.Add(BuildEntry(entry));
         }
 
-        var border = new Border
+        var panel = new Border
         {
-            Background = (Brush)FindResource("BgElevBrush"),
-            BorderBrush = (Brush)FindResource("LineStrongBrush"),
+            Background = (Brush)FindResource("MenuGlassBrush"),
+            BorderBrush = (Brush)FindResource("MenuGlassBorderBrush"),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(0),
-            Padding = new Thickness(2),
-            MinWidth = 168,
-            MaxHeight = 460,
-            Child = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = stack },
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(6),
+            MinWidth = 244,
+            MaxHeight = 480,
+            Child = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = stack,
+            },
+            Effect = new DropShadowEffect
+            {
+                BlurRadius = 26,
+                ShadowDepth = 8,
+                Direction = 270,
+                Opacity = 0.32,
+                Color = Colors.Black,
+            },
         };
 
-        return border;
+        // 留出投影空间,不然 Popup 会按内容裁剪画布把阴影切掉。
+        return new Border
+        {
+            Background = Brushes.Transparent,
+            Padding = new Thickness(12),
+            Child = panel,
+        };
     }
 
     /// <summary>一个菜单项:文字 + 右侧快捷键提示 + 勾选时左边一个小勾。</summary>
     private Border BuildEntry(Entry entry)
     {
-        var grid = new Grid { Margin = new Thickness(2, 1, 2, 1) };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         // 勾选框:勾选项才有。没勾的位置留空,免得文字左边缘忽左忽右。
+        Path? tick = null;
         if (entry.IsCheckable)
         {
-            var tick = new Path
+            tick = new Path
             {
                 Style = (Style)FindResource("GlyphFit"),
                 Width = 12,
                 Height = 12,
                 // 勾的形状只有这一处用,不值得单独进主题资源。
                 Data = Geometry.Parse("M 2.5,6 L 5.5,9 L 10,3"),
-                Stroke = (Brush)FindResource("AccentBrush"),
                 // Path 默认 Fill 是黑的,闭合路径不置空就变成一个黑块。
                 Fill = Brushes.Transparent,
+                VerticalAlignment = VerticalAlignment.Center,
                 Visibility = entry.IsChecked ? Visibility.Visible : Visibility.Collapsed,
             };
+            tick.SetResourceReference(Shape.StrokeProperty, "TextBrush");
             Grid.SetColumn(tick, 0);
             grid.Children.Add(tick);
         }
@@ -217,20 +247,21 @@ public partial class MenuBar : UserControl
         var text = new TextBlock
         {
             Text = entry.Header,
-            FontSize = 12,
+            FontSize = 14.5,
             VerticalAlignment = VerticalAlignment.Center,
         };
         text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
         Grid.SetColumn(text, 1);
         grid.Children.Add(text);
 
+        TextBlock? hint = null;
         if (!string.IsNullOrEmpty(entry.Hint))
         {
-            var hint = new TextBlock
+            hint = new TextBlock
             {
                 Text = entry.Hint,
-                FontSize = 11,
-                Margin = new Thickness(14, 0, 4, 0),
+                FontSize = 12.5,
+                Margin = new Thickness(24, 0, 2, 0),
                 VerticalAlignment = VerticalAlignment.Center,
             };
             hint.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
@@ -241,8 +272,9 @@ public partial class MenuBar : UserControl
         var border = new Border
         {
             Background = Brushes.Transparent,
-            CornerRadius = new CornerRadius(0),
-            Padding = new Thickness(4, 3, 4, 3),
+            CornerRadius = new CornerRadius(7),
+            Margin = new Thickness(0, 1, 0, 1),
+            Padding = new Thickness(9, 8, 10, 8),
             Child = grid,
             Cursor = Cursors.Hand,
         };
@@ -253,16 +285,20 @@ public partial class MenuBar : UserControl
             entry.Action?.Invoke();
         };
 
-        // 悬停高亮。
+        // 悬停:macOS 蓝底白字,提示文字与勾一起反白。
         border.MouseEnter += (_, _) =>
         {
-            border.Background = (Brush)FindResource("HoverFillBrush");
-            text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            border.Background = (Brush)FindResource("AccentBrush");
+            text.SetResourceReference(TextBlock.ForegroundProperty, "OnAccentBrush");
+            hint?.SetResourceReference(TextBlock.ForegroundProperty, "OnAccentBrush");
+            tick?.SetResourceReference(Shape.StrokeProperty, "OnAccentBrush");
         };
         border.MouseLeave += (_, _) =>
         {
             border.Background = Brushes.Transparent;
             text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            hint?.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+            tick?.SetResourceReference(Shape.StrokeProperty, "TextBrush");
         };
 
         return border;

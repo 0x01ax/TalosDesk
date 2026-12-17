@@ -1,0 +1,259 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="TalosDesk.MainWindow"
+        x:CompileBindings="False"
+        Title="Talos Desk"
+        Width="1280" Height="800"
+        MinWidth="1024" MinHeight="600"
+        WindowStartupLocation="CenterScreen"
+        Icon="/Assets/TalosDesk.ico"
+        Background="{DynamicResource WindowBackdropBrush}"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="27"
+        WindowDecorations="BorderOnly">
+
+  <!--
+    纵向四行:顶栏(品牌/菜单/顶栏工具/窗口按钮) / 工具栏 / 主区(左栏+内容+助手) / 状态栏。
+    布局与配色对齐 WPF 壳 MainWindow.xaml;尚未迁移的入口一律禁用。
+  -->
+  <Grid x:Name="MainGrid">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="27" />
+      <!-- 工具栏行按内容报高:整条收起时行也跟着变 0,不留一条空带。 -->
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+      <RowDefinition Height="21" />
+    </Grid.RowDefinitions>
+
+    <!-- 第 0 行:菜单栏 + 标题栏合一 -->
+    <Border Grid.Row="0" Background="{DynamicResource MenuBarBrush}"
+            PointerPressed="OnTopBarPointerPressed">
+      <Grid>
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+
+        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center"
+                    Margin="9,0,8,0">
+          <Border Classes="brandTile">
+            <Path Data="{StaticResource IconBrand}"
+                  Fill="Transparent"
+                  Stroke="{DynamicResource TextBrush}" StrokeThickness="1.5"
+                  StrokeLineCap="Round" StrokeJoin="Round"
+                  Stretch="Uniform" Width="10" Height="10"
+                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+          </Border>
+          <TextBlock Text="TALOS" Foreground="{DynamicResource TextBrush}"
+                     FontSize="10.5" FontWeight="SemiBold" Margin="10,0,0,0"
+                     VerticalAlignment="Center" />
+          <TextBlock Text="DESK" Foreground="{DynamicResource TextDimBrush}"
+                     FontSize="9.5" FontWeight="SemiBold" Margin="4,0,0,0"
+                     VerticalAlignment="Center" />
+        </StackPanel>
+
+        <StackPanel Grid.Column="1" x:Name="MenuBarHost" Orientation="Horizontal"
+                    VerticalAlignment="Center" Margin="2,0,0,0" />
+
+        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+          <!-- 菜单栏收起时才露出来的「菜单」键:一键叫回来,不让开关成为单向门。 -->
+          <Button x:Name="MenuFallbackButton" Classes="topTool" IsVisible="False"
+                  ToolTip.Tip="显示菜单栏">
+            <Path Classes="glyph glyphFit" Width="12" Height="12" Fill="Transparent"
+                  Stroke="{Binding $parent[Button].Foreground}"
+                  Data="{StaticResource IconMenu}" />
+          </Button>
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,4,0">
+            <Button x:Name="SplitButton" Classes="topTool" Click="OnSplit" ToolTip.Tip="左右分屏">
+              <Path Classes="glyph glyphFit" Width="12" Height="12" Fill="Transparent"
+                    Stroke="{Binding $parent[Button].Foreground}"
+                    Data="{StaticResource IconSplitH}" />
+            </Button>
+            <Button Classes="topTool" Click="OnOpenSettings" ToolTip.Tip="设置">
+              <Path Classes="glyph glyphFit" Width="12" Height="12" Fill="Transparent"
+                    Stroke="{Binding $parent[Button].Foreground}"
+                    Data="{StaticResource IconSliders}" />
+            </Button>
+            <Button x:Name="AgentToggleButton" Classes="topTool" ToolTip.Tip="大模型助手">
+              <Path Classes="glyph glyphFit" Width="12" Height="12" Fill="Transparent"
+                    Stroke="{Binding $parent[Button].Foreground}"
+                    Data="{StaticResource IconBolt}" />
+            </Button>
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal">
+            <Button x:Name="MinimizeButton" Classes="caption" Click="OnMinimizeWindow" ToolTip.Tip="最小化">
+              <Path Classes="glyph" Width="12" Height="12" StrokeThickness="1.4" Fill="Transparent"
+                    Stroke="{Binding $parent[Button].Foreground}"
+                    Data="{StaticResource IconWinMin}" />
+            </Button>
+            <Button x:Name="MaximizeButton" Classes="caption" Click="OnToggleMaximize" ToolTip.Tip="最大化">
+              <Path x:Name="MaximizeGlyph" Classes="glyph" Width="12" Height="12" StrokeThickness="1.4" Fill="Transparent"
+                    Stroke="{Binding $parent[Button].Foreground}"
+                    Data="{StaticResource IconWinMax}" />
+            </Button>
+            <Button x:Name="CloseWindowButton" Classes="caption" Tag="close" Click="OnCloseWindow" ToolTip.Tip="关闭">
+              <Path Classes="glyph" Width="12" Height="12" StrokeThickness="1.4" Fill="Transparent"
+                    Stroke="{Binding $parent[Button].Foreground}"
+                    Data="{StaticResource IconWinClose}" />
+            </Button>
+          </StackPanel>
+        </StackPanel>
+
+        <Panel x:Name="MenuPopupHost" />
+      </Grid>
+    </Border>
+
+    <!-- 第 1 行:工具栏 -->
+    <Border x:Name="ToolBarBorder" Grid.Row="1" Height="32"
+            Background="{DynamicResource ToolbarBrush}"
+            BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+      <StackPanel x:Name="ToolBarHost" Orientation="Horizontal"
+                  VerticalAlignment="Center" Margin="8,0" />
+    </Border>
+
+    <!-- 第 2 行:主区:左栏 + 中间内容 + 右侧助手 -->
+    <Grid x:Name="WorkArea" Grid.Row="2">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="208" />
+        <ColumnDefinition Width="1" />
+        <ColumnDefinition Width="*" MinWidth="320" />
+        <ColumnDefinition Width="0" />
+      </Grid.ColumnDefinitions>
+
+      <!-- 左栏:顶部分段标签(会话/工具/传输) + 内容宿主 -->
+      <Grid Grid.Column="0" Background="{DynamicResource RailBrush}">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="32" />
+          <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- 方案级背景光晕(只有 A 暗色玻璃有;其余主题透明) -->
+        <Border Grid.RowSpan="2" IsHitTestVisible="False"
+                Background="{DynamicResource RailGlowBrush}" />
+
+        <Border Grid.Row="0" Background="{DynamicResource RailBrush}"
+                BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid Margin="7,0,6,0">
+            <!-- 分段控件:底槽微凹,当前格是浮起的小卡片 -->
+            <Border Classes="segTrack">
+              <StackPanel Orientation="Horizontal">
+                <Button x:Name="PaneSessionsButton" Classes="paneTab" Tag="active"
+                        Click="OnPaneSessions" ToolTip.Tip="会话与主机树">
+                  <StackPanel Orientation="Horizontal">
+                    <Path Classes="glyph glyphFit" Data="{StaticResource IconTree}"
+                          Width="10" Height="10" Margin="0,0,3,0" Fill="Transparent"
+                          Stroke="{Binding $parent[Button].Foreground}" />
+                    <TextBlock Text="会话" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button x:Name="PaneToolsButton" Classes="paneTab"
+                        Click="OnPaneTools" ToolTip.Tip="工具页面清单">
+                  <StackPanel Orientation="Horizontal">
+                    <Path Classes="glyph glyphFit" Data="{StaticResource IconGrid}"
+                          Width="10" Height="10" Margin="0,0,3,0" Fill="Transparent"
+                          Stroke="{Binding $parent[Button].Foreground}" />
+                    <TextBlock Text="工具" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button x:Name="PaneTransfersButton" Classes="paneTab"
+                        Click="OnPaneTransfers" ToolTip.Tip="文件传输记录">
+                  <StackPanel Orientation="Horizontal">
+                    <Path Classes="glyph glyphFit" Data="{StaticResource IconTransfer}"
+                          Width="10" Height="10" Margin="0,0,3,0" Fill="Transparent"
+                          Stroke="{Binding $parent[Button].Foreground}" />
+                    <TextBlock Text="传输" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+              </StackPanel>
+            </Border>
+            <Button x:Name="PaneCollapseButton" Classes="topToolIcon"
+                    HorizontalAlignment="Right"
+                    Click="OnCollapseLeftColumn" ToolTip.Tip="收起左栏">
+              <Path Classes="glyph glyphFit" Width="10" Height="10" Fill="Transparent"
+                    Data="{StaticResource IconCollapseLeft}"
+                    Stroke="{Binding $parent[Button].Foreground}" />
+            </Button>
+          </Grid>
+        </Border>
+
+        <Grid Grid.Row="1">
+          <Grid x:Name="SessionsPaneHost" />
+          <Grid x:Name="ToolsPaneHost" IsVisible="False" />
+          <Grid x:Name="TransfersPaneHost" IsVisible="False" />
+        </Grid>
+      </Grid>
+
+      <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
+
+      <Grid Grid.Column="2">
+        <Grid x:Name="VaultViewHost" IsVisible="False" />
+
+        <Grid x:Name="TerminalViewHost" Background="{DynamicResource TermBgBrush}" IsVisible="False">
+          <Grid x:Name="PaneHost" Background="{DynamicResource TermBgBrush}" />
+
+          <StackPanel x:Name="PaneEmpty" HorizontalAlignment="Center" VerticalAlignment="Center"
+                      IsVisible="False">
+            <Path Data="{StaticResource IconTerminal}" Width="24" Height="24" Fill="Transparent"
+                  Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.1"
+                  StrokeLineCap="Round" StrokeJoin="Round"
+                  Stretch="Uniform" HorizontalAlignment="Center" />
+            <TextBox Text="没有会话" FontSize="10.5" FontWeight="SemiBold"
+                     Classes="selectable" TextWrapping="NoWrap"
+                     HorizontalAlignment="Center" Foreground="{DynamicResource TextDimBrush}"
+                     Margin="0,10,0,0" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,12,0,0">
+              <Button Classes="primary" Click="OnLocalPowerShell"
+                      Content="本机 PowerShell" />
+            </StackPanel>
+          </StackPanel>
+        </Grid>
+
+        <Grid x:Name="SftpViewHost" IsVisible="False" />
+      </Grid>
+
+      <Grid Grid.Column="3" x:Name="AgentHost" IsVisible="False" />
+    </Grid>
+
+    <!-- 提示条:右上角浮着的一层 -->
+    <Border x:Name="ToastLayer" Grid.Row="2" VerticalAlignment="Top" HorizontalAlignment="Right"
+            Margin="0,10,14,0" Background="Transparent">
+      <StackPanel x:Name="ToastStack" Orientation="Vertical" HorizontalAlignment="Right" />
+    </Border>
+
+    <!-- 第 3 行:状态栏 -->
+    <Border Grid.Row="3" Background="{DynamicResource StatusBarBrush}"
+            BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
+      <Grid Margin="8,0,8,0">
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <Ellipse x:Name="StatusDot" Classes="statusDot"
+                   Fill="{DynamicResource TextFaintBrush}" />
+          <TextBox x:Name="StatusSession" Text="就绪" Margin="5,0,0,0"
+                   Classes="selectable" TextWrapping="NoWrap"
+                   VerticalAlignment="Center"
+                   Foreground="{DynamicResource TextFaintBrush}" FontSize="9.5" />
+          <TextBox x:Name="StatusFilter" Margin="6,0,0,0" FontSize="9.5"
+                   Classes="selectable" TextWrapping="NoWrap"
+                   VerticalAlignment="Center"
+                   Foreground="{DynamicResource AccentBrush}" IsVisible="False" />
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+          <TextBox x:Name="StatusSize" Text="— × —"
+                   Classes="selectable" TextWrapping="NoWrap"
+                   FontFamily="{StaticResource MonoFont}" FontSize="9.5"
+                   Foreground="{DynamicResource TextFaintBrush}"
+                   VerticalAlignment="Center" />
+          <Border Classes="toolDivider" Margin="10,0" Height="10" />
+          <TextBlock Text="UTF-8" Classes="monoMeta" />
+          <Border Classes="toolDivider" Margin="10,0" Height="10" />
+          <TextBox x:Name="StatusVersion" Text="v—"
+                   Classes="selectable" TextWrapping="NoWrap"
+                   FontFamily="{StaticResource MonoFont}" FontSize="9.5"
+                   Foreground="{DynamicResource TextFaintBrush}"
+                   VerticalAlignment="Center" ToolTip.Tip="程序版本" />
+        </StackPanel>
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

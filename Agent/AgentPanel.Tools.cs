@@ -57,6 +57,7 @@ public partial class AgentPanel : UserControl
             ["get_host"] = HostTools.ExecuteAsync,
             ["save_host"] = HostTools.ExecuteAsync,
             ["delete_host"] = HostTools.ExecuteAsync,
+            ["list_proxies"] = HostTools.ExecuteAsync,
             ["list_forwards"] = ForwardTools.ExecuteAsync,
             ["add_forward"] = ForwardTools.ExecuteAsync,
             ["start_forward"] = ForwardTools.ExecuteAsync,

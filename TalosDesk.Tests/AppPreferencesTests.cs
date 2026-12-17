@@ -24,7 +24,7 @@ public class AppPreferencesTests
         {
             TerminalFontFamily = "Consolas",
             TerminalFontSize = 16,
-            Theme = "light",
+            Theme = "paper",
             Shortcuts = new Dictionary<string, string> { ["tab.new"] = "Ctrl+Shift+N" },
         };
 
@@ -32,7 +32,7 @@ public class AppPreferencesTests
 
         Assert.Equal("Consolas", loaded.TerminalFontFamily);
         Assert.Equal(16, loaded.TerminalFontSize);
-        Assert.Equal("light", loaded.Theme);
+        Assert.Equal("paper", loaded.Theme);
         Assert.Equal("Ctrl+Shift+N", loaded.Shortcuts["tab.new"]);
     }
 
@@ -43,13 +43,13 @@ public class AppPreferencesTests
         var path = Path.Combine(Path.GetTempPath(), "talos-prefs-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
-            var prefs = new AppPreferences { Theme = "light", TerminalFontSize = 16 };
+            var prefs = new AppPreferences { Theme = "paper", TerminalFontSize = 16 };
             Assert.True(prefs.SaveCore(path));
             Assert.True(File.Exists(path));
             Assert.False(File.Exists(path + ".tmp"));
 
             var loaded = AppPreferences.FromJson(File.ReadAllText(path));
-            Assert.Equal("light", loaded.Theme);
+            Assert.Equal("paper", loaded.Theme);
             Assert.Equal(16, loaded.TerminalFontSize);
         }
         finally
@@ -59,12 +59,29 @@ public class AppPreferencesTests
     }
 
     [Fact]
-    public void UnknownThemeFallsBackToDark()
+    public void UnknownThemeFallsBackToDefault()
     {
         // 配置文件是用户能手改的,主题名写错不该让界面开不起来。
         var loaded = AppPreferences.FromJson("""{"theme":"neon-pink"}""");
 
-        Assert.Equal("dark", loaded.Theme);
+        Assert.Equal("glass", loaded.Theme);
+    }
+
+    [Fact]
+    public void DefaultThemeIsGlass()
+    {
+        Assert.Equal("glass", new AppPreferences().Theme);
+        Assert.Equal("glass", AppPreferences.FromJson("{}").Theme);
+    }
+
+    [Fact]
+    public void LegacyThemeIdsMigrateOnLoad()
+    {
+        // 老 preference 里的 dark/light 迁到新目录的规范 id,用户设置不丢。
+        Assert.Equal("glass", AppPreferences.FromJson("""{"theme":"dark"}""").Theme);
+        Assert.Equal("paper", AppPreferences.FromJson("""{"theme":"light"}""").Theme);
+        Assert.Equal("contrast", AppPreferences.FromJson("""{"theme":"contrast"}""").Theme);
+        Assert.Equal("mica", AppPreferences.FromJson("""{"theme":"MICA"}""").Theme);
     }
 
     [Theory]
@@ -77,6 +94,57 @@ public class AppPreferencesTests
         var loaded = AppPreferences.FromJson($$"""{"terminalFontSize":{{size}}}""");
 
         Assert.Equal(13, loaded.TerminalFontSize);
+    }
+
+    [Fact]
+    public void UiFontAndCustomTerminalColorsRoundTrip()
+    {
+        var prefs = new AppPreferences
+        {
+            UiFontSize = 13,
+            TerminalScheme = TerminalColorScheme.CustomId,
+            TerminalForeground = "#123abc",
+            TerminalBackground = "#f0f0f0",
+        };
+
+        var loaded = AppPreferences.FromJson(prefs.ToJson());
+
+        Assert.Equal(13, loaded.UiFontSize);
+        Assert.Equal("custom", loaded.TerminalScheme);
+        Assert.Equal("#123ABC", loaded.TerminalForeground);
+        Assert.Equal("#F0F0F0", loaded.TerminalBackground);
+    }
+
+    [Fact]
+    public void BadUiFontAndCustomColorsFallBack()
+    {
+        var loaded = AppPreferences.FromJson(
+            """{"uiFontSize":99,"terminalForeground":"glitter","terminalBackground":"#12"}""");
+
+        Assert.Equal(11.5, loaded.UiFontSize);
+        Assert.Equal("#D3D3D3", loaded.TerminalForeground);
+        Assert.Equal("#000000", loaded.TerminalBackground);
+    }
+
+    [Theory]
+    [InlineData("#abc", 0xAABBCCu)]
+    [InlineData("D3D3D3", 0xD3D3D3u)]
+    [InlineData("#FF8800", 0xFF8800u)]
+    public void ParsesHexColors(string text, uint rgb)
+    {
+        Assert.True(TerminalColorScheme.TryParseHex(text, out var parsed));
+        Assert.Equal(rgb, parsed);
+        Assert.Equal($"#{rgb:X6}", TerminalColorScheme.ToHex(parsed));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("#12")]
+    [InlineData("#GGGGGG")]
+    [InlineData(null)]
+    public void RejectsBadHexColors(string? text)
+    {
+        Assert.False(TerminalColorScheme.TryParseHex(text, out _));
     }
 
     [Fact]

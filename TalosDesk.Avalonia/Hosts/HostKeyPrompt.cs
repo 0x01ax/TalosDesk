@@ -1,0 +1,69 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Threading;
+using TalosDesk.Controls;
+using TalosDesk.Ssh;
+
+namespace TalosDesk.Hosts;
+
+/// <summary>严格模式下有界面连接共用的指纹确认;后台线程调用时切回 UI 线程。</summary>
+public static class HostKeyPrompt
+{
+    public static bool Confirm(HostKeyVerification verification)
+    {
+        if (Application.Current is null)
+            return false;
+
+        if (Dispatcher.UIThread.CheckAccess())
+            return Show(verification);
+
+        try
+        {
+            return Dispatcher.UIThread.InvokeAsync(() => Show(verification)).GetAwaiter().GetResult();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 同步模态确认:Avalonia 的 ShowDialog 是异步的,连接握手却要一个同步答案。
+    /// 弹窗挂起后压一个 DispatcherFrame,等窗口关掉(回调里置 Continue=false)再取结果。
+    /// </summary>
+    private static bool Show(HostKeyVerification verification)
+    {
+        var owner = (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
+        if (owner is null)
+            return false;
+
+        var endpoint = verification.Endpoint;
+        var heading = verification.IsChanged ? "主机密钥已变化" : "首次连接,请确认主机密钥";
+        var text = $"{heading}\n\n" +
+                   $"用户: {endpoint.User}@{endpoint.Host}:{endpoint.Port}\n" +
+                   $"算法: {verification.KeySummary}\n" +
+                   $"指纹: {verification.ActualFingerprint}\n";
+        if (verification.IsChanged)
+            text += $"旧指纹: {verification.ExpectedFingerprint}\n\n" +
+                    "请通过设备控制台、管理页面或可信渠道核对。变化可能表示设备重装,也可能表示连接被劫持。\n";
+        else
+            text += "\n请通过可信渠道核对后继续。未知指纹默认拒绝。\n";
+
+        var dialog = new ConfirmDialog { Title = "SSH 主机密钥" };
+        dialog.BodyText.Text = text;
+
+        var frame = new DispatcherFrame();
+        var answer = false;
+        void Finish(bool value)
+        {
+            answer = value;
+            frame.Continue = false;
+        }
+
+        dialog.ShowDialog<bool>(owner).ContinueWith(t =>
+            Dispatcher.UIThread.Post(() => Finish(t.IsCompletedSuccessfully && t.Result)));
+        Dispatcher.UIThread.PushFrame(frame);
+        return answer;
+    }
+}

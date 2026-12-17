@@ -316,8 +316,8 @@ public partial class SessionTree : UserControl
 
         if (_tabs.Count == 0)
         {
-            var empty = SelectableText.Plain("还没有打开的会话", 11.5, "TextFaintBrush");
-            empty.Margin = new Thickness(22, 4, 10, 6);
+            var empty = SelectableText.Plain("还没有打开的会话", 12.5, "TextFaintBrush");
+            empty.Margin = new Thickness(22, 6, 10, 8);
             SessionList.Children.Add(empty);
             return;
         }
@@ -347,7 +347,7 @@ public partial class SessionTree : UserControl
     {
         var detached = _detached.Contains(tab);
 
-        var dot = new Ellipse { Width = 6, Height = 6, Margin = new Thickness(0, 0, 7, 0) };
+        var dot = new Ellipse { Width = 7, Height = 7, Margin = new Thickness(0, 0, 9, 0) };
         // 断开过的会话用红点,还没连上用灰点,活着用绿点 —— 跟标签条一套语义。
         dot.SetResourceReference(Shape.FillProperty,
             tab.IsDisconnected ? "DangerBrush" : tab.IsAlive ? "OkBrush" : "TextFaintBrush");
@@ -355,7 +355,7 @@ public partial class SessionTree : UserControl
         var title = new TextBlock
         {
             Text = tab.Title,
-            FontSize = 12.5,
+            FontSize = 13.5,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
@@ -370,7 +370,7 @@ public partial class SessionTree : UserControl
             var badge = new TextBlock
             {
                 Text = "分屏",
-                FontSize = 10,
+                FontSize = 11.5,
                 Margin = new Thickness(6, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Foreground = (Brush)FindResource("TextFaintBrush"),
@@ -384,7 +384,7 @@ public partial class SessionTree : UserControl
             var badge = new TextBlock
             {
                 Text = "独立窗口",
-                FontSize = 10,
+                FontSize = 11.5,
                 Margin = new Thickness(6, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Foreground = (Brush)FindResource("TextFaintBrush"),
@@ -470,8 +470,8 @@ public partial class SessionTree : UserControl
         var persisted = AppPreferences.Instance.HostGroups;
         if (hosts.Count == 0 && persisted.Count == 0)
         {
-            var empty = SelectableText.Plain("还没有保存的设备", 11.5, "TextFaintBrush");
-            empty.Margin = new Thickness(22, 4, 10, 6);
+            var empty = SelectableText.Plain("还没有保存的设备", 12.5, "TextDimBrush");
+            empty.Margin = new Thickness(22, 8, 10, 8);
             HostList.Children.Add(empty);
             return;
         }
@@ -511,8 +511,8 @@ public partial class SessionTree : UserControl
         // 搜了个空:什么都不剩 —— 说清楚是「没匹配上」而不是「树空了」。
         if (_visibleHostCount == 0 && _filter.Length > 0)
         {
-            var text = SelectableText.Plain($"没有匹配「{_filter}」的主机", 11.5, "TextFaintBrush");
-            text.Margin = new Thickness(22, 4, 10, 6);
+            var text = SelectableText.Plain($"没有匹配「{_filter}」的主机", 12.5, "TextDimBrush");
+            text.Margin = new Thickness(22, 8, 10, 8);
             HostList.Children.Add(text);
         }
     }
@@ -555,52 +555,75 @@ public partial class SessionTree : UserControl
         Rebuild(_tabs, _detached, _active);
     }
 
-    /// <summary>一个主机行:首字母方块 + 名字 + 协议。</summary>
+    /// <summary>一个主机行:蓝底首字母方块 + 名称/副标题 + 右箭头(分组列表卡片行)。</summary>
     private Button BuildHostRow(DeviceRecord host)
     {
         var avatar = new Border
         {
-            Style = (Style)FindResource("AvatarBox"),
-            Width = 18,
-            Height = 18,
-            Margin = new Thickness(0, 0, 7, 0),
+            Style = (Style)FindResource("HostAvatarBox"),
+            Margin = new Thickness(0, 0, 10, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Child = new TextBlock
             {
                 Text = host.Initial,
-                Style = (Style)FindResource("AvatarText"),
-                FontSize = 10,
+                Style = (Style)FindResource("HostAvatarText"),
             },
         };
 
         var label = new TextBlock
         {
             Text = string.IsNullOrWhiteSpace(host.Name) ? host.Host : host.Name,
-            FontSize = 12.5,
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
-        label.SetResourceReference(TextBlock.ForegroundProperty, "TextDimBrush");
+        label.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
 
-        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        row.Children.Add(avatar);
-        row.Children.Add(label);
-
-        // 协议标在右边 —— 一眼看出这台是 SSH 还是 RDP。
-        var proto = new TextBlock
+        // 副标题:协议 + 地址。名称就是地址时不重复写地址,只留协议。
+        var subtitle = new TextBlock
         {
-            Text = host.ProtocolName,
-            FontSize = 10,
+            Text = string.IsNullOrWhiteSpace(host.Name)
+                ? host.ProtocolName
+                : $"{host.ProtocolName} · {host.Target}",
+            FontSize = 11.5,
+            Margin = new Thickness(0, 2, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        subtitle.SetResourceReference(TextBlock.ForegroundProperty, "TextFaintBrush");
+
+        var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        texts.Children.Add(label);
+        texts.Children.Add(subtitle);
+
+        var chevron = new System.Windows.Shapes.Path
+        {
+            Style = (Style)FindResource("GlyphFit"),
+            Width = 11,
+            Height = 11,
             Margin = new Thickness(6, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
-            Foreground = (Brush)FindResource("TextFaintBrush"),
+            Fill = Brushes.Transparent,
         };
-        row.Children.Add(proto);
+        chevron.SetResourceReference(System.Windows.Shapes.Path.DataProperty, "IconChevronRight");
+        chevron.SetResourceReference(Shape.StrokeProperty, "TextFaintBrush");
+
+        var content = new Grid();
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(avatar, 0);
+        Grid.SetColumn(texts, 1);
+        Grid.SetColumn(chevron, 2);
+        content.Children.Add(avatar);
+        content.Children.Add(texts);
+        content.Children.Add(chevron);
 
         var chip = new Button
         {
-            Style = (Style)FindResource("TreeItem"),
-            Content = row,
+            Style = (Style)FindResource("HostCardItem"),
+            Content = content,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             ToolTip = string.IsNullOrWhiteSpace(host.DetectedLabel)
                 ? $"{host.Target} · {host.ProtocolName}"
@@ -840,9 +863,9 @@ public partial class SessionTree : UserControl
         var chevron = new System.Windows.Shapes.Path
         {
             Style = (Style)FindResource("GlyphFit"),
-            Width = 8,
-            Height = 8,
-            Margin = new Thickness(0, 0, 4, 0),
+            Width = 10,
+            Height = 10,
+            Margin = new Thickness(0, 0, 6, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Fill = Brushes.Transparent,
             Data = Geometry.Parse("M5,3 L11,8 L5,13"),
@@ -853,8 +876,9 @@ public partial class SessionTree : UserControl
         var text = new TextBlock
         {
             Text = name,
-            FontSize = 10.5,
-            Foreground = (Brush)FindResource("TextFaintBrush"),
+            FontSize = 12,
+            FontWeight = FontWeights.Medium,
+            Foreground = (Brush)FindResource("TextDimBrush"),
         };
 
         var pill = new Border
@@ -877,9 +901,9 @@ public partial class SessionTree : UserControl
         var icon = new System.Windows.Shapes.Path
         {
             Style = (Style)FindResource("GlyphFit"),
-            Width = 12,
-            Height = 12,
-            Margin = new Thickness(0, 0, 6, 0),
+            Width = 14,
+            Height = 14,
+            Margin = new Thickness(0, 0, 7, 0),
             VerticalAlignment = VerticalAlignment.Center,
             // 【必须置空 Fill】Path 的 Fill 默认是黑色,封闭几何不置空会变成黑块。
             Fill = Brushes.Transparent,
@@ -894,12 +918,12 @@ public partial class SessionTree : UserControl
 
         var header = new Border
         {
-            Margin = new Thickness(8, 8, 8, 2),
+            Margin = new Thickness(10, 10, 10, 4),
             // 透明底也要设 —— 不设 Background 的 Border 不吃鼠标事件,右键/拖放都落不上。
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(1),
             BorderBrush = Brushes.Transparent,
-            CornerRadius = new CornerRadius(0),
+            CornerRadius = new CornerRadius(8),
             Child = head,
             Tag = name,
             AllowDrop = true,

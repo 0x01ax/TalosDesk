@@ -1,0 +1,41 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctrl="clr-namespace:TalosDesk.Controls"
+        x:Class="TalosDesk.Sessions.DetachedSessionWindow"
+        x:CompileBindings="False"
+        Title="会话"
+        Width="980" Height="640"
+        MinWidth="420" MinHeight="280"
+        WindowStartupLocation="CenterScreen"
+        Icon="/Assets/TalosDesk.ico"
+        Background="{DynamicResource BgBrush}"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="40"
+        WindowDecorations="BorderOnly">
+
+  <!--
+    独立出来的会话窗口:自绘标题栏 + 会话画面。
+    画面是从主窗口搬过来的同一个 SessionTab.Root,连接与缓冲区都不重建。
+    点标题栏 × = 连会话一起关;不关会话、只想把画面搬回主窗口,点「收回主窗口」。
+  -->
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+
+    <ctrl:ChromeBar x:Name="Chrome" Grid.Row="0">
+      <ctrl:ChromeBar.Extra>
+        <Button x:Name="BackButton" Classes="flat chrome"
+                Content="收回主窗口"
+                Foreground="{DynamicResource TextDimBrush}"
+                Margin="0,0,12,0"
+                VerticalAlignment="Center"
+                ToolTip.Tip="不关闭会话,把画面搬回主窗口标签栏"
+                Click="OnReattach" />
+      </ctrl:ChromeBar.Extra>
+    </ctrl:ChromeBar>
+
+    <Grid x:Name="SessionHost" Grid.Row="1" />
+  </Grid>
+</Window>

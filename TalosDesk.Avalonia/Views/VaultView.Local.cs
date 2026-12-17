@@ -1,0 +1,1153 @@
+using System.Text;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Shapes;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Threading;
+using TalosDesk.Sys;
+using TalosDesk.Theming;
+
+namespace TalosDesk.Views;
+
+/// <summary>
+/// 「本机」页:这台机器自己现在怎么样。
+/// 对齐 WPF 壳 Views/VaultView.Local.cs。
+/// </summary>
+public partial class VaultView
+{
+    /// <summary>CPU 曲线留 60 个点,正好一分钟。</summary>
+    private const int CpuHistory = 60;
+
+    private readonly LocalProbe _localProbe = new();
+    private readonly List<double> _cpuHistory = new(CpuHistory);
+
+    private DispatcherTimer? _localTimer;
+    private bool _localBusy;
+    private bool _localFactsLoading;
+    private LocalFacts? _localFacts;
+
+    // 基础信息读不出来时的原因。留着它就不必每次切回本页都重试一遍。
+    private string? _localFactsError;
+
+    // 每秒重画那几块列表时会先比这一次的内容签名:没变就一根手指都不动。
+    private string _volumeSignature = "";
+    private string _procSignature = "";
+
+    // 1 秒刷新的那些格子。页面一切走就置空,迟到的采样结果不再往旧控件上写。
+    private TextBox? _cpuValue;
+    private TextBox? _ramValue;
+    private TextBox? _ramDetail;
+    private TextBox? _ramExtra;
+    private TextBox? _commitValue;
+    private TextBox? _commitDetail;
+    private TextBox? _netValue;
+    private TextBox? _netDetail;
+    private TextBox? _localNote;
+    private LocalBar? _ramBar;
+    private LocalBar? _commitBar;
+    private Polyline? _cpuLine;
+    private Line? _cpuBase;
+    private Canvas? _cpuGraph;
+    private StackPanel? _volumeHost;
+    private TextBox? _procSummary;
+    private StackPanel? _procHost;
+    private StackPanel? _procCpuHost;
+
+    private void RenderLocalPage()
+    {
+        PageHost.Children.Clear();
+        ClearLocalRefs();
+
+        // 基础信息不会在运行中变,采一次缓住;切走再回来不必重读注册表。
+        PageHost.Children.Add(BuildLocalOverviewCard(_localFacts, _localFactsError));
+
+        // 下面两块不管读到没有都在位:先占住位置画「正在读取」,补读回来再填内容。
+        PageHost.Children.Add(BuildLocalHardwareCard(_localFacts, _localFactsError));
+        PageHost.Children.Add(BuildLocalAdapterCard(_localFacts?.Adapters, _localFactsError));
+
+        PageHost.Children.Add(BuildLocalDetailSection());
+
+        _cpuHistory.Clear();
+        _localProbe.Prime();
+        DrawCpuGraph();
+        StartLocalSampling();
+
+        RequestLocalFacts(reportError: true);
+    }
+
+    /// <summary>
+    /// 需要基础信息时调这个:已缓存、正在读、已读过并记下失败原因,都不再发起。
+    /// </summary>
+    private void RequestLocalFacts(bool reportError)
+    {
+        if (_localFacts is not null || _localFactsError is not null || _localFactsLoading)
+            return;
+
+        _localFactsLoading = true;
+        _ = LoadLocalFactsAsync(reportError);
+    }
+
+    /// <summary>读一遍基础信息,读完把这一页补全。</summary>
+    private async Task LoadLocalFactsAsync(bool reportError)
+    {
+        try
+        {
+            _localFacts = await Task.Run(LocalProbe.ReadFacts);
+        }
+        catch (Exception ex)
+        {
+            if (reportError)
+                _localFactsError = ex.Message;
+        }
+        finally
+        {
+            _localFactsLoading = false;
+        }
+
+        // 只有拿到结果(或拿到失败原因)才重画;静默失败就保持原样,免得来回重试。
+        // 读完时用户可能已经切走了:那就只把数据收下,不碰别人的页面。
+        if ((_localFacts is not null || _localFactsError is not null)
+            && CurrentSection == VaultSection.Local)
+        {
+            RenderLocalPage();
+        }
+    }
+
+    // ---- 概览 + 实时 ----
+
+    private Control BuildLocalOverviewCard(LocalFacts? facts, string? error)
+    {
+        var stack = new StackPanel();
+        stack.Children.Add(BuildLocalIdentity(facts, error));
+
+        var divider = new Border
+        {
+            Height = 1,
+            Margin = new Thickness(0, 14, 0, 12),
+            Background = ThemeLookup.Brush("LineBrush"),
+        };
+        stack.Children.Add(divider);
+
+        stack.Children.Add(BuildLocalLiveHead());
+        stack.Children.Add(BuildLocalTiles());
+
+        _localNote = ViewText.Plain("", 10.5, "WarnBrush");
+        _localNote.Margin = new Thickness(2, 8, 0, 0);
+        _localNote.IsVisible = false;
+        stack.Children.Add(_localNote);
+
+        return LocalCard(stack);
+    }
+
+    /// <summary>头像 + 机器名 + 系统/CPU + 一排胶囊。基础信息没到手时只留一句交代。</summary>
+    private Control BuildLocalIdentity(LocalFacts? facts, string? error)
+    {
+        if (facts is null)
+        {
+            return ViewText.Plain(
+                error is null ? "正在读取本机信息…" : $"本机信息读取失败:{error}",
+                11.5, error is null ? "TextDimBrush" : "WarnBrush");
+        }
+
+        var avatar = new Border
+        {
+            Width = 46,
+            Height = 36,
+            CornerRadius = new CornerRadius(12),
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = ThemeLookup.Brush("AccentFillBrush"),
+        };
+
+        var initial = new TextBlock
+        {
+            Text = MachineInitial(facts.Machine),
+            FontSize = 14,
+            FontWeight = FontWeight.SemiBold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("AccentBrush"),
+        };
+        avatar.Child = initial;
+
+        var name = ViewText.Plain(facts.Machine.Length > 0 ? facts.Machine : "本机", 16, wrap: false);
+        name.FontWeight = FontWeight.SemiBold;
+
+        var os = ViewText.Plain(facts.Os.Length > 0 ? facts.Os : "未知系统", 11.5, "TextDimBrush");
+        os.Margin = new Thickness(0, 3, 0, 0);
+
+        var cpu = ViewText.Plain($"{facts.Cpu} · {facts.Cores} 线程", 11, "TextFaintBrush");
+        cpu.Margin = new Thickness(0, 4, 0, 0);
+
+        // 胶囊按「是什么 → 有多少 → 在哪」排;地址用等宽字,IP 里数字对齐才好扫。
+        var chips = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+        chips.Children.Add(BuildBadge(facts.Elevated ? "管理员" : "普通权限", facts.Elevated));
+        chips.Children.Add(BuildFactChip(facts.User));
+        chips.Children.Add(BuildFactChip($"内存 {LocalFormat.Bytes(facts.RamTotal)}"));
+        chips.Children.Add(BuildFactChip($"磁盘 {LocalFormat.Bytes(facts.DiskTotal)}"));
+        chips.Children.Add(BuildFactChip($"已开机 {LocalFormat.Span(facts.Uptime)}"));
+        foreach (var address in facts.Addresses)
+            chips.Children.Add(BuildMonoChip(address));
+
+        var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        texts.Children.Add(name);
+        texts.Children.Add(os);
+        texts.Children.Add(cpu);
+        texts.Children.Add(chips);
+
+        if (facts.Note.Length > 0)
+            texts.Children.Add(FactLine(facts.Note, "WarnBrush"));
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.Children.Add(avatar);
+
+        texts.Margin = new Thickness(14, 0, 0, 0);
+        Grid.SetColumn(texts, 1);
+        grid.Children.Add(texts);
+        return grid;
+    }
+
+    private static string MachineInitial(string machine) =>
+        machine.Length > 0 ? char.ToUpperInvariant(machine[0]).ToString() : "本";
+
+    // ---- 实时指标磁贴 ----
+
+    /// <summary>实时那行小标题:一个常亮绿点说明这页在自己动,右边的字交代口径。</summary>
+    private Control BuildLocalLiveHead()
+    {
+        var head = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(2, 0, 0, 8),
+        };
+        head.Children.Add(new Ellipse
+        {
+            Classes = { "statusDot" },
+            Fill = ThemeLookup.Brush("OkBrush"),
+            Margin = new Thickness(0, 0, 7, 0),
+        });
+
+        var title = new TextBlock
+        {
+            Text = "实时",
+            FontSize = 11,
+            FontWeight = FontWeight.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextBrush"),
+        };
+        head.Children.Add(title);
+
+        var note = ViewText.Plain("每秒刷新 · 离开本页停止", 10.5, "TextFaintBrush", wrap: false);
+        note.Margin = new Thickness(8, 0, 0, 0);
+        note.VerticalAlignment = VerticalAlignment.Center;
+        head.Children.Add(note);
+        return head;
+    }
+
+    private Control BuildLocalTiles()
+    {
+        var tiles = new Grid();
+        for (var i = 0; i < 4; i++)
+            tiles.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        AddTile(tiles, 0, BuildCpuTile());
+        AddTile(tiles, 1, BuildRamTile());
+        AddTile(tiles, 2, BuildNetTile());
+        AddTile(tiles, 3, BuildCommitTile());
+        return tiles;
+    }
+
+    private Border BuildCpuTile()
+    {
+        var stack = new StackPanel();
+        stack.Children.Add(TileCaption("CPU · 最近 60 秒"));
+        _cpuValue = TileValue("—");
+        stack.Children.Add(_cpuValue);
+
+        // 曲线铺满磁贴:宽度由布局给,SizeChanged 时按实际宽高重算折点。
+        _cpuGraph = new Canvas
+        {
+            Height = 26,
+            Margin = new Thickness(0, 8, 0, 0),
+            ClipToBounds = true,
+        };
+        _cpuGraph.SizeChanged += (_, _) => DrawCpuGraph();
+
+        // 底槽线:刚开页面只有一两个点时,先给一条横线,免得看起来像没画出来。
+        _cpuBase = new Line
+        {
+            StrokeThickness = 1,
+            Stroke = ThemeLookup.Brush("LineBrush"),
+        };
+        _cpuGraph.Children.Add(_cpuBase);
+
+        _cpuLine = new Polyline
+        {
+            StrokeThickness = 1.5,
+            StrokeJoin = PenLineJoin.Round,
+            StrokeLineCap = PenLineCap.Round,
+            Stroke = ThemeLookup.Brush("AccentBrush"),
+        };
+        _cpuGraph.Children.Add(_cpuLine);
+        stack.Children.Add(_cpuGraph);
+
+        return BuildTile(stack);
+    }
+
+    private Border BuildRamTile()
+    {
+        var stack = new StackPanel();
+        stack.Children.Add(TileCaption("内存"));
+        _ramValue = TileValue("—");
+        stack.Children.Add(_ramValue);
+
+        _ramDetail = TileDetail("—");
+        stack.Children.Add(_ramDetail);
+
+        _ramExtra = TileDetail("—");
+        stack.Children.Add(_ramExtra);
+
+        _ramBar = NewLocalBar();
+        _ramBar.Track.Margin = new Thickness(0, 9, 0, 0);
+        stack.Children.Add(_ramBar.Track);
+        return BuildTile(stack);
+    }
+
+    private Border BuildNetTile()
+    {
+        var stack = new StackPanel();
+        stack.Children.Add(TileCaption("网络 · 全机合计"));
+
+        _netValue = TileValue("—");
+        stack.Children.Add(_netValue);
+
+        _netDetail = TileDetail("—");
+        _netDetail.Margin = new Thickness(0, 6, 0, 0);
+        stack.Children.Add(_netDetail);
+        return BuildTile(stack);
+    }
+
+    private Border BuildCommitTile()
+    {
+        var stack = new StackPanel();
+        stack.Children.Add(TileCaption("提交内存"));
+        _commitValue = TileValue("—");
+        stack.Children.Add(_commitValue);
+
+        _commitDetail = TileDetail("—");
+        stack.Children.Add(_commitDetail);
+
+        _commitBar = NewLocalBar();
+        _commitBar.Track.Margin = new Thickness(0, 9, 0, 0);
+        stack.Children.Add(_commitBar.Track);
+        return BuildTile(stack);
+    }
+
+    private void AddTile(Grid grid, int column, Border tile)
+    {
+        // Grid 没有列间距,磁贴之间靠左外边距分开。
+        tile.Margin = new Thickness(column == 0 ? 0 : 10, 0, 0, 0);
+        Grid.SetColumn(tile, column);
+        grid.Children.Add(tile);
+    }
+
+    private Border BuildTile(Control content)
+    {
+        // 磁贴嵌在概览卡里,底色要比卡片深一档才能看出边界。
+        return new Border
+        {
+            CornerRadius = new CornerRadius(7),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(13, 10, 13, 11),
+            MinHeight = 100,
+            Background = ThemeLookup.Brush("BgInsetBrush"),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            Child = content,
+        };
+    }
+
+    private static TextBlock TileCaption(string text) => new()
+    {
+        Text = text,
+        FontSize = 10.5,
+        Foreground = ThemeLookup.Brush("TextFaintBrush"),
+    };
+
+    private static TextBox TileValue(string text)
+    {
+        var block = ViewText.Plain(text, 18, wrap: false);
+        block.FontWeight = FontWeight.SemiBold;
+        block.Margin = new Thickness(0, 3, 0, 0);
+        return block;
+    }
+
+    private static TextBox TileDetail(string text)
+    {
+        var block = ViewText.Plain(text, 10.5, "TextFaintBrush", wrap: false);
+        block.Margin = new Thickness(0, 3, 0, 0);
+        return block;
+    }
+
+    // ---- 硬件与系统 ----
+
+    /// <summary>
+    /// 硬件与系统分两组:「设备」是这台机器长得什么样,「系统」是装了什么、什么时候装的。
+    /// </summary>
+    private Control BuildLocalHardwareCard(LocalFacts? facts, string? error)
+    {
+        var stack = new StackPanel();
+        stack.Children.Add(CardHeader("硬件与系统"));
+
+        if (facts is null)
+        {
+            stack.Children.Add(FactLine(
+                error is null ? "正在读取本机信息…" : "读取失败:" + error,
+                error is null ? "TextFaintBrush" : "WarnBrush"));
+            return LocalCard(stack);
+        }
+
+        stack.Children.Add(GroupCaption("设备"));
+        var device = new WrapPanel { Margin = new Thickness(0, 4, 0, 2) };
+        AddFact(device, "整机型号", Fallback(facts.SystemModel));
+        AddFact(device, "主板", Fallback(facts.Board));
+        AddFact(device, "BIOS", Fallback(facts.Bios));
+        AddFact(device, "显卡", Fallback(facts.Gpu));
+        AddFact(device, "处理器", Fallback(facts.Cpu));
+        AddFact(device, "核心",
+            $"{facts.PhysicalCores} 物理 / {facts.Cores} 线程" +
+            (facts.CpuMhz > 0 ? $" · {facts.CpuMhz / 1000.0:0.0#} GHz" : ""));
+        AddFact(device, "屏幕", facts.ScreenWidth > 0
+            ? $"{facts.ScreenWidth} × {facts.ScreenHeight} · {facts.Dpi * 100 / 96}%"
+            : "—");
+        AddFact(device, "电源", PowerText(facts));
+        stack.Children.Add(device);
+
+        stack.Children.Add(GroupCaption("系统"));
+        var system = new WrapPanel { Margin = new Thickness(0, 4, 0, 2) };
+        AddFact(system, "系统安装", facts.InstalledAt?.ToString("yyyy-MM-dd") ?? "—");
+        AddFact(system, "启动时间", facts.BootAt.ToString("MM-dd HH:mm"));
+        AddFact(system, "时区", Fallback(facts.TimeZone));
+        AddFact(system, "语言", Fallback(facts.Culture));
+        AddFact(system, "架构", Fallback(facts.Arch));
+        AddFact(system, "运行库", Fallback(facts.Runtime));
+        AddFact(system, "系统目录", Environment.SystemDirectory);
+        stack.Children.Add(system);
+
+        return LocalCard(stack);
+    }
+
+    private static TextBlock GroupCaption(string text) => new()
+    {
+        Text = text,
+        FontSize = 10.5,
+        FontWeight = FontWeight.SemiBold,
+        Margin = new Thickness(0, 10, 0, 0),
+        Foreground = ThemeLookup.Brush("TextDimBrush"),
+    };
+
+    /// <summary>一个字段块:小标题在上、值在下。宽度固定,靠 WrapPanel 自动换行。</summary>
+    private static void AddFact(WrapPanel wrap, string label, string value)
+    {
+        var caption = new TextBlock
+        {
+            Text = label,
+            FontSize = 10.5,
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+        };
+
+        var text = ViewText.Plain(value, 11.5);
+        text.Margin = new Thickness(0, 2, 0, 0);
+
+        var cell = new StackPanel { Width = 236, Margin = new Thickness(0, 0, 16, 10) };
+        cell.Children.Add(caption);
+        cell.Children.Add(text);
+        wrap.Children.Add(cell);
+    }
+
+    private static string Fallback(string value) => value.Length > 0 ? value : "—";
+
+    private static string PowerText(LocalFacts facts)
+    {
+        if (!facts.HasBattery)
+            return facts.OnAc ? "交流供电" : "无电池";
+
+        var percent = facts.BatteryPercent >= 0 ? $" · 电池 {facts.BatteryPercent}%" : "";
+        return (facts.OnAc ? "交流供电" : "电池供电") + percent;
+    }
+
+    // ---- 网络接口 ----
+
+    private Control BuildLocalAdapterCard(IReadOnlyList<AdapterInfo>? adapters, string? error)
+    {
+        const int shown = 6;
+        var stack = new StackPanel();
+
+        if (adapters is null)
+        {
+            stack.Children.Add(CardHeader("网络接口"));
+            stack.Children.Add(FactLine(
+                error is null ? "正在读取网卡…" : "读取失败:" + error,
+                error is null ? "TextFaintBrush" : "WarnBrush"));
+            return LocalCard(stack);
+        }
+
+        // 采集层已把 NDIS 筛选器/协议驱动滤掉,剩下的真实+虚拟网卡通常十几条。
+        // 本页只摆摘要:六块足够看清「这台机器从哪儿上网」,全部明细与启停都在网络设置页。
+        var visible = adapters.Take(shown).ToList();
+        var note = adapters.Count > visible.Count
+            ? $"{adapters.Count} 个 · 显示前 {visible.Count}"
+            : adapters.Count > 0 ? $"{adapters.Count} 个适配器" : null;
+
+        stack.Children.Add(CardHeader("网络接口", note));
+
+        if (visible.Count == 0)
+        {
+            stack.Children.Add(FactLine("没有可读的网卡", "TextFaintBrush"));
+            return LocalCard(stack);
+        }
+
+        // 两列均匀铺开。
+        var grid = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var rows = (visible.Count + 1) / 2;
+        for (var r = 0; r < rows; r++)
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        for (var i = 0; i < visible.Count; i++)
+        {
+            var block = BuildAdapterBlock(visible[i]);
+            Grid.SetColumn(block, i % 2);
+            Grid.SetRow(block, i / 2);
+            grid.Children.Add(block);
+        }
+        stack.Children.Add(grid);
+
+        if (adapters.Count > visible.Count)
+        {
+            stack.Children.Add(FactLine(
+                $"还有 {adapters.Count - visible.Count} 个未列出，到「网络设置 → 网卡」看全部与启停。",
+                "TextFaintBrush"));
+        }
+
+        return LocalCard(stack);
+    }
+
+    /// <summary>一块网卡占两行:名称+状态、地址。宽的一律截断,不在卡内绕行。</summary>
+    private Control BuildAdapterBlock(AdapterInfo adapter)
+    {
+        var dot = new Ellipse
+        {
+            Classes = { "statusDot" },
+            Margin = new Thickness(0, 4, 8, 0),
+            VerticalAlignment = VerticalAlignment.Top,
+            Fill = ThemeLookup.Brush(adapter.Up ? "OkBrush" : "TextFaintBrush"),
+        };
+
+        var name = ViewText.Plain(adapter.Name, 12.5, wrap: false);
+        name.FontWeight = FontWeight.SemiBold;
+
+        var meta = ViewText.Plain(BuildAdapterMeta(adapter), 10.5, "TextDimBrush", wrap: false);
+        meta.Margin = new Thickness(0, 2, 0, 0);
+
+        var detail = ViewText.Plain(BuildAdapterDetail(adapter), 10.5, "TextFaintBrush", mono: true, wrap: false);
+        detail.Margin = new Thickness(0, 3, 0, 0);
+
+        var texts = new StackPanel();
+        texts.Children.Add(name);
+        texts.Children.Add(meta);
+        texts.Children.Add(detail);
+
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.Children.Add(dot);
+        Grid.SetColumn(texts, 1);
+        row.Children.Add(texts);
+
+        return new Border { Margin = new Thickness(0, 0, 20, 12), Child = row };
+    }
+
+    private static string BuildAdapterMeta(AdapterInfo adapter)
+    {
+        var parts = new List<string> { adapter.Kind };
+        if (adapter.Speed > 0)
+            parts.Add(FormatSpeed(adapter.Speed));
+        parts.Add(adapter.Up ? "已连接" : "未连接");
+        if (adapter.Description.Length > 0)
+            parts.Add(adapter.Description);
+        return string.Join(" · ", parts);
+    }
+
+    private static string FormatSpeed(long bitsPerSecond) => bitsPerSecond switch
+    {
+        >= 1_000_000_000 => $"{bitsPerSecond / 1_000_000_000.0:0.#} Gbps",
+        >= 1_000_000 => $"{bitsPerSecond / 1_000_000.0:0.#} Mbps",
+        >= 1000 => $"{bitsPerSecond / 1000.0:0.#} Kbps",
+        _ => $"{bitsPerSecond} bps",
+    };
+
+    private static string BuildAdapterDetail(AdapterInfo adapter)
+    {
+        var parts = new List<string>();
+        if (adapter.Addresses.Length > 0)
+            parts.Add(adapter.Addresses);
+        if (adapter.Mac.Length > 0)
+            parts.Add(adapter.Mac);
+        if (adapter.Gateway.Length > 0)
+            parts.Add($"网关 {adapter.Gateway}");
+        if (adapter.Dns.Length > 0)
+            parts.Add($"DNS {adapter.Dns}");
+        return parts.Count > 0 ? string.Join(" · ", parts) : "无地址";
+    }
+
+    // ---- 存储与进程 ----
+
+    private Control BuildLocalDetailSection()
+    {
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var volumes = BuildLocalVolumeCard();
+        volumes.Margin = new Thickness(0, 0, 10, 0);
+        grid.Children.Add(volumes);
+
+        var processes = BuildLocalProcessCard();
+        processes.Margin = new Thickness(0, 0, 10, 0);
+        Grid.SetColumn(processes, 1);
+        grid.Children.Add(processes);
+
+        var cpuTop = BuildLocalCpuProcessCard();
+        Grid.SetColumn(cpuTop, 2);
+        grid.Children.Add(cpuTop);
+
+        // 三张卡各按自己的行数长高:卷少的时候不该被进程卡撑出一块空底。
+        volumes.VerticalAlignment = VerticalAlignment.Top;
+        processes.VerticalAlignment = VerticalAlignment.Top;
+        cpuTop.VerticalAlignment = VerticalAlignment.Top;
+
+        return grid;
+    }
+
+    private Control BuildLocalVolumeCard()
+    {
+        var stack = new StackPanel();
+        stack.Children.Add(CardHeader("磁盘"));
+
+        var host = new StackPanel { Margin = new Thickness(0, 2, 0, 0) };
+        _volumeHost = host;
+        stack.Children.Add(host);
+        return LocalCard(stack);
+    }
+
+    private Control BuildLocalProcessCard()
+    {
+        var stack = new StackPanel();
+        stack.Children.Add(CardHeader("进程 · 内存"));
+
+        _procSummary = ViewText.Plain("—", 10.5, "TextFaintBrush");
+        _procSummary.Margin = new Thickness(0, 0, 0, 4);
+        stack.Children.Add(_procSummary);
+
+        var host = new StackPanel { Margin = new Thickness(0, 2, 0, 0) };
+        _procHost = host;
+        stack.Children.Add(host);
+        return LocalCard(stack);
+    }
+
+    private Control BuildLocalCpuProcessCard()
+    {
+        var stack = new StackPanel();
+        stack.Children.Add(CardHeader("进程 · CPU", "本拍"));
+
+        var host = new StackPanel { Margin = new Thickness(0, 2, 0, 0) };
+        _procCpuHost = host;
+        stack.Children.Add(host);
+        return LocalCard(stack);
+    }
+
+    private static Control CardHeader(string title, string? note = null)
+    {
+        var row = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var name = new TextBlock
+        {
+            Text = title,
+            FontSize = 11,
+            FontWeight = FontWeight.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextBrush"),
+        };
+        row.Children.Add(name);
+
+        if (note is not null)
+        {
+            var hint = ViewText.Plain(note, 10.5, "TextFaintBrush", wrap: false);
+            hint.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(hint, 1);
+            row.Children.Add(hint);
+        }
+
+        return row;
+    }
+
+    private void RebuildVolumes(IReadOnlyList<VolumeStat> volumes)
+    {
+        if (_volumeHost is null)
+            return;
+
+        // 卷的占用几秒才动一下:内容没变就整块留着,别每秒拆一次控件树。
+        var signature = new StringBuilder(volumes.Count * 24);
+        foreach (var volume in volumes)
+            signature.Append(volume.Label).Append('|').Append(volume.Total).Append('|').Append(volume.Free);
+        var key = signature.ToString();
+        if (key == _volumeSignature)
+            return;
+
+        _volumeSignature = key;
+        _volumeHost.Children.Clear();
+        if (volumes.Count == 0)
+        {
+            _volumeHost.Children.Add(FactLine("没有可读的卷", "TextFaintBrush"));
+            return;
+        }
+
+        foreach (var volume in volumes)
+        {
+            var used = Math.Max(0, volume.Total - volume.Free);
+            var percent = LocalFormat.Percent(used, volume.Total);
+
+            var label = ViewText.Plain(volume.Label, 11.5, mono: true, wrap: false);
+            label.FontWeight = FontWeight.SemiBold;
+
+            // 文件系统与卷类型不是主角,但看磁盘时经常要:挂在盘符下面一行小字。
+            var formatText = volume.Kind.Length > 0
+                ? $"{volume.Format} · {volume.Kind}"
+                : volume.Format;
+            var format = ViewText.Plain(formatText, 9.5, "TextFaintBrush");
+            format.Margin = new Thickness(0, 1, 0, 0);
+            format.IsVisible = formatText.Length > 0;
+
+            var labelStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            labelStack.Children.Add(label);
+            labelStack.Children.Add(format);
+
+            var grid = new Grid { Margin = new Thickness(0, 9, 0, 0) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(62) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.Children.Add(labelStack);
+
+            var bar = NewLocalBar();
+            bar.Track.Margin = new Thickness(10, 0, 12, 0);
+            SetBar(bar, percent, percent >= 90 ? "DangerBrush" : percent >= 80 ? "WarnBrush" : "AccentBrush");
+            Grid.SetColumn(bar.Track, 1);
+            grid.Children.Add(bar.Track);
+
+            var value = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            var percentText = ViewText.Plain($"{percent:0}%", 11.5, wrap: false);
+            percentText.FontWeight = FontWeight.SemiBold;
+            value.Children.Add(percentText);
+
+            var freeText = ViewText.Plain(
+                $"剩 {LocalFormat.Bytes(volume.Free)} / {LocalFormat.Bytes(volume.Total)}",
+                10.5, "TextFaintBrush", wrap: false);
+            freeText.Margin = new Thickness(8, 0, 0, 0);
+            freeText.VerticalAlignment = VerticalAlignment.Center;
+            value.Children.Add(freeText);
+
+            Grid.SetColumn(value, 2);
+            grid.Children.Add(value);
+            _volumeHost.Children.Add(grid);
+        }
+    }
+
+    private void RebuildProcesses(
+        int count,
+        IReadOnlyList<ProcessStat> topMemory,
+        IReadOnlyList<ProcessCpuStat> topCpu,
+        long ramTotal,
+        uint threads,
+        uint handles)
+    {
+        if (_procHost is null || _procCpuHost is null)
+            return;
+
+        // 主榜每拍都在换名字,但跑安静时也可能连着几拍一样:一样就不重建。
+        var signature = new StringBuilder(count * 8 + topMemory.Count * 24 + topCpu.Count * 24);
+        signature.Append(count).Append('|').Append(threads).Append('|').Append(handles);
+        foreach (var process in topMemory)
+            signature.Append('|').Append(process.Name).Append(',').Append(process.WorkingSet);
+        signature.Append('#');
+        foreach (var process in topCpu)
+            signature.Append('|').Append(process.Name).Append(',').Append(process.Percent);
+        var key = signature.ToString();
+        if (key == _procSignature)
+            return;
+
+        _procSignature = key;
+        _procHost.Children.Clear();
+        _procCpuHost.Children.Clear();
+
+        if (_procSummary is not null)
+        {
+            _procSummary.Text = count > 0
+                ? $"共 {count} 个进程 · {threads:N0} 线程 · {handles:N0} 句柄"
+                : "进程列表读不到";
+        }
+
+        for (var i = 0; i < topMemory.Count; i++)
+        {
+            var process = topMemory[i];
+            var share = ramTotal > 0 ? process.WorkingSet * 100.0 / ramTotal : 0;
+            _procHost.Children.Add(ProcessRow(
+                i + 1,
+                process.Name,
+                LocalFormat.Bytes(process.WorkingSet),
+                $"{share:0.#}%"));
+        }
+
+        // 第一拍没有累计时间的基线,CPU 榜从第二拍才有数。
+        if (topCpu.Count == 0)
+        {
+            _procCpuHost.Children.Add(FactLine("首拍基线,下一秒出现", "TextFaintBrush"));
+            return;
+        }
+
+        for (var i = 0; i < topCpu.Count; i++)
+        {
+            var process = topCpu[i];
+            _procCpuHost.Children.Add(ProcessRow(i + 1, process.Name, $"{process.Percent:0.#}%", null));
+        }
+    }
+
+    /// <summary>一行进程:序号、名字、右侧数值,可选的占比第三列。</summary>
+    private static Grid ProcessRow(int index, string name, string value, string? share)
+    {
+        var grid = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(20) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        if (share is not null)
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+
+        var rank = ViewText.Plain(index.ToString(), 10.5, "TextFaintBrush", mono: true, wrap: false);
+        rank.VerticalAlignment = VerticalAlignment.Center;
+        grid.Children.Add(rank);
+
+        var label = ViewText.Plain(name, 11.5, "TextDimBrush", wrap: false);
+        label.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(label, 1);
+        grid.Children.Add(label);
+
+        var amount = ViewText.Plain(value, 11, mono: true, wrap: false);
+        amount.Margin = new Thickness(12, 0, 0, 0);
+        amount.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(amount, 2);
+        grid.Children.Add(amount);
+
+        if (share is not null)
+        {
+            var shareText = ViewText.Plain(share, 10.5, "TextFaintBrush", mono: true, wrap: false);
+            shareText.HorizontalAlignment = HorizontalAlignment.Right;
+            shareText.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(shareText, 3);
+            grid.Children.Add(shareText);
+        }
+
+        return grid;
+    }
+
+    // ---- 采样循环 ----
+
+    private void StartLocalSampling()
+    {
+        StopLocalSampling();
+
+        _localTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(1),
+        };
+        _localTimer.Tick += OnLocalTick;
+        _localTimer.Start();
+    }
+
+    private void StopLocalSampling()
+    {
+        if (_localTimer is not null)
+        {
+            _localTimer.Stop();
+            _localTimer.Tick -= OnLocalTick;
+            _localTimer = null;
+        }
+
+        _localBusy = false;
+        _cpuHistory.Clear();
+    }
+
+    private void OnLocalTick(object? sender, EventArgs e) => _ = RefreshLocalAsync();
+
+    private async Task RefreshLocalAsync()
+    {
+        // 上一拍还没回来就跳过这一拍:进程枚举偶尔会卡在受保护的进程上。
+        if (_localBusy || CurrentSection != VaultSection.Local)
+            return;
+
+        _localBusy = true;
+        try
+        {
+            var tick = await Task.Run(_localProbe.Next);
+            if (CurrentSection == VaultSection.Local)
+                ApplyLocalTick(tick);
+        }
+        catch (Exception ex)
+        {
+            // 采集失败不该把页面打死:保留上一拍,只把原因写在卡片底部。
+            if (CurrentSection == VaultSection.Local && _localNote is not null)
+            {
+                _localNote.Text = "采样失败:" + ex.Message;
+                _localNote.IsVisible = true;
+            }
+        }
+        finally
+        {
+            _localBusy = false;
+        }
+    }
+
+    private void ApplyLocalTick(LocalTick tick)
+    {
+        if (_cpuValue is null || _ramValue is null || _ramDetail is null || _ramExtra is null
+            || _commitValue is null || _commitDetail is null
+            || _netValue is null || _netDetail is null || _localNote is null)
+        {
+            return;
+        }
+
+        _cpuValue.Text = $"{tick.CpuPercent:0}%";
+
+        var ramPercent = LocalFormat.Percent(tick.RamUsed, tick.RamTotal);
+        _ramValue.Text = $"{ramPercent:0}%";
+        _ramDetail.Text = $"{LocalFormat.Bytes(tick.RamUsed)} / {LocalFormat.Bytes(tick.RamTotal)}";
+        _ramExtra.Text = $"可用 {LocalFormat.Bytes(tick.RamAvailable)} · 缓存 {LocalFormat.Bytes(tick.CacheBytes)}";
+        SetBar(_ramBar, ramPercent, ramPercent >= 90 ? "DangerBrush" : "AccentBrush");
+
+        _commitValue.Text = LocalFormat.Bytes(tick.CommitUsed);
+        _commitDetail.Text = $"上限 {LocalFormat.Bytes(tick.CommitLimit)}";
+        var commitPercent = LocalFormat.Percent(tick.CommitUsed, tick.CommitLimit);
+        SetBar(_commitBar, commitPercent, commitPercent >= 90 ? "DangerBrush" : "AccentBrush");
+
+        _netValue.Text = $"↓ {LocalFormat.Rate(tick.NetDown)}";
+        _netDetail.Text = $"↑ {LocalFormat.Rate(tick.NetUp)}";
+
+        _cpuHistory.Add(tick.CpuPercent);
+        while (_cpuHistory.Count > CpuHistory)
+            _cpuHistory.RemoveAt(0);
+        DrawCpuGraph();
+
+        RebuildVolumes(tick.Volumes);
+        RebuildProcesses(tick.ProcessCount, tick.TopProcesses, tick.TopCpuProcesses,
+            tick.RamTotal, tick.Threads, tick.Handles);
+
+        _localNote.Text = tick.Note;
+        _localNote.IsVisible = tick.Note.Length > 0;
+    }
+
+    /// <summary>最新的点贴右边;点数不足一分钟时曲线从右往左长。</summary>
+    private void DrawCpuGraph()
+    {
+        if (_cpuLine is null || _cpuGraph is null)
+            return;
+
+        var width = _cpuGraph.Bounds.Width;
+        var height = _cpuGraph.Bounds.Height;
+        if (width < 2 || height < 2)
+            return;
+
+        if (_cpuBase is not null)
+        {
+            _cpuBase.StartPoint = new Point(0, height - 0.5);
+            _cpuBase.EndPoint = new Point(width, height - 0.5);
+        }
+
+        var points = new List<Point>();
+        var count = _cpuHistory.Count;
+        if (count > 0)
+        {
+            var step = width / (CpuHistory - 1);
+            for (var i = 0; i < count; i++)
+            {
+                var x = width - (count - 1 - i) * step;
+                var y = height - 1.5 - _cpuHistory[i] / 100.0 * (height - 3);
+                points.Add(new Point(x, y));
+            }
+        }
+
+        _cpuLine.Points = points;
+    }
+
+    // ---- 小件 ----
+
+    private Border LocalCard(Control child)
+    {
+        return new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(16, 14, 16, 14),
+            Margin = new Thickness(0, 0, 0, 10),
+            BorderThickness = new Thickness(1),
+            Background = ThemeLookup.Brush("BgElevBrush"),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            Child = child,
+        };
+    }
+
+    private static TextBox FactLine(string text, string brush = "TextDimBrush")
+    {
+        var line = ViewText.Plain(text, 11, brush);
+        line.Margin = new Thickness(0, 3, 0, 0);
+        return line;
+    }
+
+    /// <summary>一条事实胶囊(用户名、内存、开机时长…)。</summary>
+    private static Border BuildFactChip(string text)
+    {
+        return new Border
+        {
+            Classes = { "chip" },
+            Margin = new Thickness(0, 0, 6, 6),
+            Child = new TextBox
+            {
+                Classes = { "selectable", "chipBox" },
+                Text = text,
+                TextWrapping = TextWrapping.NoWrap,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+    }
+
+    private static Border BuildMonoChip(string text)
+    {
+        var label = new TextBox
+        {
+            Classes = { "selectable", "chipBox" },
+            Text = text,
+            TextWrapping = TextWrapping.NoWrap,
+            VerticalAlignment = VerticalAlignment.Center,
+            FontFamily = ThemeLookup.Font("MonoFont"),
+        };
+        return new Border
+        {
+            Classes = { "chip" },
+            Margin = new Thickness(0, 0, 6, 6),
+            Child = label,
+        };
+    }
+
+    /// <summary>权限胶囊:管理员才点强调色 —— 普通权限是常态,不该整排都是亮色。</summary>
+    private static Border BuildBadge(string text, bool accent)
+    {
+        return new Border
+        {
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(7, 2, 7, 2),
+            Margin = new Thickness(0, 0, 6, 6),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = ThemeLookup.Brush(accent ? "AccentFillBrush" : "BgInsetBrush"),
+            Child = new TextBox
+            {
+                Classes = { "selectable", "chipBox" },
+                Text = text,
+                TextWrapping = TextWrapping.NoWrap,
+                Foreground = ThemeLookup.Brush(accent ? "AccentBrush" : "TextFaintBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+    }
+
+    private LocalBar NewLocalBar()
+    {
+        var bar = new LocalBar();
+        bar.Track.ColumnDefinitions.Add(bar.On);
+        bar.Track.ColumnDefinitions.Add(bar.Off);
+        bar.BrushKey = "AccentBrush";
+        bar.Fill.Background = ThemeLookup.Brush("AccentBrush");
+        Grid.SetColumn(bar.Fill, 0);
+        bar.Track.Children.Add(bar.Fill);
+        return bar;
+    }
+
+    /// <summary>条形用两段星号列表达占比,不靠算像素宽度 —— 窗口缩放时自然跟着走。</summary>
+    private static void SetBar(LocalBar? bar, double percent, string brush)
+    {
+        if (bar is null)
+            return;
+
+        var on = Math.Clamp(percent, 0, 100);
+        bar.On.Width = new GridLength(Math.Max(on, 0.01), GridUnitType.Star);
+        bar.Off.Width = new GridLength(Math.Max(100 - on, 0.01), GridUnitType.Star);
+
+        // 颜色没变就不重新查资源:这一行每秒都要跑。
+        if (bar.BrushKey == brush)
+            return;
+
+        bar.BrushKey = brush;
+        bar.Fill.Background = ThemeLookup.Brush(brush);
+    }
+
+    private void ClearLocalRefs()
+    {
+        _cpuValue = null;
+        _ramValue = null;
+        _ramDetail = null;
+        _ramExtra = null;
+        _commitValue = null;
+        _commitDetail = null;
+        _netValue = null;
+        _netDetail = null;
+        _localNote = null;
+        _ramBar = null;
+        _commitBar = null;
+        _cpuLine = null;
+        _cpuBase = null;
+        _cpuGraph = null;
+        _volumeHost = null;
+        _procSummary = null;
+        _procHost = null;
+        _procCpuHost = null;
+
+        // 控件都换了一批,签名自然作废 —— 不清的话新卡片会以为「内容没变」而不填。
+        _volumeSignature = "";
+        _procSignature = "";
+    }
+
+    /// <summary>一条指标的底槽 + 填充。两段列宽由 <see cref="SetBar"/> 改。</summary>
+    private sealed class LocalBar
+    {
+        public Grid Track { get; } = new()
+        {
+            Height = 5,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        public ColumnDefinition On { get; } = new();
+
+        public ColumnDefinition Off { get; } = new();
+
+        public Border Fill { get; } = new() { CornerRadius = new CornerRadius(2.5) };
+
+        /// <summary>当前填色用的资源键。颜色没变就不重新查资源。</summary>
+        public string BrushKey { get; set; } = "";
+    }
+}

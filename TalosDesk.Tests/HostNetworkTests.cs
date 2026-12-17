@@ -62,6 +62,69 @@ IPv4 路由表
 ===========================================================================
 """));
 
+    private const string RoutePrint6 = """
+===========================================================================
+接口列表
+  3...a4 0c 66 21 be 64 ......Realtek PCIe GbE Family Controller #6
+  1...........................Software Loopback Interface 1
+===========================================================================
+
+IPv6 路由表
+===========================================================================
+活动路由:
+ 接口跃点数网络目标                网关
+  1    331 ::1/128                  在链路上
+ 15    281 fe80::/64                在链路上
+ 41    291 fe80::420:8155:49b2:3b8d/128
+                                    在链路上
+  3    256 ::/0                     fe80::1
+===========================================================================
+永久路由:
+  无
+""";
+
+    [Fact]
+    public void ParseIpv6RoutesReadsActiveRowsAndContinuationGateway()
+    {
+        var routes = HostNetwork.ParseIpv6Routes(RoutePrint6);
+
+        Assert.Equal(4, routes.Count);
+        Assert.All(routes, route => Assert.True(route.Ipv6));
+
+        // 默认路由 ::/0 永远排最前。
+        Assert.Equal("::", routes[0].Destination);
+        Assert.Equal("0", routes[0].Mask);
+        Assert.Equal("fe80::1", routes[0].Gateway);
+        Assert.False(routes[0].OnLink);
+        Assert.Equal("Realtek PCIe GbE Family Controller #6", routes[0].InterfaceIp);
+        Assert.Equal(256, routes[0].Metric);
+
+        // 接口索引按接口列表换成名字,回环行名字不丢。
+        var loopback = routes.Single(route => route.Destination == "::1");
+        Assert.Equal("128", loopback.Mask);
+        Assert.Equal("Software Loopback Interface 1", loopback.InterfaceIp);
+        Assert.True(loopback.OnLink);
+
+        // 目的地址太长网关折到下一行,仍要拼回同一条路由。
+        var host = routes.Single(route => route.Destination == "fe80::420:8155:49b2:3b8d");
+        Assert.Equal("128", host.Mask);
+        Assert.Equal("在链路上", host.Gateway);
+        Assert.True(host.OnLink);
+    }
+
+    [Fact]
+    public void ParseIpv6RoutesIgnoresHeadersAndPersistentSection() =>
+        Assert.Empty(HostNetwork.ParseIpv6Routes("""
+接口列表
+  1...........................Software Loopback Interface 1
+===========================================================================
+ IPv6 路由表
+ 接口跃点数网络目标                网关
+===========================================================================
+永久路由:
+  无
+"""));
+
     [Fact]
     public void ParseInterfaceStatesUnderstandsChineseAndEnglish()
     {

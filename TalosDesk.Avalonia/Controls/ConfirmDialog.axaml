@@ -1,0 +1,41 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctrl="clr-namespace:TalosDesk.Controls"
+        x:Class="TalosDesk.Controls.ConfirmDialog"
+        x:CompileBindings="False"
+        Title="Talos Desk"
+        Width="440" Height="280"
+        MinWidth="340" MinHeight="220"
+        CanResize="False"
+        WindowStartupLocation="CenterOwner"
+        Icon="/Assets/TalosDesk.ico"
+        Background="{DynamicResource BgBrush}"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="40"
+        WindowDecorations="BorderOnly">
+
+  <!-- 轻量确认框:关于/删除等需要二选一的场合,取消在前、确定在后。 -->
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+
+    <ctrl:ChromeBar Grid.Row="0" ShowMaximize="False" />
+
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="16,12,16,10">
+      <TextBox x:Name="BodyText" Classes="selectable" TextWrapping="Wrap"
+               Foreground="{DynamicResource TextBrush}" />
+    </ScrollViewer>
+
+    <Border Grid.Row="2"
+            BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0"
+            Padding="14,10,14,10">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button Classes="dialog" Content="取消" Click="OnCancel" Margin="0,0,10,0" />
+        <Button Classes="primary" Content="确定" Click="OnOk" />
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>

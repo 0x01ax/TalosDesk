@@ -11,6 +11,9 @@ using TalosDesk.Tunnel;
 // 参数全走环境变量,免得口令落进命令行历史或日志。
 Console.OutputEncoding = Encoding.UTF8;
 
+// 协议层已移入 Core:平台相关能力需先注册 Windows 实现(幂等)。
+TalosDesk.PlatformSupport.PlatformBootstrap.Register();
+
 var server = Require("HY2_SERVER");
 var port = int.Parse(Require("HY2_PORT"));
 var auth = Require("HY2_AUTH");

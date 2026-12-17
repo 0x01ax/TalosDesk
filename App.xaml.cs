@@ -1,5 +1,6 @@
 using System;
 using System.Windows;
+using TalosDesk.PlatformSupport;
 using TalosDesk.Sys;
 using TalosDesk.Terminal;
 
@@ -22,6 +23,10 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // 把 Windows 壳的平台实现(DPAPI / Media Foundation / WPF JPEG)注册进 Core;
+        // 模块初始化器通常已经先跑过一次,这里显式再调一次保证顺序确定。
+        PlatformBootstrap.Register();
 
         // 管理员助手分支:应答已经落盘,不需要 WPF 的任何收尾。
         // 用 Environment.Exit 直接走人 —— 这里调 Shutdown 的话,基类还会继续处理 StartupUri。

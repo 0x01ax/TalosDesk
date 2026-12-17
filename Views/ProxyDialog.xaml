@@ -71,13 +71,13 @@
                 </Grid.ColumnDefinitions>
 
                 <StackPanel>
-                    <TextBlock Text="用户名(可空)" Foreground="{DynamicResource TextDimBrush}"
+                    <TextBlock Text="用户名" Foreground="{DynamicResource TextDimBrush}"
                                FontSize="11.5" Margin="0,0,0,6" />
                     <TextBox x:Name="UserBox" Style="{StaticResource FieldBox}" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Margin="10,0,0,0">
-                    <TextBlock Text="密码(可空)" Foreground="{DynamicResource TextDimBrush}"
+                    <TextBlock Text="密码" Foreground="{DynamicResource TextDimBrush}"
                                FontSize="11.5" Margin="0,0,0,6" />
                     <PasswordBox x:Name="PasswordBox" Style="{StaticResource SecretBox}" />
                 </StackPanel>
@@ -85,9 +85,9 @@
         </StackPanel>
 
         <StackPanel x:Name="TunnelPanel" Margin="0,14,0,0" Visibility="Collapsed">
-            <TextBlock Text="节点参数(来自订阅,这里只读)" Foreground="{DynamicResource TextDimBrush}"
+            <TextBlock Text="节点参数" Foreground="{DynamicResource TextDimBrush}"
                        FontSize="11.5" Margin="0,0,0,6" />
-            <Border BorderThickness="1" CornerRadius="2" Padding="10,8"
+            <Border BorderThickness="1" CornerRadius="6" Padding="10,8"
                     Background="{DynamicResource BgInsetBrush}"
                     BorderBrush="{DynamicResource LineBrush}">
                 <TextBox x:Name="TunnelDetail" Style="{StaticResource SelectableText}" FontSize="11.5"

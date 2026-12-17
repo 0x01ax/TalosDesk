@@ -1,0 +1,77 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctrl="clr-namespace:TalosDesk.Controls"
+        x:Class="TalosDesk.Hosts.ImportHostsDialog"
+        x:CompileBindings="False"
+        Title="导入主机"
+        Width="620" Height="560"
+        MinWidth="460" MinHeight="380"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner"
+        Icon="/Assets/TalosDesk.ico"
+        Background="{DynamicResource BgBrush}"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="40"
+        WindowDecorations="BorderOnly">
+
+  <!--
+    导入主机:把本机已有客户端里的会话挑几台加进清单。
+    扫出来 → 勾几台 → 导入,默认勾「清单里还没有的」。
+  -->
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+
+    <ctrl:ChromeBar Grid.Row="0" ShowMaximize="False" />
+
+    <Grid Grid.Row="1" Margin="20,14,20,16">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="*" />
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+      </Grid.RowDefinitions>
+
+      <TextBlock x:Name="SummaryText" FontSize="10.5"
+                 Foreground="{DynamicResource TextFaintBrush}" />
+
+      <Border Grid.Row="1" Margin="0,10,0,0" CornerRadius="6" BorderThickness="1"
+              Background="{DynamicResource BgInsetBrush}"
+              BorderBrush="{DynamicResource LineBrush}">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel x:Name="ListHost" Margin="8,6,8,6" />
+        </ScrollViewer>
+      </Border>
+
+      <Grid Grid.Row="2" Margin="0,12,0,0">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+
+        <TextBox x:Name="PasteBox" Classes="field" Height="40"
+                 AcceptsReturn="True" TextWrapping="Wrap"
+                 ScrollViewer.VerticalScrollBarVisibility="Auto"
+                 VerticalContentAlignment="Top" />
+
+        <Button Grid.Column="1" Classes="outline" Content="解析"
+                Width="64" Margin="8,0,0,0" VerticalAlignment="Stretch"
+                Click="OnParsePaste" />
+      </Grid>
+
+      <Grid Grid.Row="3" Margin="0,14,0,0">
+        <TextBlock x:Name="SelectedText" FontSize="10.5" VerticalAlignment="Center"
+                   Foreground="{DynamicResource TextFaintBrush}" />
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+          <Button Classes="dialog" Content="全选" Click="OnSelectAll" Margin="0,0,6,0" />
+          <Button Classes="dialog" Content="取消" Click="OnCancel" Margin="0,0,6,0" />
+          <Button x:Name="ImportButton" Classes="primary" Content="导入"
+                  Click="OnImport" IsEnabled="False" />
+        </StackPanel>
+      </Grid>
+    </Grid>
+  </Grid>
+</Window>

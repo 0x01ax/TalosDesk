@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
@@ -72,7 +73,6 @@ public partial class AgentPanel : UserControl
         // 附件属于上一条对话,换会话就丢掉,不再跟着新对话发出去。
         _attachments.Clear();
         RefreshAttachUi();
-        AddNotice("已开始新对话。");
         RefreshUsageLabel();
     }
 
@@ -272,7 +272,6 @@ public partial class AgentPanel : UserControl
 
     private void OnHistorySearch(object sender, TextChangedEventArgs e)
     {
-        HistorySearchHint.Visibility = HistorySearch.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         // 防抖:每敲一个字都全量搜一遍存档太贵,停手 300ms 再搜。
         if (_searchTimer is null)
         {
@@ -353,11 +352,17 @@ public partial class AgentPanel : UserControl
 
         var remove = new Button
         {
-            Content = "删除",
+            Content = "\uE74D",
+            FontFamily = new FontFamily("Segoe MDL2 Assets"),
             FontSize = 11,
+            Width = 26,
+            Height = 24,
+            Padding = new Thickness(0),
+            ToolTip = "删除",
             Tag = summary.Id,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        AutomationProperties.SetName(remove, "删除对话");
         remove.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
         remove.SetResourceReference(Control.ForegroundProperty, "TextDimBrush");
         remove.Click += OnDeleteChat;
@@ -374,6 +379,7 @@ public partial class AgentPanel : UserControl
         {
             Child = grid,
             BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
             Padding = new Thickness(10, 7, 8, 7),
             Margin = new Thickness(0, 0, 0, 6),
             Cursor = Cursors.Hand,

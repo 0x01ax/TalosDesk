@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Numerics;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -12,14 +13,15 @@ using Microsoft.Win32;
 
 namespace TalosDesk.Sys;
 
-/// <summary>一条 IPv4 路由。直连路由的网关列是「在链路上」。</summary>
+/// <summary>一条路由(IPv4,或 Ipv6=true 的 IPv6)。直连路由的网关列是「在链路上」。</summary>
 public sealed record RouteRow(
     string Destination,
     string Mask,
     string Gateway,
     string InterfaceIp,
     int Metric,
-    bool Persistent)
+    bool Persistent,
+    bool Ipv6 = false)
 {
     /// <summary>系统按网卡地址自动生成的直连路由:删了会马上加回来,页面上不给删。</summary>
     public bool OnLink => Gateway is "在链路上" or "On-link";
@@ -37,7 +39,10 @@ public sealed record AdapterRow(
     string Gateway,
     string Dns,
     bool Dhcp,
-    long Speed)
+    long Speed,
+    string Ipv6 = "",
+    string Ipv6Gateway = "",
+    string Ipv6Dns = "")
 {
     public bool Up => AdminEnabled && Connected;
 
@@ -108,6 +113,9 @@ public static class HostNetwork
         @"^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+)\s*$",
         RegexOptions.Compiled);
 
+    // route print 的接口列表行:「接口索引...MAC......名字」,无 MAC 的回环只有一串点。
+    private static readonly Regex InterfaceListPattern = new(@"^\s*(\d+)\.{3,}(.*)$", RegexOptions.Compiled);
+
     // 管理状态 / 状态 / 类型 / 接口名。netsh 的列宽是空格填充的,
     // 接口名本身可含空格,所以前三列各取一个 token,剩下全是名字。
     private static readonly Regex InterfaceStatePattern = new(
@@ -116,11 +124,19 @@ public static class HostNetwork
 
     // ---- 路由 ----
 
-    /// <summary>读 IPv4 路由表。读不到(命令被策略挡掉等)回空表,页面显示「读不到」而不是崩。</summary>
+    /// <summary>读 IPv4 与 IPv6 路由表。读不到(命令被策略挡掉等)回空表,页面显示「读不到」而不是崩。</summary>
     public static IReadOnlyList<RouteRow> ReadRoutes()
     {
-        var result = Run("route", "print", "-4");
-        return result.Ok ? ParseRoutes(result.Output) : Array.Empty<RouteRow>();
+        var list = new List<RouteRow>();
+        var v4 = Run("route", "print", "-4");
+        if (v4.Ok)
+            list.AddRange(ParseRoutes(v4.Output));
+
+        var v6 = Run("route", "print", "-6");
+        if (v6.Ok)
+            list.AddRange(ParseIpv6Routes(v6.Output));
+
+        return list;
     }
 
     /// <summary>
@@ -173,6 +189,103 @@ public static class HostNetwork
             .ToList();
     }
 
+    /// <summary>
+    /// 解析 <c>route print -6</c> 的活动路由段。目标自带 /前缀(如 ::/0),
+    /// 目的地址长时网关会折到下一行,接口列是索引号,按接口列表换成名字。
+    /// </summary>
+    public static IReadOnlyList<RouteRow> ParseIpv6Routes(string text)
+    {
+        var names = ParseInterfaceNames(text);
+        var list = new List<RouteRow>();
+        (string Destination, int InterfaceIndex, int Metric)? pending = null;
+
+        foreach (var raw in text.Split('\n'))
+        {
+            var trimmed = raw.Trim();
+            if (trimmed.Length == 0)
+                continue;
+
+            // 活动路由段结束后是永久路由段(格式不同,不在这里解析)。
+            if (trimmed.StartsWith("===", StringComparison.Ordinal) && (list.Count > 0 || pending is not null))
+                break;
+
+            var tokens = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (pending is not null)
+            {
+                if (tokens.Length == 1)
+                {
+                    list.Add(BuildIpv6Route(pending.Value.Destination, pending.Value.InterfaceIndex,
+                        pending.Value.Metric, tokens[0], names));
+                    pending = null;
+                    continue;
+                }
+
+                pending = null;
+            }
+
+            if (tokens.Length < 3
+                || !int.TryParse(tokens[0], NumberStyles.None, CultureInfo.InvariantCulture, out var iface)
+                || !int.TryParse(tokens[1], NumberStyles.None, CultureInfo.InvariantCulture, out var metric)
+                || !tokens[2].Contains('/'))
+            {
+                continue;
+            }
+
+            if (tokens.Length == 3)
+            {
+                pending = (tokens[2], iface, metric);
+                continue;
+            }
+
+            list.Add(BuildIpv6Route(tokens[2], iface, metric, tokens[3], names));
+        }
+
+        // 默认路由(::)最前,然后按地址、前缀长度。
+        return list
+            .OrderBy(route => AddressValue6(route.Destination))
+            .ThenBy(route => route.Mask, StringComparer.Ordinal)
+            .ThenBy(route => route.Gateway, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static RouteRow BuildIpv6Route(string destination, int interfaceIndex, int metric, string gateway,
+        IReadOnlyDictionary<int, string> interfaceNames)
+    {
+        var slash = destination.LastIndexOf('/');
+        var address = slash >= 0 ? destination[..slash] : destination;
+        var prefix = slash >= 0 ? destination[(slash + 1)..] : "";
+        var interfaceName = interfaceNames.TryGetValue(interfaceIndex, out var name)
+            ? name
+            : interfaceIndex.ToString(CultureInfo.InvariantCulture);
+        return new RouteRow(address, prefix, gateway, interfaceName, metric, Persistent: false, Ipv6: true);
+    }
+
+    private static Dictionary<int, string> ParseInterfaceNames(string text)
+    {
+        var names = new Dictionary<int, string>();
+        foreach (var raw in text.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r', ' ', '\t');
+            var match = InterfaceListPattern.Match(line);
+            if (!match.Success)
+                continue;
+
+            var rest = match.Groups[2].Value;
+            var separator = rest.LastIndexOf("...", StringComparison.Ordinal);
+            var name = (separator >= 0 ? rest[(separator + 3)..] : rest).Trim();
+            if (name.Length > 0 && int.TryParse(match.Groups[1].Value, NumberStyles.None,
+                    CultureInfo.InvariantCulture, out var index))
+                names[index] = name;
+        }
+
+        return names;
+    }
+
+    private static BigInteger AddressValue6(string text) =>
+        IPAddress.TryParse(text, out var address) && address.AddressFamily == AddressFamily.InterNetworkV6
+            ? new BigInteger(address.GetAddressBytes(), isUnsigned: true, isBigEndian: true)
+            : BigInteger.Zero;
+
     /// <summary>加一条路由。mask 传点分或前缀长度都认。未提权时会请求一次管理员授权。</summary>
     public static Task<CommandResult> AddRouteAsync(string destination, string mask, string gateway, int metric,
         bool persistent)
@@ -202,6 +315,8 @@ public static class HostNetwork
     {
         if (route.OnLink)
             return Task.FromResult(CommandResult.Fail("直连路由由系统按网卡地址维护,删掉也会自动加回来"));
+        if (route.Ipv6)
+            return Task.FromResult(CommandResult.Fail("IPv6 路由只读展示,不支持在这里删除"));
 
         var args = new List<string> { "delete", route.Destination, "mask", route.Mask };
         if (route.Gateway.Length > 0)
@@ -236,6 +351,20 @@ public static class HostNetwork
                     .Where(d => d.AddressFamily == AddressFamily.InterNetwork)
                     .Select(d => d.ToString()));
 
+                // 链路本地(fe80::)与多播不摆出来;其余地址连同前缀长度,多个用逗号隔开。
+                var ipv6 = string.Join(", ", properties.UnicastAddresses
+                    .Where(a => a.Address.AddressFamily == AddressFamily.InterNetworkV6
+                        && !a.Address.IsIPv6LinkLocal && !a.Address.IsIPv6Multicast)
+                    .Select(a => $"{a.Address}/{a.PrefixLength}"));
+
+                var ipv6Gateway = properties.GatewayAddresses
+                    .FirstOrDefault(g => g.Address.AddressFamily == AddressFamily.InterNetworkV6)
+                    ?.Address.ToString() ?? "";
+
+                var ipv6Dns = string.Join(", ", properties.DnsAddresses
+                    .Where(d => d.AddressFamily == AddressFamily.InterNetworkV6)
+                    .Select(d => d.ToString()));
+
                 // 能拿到 DHCP 服务器 = 这块卡是自动获取;静态地址的卡这里是空。
                 var dhcp = properties.DhcpServerAddresses.Count > 0;
 
@@ -256,7 +385,10 @@ public static class HostNetwork
                     gateway,
                     dns,
                     dhcp,
-                    nic.Speed));
+                    nic.Speed,
+                    ipv6,
+                    ipv6Gateway,
+                    ipv6Dns));
             }
         }
         catch (Exception ex) when (ex is NetworkInformationException

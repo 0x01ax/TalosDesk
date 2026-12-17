@@ -21,7 +21,7 @@ namespace TalosDesk.Sessions;
 /// 会话生命周期归窗格自己管:标签切换、分屏、关窗都只是把它从可视树上摘下来,
 /// 谁建的谁负责 Dispose,不靠窗口去记一堆引用。
 /// </summary>
-public sealed class TerminalPane : Grid, IDisposable
+public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
 {
     private ITerminalSession? _session;
     private bool _disposed;
@@ -284,6 +284,16 @@ public sealed class TerminalPane : Grid, IDisposable
 
     /// <summary>屏幕最后几行的文本。</summary>
     public string ScreenText(int lines) => Terminal.GetText(lines);
+
+    /// <summary>
+    /// 智能体工具层的输出钩子:直接转发终端控件的同名事件。
+    /// 工具只需面 IAgentTerminal,不必知道这里是哪个终端控件。
+    /// </summary>
+    public event Action<string>? TextWritten
+    {
+        add => Terminal.TextWritten += value;
+        remove => Terminal.TextWritten -= value;
+    }
 
     // ---- 会话日志录制 ----
 

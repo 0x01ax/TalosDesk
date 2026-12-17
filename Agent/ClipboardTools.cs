@@ -115,7 +115,8 @@ public static class ClipboardTools
     {
         var selector = args.TryGetProperty("session", out var s) ? s.GetString() : null;
         var session = HostSessions.Resolve(context.Sessions(), selector);
-        if (session?.Remote is not { } pane)
+        // 工具层只面 IAgentRemote,这里要的是窗格自己的剪贴板入口与它的 Dispatcher。
+        if (session?.Remote is not TalosDesk.Remote.RemotePane pane)
             return $"没有这个 RDP/VNC 会话: {selector ?? "(未指定)"}";
         if (!pane.IsAlive)
             return "该远程会话已断开";

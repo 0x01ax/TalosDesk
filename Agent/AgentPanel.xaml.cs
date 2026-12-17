@@ -30,10 +30,12 @@ public partial class AgentPanel : UserControl
         - list_sessions:看当前开着哪些会话(id/协议/连接状态)
         - read_terminal:读某个终端会话屏幕的最后若干行,不执行命令
         - run_command:在指定终端会话里执行一条命令,返回执行后新增的输出
+        - send_terminal_keys:向终端发送单个按键(方向键/回车/Tab/Esc/PageUp/PageDown/Ctrl 组合),repeat 可连按;交互式菜单、TUI 翻页、确认弹窗、网络设备分页用
         - sftp_list / sftp_read:查看 SSH 主机上的目录与文件内容
         - sftp_write / sftp_upload / sftp_download:写文件与传输文件
         - sftp_mkdir / sftp_delete / sftp_rename:远端建目录/删除/重命名
         - list_hosts / get_host:左树保存的主机清单(id/分组/协议/地址/账号/是否存密码)。连接前先查它,存过的凭据与代理会被自动复用
+        - list_proxies:代理设置里保存的代理与隧道节点(id/类型/名称/地址),挂代理时可据此选
         - save_host / delete_host:新建/更新/删除清单里的主机(与左树编辑主机同效)
         - focus_session:把一个开着的会话切到前台
         - list_forwards / add_forward / start_forward / stop_forward / remove_forward:端口转发规则与隧道
@@ -50,7 +52,8 @@ public partial class AgentPanel : UserControl
         - 排查「连不上」时先用 probe_connection 区分 DNS 与端口问题;它是本机直连诊断,失败不阻止继续 connect_session。
         - 先说要做什么,再调用工具;看到输出后再决定下一步。
         - 一次只推进一步,不要凭猜测连续下命令。
-        - 命令必须能在目标 shell 里直接执行,保持单行,不要用需要交互确认的参数。
+        - 命令必须能在目标 shell 里直接执行,保持单行,不要用需要交互确认的参数;
+          交互式菜单/TUI/分页这类无法用单行命令完成的,改用 send_terminal_keys 逐键操作。
         - 屏幕上已经有的信息,不要重复执行命令去取。
         - 只做用户明确要求的事。删除、改配置、重启服务、装软件这类操作,先说明后果再直接调用工具;需要用户拍板的不可逆操作由应用弹审批卡(允许/拒绝),不要只在文字里停下反问等用户确认。
         - 回答用中文,简洁,把关键结果和下一步讲清楚。
@@ -71,7 +74,7 @@ public partial class AgentPanel : UserControl
         """;
 
     /// <summary>没配模型时统一用这一句:三个入口说法一致。</summary>
-    private const string NotConfiguredHint = "先在左下选择模型;没启用厂商的话,到「模型」里启用并填写 API Key。";
+    private const string NotConfiguredHint = "尚未配置模型。";
 
     private const string KnowledgePromptSection = """
 
@@ -131,7 +134,7 @@ public partial class AgentPanel : UserControl
         {
             RefreshModelPickLabel();
             if (!_settings.IsConfigured)
-                AddNotice("尚未配置模型。点左下模型选择器或右上角「模型」,启用厂商并填写 API Key。");
+                AddNotice("尚未配置模型。");
         };
     }
 
@@ -357,7 +360,7 @@ public partial class AgentPanel : UserControl
                     Margin = new Thickness(6, 0, 0, 0),
                     VerticalAlignment = VerticalAlignment.Center,
                     Cursor = System.Windows.Input.Cursors.Hand,
-                    ToolTip = "修改上下文窗口 / 最大输出",
+                    ToolTip = "模型参数",
                     Tag = (view.Id, view.Name, model),
                 };
                 edit.SetResourceReference(FrameworkElement.StyleProperty, "FlatButton");
@@ -412,7 +415,7 @@ public partial class AgentPanel : UserControl
         Margin = new Thickness(8, 0, 0, 0),
         VerticalAlignment = VerticalAlignment.Center,
         Foreground = (System.Windows.Media.Brush)FindResource("TextDimBrush"),
-        ToolTip = "视觉:能读图片输入",
+        ToolTip = "视觉",
     };
 
     private void OnPickModel(object sender, System.Windows.Input.MouseButtonEventArgs e)

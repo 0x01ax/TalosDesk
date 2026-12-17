@@ -19,6 +19,9 @@ using TalosDesk.Ssh;
 
 // 完整握手模式:链接真实 SshTransport,强制指定密码/MAC 后跑一次真 KEX + service 往返,
 // 用一个加密轮次证明新分帧在真 OpenSSH 上字节正确。cipher/mac 走 TALOS_SSH_FORCE_* 机制。
+// 协议层已移入 Core:设备清单解密、主机密钥确认等能力需先注册 Windows 平台实现。
+TalosDesk.PlatformSupport.PlatformBootstrap.Register();
+
 if (args.Length >= 1 && args[0].Equals("hs", StringComparison.OrdinalIgnoreCase))
     return HandshakeMode(args);
 

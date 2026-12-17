@@ -1,4 +1,6 @@
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
 using TalosDesk.Agent;
 using TalosDesk.Agent.Knowledge;
 using TalosDesk.Hosts;
@@ -166,4 +168,78 @@ public class DialogConstructionTests
         Assert.Equal(RemoteKeys.Builtins.Count + 1, dialog.RowHost.Children.Count);
         dialog.Close();
     });
+
+    [Fact]
+    public void WpfFontScaleScalesDeclaredFontSizeButNotInheritedOrIgnored() => OnUi(() =>
+    {
+        WpfFontScale.Install();
+        WpfFontScale.Apply(WpfFontScale.BaseFontSize);
+
+        var declared = new TextBlock { Text = "声明", FontSize = 10 };
+        var inherited = new TextBlock { Text = "继承" };
+        var skipped = new TextBlock { Text = "预览", FontSize = 13, Tag = WpfFontScale.IgnoreTag };
+        var panel = new StackPanel();
+        panel.Children.Add(declared);
+        panel.Children.Add(inherited);
+        panel.Children.Add(skipped);
+
+        var window = new Window
+        {
+            Content = panel,
+            FontSize = 12,
+            Width = 160,
+            Height = 120,
+            ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Left = -3000,
+            Top = -3000,
+        };
+        window.Show();
+        PumpLoaded();
+
+        // 基准字号下缩放比为 1,控件字号不变。
+        Assert.True(declared.IsLoaded);
+        Assert.Equal(10, declared.FontSize, 3);
+        Assert.Equal(12, inherited.FontSize, 3);
+        Assert.Equal(13, skipped.FontSize, 3);
+
+        WpfFontScale.Apply(11.5);
+        var scale = 11.5 / 11;
+        // 自己声明过的按比例放大;继承的跟着窗口走;打了 noUiScale 的不动。
+        Assert.Equal(10 * scale, declared.FontSize, 3);
+        Assert.Equal(12 * scale, inherited.FontSize, 3);
+        Assert.Equal(13, skipped.FontSize, 3);
+
+        // 改字号之后才进树的新控件也按当前字号缩放。
+        var late = new TextBlock { Text = "后加", FontSize = 10 };
+        panel.Children.Add(late);
+        panel.UpdateLayout();
+        PumpLoaded();
+        Assert.True(late.IsLoaded);
+        Assert.Equal(10 * scale, late.FontSize, 3);
+
+        WpfFontScale.Apply(WpfFontScale.DefaultFontSize);
+        window.Close();
+    });
+
+    [Fact]
+    public void SettingsWindowExposesUiFontAndCustomColorControls() => OnUi(() =>
+    {
+        EnsureTheme();
+        var window = new SettingsWindow(new TalosDesk.Agent.Settings(), new AppPreferences(), 0);
+
+        Assert.StartsWith("#", window.TermFgBox.Text);
+        Assert.StartsWith("#", window.TermBgBox.Text);
+        Assert.Equal(WpfFontScale.DefaultFontSize, window.UiFontSizeSlider.Value, 3);
+        Assert.Equal(WpfFontScale.IgnoreTag, window.FontPreview.Tag);
+        window.Close();
+    });
+
+    private static void PumpLoaded()
+    {
+        var frame = new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,
+            new Action(() => frame.Continue = false));
+        Dispatcher.PushFrame(frame);
+    }
 }

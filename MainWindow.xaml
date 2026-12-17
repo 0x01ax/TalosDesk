@@ -8,7 +8,7 @@
         Icon="pack://application:,,,/TalosDesk;component/Assets/TalosDesk.ico"
         MinHeight="640" MinWidth="1120"
         WindowStartupLocation="CenterScreen"
-        Background="{DynamicResource BgBrush}"
+        Background="{DynamicResource WindowBgBrush}"
         FontFamily="{StaticResource UiFont}"
         WindowStyle="None">
 
@@ -40,78 +40,66 @@
         同一件事只该有一个入口。
     -->
     <WindowChrome.WindowChrome>
-        <WindowChrome CaptionHeight="36" ResizeBorderThickness="6"
+        <WindowChrome CaptionHeight="34" ResizeBorderThickness="6"
                       GlassFrameThickness="-1" CornerRadius="0"
                       UseAeroCaptionButtons="False" />
     </WindowChrome.WindowChrome>
 
     <Grid>
         <Grid.RowDefinitions>
-            <RowDefinition Height="36" />
-            <RowDefinition Height="24" />
-            <RowDefinition Height="30" />
+            <RowDefinition Height="34" />
+            <RowDefinition Height="40" />
             <RowDefinition Height="*" />
-            <RowDefinition Height="24" />
+            <RowDefinition Height="30" />
         </Grid.RowDefinitions>
 
         <!--
-            第 0 行:标题栏。品牌 + 会话标签条 + 动作 + 窗口按钮。
-            标签条留在顶栏 —— 跟浏览器一个位置,开着的会话一眼能扫到。
+            第 0 行:macOS Big Sur 式毛玻璃菜单栏 + 标题栏合一。
+            左边品牌当应用名,菜单紧跟其后,右端是顶栏工具按钮和窗口按钮。
+            空白处仍归 WindowChrome 拖窗 —— 菜单按钮在代码里逐个标了
+            IsHitTestVisibleInChrome,不然点下去只会变成拖窗口。
         -->
-        <Border Grid.Row="0" Background="{DynamicResource BgElevBrush}"
-                BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+        <Border Grid.Row="0" Background="{DynamicResource MenuBarBrush}">
             <Grid>
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <Grid Grid.Column="0" Margin="14,0,10,0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center"
+                            Margin="16,0,6,0">
+                    <Border Style="{StaticResource BrandTile}">
+                        <Path x:Name="BrandMark" Data="{StaticResource IconBrand}"
+                              Stroke="{DynamicResource TextBrush}" StrokeThickness="1.5"
+                              StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              Stretch="Uniform" Width="15" Height="15"
+                              HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <TextBlock Text="TALOS" Foreground="{DynamicResource TextBrush}"
+                               FontSize="15" FontWeight="SemiBold" Margin="10,0,0,0"
+                               VerticalAlignment="Center" />
+                    <TextBlock Text="DESK" Foreground="{DynamicResource TextDimBrush}"
+                               FontSize="13.5" FontWeight="SemiBold" Margin="6,0,0,0"
+                               VerticalAlignment="Center" />
+                </StackPanel>
 
-                    <!--
-                        品牌:22px 方块里放方碑 + 提示符,旁边是字标。
-                        字标只用两级灰度,不跟强调色走 —— 强调色要留给可操作的东西。
-                    -->
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border Style="{StaticResource BrandTile}">
-                            <Path x:Name="BrandMark" Data="{StaticResource IconBrand}"
-                                  Stroke="{DynamicResource TextBrush}" StrokeThickness="1.5"
-                                  StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                                  Stretch="Uniform" Width="14" Height="14"
-                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
-                        <TextBlock Text="TALOS" Foreground="{DynamicResource TextBrush}"
-                                   FontSize="12.5" FontWeight="SemiBold" Margin="9,0,0,0"
-                                   VerticalAlignment="Center" />
-                        <TextBlock Text="DESK" Foreground="{DynamicResource TextFaintBrush}"
-                                   FontSize="12.5" FontWeight="SemiBold" Margin="5,0,0,0"
-                                   VerticalAlignment="Center" />
-                    </StackPanel>
+                <chrome:MenuBar Grid.Column="1" x:Name="MenuBarHost" Margin="4,0,0,0"
+                                VerticalAlignment="Center" />
 
-                    <!--
-                        【这里原来有一条全局的会话标签条,现在撤掉了】
-                        分屏之后屏幕上并排着好几块,全局标签条说不清
-                        「哪个标签属于哪块屏」。改成每组自己一条标签条 ——
-                        标签条画在哪块屏上,那个标签就属于那块。
-                        见 Sessions/TabGroup.cs。
-                    -->
-
-                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0"
                                 WindowChrome.IsHitTestVisibleInChrome="True">
                         <Button x:Name="SplitButton" Style="{StaticResource TopToolButton}" Click="OnSplit"
                                 ToolTip="左右分屏" AutomationProperties.Name="分屏">
-                            <TextBlock Text="分屏" FontSize="11.5" Foreground="{DynamicResource TextFaintBrush}"
-                                       VerticalAlignment="Center" />
+                            <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconSplitH}"
+                                  Width="16" Height="16"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
                         </Button>
                         <Button Style="{StaticResource TopToolButton}" Click="OnOpenSettings"
                                 ToolTip="模型与密钥设置" AutomationProperties.Name="设置">
                             <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconSliders}"
-                                  Width="14" Height="14"
+                                  Width="16" Height="16"
                                   Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
                         </Button>
 
@@ -122,56 +110,42 @@
                         <Button x:Name="AgentToggleButton" Style="{StaticResource TopToolButton}"
                                 Click="OnToggleAgent" ToolTip="大模型助手"
                                 AutomationProperties.Name="助手">
-                            <StackPanel Orientation="Horizontal">
-                                <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconBolt}"
-                                      Width="13" Height="13" Margin="0,0,5,0"
-                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
-                                <TextBlock Text="助手" FontSize="11.5" VerticalAlignment="Center" />
-                            </StackPanel>
+                            <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconBolt}"
+                                  Width="16" Height="16"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
                         </Button>
                     </StackPanel>
-                </Grid>
 
-                <!--
-                    窗口按钮:顶栏就是标题栏,所以最小化/最大化/关闭贴着右上角,和系统那三个同一个位置。
-                    它们必须标 IsHitTestVisibleInChrome,不然点下去只会拖动窗口。
-
-                    【图形尺寸】这几个图形是按 16x16 网格画的(IconWinMax 的边框在 3.6~12.4),
-                    而 Glyph 样式是 Stretch=None —— 也就是 1:1 画,不缩放。
-                    所以盒子的宽高必须也是 16,否则图形超出盒子的部分会被裁掉:
-                    之前盒子是 11x11,最大化的方框只剩左上角一个「⌐」,最小化的横线也只剩左半截。
-                -->
-                <StackPanel Grid.Column="1" Orientation="Horizontal"
-                            WindowChrome.IsHitTestVisibleInChrome="True">
-                    <Button x:Name="MinimizeButton" Style="{StaticResource CaptionButton}"
-                            Click="OnMinimizeWindow" ToolTip="最小化">
-                        <Path Style="{StaticResource Glyph}" Width="16" Height="16"
-                              StrokeThickness="1.4"
-                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                              Data="{StaticResource IconWinMin}" />
-                    </Button>
-                    <Button x:Name="MaximizeButton" Style="{StaticResource CaptionButton}"
-                            Click="OnToggleMaximize" ToolTip="最大化">
-                        <Path x:Name="MaximizeGlyph" Style="{StaticResource Glyph}" Width="16" Height="16"
-                              StrokeThickness="1.4"
-                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                              Data="{StaticResource IconWinMax}" />
-                    </Button>
-                    <Button x:Name="CloseWindowButton" Style="{StaticResource CaptionButton}" Tag="close"
-                            Click="OnCloseWindow" ToolTip="关闭">
-                        <Path Style="{StaticResource Glyph}" Width="16" Height="16"
-                              StrokeThickness="1.4"
-                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                              Data="{StaticResource IconWinClose}" />
-                    </Button>
+                    <!--
+                        窗口按钮:顶栏就是标题栏,所以最小化/最大化/关闭贴着右上角,和系统那三个同一个位置。
+                        它们必须标 IsHitTestVisibleInChrome,不然点下去只会拖动窗口。
+                    -->
+                    <StackPanel Orientation="Horizontal"
+                                WindowChrome.IsHitTestVisibleInChrome="True">
+                        <Button x:Name="MinimizeButton" Style="{StaticResource CaptionButton}"
+                                Click="OnMinimizeWindow" ToolTip="最小化">
+                            <Path Style="{StaticResource Glyph}" Width="16" Height="16"
+                                  StrokeThickness="1.4"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Data="{StaticResource IconWinMin}" />
+                        </Button>
+                        <Button x:Name="MaximizeButton" Style="{StaticResource CaptionButton}"
+                                Click="OnToggleMaximize" ToolTip="最大化">
+                            <Path x:Name="MaximizeGlyph" Style="{StaticResource Glyph}" Width="16" Height="16"
+                                  StrokeThickness="1.4"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Data="{StaticResource IconWinMax}" />
+                        </Button>
+                        <Button x:Name="CloseWindowButton" Style="{StaticResource CaptionButton}" Tag="close"
+                                Click="OnCloseWindow" ToolTip="关闭">
+                            <Path Style="{StaticResource Glyph}" Width="16" Height="16"
+                                  StrokeThickness="1.4"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Data="{StaticResource IconWinClose}" />
+                        </Button>
+                    </StackPanel>
                 </StackPanel>
             </Grid>
-        </Border>
-
-        <!-- 第 1 行:菜单栏。主流客户端式的一级菜单,内容由代码填。 -->
-        <Border Grid.Row="1" Background="{DynamicResource MenuBarBrush}"
-                BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
-            <chrome:MenuBar x:Name="MenuBarHost" Margin="6,0,0,0" />
         </Border>
 
         <!--
@@ -184,10 +158,10 @@
             现在统一走菜单「快速连接…」——Ctrl+K 落到同一个对话框:
             上面点一台存过的直接连,下面填的连上之后自动存进清单。
         -->
-        <Border Grid.Row="2" Background="{DynamicResource ToolbarBrush}"
+        <Border Grid.Row="1" Background="{DynamicResource ToolbarBrush}"
                 BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
             <StackPanel x:Name="ToolBarHost" Orientation="Horizontal"
-                        VerticalAlignment="Center" Margin="6,0" />
+                        VerticalAlignment="Center" Margin="10,0" />
         </Border>
 
         <!--
@@ -197,7 +171,7 @@
             本行曾摆过「输地址 + 历史 + 连接」。主机统一从左边选,
             真要连一台没存的机器走菜单「快速连接…」,高度还给内容区。
         -->
-        <Grid Grid.Row="3">
+        <Grid Grid.Row="2">
             <!--
                 【单壳】中间那列是唯一的「内容区」,里面三样东西叠在一起:
                   · TerminalViewHost —— 会话画面(标签条对应的那一格)
@@ -206,7 +180,7 @@
                 树上点哪一项就显示哪个。
             -->
             <Grid.ColumnDefinitions>
-                <ColumnDefinition x:Name="TreeColumn" Width="232" />
+                <ColumnDefinition x:Name="TreeColumn" Width="256" />
                 <ColumnDefinition Width="1" />
                 <ColumnDefinition Width="*" MinWidth="320" />
                 <ColumnDefinition x:Name="AgentColumn" Width="0" />
@@ -221,48 +195,48 @@
             -->
             <Grid Grid.Column="0">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="30" />
+                    <RowDefinition Height="42" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
                 <!-- 分段标签行:换左栏内容;右端「«」把整栏收起来。 -->
-                <Border Grid.Row="0" Background="{DynamicResource BgElevBrush}"
+                <Border Grid.Row="0" Background="{DynamicResource RailBrush}"
                         BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
-                    <Grid Margin="4,0,4,0">
+                    <Grid Margin="8,0,8,0">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <Button x:Name="PaneSessionsButton" Style="{StaticResource PaneTabButton}"
                                     Tag="active" Click="OnPaneSessions"
-                                    ToolTip="会话与主机树" AutomationProperties.Name="会话与主机">
+                                    AutomationProperties.Name="会话与主机">
                                 <StackPanel Orientation="Horizontal">
                                     <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconTree}"
-                                          Width="13" Height="13" Margin="0,0,5,0"
+                                          Width="14" Height="14" Margin="0,0,5,0"
                                           Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
                                     <TextBlock x:Name="PaneSessionsLabel" Text="会话" VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
                             <Button x:Name="PaneToolsButton" Style="{StaticResource PaneTabButton}"
                                     Click="OnPaneTools"
-                                    ToolTip="工具页面清单" AutomationProperties.Name="工具页面">
+                                    AutomationProperties.Name="工具页面">
                                 <StackPanel Orientation="Horizontal">
                                     <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconGrid}"
-                                          Width="12" Height="12" Margin="0,0,5,0"
+                                          Width="13" Height="13" Margin="0,0,5,0"
                                           Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
                                     <TextBlock x:Name="PaneToolsLabel" Text="工具" VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
                             <Button x:Name="PaneTransfersButton" Style="{StaticResource PaneTabButton}"
                                     Click="OnPaneTransfers"
-                                    ToolTip="文件传输记录" AutomationProperties.Name="传输记录">
+                                    AutomationProperties.Name="传输记录">
                                 <StackPanel Orientation="Horizontal">
                                     <Path Style="{StaticResource GlyphFit}" Data="{StaticResource IconTransfer}"
-                                          Width="12" Height="12" Margin="0,0,5,0"
+                                          Width="13" Height="13" Margin="0,0,5,0"
                                           Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
                                     <TextBlock x:Name="PaneTransfersLabel" Text="传输" VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>
                         <Button x:Name="PaneCollapseButton" Style="{StaticResource PaneTabButton}"
-                                HorizontalAlignment="Right" Padding="6,0" Click="OnCollapseLeftColumn"
+                                HorizontalAlignment="Right" Padding="5,0" Margin="2,0,0,0" Click="OnCollapseLeftColumn"
                                 ToolTip="收起左栏" AutomationProperties.Name="收起左栏">
                             <Path Style="{StaticResource GlyphFit}" Width="12" Height="12"
                                   Data="M8.5,3.5 L4.5,8 L8.5,12.5 M12.5,3.5 L8.5,8 L12.5,12.5"
@@ -296,13 +270,13 @@
                               Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.1"
                               StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                               Stretch="Uniform" HorizontalAlignment="Center" />
-                        <TextBox Text="没有会话" FontSize="13" FontWeight="SemiBold"
+                        <TextBox Text="没有会话" FontSize="14" FontWeight="SemiBold"
                                  Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
                                  HorizontalAlignment="Center" Foreground="{DynamicResource TextDimBrush}"
-                                 Margin="0,14,0,0" />
-                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
+                                 Margin="0,16,0,0" />
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,20,0,0">
                             <Button Style="{StaticResource PrimaryButton}" Click="OnLocalPowerShell"
-                                    Content="本机 PowerShell" Padding="14,7" />
+                                    Content="本机 PowerShell" />
                         </StackPanel>
                     </StackPanel>
                 </Grid>
@@ -319,24 +293,24 @@
             用户只看到画面停在断前那一帧,像是卡死了。
             这一层本身不吃鼠标(背景留空),只有真正弹出来的那一条能点。
         -->
-        <Border x:Name="ToastLayer" Grid.Row="3" VerticalAlignment="Top" HorizontalAlignment="Right"
+        <Border x:Name="ToastLayer" Grid.Row="2" VerticalAlignment="Top" HorizontalAlignment="Right"
                 Margin="0,14,18,0" Background="Transparent">
             <StackPanel x:Name="ToastStack" Orientation="Vertical" HorizontalAlignment="Right" />
         </Border>
 
         <!-- 状态栏:左侧一个状态点 + 会话,右侧等宽数字。 -->
-        <Border Grid.Row="4" Background="{DynamicResource BgElevBrush}"
+        <Border Grid.Row="3" Background="{DynamicResource ToolbarBrush}"
                 BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
-            <Grid Margin="14,0,14,0">
+            <Grid Margin="18,0,18,0">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse x:Name="StatusDot" Style="{StaticResource StatusDot}"
                              Fill="{DynamicResource TextFaintBrush}" />
-                    <TextBox x:Name="StatusSession" Text="就绪" Margin="7,0,0,0"
+                    <TextBox x:Name="StatusSession" Text="就绪" Margin="9,0,0,0"
                              Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
                              VerticalAlignment="Center"
-                             Foreground="{DynamicResource TextFaintBrush}" FontSize="11" />
+                             Foreground="{DynamicResource TextFaintBrush}" FontSize="12" />
                     <!-- 搜索过滤时冒出来的提示:「匹配到 3 台」。 -->
-                    <TextBox x:Name="StatusFilter" Margin="10,0,0,0" FontSize="11"
+                    <TextBox x:Name="StatusFilter" Margin="10,0,0,0" FontSize="12"
                              Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
                              VerticalAlignment="Center"
                              Foreground="{DynamicResource AccentBrush}" Visibility="Collapsed" />
@@ -344,18 +318,18 @@
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <TextBox x:Name="StatusSize" Text="— × —"
                              Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
-                             FontFamily="{StaticResource MonoFont}" FontSize="11"
+                             FontFamily="{StaticResource MonoFont}" FontSize="12"
                              Foreground="{DynamicResource TextFaintBrush}"
                              VerticalAlignment="Center" />
-                    <Border Style="{StaticResource ToolDivider}" Margin="10,0" Height="11" />
+                    <Border Style="{StaticResource ToolDivider}" Margin="12,0" Height="12" />
                     <TextBlock Text="UTF-8" Style="{StaticResource MonoMeta}" />
-                    <Border Style="{StaticResource ToolDivider}" Margin="10,0" Height="11" />
+                    <Border Style="{StaticResource ToolDivider}" Margin="12,0" Height="12" />
                     <!-- 版本号:用户反馈问题时看右下角,比翻 exe 属性方便。 -->
                     <TextBox x:Name="StatusVersion" Text="v—"
                              Style="{StaticResource SelectableText}" TextWrapping="NoWrap"
-                             FontFamily="{StaticResource MonoFont}" FontSize="11"
+                             FontFamily="{StaticResource MonoFont}" FontSize="12"
                              Foreground="{DynamicResource TextFaintBrush}"
-                             VerticalAlignment="Center" ToolTip="程序版本" />
+                             VerticalAlignment="Center" />
                 </StackPanel>
             </Grid>
         </Border>

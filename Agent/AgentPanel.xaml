@@ -26,14 +26,17 @@
             <StackPanel>
                 <Grid>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                        <Button x:Name="NewChatButton" Style="{StaticResource FlatButton}" Content="新对话"
-                                FontSize="11.5" Click="OnNewChat"
+                        <Button x:Name="NewChatButton" Style="{StaticResource FlatButton}" Content="&#xE710;"
+                                FontFamily="Segoe MDL2 Assets" FontSize="13" Width="28" Height="26" Padding="0"
+                                Click="OnNewChat" ToolTip="新对话" AutomationProperties.Name="新对话"
                                 Foreground="{DynamicResource TextDimBrush}" />
-                        <Button x:Name="HistoryButton" Style="{StaticResource FlatButton}" Content="历史"
-                                FontSize="11.5" Margin="4,0,0,0" Click="OnToggleHistory"
+                        <Button x:Name="HistoryButton" Style="{StaticResource FlatButton}" Content="&#xE81C;"
+                                FontFamily="Segoe MDL2 Assets" FontSize="13" Width="28" Height="26" Padding="0"
+                                Margin="2,0,0,0" Click="OnToggleHistory" ToolTip="历史" AutomationProperties.Name="历史"
                                 Foreground="{DynamicResource TextDimBrush}" />
-                        <Button x:Name="ModelButton" Style="{StaticResource FlatButton}" Content="模型"
-                                FontSize="11.5" Margin="4,0,0,0" Click="OnOpenSettings"
+                        <Button x:Name="ModelButton" Style="{StaticResource FlatButton}" Content="&#xE713;"
+                                FontFamily="Segoe MDL2 Assets" FontSize="13" Width="28" Height="26" Padding="0"
+                                Margin="2,0,0,0" Click="OnOpenSettings" ToolTip="模型设置" AutomationProperties.Name="模型设置"
                                 Foreground="{DynamicResource TextDimBrush}" />
                     </StackPanel>
                 </Grid>
@@ -74,17 +77,15 @@
                                    VerticalAlignment="Center"
                                    Foreground="{DynamicResource TextBrush}" />
                         <Button x:Name="CloseHistoryButton" Style="{StaticResource FlatButton}"
-                                Content="关闭" FontSize="11.5" HorizontalAlignment="Right"
-                                Click="OnCloseHistory"
+                                Content="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="12"
+                                Width="28" Height="26" Padding="0" HorizontalAlignment="Right"
+                                Click="OnCloseHistory" ToolTip="关闭" AutomationProperties.Name="关闭"
                                 Foreground="{DynamicResource TextDimBrush}" />
                     </Grid>
 
                     <Grid Grid.Row="1" Margin="0,8,0,8">
                         <TextBox x:Name="HistorySearch" Style="{StaticResource FieldBox}"
                                  FontSize="12" TextChanged="OnHistorySearch" />
-                        <TextBlock x:Name="HistorySearchHint" Text="按标题或内容搜索" FontSize="12"
-                                   Margin="8,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"
-                                   Foreground="{DynamicResource TextFaintBrush}" />
                     </Grid>
 
                     <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
@@ -142,7 +143,7 @@
                                 FontSize="11" Padding="4,2" Margin="0,0,6,0"
                                 Click="OnUsageClick"
                                 Foreground="{DynamicResource TextFaintBrush}"
-                                ToolTip="上下文用量:点击看详情与操作">
+                                ToolTip="上下文用量">
                             <TextBlock x:Name="UsageLabel" Text="--" VerticalAlignment="Center" />
                         </Button>
                         <Button x:Name="AttachButton" Style="{StaticResource FlatButton}"
@@ -150,7 +151,7 @@
                                 FontFamily="Segoe MDL2 Assets"
                                 Margin="0,0,6,0" Click="OnAttachClick"
                                 Foreground="{DynamicResource TextDimBrush}"
-                                ToolTip="添加附件:日志/文本/图片" />
+                                ToolTip="附件" />
                         <Button x:Name="OptimizeButton" Style="{StaticResource FlatButton}"
                                 Content="✦" Width="28" Height="28" FontSize="14" Padding="0"
                                 Margin="0,0,6,0" Click="OnOptimizePrompt"
@@ -172,7 +173,7 @@
                PlacementTarget="{Binding ElementName=BarRightHost}"
                AllowsTransparency="True" PopupAnimation="Fade">
             <Border Background="{DynamicResource BgElevBrush}" BorderBrush="{DynamicResource LineBrush}"
-                    BorderThickness="1" MinWidth="220" Padding="10,8">
+                    BorderThickness="1" CornerRadius="10" MinWidth="220" Padding="10,8">
                 <StackPanel>
                     <TextBox x:Name="UsageDetail" Style="{StaticResource SelectableText}" FontSize="12" FontWeight="SemiBold"
                              Foreground="{DynamicResource TextBrush}" />
@@ -193,7 +194,7 @@
                PlacementTarget="{Binding ElementName=InputBox}"
                AllowsTransparency="True" PopupAnimation="Fade">
             <Border Background="{DynamicResource BgElevBrush}" BorderBrush="{DynamicResource LineBrush}"
-                    BorderThickness="1" MinWidth="320" MaxHeight="380">
+                    BorderThickness="1" CornerRadius="10" MinWidth="320" MaxHeight="380">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel x:Name="ModelPickList" Margin="6,6" />
                 </ScrollViewer>
