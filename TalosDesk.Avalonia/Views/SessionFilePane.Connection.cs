@@ -27,7 +27,7 @@ public sealed partial class SessionFilePane
         var source = _connectionCts;
         var generation = _connectionGeneration;
         var contextPublished = false;
-        SetStatus("正在连接…");
+        SetStatus(Loc.T("正在连接…"));
         UpdateSelectionUi();
 
         try
@@ -48,8 +48,8 @@ public sealed partial class SessionFilePane
             contextPublished = true;
             _remotePath = client.Home;
             _lastAnnouncedPath = "";
-            SetRemoteTitle($"远端 · {options.User}@{options.Host}");
-            SetStatus($"已连接 {options.Host}:{options.Port}");
+            SetRemoteTitle(Loc.T($"远端 · {options.User}@{options.Host}"));
+            SetStatus(Loc.T($"已连接 {options.Host}:{options.Port}"));
             UpdateSelectionUi();
 
             await ReloadRemoteAsync(context);
@@ -66,7 +66,7 @@ public sealed partial class SessionFilePane
             if (generation == _connectionGeneration && !_disposed)
             {
                 InvalidateConnection();
-                SetStatus(ex is OperationCanceledException ? "连接已取消" : $"未连接:{ex.Message}");
+                SetStatus(ex is OperationCanceledException ? Loc.T("连接已取消") : Loc.T($"未连接:{ex.Message}"));
             }
             return false;
         }
@@ -134,12 +134,12 @@ public sealed partial class SessionFilePane
         CancelQueue();
         ClearRemoteRows();
         _remoteList.Children.Clear();
-        SetRemoteTitle("远端");
+        SetRemoteTitle(Loc.T("远端"));
         _remotePath = "/";
         _lastAnnouncedPath = "";
         SetRemotePathLabel("/");
         UpdateSelectionUi();
-        SetStatus("未连接");
+        SetStatus(Loc.T("未连接"));
     }
 
     private async void OnCancel()
@@ -147,14 +147,14 @@ public sealed partial class SessionFilePane
         if (_client is not null || _connectionCts is not null)
         {
             Disconnect();
-            SetStatus("已取消,当前连接已作废");
+            SetStatus(Loc.T("已取消,当前连接已作废"));
             return;
         }
 
         if (_jobCts is not null || _jobs.Count > 0)
         {
             CancelQueue();
-            SetStatus("已取消传输");
+            SetStatus(Loc.T("已取消传输"));
             return;
         }
 
@@ -200,12 +200,12 @@ public sealed partial class SessionFilePane
             if (ex is OperationCanceledException)
             {
                 DisconnectIfCurrent(context);
-                SetStatus("已取消,当前连接已作废");
+                SetStatus(Loc.T("已取消,当前连接已作废"));
                 return;
             }
 
-            AddRemoteNotice($"列目录失败:{ex.Message}");
-            SetStatus($"列目录失败:{ex.Message}");
+            AddRemoteNotice(Loc.T($"列目录失败:{ex.Message}"));
+            SetStatus(Loc.T($"列目录失败:{ex.Message}"));
             return;
         }
 
@@ -234,7 +234,7 @@ public sealed partial class SessionFilePane
             _remoteList.Children.Add(BuildRemoteRow(entry.Name, entry.IsDirectory, entry.SizeText, entry.FullPath, entry));
 
         UpdateSelectionUi();
-        SetStatus($"{path} · {entries.Count} 项");
+        SetStatus(Loc.T($"{path} · {entries.Count} 项"));
     }
 
     /// <summary>远端那一栏的提示行。和本机那一栏分开,免得消息串到对面去。</summary>
@@ -248,7 +248,7 @@ public sealed partial class SessionFilePane
     private void RenderRemotePlaceholder()
     {
         _remoteList.Children.Clear();
-        AddRemoteNotice("未连接。SSH 会话连上后,这里会自动接上。");
+        AddRemoteNotice(Loc.T("未连接。SSH 会话连上后,这里会自动接上。"));
     }
 
     private async Task NavigateRemoteAsync(string path)

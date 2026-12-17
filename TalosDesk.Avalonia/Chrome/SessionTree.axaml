@@ -1,4 +1,4 @@
-<UserControl xmlns="https://github.com/avaloniaui"
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="TalosDesk.Chrome.SessionTree"
              x:CompileBindings="False"
@@ -40,7 +40,7 @@
                    TextChanged="OnSearchChanged" />
 
           <!-- 占位文字:聚焦时让位,免得光标压在字上 -->
-          <TextBlock x:Name="SearchHint" Grid.Column="1" Text="搜索主机"
+          <TextBlock x:Name="SearchHint" Grid.Column="1" Text="{loc:T '搜索主机'}"
                      FontSize="10.5" VerticalAlignment="Center" Margin="5,0,0,0"
                      Foreground="{DynamicResource TextFaintBrush}"
                      IsHitTestVisible="False" />
@@ -48,7 +48,7 @@
           <Button x:Name="SearchClear" Grid.Column="2" Classes="flat"
                   Content="×" FontSize="11" Width="20" Height="20" Padding="0"
                   Margin="0,0,3,0" VerticalAlignment="Center"
-                  Focusable="False" ToolTip.Tip="清空"
+                  Focusable="False" ToolTip.Tip="{loc:T '清空'}"
                   IsVisible="False"
                   Click="OnClearSearch" />
         </Grid>
@@ -60,12 +60,12 @@
 
         <!-- 会话 -->
         <Grid Margin="4,8,4,3">
-          <TextBlock x:Name="SessionHeader" Text="会话"
+          <TextBlock x:Name="SessionHeader" Text="{loc:T '会话'}"
                      Classes="treeSectionLabel"
                      VerticalAlignment="Center" />
           <Button x:Name="NewSessionButton" Classes="flat chrome"
                   HorizontalAlignment="Right" VerticalAlignment="Center"
-                  Click="OnNewSession" ToolTip.Tip="新建会话">
+                  Click="OnNewSession" ToolTip.Tip="{loc:T '新建会话'}">
             <Path Classes="glyph glyphFit" Data="{StaticResource IconPlus}"
                   Width="10" Height="10" Fill="Transparent"
                   Stroke="{DynamicResource TextBrush}" />
@@ -75,20 +75,20 @@
 
         <!-- 主机 -->
         <Grid Margin="4,8,4,3">
-          <TextBlock x:Name="HostHeader" Text="主机"
+          <TextBlock x:Name="HostHeader" Text="{loc:T '主机'}"
                      Classes="treeSectionLabel"
                      VerticalAlignment="Center" />
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
             <!-- 新建空分组:先建文件夹再往里拖主机,不用先手打分组名。 -->
             <Button x:Name="NewGroupButton" Classes="flat chrome"
-                    Click="OnNewGroupClick" ToolTip.Tip="新建分组">
+                    Click="OnNewGroupClick" ToolTip.Tip="{loc:T '新建分组'}">
               <Path Classes="glyph glyphFit" Data="{StaticResource IconFolder}"
                     Width="10" Height="10" Fill="Transparent"
                     Stroke="{DynamicResource TextBrush}" />
             </Button>
             <Button x:Name="NewHostButton" Classes="flat chrome"
                     Margin="2,0,0,0"
-                    Click="OnNewHost" ToolTip.Tip="新建主机">
+                    Click="OnNewHost" ToolTip.Tip="{loc:T '新建主机'}">
               <Path Classes="glyph glyphFit" Data="{StaticResource IconPlus}"
                     Width="10" Height="10" Fill="Transparent"
                     Stroke="{DynamicResource TextBrush}" />

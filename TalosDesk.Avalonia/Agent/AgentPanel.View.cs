@@ -25,28 +25,28 @@ internal sealed partial class AgentPanel
         // 读附件期间这颗键就是「取消读附件」:视觉端点卡住时不能让人被锁到超时。
         if (_composing)
         {
-            SetAction("IconStop", "取消", "LineStrongBrush", "TextBrush", fill: true);
+            SetAction("IconStop", Loc.T("取消"), "LineStrongBrush", "TextBrush", fill: true);
             return;
         }
         if (_optimizing)
         {
-            SetAction("IconStop", "取消优化", "LineStrongBrush", "TextBrush", fill: true);
+            SetAction("IconStop", Loc.T("取消优化"), "LineStrongBrush", "TextBrush", fill: true);
             return;
         }
         if (!_busy)
         {
-            SetAction("IconSend", "发送", "AccentBrush", "OnAccentBrush");
+            SetAction("IconSend", Loc.T("发送"), "AccentBrush", "OnAccentBrush");
             return;
         }
 
         // 运行中且已经敲了字:这颗键变成「加入排队」,点完入队输入框清空,自然变回停止。
         if ((_input.Text ?? "").Trim().Length > 0)
         {
-            SetAction("IconQueue", "加入排队", "AccentFillBrush", "TextBrush");
+            SetAction("IconQueue", Loc.T("加入排队"), "AccentFillBrush", "TextBrush");
             return;
         }
 
-        SetAction("IconStop", _queue.Count > 0 ? $"停止 · 排队 {_queue.Count}" : "停止",
+        SetAction("IconStop", _queue.Count > 0 ? Loc.T($"停止 · 排队 {_queue.Count}") : Loc.T("停止"),
             "LineStrongBrush", "TextBrush", fill: true);
     }
 
@@ -96,15 +96,15 @@ internal sealed partial class AgentPanel
         grid.Children.Add(summary);
 
         // 编辑/插队/删除三个引导按钮:插队是排到队首,等当前这轮跑完第一个发。
-        var edit = MakeQueueButton("IconEdit", "编辑", () => EditQueueItem(index));
+        var edit = MakeQueueButton("IconEdit", Loc.T("编辑"), () => EditQueueItem(index));
         Grid.SetColumn(edit, 1);
         grid.Children.Add(edit);
 
-        var send = MakeQueueButton("IconSend", index == 0 ? "发送" : "提到队首", () => SendFirst(index));
+        var send = MakeQueueButton("IconSend", index == 0 ? Loc.T("发送") : Loc.T("提到队首"), () => SendFirst(index));
         Grid.SetColumn(send, 2);
         grid.Children.Add(send);
 
-        var del = MakeQueueButton("IconX", "移除", () => RemoveQueued(index));
+        var del = MakeQueueButton("IconX", Loc.T("移除"), () => RemoveQueued(index));
         Grid.SetColumn(del, 3);
         grid.Children.Add(del);
 
@@ -193,7 +193,7 @@ internal sealed partial class AgentPanel
     private static string OneLine(string text)
     {
         var s = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
-        return s.Length <= 60 ? s : s[..60] + "…";
+        return s.Length <= 60 ? s : s[..60] + Loc.T("…");
     }
 
     /// <summary>加载存档后重画对话:只画最近一块,长存档不再全量同步渲染冻 UI。</summary>
@@ -241,7 +241,7 @@ internal sealed partial class AgentPanel
         var earlier = new Button
         {
             Classes = { "flat" },
-            Content = $"加载更早({count} 条)",
+            Content = Loc.T($"加载更早({count} 条)"),
             FontSize = 11,
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 0, 0, 6),
@@ -298,7 +298,7 @@ internal sealed partial class AgentPanel
     private void RenumberTurns()
     {
         for (var i = 0; i < _turns.Count; i++)
-            ToolTip.SetTip(_turns[i].Dot, $"轮次 {i + 1} · {_turns[i].Preview}");
+            ToolTip.SetTip(_turns[i].Dot, Loc.T($"轮次 {i + 1} · {_turns[i].Preview}"));
     }
 
     /// <summary>对话元素入口:平时追加到末尾;加载更早时按 _insertAt 头部插入。</summary>
@@ -419,14 +419,14 @@ internal sealed partial class AgentPanel
         };
 
         Button? copy = null;
-        copy = MakeAction("IconCopy", "复制", () => CopyWithEcho(copy!, message.Content!));
+        copy = MakeAction("IconCopy", Loc.T("复制"), () => CopyWithEcho(copy!, message.Content!));
         row.Children.Add(copy);
 
         Button? second = null;
         if (mine)
-            second = MakeAction("IconRetry", "重发", () => ResendAsync(message));
+            second = MakeAction("IconRetry", Loc.T("重发"), () => ResendAsync(message));
         else if (allowRegenerate)
-            second = MakeAction("IconRetry", "重新生成", () => RegenerateAsync());
+            second = MakeAction("IconRetry", Loc.T("重新生成"), () => RegenerateAsync());
         if (second is not null)
         {
             second.Margin = new Thickness(2, 0, 0, 0);
@@ -570,7 +570,7 @@ internal sealed partial class AgentPanel
     {
         var preview = text.ReplaceLineEndings(" ");
         if (preview.Length > 80)
-            preview = preview[..80] + "…";
+            preview = preview[..80] + Loc.T("…");
         var dot = new Border
         {
             Width = 9,
@@ -580,7 +580,7 @@ internal sealed partial class AgentPanel
             Cursor = new Cursor(StandardCursorType.Hand),
             Background = ThemeLookup.Brush("LineBrush"),
         };
-        ToolTip.SetTip(dot, $"轮次 {_turns.Count + 1} · {preview}");
+        ToolTip.SetTip(dot, Loc.T($"轮次 {_turns.Count + 1} · {preview}"));
         dot.PointerReleased += (_, e) =>
         {
             if (e.InitialPressMouseButton == MouseButton.Left)
@@ -685,7 +685,7 @@ internal sealed partial class AgentPanel
     {
         var label = ToolEntryLabel(call);
         if (!string.IsNullOrEmpty(note))
-            label += " · " + note;
+            label += Loc.T(" · ") + note;
         return ToolGroup().Begin(label, call.Function.Name == "run_command");
     }
 

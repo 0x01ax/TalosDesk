@@ -22,9 +22,9 @@ public partial class VaultView
         var rules = ForwardStore.Instance.Rules;
         if (rules.Count == 0)
         {
-            RenderPlaceholder("还没有转发规则",
-                "本地转发(-L)把服务端能访问的端口拉到本机;远端转发(-R)让服务端开个口子回连本机。" +
-                "规则保存后不占连接,点「启动」才建立隧道。");
+            RenderPlaceholder(Loc.T("还没有转发规则"),
+                Loc.T("本地转发(-L)把服务端能访问的端口拉到本机;远端转发(-R)让服务端开个口子回连本机。") +
+                Loc.T("规则保存后不占连接,点「启动」才建立隧道。"));
             return;
         }
 
@@ -78,7 +78,7 @@ public partial class VaultView
 
         var host = ViewText.Plain(
             device is null
-                ? "设备已从主机清单删除 —— 这条规则启动不了"
+                ? Loc.T("设备已从主机清单删除 —— 这条规则启动不了")
                 : $"{DisplayName(device)}  {device.Target}:{device.Port}",
             11, device is null ? "DangerBrush" : "TextFaintBrush", wrap: false);
         host.Margin = new Thickness(0, 5, 0, 0);
@@ -107,7 +107,7 @@ public partial class VaultView
         if (status.State is ForwardState.Running or ForwardState.Reconnecting)
         {
             // 重连中也能停:连着试十次还不行的时候,用户不该只能等它自己放弃。
-            actions.Children.Add(BuildGhostButton("停止", () =>
+            actions.Children.Add(BuildGhostButton(Loc.T("停止"), () =>
             {
                 ForwardRunner.Instance.Stop(rule.Id);
                 if (CurrentSection == VaultSection.PortForwarding)
@@ -120,7 +120,7 @@ public partial class VaultView
             var busy = new Button
             {
                 Classes = { "outline" },
-                Content = "连接中…",
+                Content = Loc.T("连接中…"),
                 IsEnabled = false,
                 VerticalAlignment = VerticalAlignment.Center,
             };
@@ -129,14 +129,14 @@ public partial class VaultView
         else
         {
             var canStart = device is not null;
-            var start = BuildPrimaryButton(status.State == ForwardState.Failed ? "重试" : "启动", "IconBolt",
+            var start = BuildPrimaryButton(status.State == ForwardState.Failed ? Loc.T("重试") : Loc.T("启动"), "IconBolt",
                 () => StartForward(rule));
             start.IsEnabled = canStart;
             actions.Children.Add(start);
         }
 
-        actions.Children.Add(BuildGhostButton("编辑", () => EditForward(rule)));
-        actions.Children.Add(BuildGhostButton("删除", () => DeleteForward(rule)));
+        actions.Children.Add(BuildGhostButton(Loc.T("编辑"), () => EditForward(rule)));
+        actions.Children.Add(BuildGhostButton(Loc.T("删除"), () => DeleteForward(rule)));
         SpaceActions(actions);
 
         Grid.SetColumn(actions, 1);
@@ -165,12 +165,12 @@ public partial class VaultView
         var text = ViewText.Plain(
             status.State switch
             {
-                ForwardState.Running => $"运行中  {status.Detail}",
-                ForwardState.Starting => "正在建立隧道…",
+                ForwardState.Running => Loc.T($"运行中  {status.Detail}"),
+                ForwardState.Starting => Loc.T("正在建立隧道…"),
                 // 断开的原因要跟着显示:端口被占和链路被清掉,处置完全不同。
-                ForwardState.Reconnecting => $"重连中  {status.Detail} · {status.Error}",
-                ForwardState.Failed => $"启动失败:{status.Error}",
-                _ => "未启动",
+                ForwardState.Reconnecting => Loc.T($"重连中  {status.Detail} · {status.Error}"),
+                ForwardState.Failed => Loc.T($"启动失败:{status.Error}"),
+                _ => Loc.T("未启动"),
             },
             11, status.State == ForwardState.Failed ? "DangerBrush" : "TextFaintBrush");
         text.Margin = new Thickness(5, 0, 0, 0);
@@ -233,7 +233,7 @@ public partial class VaultView
         RefreshForwards();
 
         if (running)
-            ShowPageFlash("规则已保存。当前隧道仍按旧参数运行,先停再启动才会生效。", null);
+            ShowPageFlash(Loc.T("规则已保存。当前隧道仍按旧参数运行,先停再启动才会生效。"), null);
     }
 
     private async void DeleteForward(ForwardRule rule)
@@ -242,9 +242,8 @@ public partial class VaultView
         if (owner is null)
             return;
 
-        const string text = "删除规则「{0}」?\n\n正在运行的隧道会一并断开。";
-        var message = string.Format(text, rule.Name);
-        if (!await ConfirmDialog.AskAsync(owner, "删除转发规则", message))
+        var message = Loc.T($"删除规则「{rule.Name}」?\n\n正在运行的隧道会一并断开。");
+        if (!await ConfirmDialog.AskAsync(owner, Loc.T("删除转发规则"), message))
             return;
 
         ForwardRunner.Instance.Stop(rule.Id);

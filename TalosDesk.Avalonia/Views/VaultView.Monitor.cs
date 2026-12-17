@@ -29,8 +29,8 @@ public partial class VaultView
         var all = DeviceStore.Instance.Devices;
         if (all.Count == 0)
         {
-            RenderPlaceholder("还没有主机",
-                "监控的对象是主机清单里的设备。先去“主机”里加一台。");
+            RenderPlaceholder(Loc.T("还没有主机"),
+                Loc.T("监控的对象是主机清单里的设备。先去“主机”里加一台。"));
             return;
         }
 
@@ -38,7 +38,7 @@ public partial class VaultView
         var devices = all.Where(d => d.Monitorable).ToList();
         if (devices.Count == 0)
         {
-            RenderPlaceholder("没有可采集的主机", "监控只采 SSH/Telnet 设备。");
+            RenderPlaceholder(Loc.T("没有可采集的主机"), Loc.T("监控只采 SSH/Telnet 设备。"));
             return;
         }
 
@@ -67,15 +67,15 @@ public partial class VaultView
         var grid = NewMonitorGrid();
         grid.Margin = new Thickness(12, 0, 12, 6);
 
-        AddMonitorCell(grid, 0, "主机");
-        AddMonitorCell(grid, 1, "延迟");
-        AddMonitorCell(grid, 2, "负载");
-        AddMonitorCell(grid, 3, "内存");
-        AddMonitorCell(grid, 4, "根分区");
-        AddMonitorCell(grid, 5, "采样");
+        AddMonitorCell(grid, 0, Loc.T("主机"));
+        AddMonitorCell(grid, 1, Loc.T("延迟"));
+        AddMonitorCell(grid, 2, Loc.T("负载"));
+        AddMonitorCell(grid, 3, Loc.T("内存"));
+        AddMonitorCell(grid, 4, Loc.T("根分区"));
+        AddMonitorCell(grid, 5, Loc.T("采样"));
         AddMonitorCell(grid, 6, "");
 
-        var guard = ViewText.Plain("监控", 11.5, "TextFaintBrush", wrap: false);
+        var guard = ViewText.Plain(Loc.T("监控"), 11.5, "TextFaintBrush", wrap: false);
         guard.HorizontalAlignment = HorizontalAlignment.Right;
         guard.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(guard, 7);
@@ -144,7 +144,7 @@ public partial class VaultView
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        AutomationProperties.SetName(toggle, $"监控 {DisplayName(device)}");
+        AutomationProperties.SetName(toggle, Loc.T($"监控 {DisplayName(device)}"));
         toggle.IsCheckedChanged += (_, _) =>
         {
             device.MonitorEnabled = toggle.IsChecked == true;
@@ -218,7 +218,7 @@ public partial class VaultView
     private Button BuildMonitorBatchButton()
     {
         Button? button = null;
-        button = BuildGhostButton("批量设定", () =>
+        button = BuildGhostButton(Loc.T("批量设定"), () =>
         {
             if (button is not null)
                 ShowMonitorBatchMenu(button);
@@ -233,8 +233,8 @@ public partial class VaultView
 
         // 表里只剩采得动的机器,批量只需给一个总开关;单台仍用行尾那个勾自由定。
         var stack = new StackPanel { Orientation = Orientation.Vertical };
-        stack.Children.Add(BuildMonitorMenuEntry("全部纳入监控", () => SetMonitorOn(_ => true)));
-        stack.Children.Add(BuildMonitorMenuEntry("全部移出监控", () => SetMonitorOn(_ => false)));
+        stack.Children.Add(BuildMonitorMenuEntry(Loc.T("全部纳入监控"), () => SetMonitorOn(_ => true)));
+        stack.Children.Add(BuildMonitorMenuEntry(Loc.T("全部移出监控"), () => SetMonitorOn(_ => false)));
 
         var panel = new Border
         {

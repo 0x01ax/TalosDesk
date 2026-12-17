@@ -64,10 +64,10 @@ public partial class VaultView
 
     private static readonly (ProxySort Mode, string Label)[] ProxySortOptions =
     {
-        (ProxySort.Position, "节点位置"),
-        (ProxySort.Name, "名称"),
-        (ProxySort.Latency, "延迟"),
-        (ProxySort.Availability, "可用性"),
+        (ProxySort.Position, Loc.T("节点位置")),
+        (ProxySort.Name, Loc.T("名称")),
+        (ProxySort.Latency, Loc.T("延迟")),
+        (ProxySort.Availability, Loc.T("可用性")),
     };
 
     private static string ProxySortLabel(ProxySort sort) =>
@@ -99,10 +99,10 @@ public partial class VaultView
         RenderSubscriptionSection(grouped);
         if (proxies.Count == 0)
         {
-            RenderPlaceholder("还没有代理设置",
-                "直连不通的时候给一条连路:从订阅导入,或自己建一条 —— 经另一台 SSH 设备跳(跳板机)、" +
-                "经 SOCKS5 / HTTP CONNECT 代理,或直接用一个订阅节点(Shadowsocks / SS2022 / Trojan / VLESS / VMess / Hysteria2)。" +
-                "建好之后在主机上选它,那台设备的会话、SFTP、端口转发和采集都会走这条连路。");
+            RenderPlaceholder(Loc.T("还没有代理设置"),
+                Loc.T("直连不通的时候给一条连路:从订阅导入,或自己建一条 —— 经另一台 SSH 设备跳(跳板机)、") +
+                Loc.T("经 SOCKS5 / HTTP CONNECT 代理,或直接用一个订阅节点(Shadowsocks / SS2022 / Trojan / VLESS / VMess / Hysteria2)。") +
+                Loc.T("建好之后在主机上选它,那台设备的会话、SFTP、端口转发和采集都会走这条连路。"));
             return;
         }
 
@@ -121,7 +121,7 @@ public partial class VaultView
         if (sources.Count == 0)
             return;
 
-        AddSectionHead("订阅源", 0);
+        AddSectionHead(Loc.T("订阅源"), 0);
 
         foreach (var source in sources)
             PageHost.Children.Add(BuildSubscriptionCard(source, grouped[source.Id]));
@@ -136,7 +136,7 @@ public partial class VaultView
         // 有订阅区时给个小标题,免得看着像挂在最后一个订阅下面;
         // 排法也跟着这一组走,不去抢上面的订阅卡。
         if (haveSources)
-            AddSectionHead("未归入订阅", 12, BuildSortButton(""));
+            AddSectionHead(Loc.T("未归入订阅"), 12, BuildSortButton(""));
 
         foreach (var proxy in SortProxies(proxies, SortFor(""), IsAscending("")))
             PageHost.Children.Add(BuildProxyCard(proxy));
@@ -213,14 +213,14 @@ public partial class VaultView
             VerticalAlignment = VerticalAlignment.Center,
         };
         titleRow.Children.Add(title);
-        titleRow.Children.Add(BuildKeyChip(source.AutoSync ? source.IntervalText : "手动刷新"));
+        titleRow.Children.Add(BuildKeyChip(source.AutoSync ? source.IntervalText : Loc.T("手动刷新")));
         if (nodes.Count > 0)
-            titleRow.Children.Add(BuildKeyChip($"{nodes.Count} 个节点"));
+            titleRow.Children.Add(BuildKeyChip(Loc.T($"{nodes.Count} 个节点")));
         left.Children.Add(titleRow);
 
         var url = ViewText.Plain(source.MaskedUrl, 11, "TextFaintBrush", mono: true, wrap: false);
         url.Margin = new Thickness(0, 5, 0, 0);
-        ToolTip.SetTip(url, "订阅地址只在本机使用");
+        ToolTip.SetTip(url, Loc.T("订阅地址只在本机使用"));
         left.Children.Add(url);
 
         left.Children.Add(BuildSubscriptionStateLine(source));
@@ -231,9 +231,9 @@ public partial class VaultView
             VerticalAlignment = VerticalAlignment.Center,
         };
         actions.Children.Add(BuildSortButton(source.Id));
-        actions.Children.Add(BuildGhostButton("刷新", () => RefreshSubscription(source)));
-        actions.Children.Add(BuildGhostButton("编辑", () => EditSubscription(source)));
-        actions.Children.Add(BuildGhostButton("删除", () => DeleteSubscription(source)));
+        actions.Children.Add(BuildGhostButton(Loc.T("刷新"), () => RefreshSubscription(source)));
+        actions.Children.Add(BuildGhostButton(Loc.T("编辑"), () => EditSubscription(source)));
+        actions.Children.Add(BuildGhostButton(Loc.T("删除"), () => DeleteSubscription(source)));
         SpaceActions(actions);
 
         Grid.SetColumn(actions, 1);
@@ -285,10 +285,10 @@ public partial class VaultView
     private static Control BuildSubscriptionStateLine(SubscriptionSource source)
     {
         var (text, brush) = source.LastError.Length > 0
-            ? ($"上次刷新失败({source.FailureCount} 次):{source.LastError}", "DangerBrush")
+            ? (Loc.T($"上次刷新失败({source.FailureCount} 次):{source.LastError}"), "DangerBrush")
             : source.LastSync is { } last
-                ? ($"{Humanize(last)}同步:{source.LastSummary}", "TextFaintBrush")
-                : ("还没同步过 —— 点「刷新」拉一次", "TextFaintBrush");
+                ? (Loc.T($"{Humanize(last)}同步:{source.LastSummary}"), "TextFaintBrush")
+                : (Loc.T("还没同步过 —— 点「刷新」拉一次"), "TextFaintBrush");
 
         var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 7, 0, 0) };
 
@@ -322,10 +322,10 @@ public partial class VaultView
         if (result.Touched == 0)
             return;
 
-        var message = $"新增 {result.Added} 条代理设置";
+        var message = Loc.T($"新增 {result.Added} 条代理设置");
         if (result.Updated > 0)
-            message += $",更新 {result.Updated} 条";
-        ShowPageFlash(message + "。", true);
+            message += Loc.T($",更新 {result.Updated} 条");
+        ShowPageFlash(message + Loc.T("。"), true);
     }
 
     private async void EditSubscription(SubscriptionSource source)
@@ -346,12 +346,12 @@ public partial class VaultView
             return;
 
         var imported = ProxyStore.Instance.Proxies.Count(p => p.Node?.SourceId == source.Id);
-        var message = $"删除订阅源「{source.DisplayName}」?";
+        var message = Loc.T($"删除订阅源「{source.DisplayName}」?");
         message += imported > 0
-            ? $"\n\n已经导入的 {imported} 条代理设置会留在清单里,只是不再跟着订阅刷新。\n要去掉它们,请在下面逐条删除。"
-            : "\n\n不会再定时拉取这个地址。";
+            ? Loc.T($"\n\n已经导入的 {imported} 条代理设置会留在清单里,只是不再跟着订阅刷新。\n要去掉它们,请在下面逐条删除。")
+            : Loc.T("\n\n不会再定时拉取这个地址。");
 
-        if (!await ConfirmDialog.AskAsync(owner, "删除订阅源", message))
+        if (!await ConfirmDialog.AskAsync(owner, Loc.T("删除订阅源"), message))
             return;
 
         SubscriptionStore.Instance.Remove(source);
@@ -370,12 +370,12 @@ public partial class VaultView
             var result = await SubscriptionSync.RefreshAsync(source, CancellationToken.None);
             if (source.LastError.Length > 0)
             {
-                flash = $"刷新失败:{source.LastError}";
+                flash = Loc.T($"刷新失败:{source.LastError}");
                 flashOk = false;
             }
             else if (result.Touched == 0 && result.Skipped == 0)
             {
-                flash = $"订阅没有变化。{source.LastSummary}";
+                flash = Loc.T($"订阅没有变化。{source.LastSummary}");
                 flashOk = null;
             }
         }
@@ -603,13 +603,13 @@ public partial class VaultView
         if (proxy.Kind == ProxyKind.Tunnel && proxy.Node is not null)
         {
             var testing = _testing.Contains(proxy.Id);
-            var button = BuildGhostButton(testing ? "测延迟…" : "测延迟", () => MeasureLatency(proxy));
+            var button = BuildGhostButton(testing ? Loc.T("测延迟…") : Loc.T("测延迟"), () => MeasureLatency(proxy));
             button.IsEnabled = !testing;
             actions.Children.Add(button);
         }
 
-        actions.Children.Add(BuildGhostButton("编辑", () => EditProxy(proxy)));
-        actions.Children.Add(BuildGhostButton("删除", () => DeleteProxy(proxy)));
+        actions.Children.Add(BuildGhostButton(Loc.T("编辑"), () => EditProxy(proxy)));
+        actions.Children.Add(BuildGhostButton(Loc.T("删除"), () => DeleteProxy(proxy)));
         SpaceActions(actions);
 
         Grid.SetColumn(actions, 1);
@@ -627,19 +627,19 @@ public partial class VaultView
                      DeviceStore.Instance.Devices.All(d => d.Id != proxy.DeviceId);
 
         var (text, brush) = broken
-            ? ("跳板设备已经被删掉了 —— 用到这条代理设置的设备连不上,请重新选一台", "DangerBrush")
+            ? (Loc.T("跳板设备已经被删掉了 —— 用到这条代理设置的设备连不上,请重新选一台"), "DangerBrush")
             : proxy.Kind == ProxyKind.Jump && string.IsNullOrWhiteSpace(proxy.DeviceId)
-                ? ("还没选跳板设备 —— 保存之前用不了", "DangerBrush")
-                : (users == 0 ? "没有设备在用" : $"被 {users} 台设备使用", "TextFaintBrush");
+                ? (Loc.T("还没选跳板设备 —— 保存之前用不了"), "DangerBrush")
+                : (users == 0 ? Loc.T("没有设备在用") : Loc.T($"被 {users} 台设备使用"), "TextFaintBrush");
 
         // 延迟结果是这一行里最该看的新信息,接在后面;失败时整行转成警示色。
         if (_testing.Contains(proxy.Id))
-            text += " · 测延迟…";
+            text += Loc.T(" · 测延迟…");
         else if (_latency.TryGetValue(proxy.Id, out var measured))
         {
             text += measured.Ok
-                ? $" · 延迟 {measured.Milliseconds} ms"
-                : $" · 测延迟失败:{measured.Error}";
+                ? Loc.T($" · 延迟 {measured.Milliseconds} ms")
+                : Loc.T($" · 测延迟失败:{measured.Error}");
             if (!measured.Ok)
                 brush = "DangerBrush";
         }
@@ -710,11 +710,11 @@ public partial class VaultView
             return;
 
         var users = DeviceStore.Instance.Devices.Count(d => d.ProxyId == proxy.Id);
-        var message = $"删除代理设置「{proxy.DisplayName}」?";
+        var message = Loc.T($"删除代理设置「{proxy.DisplayName}」?");
         if (users > 0)
-            message += $"\n\n有 {users} 台设备正在用它,删掉之后这些设备会改回直连。";
+            message += Loc.T($"\n\n有 {users} 台设备正在用它,删掉之后这些设备会改回直连。");
 
-        if (!await ConfirmDialog.AskAsync(owner, "删除代理设置", message))
+        if (!await ConfirmDialog.AskAsync(owner, Loc.T("删除代理设置"), message))
             return;
 
         ProxyStore.Instance.RemoveAndDetach(proxy);
@@ -792,7 +792,7 @@ public partial class VaultView
         entries.Add(("", null));
 
         // 方向:只改头尾,不重新测。
-        foreach (var (asc, text) in new[] { (true, "升序 \u2191"), (false, "降序 \u2193") })
+        foreach (var (asc, text) in new[] { (true, Loc.T("升序 \u2191")), (false, Loc.T("降序 \u2193")) })
         {
             var pick = asc;
             var header = asc == ascending ? "\u2713 " + text : text;
@@ -815,7 +815,7 @@ public partial class VaultView
     // ---- 工具栏辅助 ----
 
     private static string SystemProxyLabel() =>
-        $"穿透系统代理:{(AppPreferences.Instance.UseSystemProxy ? "开" : "关")}";
+        AppPreferences.Instance.UseSystemProxy ? Loc.T("穿透系统代理:开") : Loc.T("穿透系统代理:关");
 
     /// <summary>一秒就能切完,不必进设置页:它在「现在能不能拉到订阅」这件事上是高频开关。</summary>
     private void ToggleSystemProxy()
@@ -840,13 +840,13 @@ public partial class VaultView
     {
         var span = DateTime.Now - time;
         if (span < TimeSpan.FromMinutes(1))
-            return "刚刚";
+            return Loc.T("刚刚");
         if (span < TimeSpan.FromHours(1))
-            return $"{(int)span.TotalMinutes} 分钟前";
+            return Loc.T($"{(int)span.TotalMinutes} 分钟前");
         if (span < TimeSpan.FromDays(1))
-            return $"{(int)span.TotalHours} 小时前";
+            return Loc.T($"{(int)span.TotalHours} 小时前");
         if (span < TimeSpan.FromDays(7))
-            return $"{(int)span.TotalDays} 天前";
+            return Loc.T($"{(int)span.TotalDays} 天前");
         return time.ToString("MM-dd HH:mm");
     }
 }

@@ -44,7 +44,7 @@ internal sealed class KnowledgeWindow : Window
     {
         _settings = settings;
 
-        Title = "知识库";
+        Title = Loc.T("知识库");
         Width = 680;
         Height = 560;
         MinWidth = 520;
@@ -74,19 +74,19 @@ internal sealed class KnowledgeWindow : Window
         var actions = new StackPanel { Orientation = Orientation.Horizontal };
         tools.Children.Add(actions);
 
-        _uploadButton = ToolButton("上传资料…", primary: true);
+        _uploadButton = ToolButton(Loc.T("上传资料…"), primary: true);
         _uploadButton.Click += async (_, _) => await OnUploadAsync();
         actions.Children.Add(_uploadButton);
 
-        _pasteButton = ToolButton("粘贴文本…");
+        _pasteButton = ToolButton(Loc.T("粘贴文本…"));
         _pasteButton.Click += async (_, _) => await OnPasteAsync();
         actions.Children.Add(_pasteButton);
 
-        _folderButton = ToolButton("导入文件夹…");
+        _folderButton = ToolButton(Loc.T("导入文件夹…"));
         _folderButton.Click += async (_, _) => await OnImportFolderAsync();
         actions.Children.Add(_folderButton);
 
-        _clearButton = ToolButton("清空知识库", margin: new Thickness(12, 0, 0, 0));
+        _clearButton = ToolButton(Loc.T("清空知识库"), margin: new Thickness(12, 0, 0, 0));
         _clearButton.Click += OnClear;
         actions.Children.Add(_clearButton);
 
@@ -112,7 +112,7 @@ internal sealed class KnowledgeWindow : Window
         var lessonStack = new StackPanel();
         lessonStack.Children.Add(new TextBlock
         {
-            Text = "习得守则",
+            Text = Loc.T("习得守则"),
             FontSize = 10.5,
             Margin = new Thickness(0, 4, 0, 4),
             Foreground = ThemeLookup.Brush("TextFaintBrush"),
@@ -175,7 +175,7 @@ internal sealed class KnowledgeWindow : Window
         if (_store.Docs.Count == 0)
         {
             var empty = ViewText.Plain(
-                "还没有资料。点上方按钮上传/粘贴,或把文件、文件夹直接拖进来。助手回答时会先检索这里。",
+                Loc.T("还没有资料。点上方按钮上传/粘贴,或把文件、文件夹直接拖进来。助手回答时会先检索这里。"),
                 12, "TextDimBrush");
             empty.Margin = new Thickness(0, 8, 0, 0);
             _docList.Children.Add(empty);
@@ -184,10 +184,10 @@ internal sealed class KnowledgeWindow : Window
         foreach (var doc in _store.Docs.OrderByDescending(d => d.AddedUtc))
             _docList.Children.Add(BuildRow(doc));
 
-        _statusText.Text = $"{_store.Docs.Count} 份资料 · {_store.ChunkCount} 块";
+        _statusText.Text = Loc.T($"{_store.Docs.Count} 份资料 · {_store.ChunkCount} 块");
         _hintText.Text = _settings.IsEmbeddingConfigured
-            ? "支持 txt/md/log/csv/json/xml/yaml/ini/html/pdf/docx;可拖拽文件或文件夹入库。已配置 embedding,检索为语义 + 关键词混合。"
-            : "支持 txt/md/log/csv/json/xml/yaml/ini/html/pdf/docx;可拖拽文件或文件夹入库。当前为本地关键词检索;在设置 → 模型里配置 embedding 可升级为语义检索。";
+            ? Loc.T("支持 txt/md/log/csv/json/xml/yaml/ini/html/pdf/docx;可拖拽文件或文件夹入库。已配置 embedding,检索为语义 + 关键词混合。")
+            : Loc.T("支持 txt/md/log/csv/json/xml/yaml/ini/html/pdf/docx;可拖拽文件或文件夹入库。当前为本地关键词检索;在设置 → 模型里配置 embedding 可升级为语义检索。");
 
         RefreshLessons();
     }
@@ -205,14 +205,14 @@ internal sealed class KnowledgeWindow : Window
     private Border BuildLessonRow(LessonStore store, Lesson lesson)
     {
         var text = ViewText.Plain(
-            lesson.Enabled ? lesson.Text : lesson.Text + "(已停用)",
+            lesson.Enabled ? lesson.Text : lesson.Text + Loc.T("(已停用)"),
             11.5, lesson.Enabled ? "TextDimBrush" : "TextFaintBrush");
         text.VerticalAlignment = VerticalAlignment.Center;
 
         var toggle = new Button
         {
             Classes = { "flat" },
-            Content = lesson.Enabled ? "停用" : "启用",
+            Content = lesson.Enabled ? Loc.T("停用") : Loc.T("启用"),
         };
         toggle.Click += (_, _) =>
         {
@@ -223,7 +223,7 @@ internal sealed class KnowledgeWindow : Window
         var remove = new Button
         {
             Classes = { "flat" },
-            Content = "删除",
+            Content = Loc.T("删除"),
             Margin = new Thickness(6, 0, 0, 0),
         };
         remove.Click += (_, _) =>
@@ -254,7 +254,7 @@ internal sealed class KnowledgeWindow : Window
     {
         var name = ViewText.Plain(doc.Name, 12.5);
         var meta = ViewText.Plain(
-            $"{doc.Chunks.Count} 块 · {doc.AddedUtc.ToLocalTime():yyyy-MM-dd HH:mm}",
+            Loc.T($"{doc.Chunks.Count} 块 · {doc.AddedUtc.ToLocalTime():yyyy-MM-dd HH:mm}"),
             11, "TextFaintBrush");
         meta.Margin = new Thickness(0, 2, 0, 0);
 
@@ -265,7 +265,7 @@ internal sealed class KnowledgeWindow : Window
         var remove = new Button
         {
             Classes = { "dialog" },
-            Content = "删除",
+            Content = Loc.T("删除"),
             Tag = doc.Id,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -303,11 +303,11 @@ internal sealed class KnowledgeWindow : Window
 
         var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "选择要入库的资料",
+            Title = Loc.T("选择要入库的资料"),
             AllowMultiple = true,
             FileTypeFilter = new[]
             {
-                new FilePickerFileType("支持的资料")
+                new FilePickerFileType(Loc.T("支持的资料"))
                 {
                     Patterns = DocumentParser.SupportedExtensions.Select(e => "*" + e).ToArray(),
                 },
@@ -335,7 +335,7 @@ internal sealed class KnowledgeWindow : Window
 
         var folders = await storage.OpenFolderPickerAsync(new FolderPickerOpenOptions
         {
-            Title = "选择要批量入库的文件夹(递归导入支持的格式)",
+            Title = Loc.T("选择要批量入库的文件夹(递归导入支持的格式)"),
             AllowMultiple = false,
         });
         if (folders.Count == 0)
@@ -395,7 +395,7 @@ internal sealed class KnowledgeWindow : Window
 
         if (files.Count == 0)
         {
-            _statusText.Text = "没有可入库的文件(格式不支持)";
+            _statusText.Text = Loc.T("没有可入库的文件(格式不支持)");
             return;
         }
 
@@ -414,7 +414,7 @@ internal sealed class KnowledgeWindow : Window
             foreach (var path in files)
             {
                 var name = Path.GetFileName(path);
-                _statusText.Text = $"解析中: {name}";
+                _statusText.Text = Loc.T($"解析中: {name}");
                 try
                 {
                     // 解析可能慢(大 PDF),放线程池;入库与向量回 UI 线程。
@@ -483,7 +483,7 @@ internal sealed class KnowledgeWindow : Window
         if (!_settings.IsEmbeddingConfigured)
             return;
 
-        _statusText.Text = $"算向量: {doc.Name}({doc.Chunks.Count} 块)";
+        _statusText.Text = Loc.T($"算向量: {doc.Name}({doc.Chunks.Count} 块)");
         try
         {
             await _store.EmbedDocumentAsync(doc, _settings, CancellationToken.None);
@@ -498,17 +498,17 @@ internal sealed class KnowledgeWindow : Window
     private void ReportResult(int added, int existed, List<string> errors)
     {
         var parts = new List<string>();
-        if (added > 0) parts.Add($"新增 {added} 份");
-        if (existed > 0) parts.Add($"已存在 {existed} 份(跳过)");
-        if (errors.Count > 0) parts.Add($"失败 {errors.Count} 个");
-        _statusText.Text = parts.Count > 0 ? string.Join(",", parts) : "没有变化";
+        if (added > 0) parts.Add(Loc.T($"新增 {added} 份"));
+        if (existed > 0) parts.Add(Loc.T($"已存在 {existed} 份(跳过)"));
+        if (errors.Count > 0) parts.Add(Loc.T($"失败 {errors.Count} 个"));
+        _statusText.Text = parts.Count > 0 ? string.Join(",", parts) : Loc.T("没有变化");
 
         if (errors.Count > 0)
         {
             var detail = string.Join("\n", errors.Take(8));
             if (errors.Count > 8)
-                detail += $"\n… 等共 {errors.Count} 个";
-            _ = MessageDialog.ShowAsync(this, "部分资料入库失败", detail);
+                detail += Loc.T($"\n… 等共 {errors.Count} 个");
+            _ = MessageDialog.ShowAsync(this, Loc.T("部分资料入库失败"), detail);
         }
     }
 
@@ -541,12 +541,12 @@ internal sealed class KnowledgeWindow : Window
         if (!_clearArmed)
         {
             _clearArmed = true;
-            _clearButton.Content = "确认清空?";
+            _clearButton.Content = Loc.T("确认清空?");
             return;
         }
 
         _clearArmed = false;
-        _clearButton.Content = "清空知识库";
+        _clearButton.Content = Loc.T("清空知识库");
         _store.Clear();
         Refresh();
     }

@@ -188,23 +188,23 @@ public partial class VaultView : UserControl
         if (CurrentSection == VaultSection.Monitor)
         {
             right.Children.Add(BuildMonitorBatchButton());
-            right.Children.Add(BuildPrimaryButton("采集全部", "IconBolt", () => _ = CollectAllAsync()));
+            right.Children.Add(BuildPrimaryButton(Loc.T("采集全部"), "IconBolt", () => _ = CollectAllAsync()));
         }
         else if (CurrentSection == VaultSection.Keys)
         {
             AddCountPill(left, KeyStore.Instance.Keys.Count);
-            right.Children.Add(BuildPrimaryButton("登记私钥", "IconKey", AddKey));
+            right.Children.Add(BuildPrimaryButton(Loc.T("登记私钥"), "IconKey", AddKey));
         }
         else if (CurrentSection == VaultSection.NetworkSettings)
         {
             // 路由/网卡是外部状态:别处(手动改、其它软件)也可能变,给一个显式重读。
             // 这里必须走 ReloadNetworkSettings —— 它会把三份缓存一起作废,直接重画只是拿旧数据再画一遍。
-            right.Children.Add(BuildGhostButton("刷新", ReloadNetworkSettings));
+            right.Children.Add(BuildGhostButton(Loc.T("刷新"), ReloadNetworkSettings));
         }
         else if (CurrentSection == VaultSection.PortForwarding)
         {
             AddCountPill(left, ForwardStore.Instance.Rules.Count);
-            right.Children.Add(BuildPrimaryButton("新建规则", "IconPlus", AddForward));
+            right.Children.Add(BuildPrimaryButton(Loc.T("新建规则"), "IconPlus", AddForward));
         }
         else if (CurrentSection == VaultSection.ProxySettings)
         {
@@ -218,14 +218,14 @@ public partial class VaultView : UserControl
             // 这个开关只管「拉订阅要不要借系统代理」。测延迟与设备/节点拨号
             // 一律直连,和真实会话同口径,不受它影响。
             var systemProxy = BuildGhostButton(SystemProxyLabel(), ToggleSystemProxy);
-            ToolTip.SetTip(systemProxy, "拉订阅是否经这台机器当前的系统代理出去(测延迟与设备会话一律直连)");
+            ToolTip.SetTip(systemProxy, Loc.T("拉订阅是否经这台机器当前的系统代理出去(测延迟与设备会话一律直连)"));
             systemProxy.Margin = new Thickness(0, 0, 6, 0);
             right.Children.Add(systemProxy);
 
-            var import = BuildGhostButton("导入订阅", AddSubscription);
+            var import = BuildGhostButton(Loc.T("导入订阅"), AddSubscription);
             import.Margin = new Thickness(0, 0, 6, 0);
             right.Children.Add(import);
-            right.Children.Add(BuildPrimaryButton("新建代理", "IconPlus", AddProxy));
+            right.Children.Add(BuildPrimaryButton(Loc.T("新建代理"), "IconPlus", AddProxy));
         }
 
         // 关闭常驻在右端最后一位:随手翻开看一眼的页,看完能原地合上。
@@ -259,8 +259,8 @@ public partial class VaultView : UserControl
             Margin = new Thickness(8, 0, -4, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        ToolTip.SetTip(button, "关闭");
-        AutomationProperties.SetName(button, "关闭");
+        ToolTip.SetTip(button, Loc.T("关闭"));
+        AutomationProperties.SetName(button, Loc.T("关闭"));
         button.Click += (_, _) => CloseRequested?.Invoke();
         return button;
     }
@@ -390,7 +390,7 @@ public partial class VaultView : UserControl
     private void RenderNotMigrated()
     {
         RenderPlaceholder(ToolCatalog.SectionTitle(CurrentSection),
-            "这一页还没迁移到 Avalonia 壳,后续块接入。");
+            Loc.T("这一页还没迁移到 Avalonia 壳,后续块接入。"));
     }
 
     private void RenderPlaceholder(string title, string detail)
@@ -426,8 +426,8 @@ public partial class VaultView : UserControl
         var entries = KnownHosts.List();
         if (entries.Count == 0)
         {
-            RenderPlaceholder("还没有主机指纹",
-                "第一次连上某台设备时会记下它的主机密钥指纹,记在这里。");
+            RenderPlaceholder(Loc.T("还没有主机指纹"),
+                Loc.T("第一次连上某台设备时会记下它的主机密钥指纹,记在这里。"));
             return;
         }
 
@@ -445,7 +445,7 @@ public partial class VaultView : UserControl
                 Classes = { "flat" },
                 Content = new TextBlock
                 {
-                    Text = "移除",
+                    Text = Loc.T("移除"),
                     FontSize = 10.5,
                     Foreground = ThemeLookup.Brush("TextDimBrush"),
                 },
@@ -471,7 +471,7 @@ public partial class VaultView : UserControl
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            text = $"读日志失败: {ex.Message}";
+            text = Loc.T($"读日志失败: {ex.Message}");
         }
 
         var path = ViewText.Plain(AppLog.FilePath, 11, "TextFaintBrush", wrap: false);
@@ -479,7 +479,7 @@ public partial class VaultView : UserControl
         PageHost.Children.Add(path);
 
         var body = ViewText.Plain(
-            string.IsNullOrEmpty(text) ? "日志还是空的。" : text, 11.5, "TextDimBrush", mono: true);
+            string.IsNullOrEmpty(text) ? Loc.T("日志还是空的。") : text, 11.5, "TextDimBrush", mono: true);
         PageHost.Children.Add(body);
     }
 

@@ -44,8 +44,8 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
     private string _remotePath = "/";
 
     // 重建时要还原的文案。
-    private string _status = "未连接";
-    private string _remoteTitle = "远端";
+    private string _status = Loc.T("未连接");
+    private string _remoteTitle = Loc.T("远端");
     private string _remotePathLabel = "/";
 
     /// <summary>
@@ -166,18 +166,18 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        actions.Children.Add(SmallIconButton("IconUp", 12, "上一级", () => OnUp()));
+        actions.Children.Add(SmallIconButton("IconUp", 12, Loc.T("上一级"), () => OnUp()));
 
-        _refreshButton = SmallTextButton("刷新", "刷新当前目录", () => _ = ReloadRemoteAsync());
+        _refreshButton = SmallTextButton(Loc.T("刷新"), Loc.T("刷新当前目录"), () => _ = ReloadRemoteAsync());
         actions.Children.Add(_refreshButton);
 
-        _uploadButton = SmallTextButton("上传", "把左边选中的传到远端", OnUpload);
+        _uploadButton = SmallTextButton(Loc.T("上传"), Loc.T("把左边选中的传到远端"), OnUpload);
         actions.Children.Add(_uploadButton);
 
-        _downloadButton = SmallTextButton("下载", "把右边选中的拉到本机", OnDownload);
+        _downloadButton = SmallTextButton(Loc.T("下载"), Loc.T("把右边选中的拉到本机"), OnDownload);
         actions.Children.Add(_downloadButton);
 
-        _cancelButton = SmallTextButton("取消", "取消正在进行的连接或批量传输", OnCancel);
+        _cancelButton = SmallTextButton(Loc.T("取消"), Loc.T("取消正在进行的连接或批量传输"), OnCancel);
         actions.Children.Add(_cancelButton);
 
         Grid.SetColumn(actions, 2);
@@ -221,7 +221,7 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
         var label = new Grid();
         label.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
         label.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
-        var name = ViewText.Plain(isLocal ? "本机" : "远端", 10.5, "TextFaintBrush", wrap: false);
+        var name = ViewText.Plain(isLocal ? Loc.T("本机") : Loc.T("远端"), 10.5, "TextFaintBrush", wrap: false);
         label.Children.Add(name);
 
         if (isLocal)
@@ -337,7 +337,7 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
         catch (Exception ex)
         {
             // 本机这一栏的错要写在本机这一栏里,不能串到对面去。
-            AddLocalNotice($"列目录失败:{ex.Message}");
+            AddLocalNotice(Loc.T($"列目录失败:{ex.Message}"));
         }
     }
 
@@ -361,7 +361,7 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
                 {
                     _localPath = fullPath;
                     LoadLocal();
-                    SetStatus($"本机 · {_localPath}");
+                    SetStatus(Loc.T($"本机 · {_localPath}"));
                 }
                 else
                 {
@@ -465,12 +465,12 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
 
             var entries = new List<(string Text, Action? Action, bool Enabled)>
             {
-                ("下载到本机", () => EnqueueDownloads(SelectedRemotePayloads()), true),
-                ("复制", CopySelection, true),
+                (Loc.T("下载到本机"), () => EnqueueDownloads(SelectedRemotePayloads()), true),
+                (Loc.T("复制"), CopySelection, true),
                 // 列表行按下即被捕获拿去拖拽,行内文字选不中 —— 远端路径从这里取。
-                ("复制路径", CopySelectedRemotePaths, true),
-                ("重命名", () => _ = RenameRemoteAsync(entry), true),
-                ("删除", () => _ = DeleteSelectedRemoteAsync(), true),
+                (Loc.T("复制路径"), CopySelectedRemotePaths, true),
+                (Loc.T("重命名"), () => _ = RenameRemoteAsync(entry), true),
+                (Loc.T("删除"), () => _ = DeleteSelectedRemoteAsync(), true),
             };
 
             if (entry.IsDirectory)
@@ -478,7 +478,7 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
                 entries.Add(("", null, true)); // 分隔线
                 // 跟随是「终端 cd,面板跟着走」。这条是反方向:面板翻到了,
                 // 顺手让终端也过来,省得把路径再手打一遍。
-                entries.Add(("在终端中打开此目录", () => RevealInShell?.Invoke(entry.FullPath), true));
+                entries.Add((Loc.T("在终端中打开此目录"), () => RevealInShell?.Invoke(entry.FullPath), true));
             }
 
             PopupMenu.Show(_popupHost, row, entries);
@@ -694,7 +694,7 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
         if (_cancelButton is not null)
         {
             var connecting = _client is not null || _connectionCts is not null;
-            _cancelButton.Content = connecting ? "取消" : (_options is not null ? "重连" : "取消");
+            _cancelButton.Content = connecting ? Loc.T("取消") : (_options is not null ? Loc.T("重连") : Loc.T("取消"));
             _cancelButton.IsEnabled = connecting || _jobCts is not null || _jobs.Count > 0 || _options is not null;
         }
     }

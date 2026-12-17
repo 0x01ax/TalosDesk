@@ -125,7 +125,7 @@ internal sealed partial class AgentPanel
         if (SftpTools.IsSftpTool(call.Function.Name))
         {
             try { return SftpToolIntent.Parse(call.Function.Name, call.Function.Arguments).Summary; }
-            catch (InvalidOperationException ex) { return $"参数无效,操作不会执行: {ex.Message}"; }
+            catch (InvalidOperationException ex) { return Loc.T($"参数无效,操作不会执行: {ex.Message}"); }
         }
         return call.Function.Arguments;
     }
@@ -136,8 +136,8 @@ internal sealed partial class AgentPanel
         {
             using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json);
             return doc.RootElement.TryGetProperty("command", out var command)
-                ? command.GetString() ?? "(空命令)"
-                : "(空命令)";
+                ? command.GetString() ?? Loc.T("(空命令)")
+                : Loc.T("(空命令)");
         }
         catch
         {

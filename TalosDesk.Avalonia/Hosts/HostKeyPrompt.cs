@@ -39,18 +39,18 @@ public static class HostKeyPrompt
             return false;
 
         var endpoint = verification.Endpoint;
-        var heading = verification.IsChanged ? "主机密钥已变化" : "首次连接,请确认主机密钥";
+        var heading = verification.IsChanged ? Loc.T("主机密钥已变化") : Loc.T("首次连接,请确认主机密钥");
         var text = $"{heading}\n\n" +
-                   $"用户: {endpoint.User}@{endpoint.Host}:{endpoint.Port}\n" +
-                   $"算法: {verification.KeySummary}\n" +
-                   $"指纹: {verification.ActualFingerprint}\n";
+                   Loc.T($"用户: {endpoint.User}@{endpoint.Host}:{endpoint.Port}\n") +
+                   Loc.T($"算法: {verification.KeySummary}\n") +
+                   Loc.T($"指纹: {verification.ActualFingerprint}\n");
         if (verification.IsChanged)
-            text += $"旧指纹: {verification.ExpectedFingerprint}\n\n" +
-                    "请通过设备控制台、管理页面或可信渠道核对。变化可能表示设备重装,也可能表示连接被劫持。\n";
+            text += Loc.T($"旧指纹: {verification.ExpectedFingerprint}\n\n") +
+                    Loc.T("请通过设备控制台、管理页面或可信渠道核对。变化可能表示设备重装,也可能表示连接被劫持。\n");
         else
-            text += "\n请通过可信渠道核对后继续。未知指纹默认拒绝。\n";
+            text += Loc.T("\n请通过可信渠道核对后继续。未知指纹默认拒绝。\n");
 
-        var dialog = new ConfirmDialog { Title = "SSH 主机密钥" };
+        var dialog = new ConfirmDialog { Title = Loc.T("SSH 主机密钥") };
         dialog.BodyText.Text = text;
 
         var frame = new DispatcherFrame();

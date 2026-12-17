@@ -108,7 +108,7 @@ public partial class ManualConnectDialog : Window
         var vnc = _protocol == HostProtocol.Vnc;
         var rdp = _protocol == HostProtocol.Rdp;
 
-        HostLabel.Text = serial ? "串口" : "主机 / IP";
+        HostLabel.Text = serial ? Loc.T("串口") : Loc.T("主机 / IP");
         PortPanel.IsVisible = !serial;
         ProbePanel.IsVisible = !serial;
         BaudPanel.IsVisible = serial;
@@ -121,9 +121,9 @@ public partial class ManualConnectDialog : Window
         if (serial)
             RefreshSerialPorts();
 
-        SecretLabel.Text = vnc ? "VNC 密码"
-            : rdp ? "密码(RDP 登录)"
-            : _protocol == HostProtocol.Ssh ? "密码" : "密码(设备登录)";
+        SecretLabel.Text = vnc ? Loc.T("VNC 密码")
+            : rdp ? Loc.T("密码(RDP 登录)")
+            : _protocol == HostProtocol.Ssh ? Loc.T("密码") : Loc.T("密码(设备登录)");
 
         // 只在原来那个值还是旧协议的默认值时换,用户手填过的端口不动。
         var text = (PortBox.Text ?? "").Trim();
@@ -155,13 +155,13 @@ public partial class ManualConnectDialog : Window
         var host = Host;
         if (host.Length == 0)
         {
-            ShowProbeMessage("主机不能为空。", "DangerBrush");
+            ShowProbeMessage(Loc.T("主机不能为空。"), "DangerBrush");
             return;
         }
 
         if (!int.TryParse((PortBox.Text ?? "").Trim(), out var port) || port is <= 0 or > 65535)
         {
-            ShowProbeMessage("端口要是 1-65535 之间的数字。", "DangerBrush");
+            ShowProbeMessage(Loc.T("端口要是 1-65535 之间的数字。"), "DangerBrush");
             return;
         }
 
@@ -170,7 +170,7 @@ public partial class ManualConnectDialog : Window
         _probeCts = cts;
         _probeRunning = true;
         ProbeButton.IsEnabled = false;
-        ShowProbeMessage("正在检测 DNS 和 TCP 端口…", "TextFaintBrush");
+        ShowProbeMessage(Loc.T("正在检测 DNS 和 TCP 端口…"), "TextFaintBrush");
 
         try
         {
@@ -187,7 +187,7 @@ public partial class ManualConnectDialog : Window
         catch (Exception ex)
         {
             if (!cts.IsCancellationRequested && ReferenceEquals(_probeCts, cts))
-                ShowProbeMessage($"检测失败:{ex.Message}", "DangerBrush");
+                ShowProbeMessage(Loc.T($"检测失败:{ex.Message}"), "DangerBrush");
         }
         finally
         {
@@ -348,7 +348,7 @@ public partial class ManualConnectDialog : Window
             var empty = new TextBox
             {
                 Classes = { "selectable" },
-                Text = "没有匹配的主机",
+                Text = Loc.T("没有匹配的主机"),
                 FontSize = 10.5,
                 Foreground = ThemeLookup.Brush("TextDimBrush"),
                 Margin = new Thickness(10, 12, 10, 12),
@@ -458,7 +458,7 @@ public partial class ManualConnectDialog : Window
     private static string PickMeta(DeviceRecord device)
     {
         var target = device.Protocol == HostProtocol.Serial ? device.Host : $"{device.Target}:{device.Port}";
-        return $"{device.ProtocolName} · {target}";
+        return Loc.T($"{device.ProtocolName} · {target}");
     }
 
     /// <summary>点了/回车了一台:记录交出去,由调用方走常规的连接中枢。</summary>
@@ -484,7 +484,7 @@ public partial class ManualConnectDialog : Window
             var empty = new TextBox
             {
                 Classes = { "selectable" },
-                Text = "没检测到串口",
+                Text = Loc.T("没检测到串口"),
                 FontSize = 10.5,
                 Foreground = ThemeLookup.Brush("TextDimBrush"),
                 TextWrapping = TextWrapping.NoWrap,
@@ -517,11 +517,11 @@ public partial class ManualConnectDialog : Window
 
             var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = "选 SSH 私钥",
+                Title = Loc.T("选 SSH 私钥"),
                 AllowMultiple = false,
                 FileTypeFilter = new[]
                 {
-                    new FilePickerFileType("私钥文件") { Patterns = new[] { "id_*", "*.pem", "*.key" } },
+                    new FilePickerFileType(Loc.T("私钥文件")) { Patterns = new[] { "id_*", "*.pem", "*.key" } },
                     FilePickerFileTypes.All,
                 },
             });
@@ -540,13 +540,13 @@ public partial class ManualConnectDialog : Window
     {
         if (Host.Length == 0)
         {
-            Fail(_protocol == HostProtocol.Serial ? "串口不能为空,比如 COM3" : "主机不能为空");
+            Fail(_protocol == HostProtocol.Serial ? Loc.T("串口不能为空,比如 COM3") : Loc.T("主机不能为空"));
             return;
         }
 
         if (Host.Any(char.IsWhiteSpace))
         {
-            Fail("主机里不能有空格");
+            Fail(Loc.T("主机里不能有空格"));
             return;
         }
 
@@ -554,7 +554,7 @@ public partial class ManualConnectDialog : Window
         {
             if (!int.TryParse((BaudBox.Text ?? "").Trim(), out var baud) || baud is < 300 or > 921600)
             {
-                Fail("波特率要是 300-921600 之间的数字");
+                Fail(Loc.T("波特率要是 300-921600 之间的数字"));
                 return;
             }
 
@@ -566,13 +566,13 @@ public partial class ManualConnectDialog : Window
 
         if (!int.TryParse((PortBox.Text ?? "").Trim(), out var port) || port is <= 0 or > 65535)
         {
-            Fail("端口要是 1-65535 之间的数字");
+            Fail(Loc.T("端口要是 1-65535 之间的数字"));
             return;
         }
 
         if (_protocol != HostProtocol.Vnc && User.Length == 0)
         {
-            Fail("用户名不能为空");
+            Fail(Loc.T("用户名不能为空"));
             return;
         }
 
@@ -580,13 +580,13 @@ public partial class ManualConnectDialog : Window
         {
             if (KeyPath.Length == 0 && Password.Length == 0)
             {
-                Fail("先填账户密码,或选择一把 SSH 私钥");
+                Fail(Loc.T("先填账户密码,或选择一把 SSH 私钥"));
                 return;
             }
         }
         else if (_protocol != HostProtocol.Vnc && Password.Length == 0)
         {
-            Fail("先填密码 —— 网络设备的 AAA 基本都是密码认证");
+            Fail(Loc.T("先填密码 —— 网络设备的 AAA 基本都是密码认证"));
             return;
         }
 
@@ -624,7 +624,7 @@ public partial class ManualConnectDialog : Window
 
         // 新记录先落「快速连接」这一组并标明是机器归的:连上认出类型之后,
         // 识别器可以把它挪到「服务器 / 网络设备」去,不用用户再动手。
-        var record = existing ?? new DeviceRecord { Name = host, Group = "快速连接", GroupAuto = true };
+        var record = existing ?? new DeviceRecord { Name = host, Group = Loc.T("快速连接"), GroupAuto = true };
         record.Host = host;
         record.Port = Port;
         record.Protocol = _protocol;

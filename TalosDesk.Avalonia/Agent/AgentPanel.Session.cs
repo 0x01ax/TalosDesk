@@ -106,7 +106,7 @@ internal sealed partial class AgentPanel
     {
         var (used, window) = ContextUsage();
         var pct = window > 0 ? used * 100 / window : 0;
-        _usageDetail.Text = $"{pct}%  {FmtK(used)} / {FmtK(window)} 已用上下文";
+        _usageDetail.Text = Loc.T($"{pct}%  {FmtK(used)} / {FmtK(window)} 已用上下文");
         _usagePopup?.SetCurrentValue(Popup.IsOpenProperty, true);
     }
 
@@ -117,13 +117,13 @@ internal sealed partial class AgentPanel
 
         if (_busy)
         {
-            AddNotice("本轮运行中:每轮发送前会按阈值自动压缩,也可等本轮结束后再压。");
+            AddNotice(Loc.T("本轮运行中:每轮发送前会按阈值自动压缩,也可等本轮结束后再压。"));
             return;
         }
 
         if (_history.Count < 4)
         {
-            AddNotice("当前会话还很短,不需要压缩。");
+            AddNotice(Loc.T("当前会话还很短,不需要压缩。"));
             return;
         }
 
@@ -131,15 +131,15 @@ internal sealed partial class AgentPanel
         var (old, recent) = ContextCompactor.Split(_history, ep.ContextWindow, ep.MaxOutputTokens, TokenFactor);
         if (old.Count == 0)
         {
-            AddNotice("当前会话足够短,不需要压缩。");
+            AddNotice(Loc.T("当前会话足够短,不需要压缩。"));
             return;
         }
 
-        AddNotice("正在压缩上下文…");
+        AddNotice(Loc.T("正在压缩上下文…"));
         var summary = await ContextCompactor.SummarizeAsync(ChatClients.Create(ep), old, CancellationToken.None);
         if (summary is null)
         {
-            AddNotice("压缩失败:模型没返回摘要。");
+            AddNotice(Loc.T("压缩失败:模型没返回摘要。"));
             return;
         }
 
@@ -148,7 +148,7 @@ internal sealed partial class AgentPanel
         _history.AddRange(recent);
         RedrawDialog();
         SaveChat();
-        AddNotice("上下文已压缩。");
+        AddNotice(Loc.T("上下文已压缩。"));
     }
 
     private void OnNewSessionFromPopup()
@@ -177,7 +177,7 @@ internal sealed partial class AgentPanel
         var text = (_input.Text ?? "").Trim();
         if (text.Length == 0)
         {
-            AddNotice("先在输入框写个大概想法,再点优化。");
+            AddNotice(Loc.T("先在输入框写个大概想法,再点优化。"));
             return;
         }
 
@@ -191,7 +191,7 @@ internal sealed partial class AgentPanel
             return;
         if (_busy)
         {
-            AddNotice("本轮结束后再优化。");
+            AddNotice(Loc.T("本轮结束后再优化。"));
             return;
         }
         _optimizing = true;
@@ -211,14 +211,14 @@ internal sealed partial class AgentPanel
             var improved = reply.Content?.Trim();
             if (string.IsNullOrEmpty(improved))
             {
-                AddNotice("优化失败:模型返回空内容。");
+                AddNotice(Loc.T("优化失败:模型返回空内容。"));
                 return;
             }
 
             // 等待期间用户改过输入就不覆盖,免得吞掉人家刚敲的字。
             if ((_input.Text ?? "").Trim() != original)
             {
-                AddNotice("输入已修改,优化结果未覆盖。");
+                AddNotice(Loc.T("输入已修改,优化结果未覆盖。"));
                 return;
             }
             _input.Text = improved;
@@ -227,11 +227,11 @@ internal sealed partial class AgentPanel
         }
         catch (OperationCanceledException)
         {
-            AddNotice("已取消优化。");
+            AddNotice(Loc.T("已取消优化。"));
         }
         catch (Exception ex)
         {
-            AddNotice($"优化提示词失败: {ex.Message}");
+            AddNotice(Loc.T($"优化提示词失败: {ex.Message}"));
         }
         finally
         {
@@ -309,7 +309,7 @@ internal sealed partial class AgentPanel
         if (items.Count == 0)
         {
             var empty = ViewText.Plain(
-                ((_historySearch.Text ?? "").Trim().Length > 0) ? "没有匹配的对话。" : "还没有历史对话。",
+                ((_historySearch.Text ?? "").Trim().Length > 0) ? Loc.T("没有匹配的对话。") : Loc.T("还没有历史对话。"),
                 11.5, "TextFaintBrush");
             empty.Margin = new Thickness(0, 4, 0, 0);
             _historyList.Children.Add(empty);
@@ -332,7 +332,7 @@ internal sealed partial class AgentPanel
 
         var meta = new TextBlock
         {
-            Text = $"{summary.UpdatedUtc.ToLocalTime():yyyy-MM-dd HH:mm} · {summary.MessageCount} 条消息",
+            Text = Loc.T($"{summary.UpdatedUtc.ToLocalTime():yyyy-MM-dd HH:mm} · {summary.MessageCount} 条消息"),
             FontSize = 10.5,
             Margin = new Thickness(0, 2, 0, 0),
             Foreground = Theming.ThemeLookup.Brush("TextFaintBrush"),
@@ -354,8 +354,8 @@ internal sealed partial class AgentPanel
         };
         remove.Content = BoundGlyph(remove, "IconX", 11, 1.25);
         BrightenOnHover(remove);
-        ToolTip.SetTip(remove, "删除");
-        Avalonia.Automation.AutomationProperties.SetName(remove, "删除对话");
+        ToolTip.SetTip(remove, Loc.T("删除"));
+        Avalonia.Automation.AutomationProperties.SetName(remove, Loc.T("删除对话"));
         remove.Click += (_, _) => OnDeleteChat(summary.Id);
 
         var grid = new Grid();
@@ -396,13 +396,13 @@ internal sealed partial class AgentPanel
     /// <summary>删除后的撤销条:淡字一行,点「撤销」原样写回。</summary>
     private Border BuildUndoRow(ChatSession session)
     {
-        var text = ViewText.Plain($"已删除「{session.Title}」", 11, "TextFaintBrush", wrap: false);
+        var text = ViewText.Plain(Loc.T($"已删除「{session.Title}」"), 11, "TextFaintBrush", wrap: false);
         text.VerticalAlignment = VerticalAlignment.Center;
 
         var undo = new Button
         {
             Classes = { "flat" },
-            Content = "撤销",
+            Content = Loc.T("撤销"),
             FontSize = 11,
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = new Cursor(StandardCursorType.Hand),

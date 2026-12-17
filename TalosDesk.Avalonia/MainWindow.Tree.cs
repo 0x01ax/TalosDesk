@@ -79,7 +79,7 @@ public partial class MainWindow
     private async Task DeleteDeviceAsync(DeviceRecord device)
     {
         var name = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
-        if (!await ConfirmDialog.AskAsync(this, "删除主机", $"删除主机「{name}」?"))
+        if (!await ConfirmDialog.AskAsync(this, Loc.T("删除主机"), Loc.T($"删除主机「{name}」?")))
             return;
 
         DeviceStore.Instance.Remove(device);
@@ -97,7 +97,7 @@ public partial class MainWindow
             return;
         }
 
-        StatusFilter.Text = count == 0 ? "没有匹配的主机" : $"匹配到 {count} 台";
+        StatusFilter.Text = count == 0 ? Loc.T("没有匹配的主机") : Loc.T($"匹配到 {count} 台");
         StatusFilter.IsVisible = true;
     }
 }

@@ -118,7 +118,7 @@ public partial class MainWindow
         }
 
         if (_detached.Count == 0 && _active is { } current)
-            Notify("这个会话还在主窗口里", current.Title, ToastKind.Info);
+            Notify(Loc.T("这个会话还在主窗口里"), current.Title, ToastKind.Info);
     }
 
     /// <summary>

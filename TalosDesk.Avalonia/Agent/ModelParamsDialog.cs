@@ -35,7 +35,7 @@ internal sealed class ModelParamsDialog : Window
         string providerName, string model,
         int? savedContext, int? savedMaxOutput, int? knownContext)
     {
-        Title = "模型参数";
+        Title = Loc.T("模型参数");
         Width = 430;
         SizeToContent = SizeToContent.Height;
         CanResize = false;
@@ -57,7 +57,7 @@ internal sealed class ModelParamsDialog : Window
 
         body.Children.Add(new TextBlock
         {
-            Text = string.IsNullOrWhiteSpace(model) ? "(未命名模型)" : model,
+            Text = string.IsNullOrWhiteSpace(model) ? Loc.T("(未命名模型)") : model,
             FontSize = 10.5,
             FontWeight = FontWeight.SemiBold,
             TextWrapping = TextWrapping.Wrap,
@@ -68,15 +68,15 @@ internal sealed class ModelParamsDialog : Window
         provider.Margin = new Thickness(0, 2, 0, 14);
         body.Children.Add(provider);
 
-        _contextBox = AddField(body, "上下文窗口(tokens)",
+        _contextBox = AddField(body, Loc.T("上下文窗口(tokens)"),
             savedContext is > 0 ? savedContext.Value.ToString(CultureInfo.InvariantCulture) : "",
             knownContext is > 0
-                ? $"内置参考:{knownContext.Value:N0} tokens(留空即用它)"
-                : "内置无参考值,留空=不做上下文裁剪");
+                ? Loc.T($"内置参考:{knownContext.Value:N0} tokens(留空即用它)")
+                : Loc.T("内置无参考值,留空=不做上下文裁剪"));
 
-        _maxOutputBox = AddField(body, "最大输出(tokens)",
+        _maxOutputBox = AddField(body, Loc.T("最大输出(tokens)"),
             savedMaxOutput is > 0 ? savedMaxOutput.Value.ToString(CultureInfo.InvariantCulture) : "",
-            "留空=交给接口默认");
+            Loc.T("留空=交给接口默认"));
 
         var buttons = new StackPanel
         {
@@ -89,7 +89,7 @@ internal sealed class ModelParamsDialog : Window
         var cancel = new Button
         {
             Classes = { "dialog" },
-            Content = "取消",
+            Content = Loc.T("取消"),
             Margin = new Thickness(0, 0, 6, 0),
         };
         cancel.Click += (_, _) => Close(false);
@@ -98,9 +98,9 @@ internal sealed class ModelParamsDialog : Window
         var confirm = new Button
         {
             Classes = { "primary" },
-            Content = "保存",
+            Content = Loc.T("保存"),
         };
-        AutomationProperties.SetName(confirm, "保存");
+        AutomationProperties.SetName(confirm, Loc.T("保存"));
         confirm.Click += (_, _) => OnConfirm();
         buttons.Children.Add(confirm);
 

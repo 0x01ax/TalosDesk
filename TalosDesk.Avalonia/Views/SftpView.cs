@@ -35,8 +35,8 @@ public sealed partial class SftpView : UserControl, IDisposable
     private string _remotePath = "/";
 
     // 重建时要还原的文案:主题一换 BuildUi 全部重来,界面不能跟着失忆。
-    private string _status = "未连接";
-    private string _remoteTitle = "远端";
+    private string _status = Loc.T("未连接");
+    private string _remoteTitle = Loc.T("远端");
     private string _remotePathText = "/";
 
     // ---- 界面元件(每次重建都换一批) ----
@@ -60,7 +60,7 @@ public sealed partial class SftpView : UserControl, IDisposable
     {
         BuildUi();
         LoadLocal();
-        RenderRemotePlaceholder("还没有连接。点上面的主机选择器:选一台已保存的,或者快速连接一台。");
+        RenderRemotePlaceholder(Loc.T("还没有连接。点上面的主机选择器:选一台已保存的,或者快速连接一台。"));
     }
 
     private Window? Owner => TopLevel.GetTopLevel(this) as Window;
@@ -103,7 +103,7 @@ public sealed partial class SftpView : UserControl, IDisposable
 
         // 文案与按钮态还原。
         _statusText.Text = _status;
-        _hostPickerText.Text = _device is { } device ? DisplayName(device) : "选择或输入主机";
+        _hostPickerText.Text = _device is { } device ? DisplayName(device) : Loc.T("选择或输入主机");
         _remoteTitleText.Text = _remoteTitle;
         _remotePathBox.Text = _remotePathText;
         _localPathBox.Text = _localPath;
@@ -122,9 +122,9 @@ public sealed partial class SftpView : UserControl, IDisposable
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        left.Children.Add(Text("文件传输", 15, "TextBrush", FontWeight.SemiBold));
+        left.Children.Add(Text(Loc.T("文件传输"), 15, "TextBrush", FontWeight.SemiBold));
 
-        _hostPickerText = Text("选择或输入主机", 12, "TextDimBrush");
+        _hostPickerText = Text(Loc.T("选择或输入主机"), 12, "TextDimBrush");
         _hostPickerText.MaxWidth = 180;
         _hostPickerText.TextTrimming = TextTrimming.CharacterEllipsis;
         _hostPickerText.Margin = new Thickness(6, 0, 6, 0);
@@ -146,25 +146,25 @@ public sealed partial class SftpView : UserControl, IDisposable
             VerticalAlignment = VerticalAlignment.Center,
             Content = pickerRow,
         };
-        ToolTip.SetTip(_hostPicker, "选择主机");
+        ToolTip.SetTip(_hostPicker, Loc.T("选择主机"));
         _hostPicker.Click += (_, _) => OnPickHost();
         left.Children.Add(_hostPicker);
 
         _connectButton = new Button
         {
             Classes = { "primary" },
-            Content = "连接",
+            Content = Loc.T("连接"),
             Margin = new Thickness(6, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        ToolTip.SetTip(_connectButton, "连接这台主机");
+        ToolTip.SetTip(_connectButton, Loc.T("连接这台主机"));
         _connectButton.Click += (_, _) => OnConnect();
         left.Children.Add(_connectButton);
 
         _disconnectButton = new Button
         {
             Classes = { "outline" },
-            Content = "断开",
+            Content = Loc.T("断开"),
             Margin = new Thickness(4, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             IsEnabled = false,
@@ -175,12 +175,12 @@ public sealed partial class SftpView : UserControl, IDisposable
         _cancelButton = new Button
         {
             Classes = { "outline" },
-            Content = "取消",
+            Content = Loc.T("取消"),
             Margin = new Thickness(4, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             IsEnabled = false,
         };
-        ToolTip.SetTip(_cancelButton, "取消正在进行的连接");
+        ToolTip.SetTip(_cancelButton, Loc.T("取消正在进行的连接"));
         _cancelButton.Click += (_, _) => OnCancel();
         left.Children.Add(_cancelButton);
 
@@ -200,7 +200,7 @@ public sealed partial class SftpView : UserControl, IDisposable
         _uploadButton = new Button
         {
             Classes = { "flat" },
-            Content = "上传到远端",
+            Content = Loc.T("上传到远端"),
             FontSize = 11,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
             Padding = new Thickness(10, 5, 10, 5),
@@ -212,7 +212,7 @@ public sealed partial class SftpView : UserControl, IDisposable
         _downloadButton = new Button
         {
             Classes = { "flat" },
-            Content = "下载到本机",
+            Content = Loc.T("下载到本机"),
             FontSize = 11,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
             Padding = new Thickness(10, 5, 10, 5),
@@ -250,7 +250,7 @@ public sealed partial class SftpView : UserControl, IDisposable
         head.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
 
         if (isLocal)
-            head.Children.Add(Text("本机", 11.5, "TextFaintBrush"));
+            head.Children.Add(Text(Loc.T("本机"), 11.5, "TextFaintBrush"));
         else
         {
             _remoteTitleText = Text(_remoteTitle, 11.5, "TextFaintBrush");
@@ -272,7 +272,7 @@ public sealed partial class SftpView : UserControl, IDisposable
                 AcceptsReturn = false,
                 TextWrapping = TextWrapping.NoWrap,
             };
-            ToolTip.SetTip(_localPathBox, "输入本机路径,回车跳过去");
+            ToolTip.SetTip(_localPathBox, Loc.T("输入本机路径,回车跳过去"));
             _localPathBox.KeyDown += OnLocalPathKeyDown;
             Grid.SetColumn(_localPathBox, 1);
             head.Children.Add(_localPathBox);
@@ -297,27 +297,27 @@ public sealed partial class SftpView : UserControl, IDisposable
 
         if (isLocal)
         {
-            var create = SmallChromeButton("新建文件夹", 11.5);
+            var create = SmallChromeButton(Loc.T("新建文件夹"), 11.5);
             create.Margin = new Thickness(0, 0, 2, 0);
             create.Click += (_, _) => _ = OnNewLocalFolder();
             actions.Children.Add(create);
 
-            var up = SmallIconButton("IconUp", 14, "上一级");
+            var up = SmallIconButton("IconUp", 14, Loc.T("上一级"));
             up.Click += (_, _) => OnLocalUp();
             actions.Children.Add(up);
         }
         else
         {
-            var create = SmallChromeButton("新建目录", 11.5);
+            var create = SmallChromeButton(Loc.T("新建目录"), 11.5);
             create.Margin = new Thickness(0, 0, 2, 0);
             create.Click += (_, _) => _ = NewRemoteFolderAsync();
             actions.Children.Add(create);
 
-            var up = SmallIconButton("IconUp", 14, "上一级");
+            var up = SmallIconButton("IconUp", 14, Loc.T("上一级"));
             up.Click += (_, _) => OnRemoteUp();
             actions.Children.Add(up);
 
-            var refresh = SmallChromeButton("刷新", 11.5);
+            var refresh = SmallChromeButton(Loc.T("刷新"), 11.5);
             refresh.Margin = new Thickness(2, 0, 0, 0);
             refresh.Click += (_, _) => _ = ReloadRemoteAsync();
             actions.Children.Add(refresh);
@@ -377,7 +377,7 @@ public sealed partial class SftpView : UserControl, IDisposable
         head.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
         head.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
 
-        var label = Text("传输", 11.5, "TextDimBrush");
+        var label = Text(Loc.T("传输"), 11.5, "TextDimBrush");
         label.Margin = new Thickness(12, 0, 0, 0);
         label.VerticalAlignment = VerticalAlignment.Center;
         head.Children.Add(label);
@@ -385,7 +385,7 @@ public sealed partial class SftpView : UserControl, IDisposable
         var clear = new Button
         {
             Classes = { "flat" },
-            Content = "清空已完成",
+            Content = Loc.T("清空已完成"),
             FontSize = 11,
             Foreground = ThemeLookup.Brush("TextFaintBrush"),
             Padding = new Thickness(8, 2, 8, 2),
@@ -431,7 +431,7 @@ public sealed partial class SftpView : UserControl, IDisposable
         if (CurrentContext is { } context)
             _ = ReloadRemoteAsync(context);
         else
-            RenderRemotePlaceholder("已经断开。");
+            RenderRemotePlaceholder(Loc.T("已经断开。"));
     }
 
     // ---- 小件 ----

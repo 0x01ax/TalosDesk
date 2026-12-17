@@ -82,38 +82,38 @@ public sealed class NetworkDiagnosticsView : UserControl
 
     public NetworkDiagnosticsView()
     {
-        _hostBox = InputField("诊断主机地址", 224);
-        _countBox = NumberField("Ping 次数", "4", 64);
-        _pingSizeBox = NumberField("Ping 包大小", "32", 92);
-        _pingTimeoutBox = NumberField("Ping 超时", "1000", 92);
-        _maxHopsBox = NumberField("Tracepath 最大跳数", "20", 76);
-        _hopTimeoutBox = NumberField("Tracepath 每跳超时", "1000", 92);
+        _hostBox = InputField(Loc.T("诊断主机地址"), 224);
+        _countBox = NumberField(Loc.T("Ping 次数"), "4", 64);
+        _pingSizeBox = NumberField(Loc.T("Ping 包大小"), "32", 92);
+        _pingTimeoutBox = NumberField(Loc.T("Ping 超时"), "1000", 92);
+        _maxHopsBox = NumberField(Loc.T("Tracepath 最大跳数"), "20", 76);
+        _hopTimeoutBox = NumberField(Loc.T("Tracepath 每跳超时"), "1000", 92);
         _mtuCheck = new CheckBox
         {
             Classes = { "checkItem" },
-            Content = "同时探测路径 MTU",
+            Content = Loc.T("同时探测路径 MTU"),
             IsChecked = true,
             Height = 30,
             VerticalAlignment = VerticalAlignment.Bottom,
         };
-        AutomationProperties.SetName(_mtuCheck, "Tracepath 探测路径 MTU");
+        AutomationProperties.SetName(_mtuCheck, Loc.T("Tracepath 探测路径 MTU"));
 
         _familyBox = new ComboBox
         {
             Classes = { "fieldCombo" },
             Width = 112,
             Height = 30,
-            ItemsSource = new[] { "全部", "仅 IPv4", "仅 IPv6" },
+            ItemsSource = new[] { Loc.T("全部"), Loc.T("仅 IPv4"), Loc.T("仅 IPv6") },
             SelectedIndex = 0,
         };
-        AutomationProperties.SetName(_familyBox, "DNS 地址族");
+        AutomationProperties.SetName(_familyBox, Loc.T("DNS 地址族"));
 
-        _dnsTimeoutBox = NumberField("DNS 超时", "3000", 92);
-        _tcpPortBox = NumberField("TCP 端口", "22", 76);
-        _tcpTimeoutBox = NumberField("TCP 超时", "3000", 92);
-        _udpPortBox = NumberField("UDP 端口", "53", 76);
-        _udpPayloadBox = InputField("UDP 载荷", 160);
-        _udpTimeoutBox = NumberField("UDP 等待", "1500", 92);
+        _dnsTimeoutBox = NumberField(Loc.T("DNS 超时"), "3000", 92);
+        _tcpPortBox = NumberField(Loc.T("TCP 端口"), "22", 76);
+        _tcpTimeoutBox = NumberField(Loc.T("TCP 超时"), "3000", 92);
+        _udpPortBox = NumberField(Loc.T("UDP 端口"), "53", 76);
+        _udpPayloadBox = InputField(Loc.T("UDP 载荷"), 160);
+        _udpTimeoutBox = NumberField(Loc.T("UDP 等待"), "1500", 92);
 
         _viaBox = new ComboBox
         {
@@ -121,7 +121,7 @@ public sealed class NetworkDiagnosticsView : UserControl
             Width = 212,
             Height = 30,
         };
-        AutomationProperties.SetName(_viaBox, "探测连路");
+        AutomationProperties.SetName(_viaBox, Loc.T("探测连路"));
 
         _viaHint = ViewText.Plain("", 11, "TextFaintBrush");
         _viaHint.Margin = new Thickness(0, 0, 0, 2);
@@ -148,14 +148,14 @@ public sealed class NetworkDiagnosticsView : UserControl
         _startButton = new Button
         {
             Classes = { "accent" },
-            Content = "开始测试",
+            Content = Loc.T("开始测试"),
             MinWidth = 96,
             Height = 28,
             Padding = new Thickness(14, 0),
             FontSize = 10.5,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        AutomationProperties.SetName(_startButton, "开始测试");
+        AutomationProperties.SetName(_startButton, Loc.T("开始测试"));
         _startButton.Click += (_, _) => StartOrCancel();
 
         var fixedBar = new Grid
@@ -173,7 +173,7 @@ public sealed class NetworkDiagnosticsView : UserControl
         var inputWrap = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
 
         var hostStack = new StackPanel { Width = 224, Margin = new Thickness(0, 0, 12, 8) };
-        hostStack.Children.Add(Caption("主机 / IP / 域名"));
+        hostStack.Children.Add(Caption(Loc.T("主机 / IP / 域名")));
         hostStack.Children.Add(_hostBox);
         inputWrap.Children.Add(hostStack);
 
@@ -182,9 +182,9 @@ public sealed class NetworkDiagnosticsView : UserControl
             Orientation = Orientation.Horizontal,
             Margin = new Thickness(0, 0, 12, 8),
         };
-        _pingParams.Children.Add(CaptionField("次数", _countBox));
-        _pingParams.Children.Add(CaptionField("包大小(字节)", _pingSizeBox, 10));
-        _pingParams.Children.Add(CaptionField("每包超时(ms)", _pingTimeoutBox, 10));
+        _pingParams.Children.Add(CaptionField(Loc.T("次数"), _countBox));
+        _pingParams.Children.Add(CaptionField(Loc.T("包大小(字节)"), _pingSizeBox, 10));
+        _pingParams.Children.Add(CaptionField(Loc.T("每包超时(ms)"), _pingTimeoutBox, 10));
         inputWrap.Children.Add(_pingParams);
 
         _traceParams = new StackPanel
@@ -193,8 +193,8 @@ public sealed class NetworkDiagnosticsView : UserControl
             Margin = new Thickness(0, 0, 12, 8),
             IsVisible = false,
         };
-        _traceParams.Children.Add(CaptionField("最大跳数", _maxHopsBox));
-        _traceParams.Children.Add(CaptionField("每跳超时(ms)", _hopTimeoutBox, 10));
+        _traceParams.Children.Add(CaptionField(Loc.T("最大跳数"), _maxHopsBox));
+        _traceParams.Children.Add(CaptionField(Loc.T("每跳超时(ms)"), _hopTimeoutBox, 10));
         _traceParams.Children.Add(ControlField("", _mtuCheck, 10, VerticalAlignment.Bottom));
         inputWrap.Children.Add(_traceParams);
 
@@ -204,8 +204,8 @@ public sealed class NetworkDiagnosticsView : UserControl
             Margin = new Thickness(0, 0, 12, 8),
             IsVisible = false,
         };
-        _dnsParams.Children.Add(CaptionField("地址族", _familyBox));
-        _dnsParams.Children.Add(CaptionField("超时(ms)", _dnsTimeoutBox, 10));
+        _dnsParams.Children.Add(CaptionField(Loc.T("地址族"), _familyBox));
+        _dnsParams.Children.Add(CaptionField(Loc.T("超时(ms)"), _dnsTimeoutBox, 10));
         inputWrap.Children.Add(_dnsParams);
 
         _tcpParams = new StackPanel
@@ -214,8 +214,8 @@ public sealed class NetworkDiagnosticsView : UserControl
             Margin = new Thickness(0, 0, 12, 8),
             IsVisible = false,
         };
-        _tcpParams.Children.Add(CaptionField("端口", _tcpPortBox));
-        _tcpParams.Children.Add(CaptionField("超时(ms)", _tcpTimeoutBox, 10));
+        _tcpParams.Children.Add(CaptionField(Loc.T("端口"), _tcpPortBox));
+        _tcpParams.Children.Add(CaptionField(Loc.T("超时(ms)"), _tcpTimeoutBox, 10));
         inputWrap.Children.Add(_tcpParams);
 
         _udpParams = new StackPanel
@@ -224,12 +224,12 @@ public sealed class NetworkDiagnosticsView : UserControl
             Margin = new Thickness(0, 0, 12, 8),
             IsVisible = false,
         };
-        _udpParams.Children.Add(CaptionField("端口", _udpPortBox));
-        _udpParams.Children.Add(CaptionField("载荷", _udpPayloadBox, 10));
-        _udpParams.Children.Add(CaptionField("等待回复(ms)", _udpTimeoutBox, 10));
+        _udpParams.Children.Add(CaptionField(Loc.T("端口"), _udpPortBox));
+        _udpParams.Children.Add(CaptionField(Loc.T("载荷"), _udpPayloadBox, 10));
+        _udpParams.Children.Add(CaptionField(Loc.T("等待回复(ms)"), _udpTimeoutBox, 10));
         inputWrap.Children.Add(_udpParams);
 
-        inputWrap.Children.Add(CaptionField("连路", _viaBox, 0, 0, 8));
+        inputWrap.Children.Add(CaptionField(Loc.T("连路"), _viaBox, 0, 0, 8));
 
         // ---- 结果卡 ----
         _statusDot = new Ellipse
@@ -256,7 +256,7 @@ public sealed class NetworkDiagnosticsView : UserControl
         _copyButton = new Button
         {
             Classes = { "outline" },
-            Content = "复制报告",
+            Content = Loc.T("复制报告"),
             Margin = new Thickness(12, 0, 0, 0),
             Padding = new Thickness(10, 0),
             Height = 24,
@@ -265,7 +265,7 @@ public sealed class NetworkDiagnosticsView : UserControl
             VerticalAlignment = VerticalAlignment.Center,
             IsEnabled = false,
         };
-        AutomationProperties.SetName(_copyButton, "复制诊断报告");
+        AutomationProperties.SetName(_copyButton, Loc.T("复制诊断报告"));
         _copyButton.Click += (_, _) => OnCopy();
 
         var rightRow = new StackPanel
@@ -296,9 +296,9 @@ public sealed class NetworkDiagnosticsView : UserControl
         hopHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(78) });
         hopHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         hopHeader.Children.Add(HopHeader("", 0));
-        hopHeader.Children.Add(HopHeader("地址", 1));
-        hopHeader.Children.Add(HopHeader("耗时", 2));
-        hopHeader.Children.Add(HopHeader("备注", 3));
+        hopHeader.Children.Add(HopHeader(Loc.T("地址"), 1));
+        hopHeader.Children.Add(HopHeader(Loc.T("耗时"), 2));
+        hopHeader.Children.Add(HopHeader(Loc.T("备注"), 3));
 
         var hopBody = new StackPanel();
         hopBody.Children.Add(hopHeader);
@@ -326,7 +326,7 @@ public sealed class NetworkDiagnosticsView : UserControl
         };
         ScrollViewer.SetVerticalScrollBarVisibility(_rawText, ScrollBarVisibility.Auto);
         ScrollViewer.SetHorizontalScrollBarVisibility(_rawText, ScrollBarVisibility.Auto);
-        AutomationProperties.SetName(_rawText, "诊断原始输出");
+        AutomationProperties.SetName(_rawText, Loc.T("诊断原始输出"));
 
         _rawPanel = new Border
         {
@@ -531,7 +531,7 @@ public sealed class NetworkDiagnosticsView : UserControl
     private void LoadViaOptions()
     {
         _viaOptions.Clear();
-        _viaOptions.Add(new ProbeViaOption("直连", null));
+        _viaOptions.Add(new ProbeViaOption(Loc.T("直连"), null));
         foreach (var proxy in ProxyStore.Instance.Proxies
                      .OrderBy(p => p.DisplayName, StringComparer.CurrentCultureIgnoreCase))
         {
@@ -586,8 +586,8 @@ public sealed class NetworkDiagnosticsView : UserControl
         }
 
         _viaHint.Text = socks
-            ? $"已选连路「{ProxyProbe.DescribeVia(via)}」:TCP 与 UDP 都经它转发;Ping / Tracepath 靠 ICMP、DNS 用本机解析,都不经过代理。"
-            : $"已选连路「{ProxyProbe.DescribeVia(via)}」:只有 TCP 能过(HTTP CONNECT 与跳板机只转 TCP);Ping / Tracepath 靠 ICMP、DNS 用本机解析,都不经过代理。";
+            ? Loc.T($"已选连路「{ProxyProbe.DescribeVia(via)}」:TCP 与 UDP 都经它转发;Ping / Tracepath 靠 ICMP、DNS 用本机解析,都不经过代理。")
+            : Loc.T($"已选连路「{ProxyProbe.DescribeVia(via)}」:只有 TCP 能过(HTTP CONNECT 与跳板机只转 TCP);Ping / Tracepath 靠 ICMP、DNS 用本机解析,都不经过代理。");
         _viaHint.IsVisible = true;
     }
 
@@ -639,7 +639,7 @@ public sealed class NetworkDiagnosticsView : UserControl
         {
             _cancelRequested = true;
             CancelProbe();
-            _startButton.Content = "取消中…";
+            _startButton.Content = Loc.T("取消中…");
             _startButton.IsEnabled = false;
             return;
         }
@@ -657,12 +657,12 @@ public sealed class NetworkDiagnosticsView : UserControl
     private async Task RunPingAsync()
     {
         var host = Text(_hostBox);
-        if (!TryReadNumber(_countBox, "次数", PingProbe.UnlimitedCount, PingProbe.MaxCount, out var count,
-                "0 表示一直 ping,点「取消」才停。"))
+        if (!TryReadNumber(_countBox, Loc.T("次数"), PingProbe.UnlimitedCount, PingProbe.MaxCount, out var count,
+                Loc.T("0 表示一直 ping,点「取消」才停。")))
             return;
-        if (!TryReadNumber(_pingSizeBox, "包大小", 0, PingProbe.MaxPayloadBytes, out var payloadBytes))
+        if (!TryReadNumber(_pingSizeBox, Loc.T("包大小"), 0, PingProbe.MaxPayloadBytes, out var payloadBytes))
             return;
-        if (!TryReadNumber(_pingTimeoutBox, "每包超时", NetworkProbe.MinTimeoutMs, NetworkProbe.MaxTimeoutMs, out var timeoutMs))
+        if (!TryReadNumber(_pingTimeoutBox, Loc.T("每包超时"), NetworkProbe.MinTimeoutMs, NetworkProbe.MaxTimeoutMs, out var timeoutMs))
             return;
 
         // 0 = 不限次数。它只能靠「取消」收尾,所以要让结果卡一边跑一边写。
@@ -680,23 +680,23 @@ public sealed class NetworkDiagnosticsView : UserControl
 
             if (unlimited && result.Samples.Count == 0)
             {
-                return new ProbeReport($"Ping {result.Host}", "0 发送", "",
-                    "一个包还没发出去就取消了。", ProbeTone.Warn);
+                return new ProbeReport($"Ping {result.Host}", Loc.T("0 发送"), "",
+                    Loc.T("一个包还没发出去就取消了。"), ProbeTone.Warn);
             }
 
             var next = new List<ProbeStep>();
             if (result.Received == 0)
             {
-                next.Add(new("Tracepath 看卡在哪一跳", ProbeKind.Tracepath, result.Host));
-                next.Add(new("TCP 22 确认端口", ProbeKind.Tcp, result.Host, 22));
+                next.Add(new(Loc.T("Tracepath 看卡在哪一跳"), ProbeKind.Tracepath, result.Host));
+                next.Add(new(Loc.T("TCP 22 确认端口"), ProbeKind.Tcp, result.Host, 22));
             }
             else if (result.Lost > 0)
             {
-                next.Add(new("Tracepath 看卡在哪一跳", ProbeKind.Tracepath, result.Host));
+                next.Add(new(Loc.T("Tracepath 看卡在哪一跳"), ProbeKind.Tracepath, result.Host));
             }
             else
             {
-                next.Add(new("Tracepath 看路径与 MTU", ProbeKind.Tracepath, result.Host));
+                next.Add(new(Loc.T("Tracepath 看路径与 MTU"), ProbeKind.Tracepath, result.Host));
             }
 
             return new ProbeReport(
@@ -729,17 +729,17 @@ public sealed class NetworkDiagnosticsView : UserControl
             _livePingReceived++;
 
         _resultMeta.Text = unlimited
-            ? $"一直 Ping · 已发送 {_livePingSent} · 已接收 {_livePingReceived}"
-            : $"{_livePingSent} 发送 / {_livePingReceived} 接收";
+            ? Loc.T($"一直 Ping · 已发送 {_livePingSent} · 已接收 {_livePingReceived}")
+            : Loc.T($"{_livePingSent} 发送 / {_livePingReceived} 接收");
     }
 
     private async Task RunTracepathAsync()
     {
         var host = Text(_hostBox);
-        if (!TryReadNumber(_maxHopsBox, "最大跳数",
+        if (!TryReadNumber(_maxHopsBox, Loc.T("最大跳数"),
                 TracepathProbe.MinMaxHops, TracepathProbe.MaxMaxHops, out var maxHops))
             return;
-        if (!TryReadNumber(_hopTimeoutBox, "每跳超时",
+        if (!TryReadNumber(_hopTimeoutBox, Loc.T("每跳超时"),
                 TracepathProbe.MinHopTimeoutMs, TracepathProbe.MaxHopTimeoutMs, out var hopTimeoutMs))
             return;
 
@@ -766,18 +766,18 @@ public sealed class NetworkDiagnosticsView : UserControl
         switch (result.Status)
         {
             case TracepathStatus.Reached:
-                next.Add(new("TCP 22 确认端口", ProbeKind.Tcp, result.Host, 22));
+                next.Add(new(Loc.T("TCP 22 确认端口"), ProbeKind.Tcp, result.Host, 22));
                 if (result.PathMtuBytes is int mtu && mtu < 1500)
-                    next.Add(new("Ping 看丢包", ProbeKind.Ping, result.Host));
+                    next.Add(new(Loc.T("Ping 看丢包"), ProbeKind.Ping, result.Host));
                 break;
 
             case TracepathStatus.Incomplete:
-                next.Add(new("TCP 22 确认端口", ProbeKind.Tcp, result.Host, 22));
-                next.Add(new("Ping 看丢包", ProbeKind.Ping, result.Host));
+                next.Add(new(Loc.T("TCP 22 确认端口"), ProbeKind.Tcp, result.Host, 22));
+                next.Add(new(Loc.T("Ping 看丢包"), ProbeKind.Ping, result.Host));
                 break;
 
             default:
-                next.Add(new("Ping 看丢包", ProbeKind.Ping, result.Host));
+                next.Add(new(Loc.T("Ping 看丢包"), ProbeKind.Ping, result.Host));
                 break;
         }
 
@@ -787,7 +787,7 @@ public sealed class NetworkDiagnosticsView : UserControl
     private async Task RunDnsAsync()
     {
         var host = Text(_hostBox);
-        if (!TryReadNumber(_dnsTimeoutBox, "超时", NetworkProbe.MinTimeoutMs, NetworkProbe.MaxTimeoutMs, out var timeoutMs))
+        if (!TryReadNumber(_dnsTimeoutBox, Loc.T("超时"), NetworkProbe.MinTimeoutMs, NetworkProbe.MaxTimeoutMs, out var timeoutMs))
             return;
 
         var family = _familyBox.SelectedIndex switch
@@ -806,7 +806,7 @@ public sealed class NetworkDiagnosticsView : UserControl
             if (result.Status == DnsProbeStatus.Succeeded && result.Addresses.Count > 0)
                 next.Add(new($"Ping {result.Addresses[0]}", ProbeKind.Ping, result.Addresses[0].ToString()));
             else
-                next.Add(new("Tracepath 看路", ProbeKind.Tracepath, result.Host));
+                next.Add(new(Loc.T("Tracepath 看路"), ProbeKind.Tracepath, result.Host));
 
             return new ProbeReport(
                 $"DNS {result.Host}", result.Meta(), result.RawText(), result.Analysis(), result.Tone(),
@@ -817,9 +817,9 @@ public sealed class NetworkDiagnosticsView : UserControl
     private async Task RunTcpAsync()
     {
         var host = Text(_hostBox);
-        if (!TryReadNumber(_tcpPortBox, "端口", 1, 65535, out var port))
+        if (!TryReadNumber(_tcpPortBox, Loc.T("端口"), 1, 65535, out var port))
             return;
-        if (!TryReadNumber(_tcpTimeoutBox, "超时", NetworkProbe.MinTimeoutMs, NetworkProbe.MaxTimeoutMs, out var timeoutMs))
+        if (!TryReadNumber(_tcpTimeoutBox, Loc.T("超时"), NetworkProbe.MinTimeoutMs, NetworkProbe.MaxTimeoutMs, out var timeoutMs))
             return;
 
         var via = SelectedProxy;
@@ -833,14 +833,14 @@ public sealed class NetworkDiagnosticsView : UserControl
             var next = new List<ProbeStep>();
             if (result.Status == NetworkProbeStatus.Succeeded)
             {
-                next.Add(new("Tracepath 看完整路径", ProbeKind.Tracepath, result.Host));
+                next.Add(new(Loc.T("Tracepath 看完整路径"), ProbeKind.Tracepath, result.Host));
             }
             else
             {
                 // 经代理失败时先摘掉代理对照一次:分清是目标不通,还是代理出口不通。
                 if (via is not null)
-                    next.Add(new("同一端口改直连对照", ProbeKind.Tcp, result.Host, port));
-                next.Add(new("Ping 看路通不通", ProbeKind.Ping, result.Host));
+                    next.Add(new(Loc.T("同一端口改直连对照"), ProbeKind.Tcp, result.Host, port));
+                next.Add(new(Loc.T("Ping 看路通不通"), ProbeKind.Ping, result.Host));
             }
 
             return new ProbeReport(
@@ -852,15 +852,15 @@ public sealed class NetworkDiagnosticsView : UserControl
     private async Task RunUdpAsync()
     {
         var host = Text(_hostBox);
-        if (!TryReadNumber(_udpPortBox, "端口", 1, 65535, out var port))
+        if (!TryReadNumber(_udpPortBox, Loc.T("端口"), 1, 65535, out var port))
             return;
-        if (!TryReadNumber(_udpTimeoutBox, "等待回复", NetworkProbe.MinTimeoutMs, NetworkProbe.MaxTimeoutMs, out var timeoutMs))
+        if (!TryReadNumber(_udpTimeoutBox, Loc.T("等待回复"), NetworkProbe.MinTimeoutMs, NetworkProbe.MaxTimeoutMs, out var timeoutMs))
             return;
 
         var payload = Encoding.UTF8.GetBytes(_udpPayloadBox.Text ?? "");
         if (payload.Length > MaxUdpPayloadBytes)
         {
-            ShowError($"载荷最多 {MaxUdpPayloadBytes} 字节(现在 {payload.Length} 字节)。");
+            ShowError(Loc.T($"载荷最多 {MaxUdpPayloadBytes} 字节(现在 {payload.Length} 字节)。"));
             return;
         }
 
@@ -875,12 +875,12 @@ public sealed class NetworkDiagnosticsView : UserControl
             var next = new List<ProbeStep>();
             if (result.Status == UdpProbeStatus.Replied)
             {
-                next.Add(new("Tracepath 看路径", ProbeKind.Tracepath, result.Host));
+                next.Add(new(Loc.T("Tracepath 看路径"), ProbeKind.Tracepath, result.Host));
             }
             else
             {
-                next.Add(new("TCP 同端口确认服务", ProbeKind.Tcp, result.Host, port));
-                next.Add(new("Ping 看主机是否在线", ProbeKind.Ping, result.Host));
+                next.Add(new(Loc.T("TCP 同端口确认服务"), ProbeKind.Tcp, result.Host, port));
+                next.Add(new(Loc.T("Ping 看主机是否在线"), ProbeKind.Ping, result.Host));
             }
 
             return new ProbeReport(
@@ -902,7 +902,7 @@ public sealed class NetworkDiagnosticsView : UserControl
         var host = Text(_hostBox);
         if (host.Length == 0)
         {
-            ShowError("主机地址不能为空。");
+            ShowError(Loc.T("主机地址不能为空。"));
             return;
         }
 
@@ -940,12 +940,12 @@ public sealed class NetworkDiagnosticsView : UserControl
         {
             // 用户按了「取消」要留一句话交代;改输入、换类型、离开页面时结果已由调用方清掉。
             if (_cancelRequested && ReferenceEquals(_probeCts, cts))
-                ShowInfo("已取消", "这次探测没跑完,结果作废。");
+                ShowInfo(Loc.T("已取消"), Loc.T("这次探测没跑完,结果作废。"));
         }
         catch (Exception ex)
         {
             if (!cts.IsCancellationRequested && ReferenceEquals(_probeCts, cts))
-                ShowError($"检测失败:{ex.Message}");
+                ShowError(Loc.T($"检测失败:{ex.Message}"));
         }
         finally
         {
@@ -966,7 +966,7 @@ public sealed class NetworkDiagnosticsView : UserControl
         if (int.TryParse(Text(box), out value) && value >= min && value <= max)
             return true;
 
-        ShowError($"{what}要填 {min}-{max} 之间的数字。{hint}");
+        ShowError(Loc.T($"{what}要填 {min}-{max} 之间的数字。{hint}"));
         return false;
     }
 
@@ -992,16 +992,16 @@ public sealed class NetworkDiagnosticsView : UserControl
             return;
         }
 
-        _copyButton.Content = "已复制";
+        _copyButton.Content = Loc.T("已复制");
         await Task.Delay(1200).ConfigureAwait(true);
-        _copyButton.Content = "复制报告";
+        _copyButton.Content = Loc.T("复制报告");
     }
 
     private void CancelProbe() => _probeCts?.Cancel();
 
     private void UpdateButtons()
     {
-        _startButton.Content = _probeRunning ? "取消" : "开始测试";
+        _startButton.Content = _probeRunning ? Loc.T("取消") : Loc.T("开始测试");
         // 已经点了取消就别再让人重复点,等这次探测真正退出来。
         _startButton.IsEnabled = !_probeRunning || !_cancelRequested;
     }
@@ -1017,7 +1017,7 @@ public sealed class NetworkDiagnosticsView : UserControl
     private void ShowPending(string title)
     {
         _resultTitle.Text = title;
-        _resultMeta.Text = "检测中…";
+        _resultMeta.Text = Loc.T("检测中…");
         SetStatusTone(null);
         ShowHops(null);
         ShowRaw("");
@@ -1026,7 +1026,7 @@ public sealed class NetworkDiagnosticsView : UserControl
         _resultText.Text = "";
         ShowNextSteps(null);
         _lastReport = "";
-        _copyButton.Content = "复制报告";
+        _copyButton.Content = Loc.T("复制报告");
         _copyButton.IsEnabled = false;
         _resultPanel.IsVisible = true;
     }
@@ -1042,7 +1042,7 @@ public sealed class NetworkDiagnosticsView : UserControl
         ShowNextSteps(report.Next);
 
         _lastReport = BuildReportText(report);
-        _copyButton.Content = "复制报告";
+        _copyButton.Content = Loc.T("复制报告");
         _copyButton.IsEnabled = _lastReport.Length > 0;
         _resultPanel.IsVisible = true;
     }
@@ -1058,14 +1058,14 @@ public sealed class NetworkDiagnosticsView : UserControl
         _resultText.Text = message;
         ShowNextSteps(null);
         _lastReport = "";
-        _copyButton.Content = "复制报告";
+        _copyButton.Content = Loc.T("复制报告");
         _copyButton.IsEnabled = false;
         _resultPanel.IsVisible = true;
     }
 
     private void ShowError(string message)
     {
-        _resultTitle.Text = "无法完成检测";
+        _resultTitle.Text = Loc.T("无法完成检测");
         _resultMeta.Text = "";
         SetStatusTone(ProbeTone.Danger);
         ShowHops(null);
@@ -1074,7 +1074,7 @@ public sealed class NetworkDiagnosticsView : UserControl
         _resultText.Text = message;
         ShowNextSteps(null);
         _lastReport = message;
-        _copyButton.Content = "复制报告";
+        _copyButton.Content = Loc.T("复制报告");
         _copyButton.IsEnabled = message.Length > 0;
         _resultPanel.IsVisible = true;
     }
@@ -1109,7 +1109,7 @@ public sealed class NetworkDiagnosticsView : UserControl
                 Margin = new Thickness(0, 0, 8, 6),
                 Cursor = new Cursor(StandardCursorType.Hand),
             };
-            ToolTip.SetTip(button, $"换成 {KindLabel(step.Kind)} 并直接开始");
+            ToolTip.SetTip(button, Loc.T($"换成 {KindLabel(step.Kind)} 并直接开始"));
             var captured = step;
             button.Click += (_, _) => ApplyStep(captured);
             _nextSteps.Children.Add(button);
@@ -1175,7 +1175,7 @@ public sealed class NetworkDiagnosticsView : UserControl
 
         _hopRows.Children.Add(BuildHopRow(hop));
         _hopPanel.IsVisible = true;
-        _resultMeta.Text = $"第 {hop.Ttl} 跳…";
+        _resultMeta.Text = Loc.T($"第 {hop.Ttl} 跳…");
     }
 
     private Control BuildHopRow(TraceHop hop)
@@ -1257,7 +1257,7 @@ public sealed class NetworkDiagnosticsView : UserControl
         _resultTitle.Text = "";
         _resultMeta.Text = "";
         _livePingActive = false;
-        _copyButton.Content = "复制报告";
+        _copyButton.Content = Loc.T("复制报告");
         _copyButton.IsEnabled = false;
         ShowHops(null);
         ShowNextSteps(null);

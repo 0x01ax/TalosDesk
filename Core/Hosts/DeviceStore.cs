@@ -58,11 +58,11 @@ public sealed class DeviceRecord
     [JsonIgnore]
     public string AuthLabel => Protocol switch
     {
-        HostProtocol.Serial => "无",
-        HostProtocol.Telnet => "密码",
-        HostProtocol.Vnc => "密码",
-        HostProtocol.Rdp => "账号 + 密码",
-        _ => string.IsNullOrWhiteSpace(KeyPath) ? "密码" : "公钥 + 密码",
+        HostProtocol.Serial => Loc.T("无"),
+        HostProtocol.Telnet => Loc.T("密码"),
+        HostProtocol.Vnc => Loc.T("密码"),
+        HostProtocol.Rdp => Loc.T("账号 + 密码"),
+        _ => string.IsNullOrWhiteSpace(KeyPath) ? Loc.T("密码") : Loc.T("公钥 + 密码"),
     };
 
     /// <summary>DPAPI 加密后的账户密码,只有当前用户能解开。</summary>
@@ -126,7 +126,7 @@ public sealed class DeviceRecord
     public string ProtocolName => Protocol switch
     {
         HostProtocol.Telnet => "Telnet",
-        HostProtocol.Serial => "串口",
+        HostProtocol.Serial => Loc.T("串口"),
         HostProtocol.Vnc => "VNC",
         HostProtocol.Rdp => "RDP",
         _ => "SSH",

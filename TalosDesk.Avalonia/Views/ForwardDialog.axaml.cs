@@ -32,7 +32,7 @@ public partial class ForwardDialog : Window
         _device = ForwardStore.Instance.FindDevice(_rule)
             ?? DeviceStore.Instance.Devices.FirstOrDefault(d => d.Protocol == HostProtocol.Ssh);
 
-        Title = existing is null ? "新建转发规则" : "编辑转发规则";
+        Title = existing is null ? Loc.T("新建转发规则") : Loc.T("编辑转发规则");
         NameBox.Text = _rule.Name;
         ListenHostBox.Text = _rule.BindHost;
         ListenPortBox.Text = _rule.ListenPort.ToString();
@@ -61,7 +61,7 @@ public partial class ForwardDialog : Window
     private void RefreshDeviceButton()
     {
         DeviceButton.Content = _device is null
-            ? "还没有 SSH 设备,先去工作区加一台"
+            ? Loc.T("还没有 SSH 设备,先去工作区加一台")
             : $"{DisplayName(_device)}    {_device.Target}:{_device.Port}";
     }
 
@@ -84,7 +84,7 @@ public partial class ForwardDialog : Window
 
         if (entries.Count == 0)
         {
-            await MessageDialog.ShowAsync(this, "没有可用设备", "主机清单里还没有 SSH 设备。");
+            await MessageDialog.ShowAsync(this, Loc.T("没有可用设备"), Loc.T("主机清单里还没有 SSH 设备。"));
             return;
         }
 
@@ -107,24 +107,24 @@ public partial class ForwardDialog : Window
         LocalButton.Tag = local ? "active" : null;
         RemoteButton.Tag = local ? null : "active";
 
-        ListenHostLabel.Text = local ? "本机监听地址" : "服务端监听地址";
-        TargetHostLabel.Text = local ? "目标地址(服务端视角)" : "目标地址(本机视角)";
+        ListenHostLabel.Text = local ? Loc.T("本机监听地址") : Loc.T("服务端监听地址");
+        TargetHostLabel.Text = local ? Loc.T("目标地址(服务端视角)") : Loc.T("目标地址(本机视角)");
 
         HintText.Text = local
-            ? "连本机监听地址上的端口,就等于从服务端去连目标地址。目标地址是服务端那份网络视图里的地址。"
-            : "由服务端开监听端口,凡连到服务端这个端口的连接,回连到本机的目标地址。防火墙要放行服务端那一侧的监听端口。";
+            ? Loc.T("连本机监听地址上的端口,就等于从服务端去连目标地址。目标地址是服务端那份网络视图里的地址。")
+            : Loc.T("由服务端开监听端口,凡连到服务端这个端口的连接,回连到本机的目标地址。防火墙要放行服务端那一侧的监听端口。");
 
         // 动态端口对两边都合法(0 = 自动分配),但 -R 时只有服务端知道自己分到了哪个,启动后看状态。
         ToolTip.SetTip(ListenPortBox, local
-            ? "填 0 由系统分配,实际端口在规则卡片上显示"
-            : "填 0 交由 sshd 分配,实际端口在规则卡片上显示(部分老 sshd 不支持)");
+            ? Loc.T("填 0 由系统分配,实际端口在规则卡片上显示")
+            : Loc.T("填 0 交由 sshd 分配,实际端口在规则卡片上显示(部分老 sshd 不支持)"));
     }
 
     private async void OnSave(object? sender, RoutedEventArgs e)
     {
         if (_device is null)
         {
-            await MessageDialog.ShowAsync(this, "还缺设备", "先选一台 SSH 设备:转发是搭在它的连接上的。");
+            await MessageDialog.ShowAsync(this, Loc.T("还缺设备"), Loc.T("先选一台 SSH 设备:转发是搭在它的连接上的。"));
             return;
         }
 
@@ -134,7 +134,7 @@ public partial class ForwardDialog : Window
 
         if (!int.TryParse((ListenPortBox.Text ?? "").Trim(), out var listenPort) || listenPort is < 0 or > 65535)
         {
-            await MessageDialog.ShowAsync(this, "端口不合法", "监听端口要填 0~65535。0 表示自动分配。");
+            await MessageDialog.ShowAsync(this, Loc.T("端口不合法"), Loc.T("监听端口要填 0~65535。0 表示自动分配。"));
             ListenPortBox.Focus();
             return;
         }
@@ -142,14 +142,14 @@ public partial class ForwardDialog : Window
         var targetHost = (TargetHostBox.Text ?? "").Trim();
         if (targetHost.Length == 0)
         {
-            await MessageDialog.ShowAsync(this, "还缺目标", "目标地址不能为空。");
+            await MessageDialog.ShowAsync(this, Loc.T("还缺目标"), Loc.T("目标地址不能为空。"));
             TargetHostBox.Focus();
             return;
         }
 
         if (!int.TryParse((TargetPortBox.Text ?? "").Trim(), out var targetPort) || targetPort is < 1 or > 65535)
         {
-            await MessageDialog.ShowAsync(this, "端口不合法", "目标端口要填 1~65535。");
+            await MessageDialog.ShowAsync(this, Loc.T("端口不合法"), Loc.T("目标端口要填 1~65535。"));
             TargetPortBox.Focus();
             return;
         }

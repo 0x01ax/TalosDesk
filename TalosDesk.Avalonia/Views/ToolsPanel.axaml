@@ -1,4 +1,4 @@
-<UserControl xmlns="https://github.com/avaloniaui"
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="TalosDesk.Views.ToolsPanel"
              x:CompileBindings="False"
@@ -16,7 +16,7 @@
     </Grid.RowDefinitions>
 
     <Grid Grid.Row="0" Margin="14,12,10,4">
-      <TextBlock Text="工具" FontSize="10.5" FontWeight="SemiBold"
+      <TextBlock Text="{loc:T '工具'}" FontSize="10.5" FontWeight="SemiBold"
                  Foreground="{DynamicResource TextFaintBrush}"
                  VerticalAlignment="Center" />
     </Grid>

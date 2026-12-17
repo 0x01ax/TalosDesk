@@ -38,7 +38,7 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
     private bool _dead;
 
     /// <summary>断开后补在屏幕上的操作提示:回车/快捷键原地重连,历史不丢。</summary>
-    private const string ReconnectHint = "\x1b[90m[回车 / Ctrl+Shift+R 原地重连 · 历史保留]\x1b[0m\r\n";
+    private static string ReconnectHint => Loc.T("\x1b[90m[回车 / Ctrl+Shift+R 原地重连 · 历史保留]\x1b[0m\r\n");
 
     private readonly Border _searchBar;
     private readonly TextBox _searchBox;
@@ -154,7 +154,7 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
 
     /// <summary>本机 shell 窗格。</summary>
     public static TerminalPane Local(string kind, string title) =>
-        new(title, "本机", (cols, rows) => CreateLocalSession(kind, cols, rows)) { IsLocal = true };
+        new(title, Loc.T("本机"), (cols, rows) => CreateLocalSession(kind, cols, rows)) { IsLocal = true };
 
     /// <summary>SSH 窗格:用统一的那份连接参数。</summary>
     public static TerminalPane Ssh(SshOptions options, string title) =>
@@ -177,7 +177,7 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
 
     /// <summary>串口窗格。一根 Console 线,设备那头是哑终端。</summary>
     public static TerminalPane Serial(string portName, int baudRate, string title) =>
-        new(title, $"{portName} · {baudRate}",
+        new(title, Loc.T($"{portName} · {baudRate}"),
             (cols, rows) => new SerialSession(portName, baudRate, cols, rows, AppLog.Write))
         { Kind = "serial" };
 
@@ -242,7 +242,7 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
 
         _dead = false;
         IsConnected = false;
-        Terminal.Feed(Encoding.UTF8.GetBytes("\x1b[90m[正在重新连接…]\x1b[0m\r\n"));
+        Terminal.Feed(Encoding.UTF8.GetBytes(Loc.T("\x1b[90m[正在重新连接…]\x1b[0m\r\n")));
 
         // 旧会话先拆干净:串口还占着口、SSH 还有读线程,不拆新的建不起来。
         var old = _session;
@@ -377,9 +377,9 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
         row.Children.Add(magnifier);
         row.Children.Add(box);
         row.Children.Add(count);
-        row.Children.Add(GlyphButton("M4.6,9.4 L8,6 L11.4,9.4", "上一个 · Shift+Enter", () => StepSearch(-1)));
-        row.Children.Add(GlyphButton("M4.6,6.6 L8,10 L11.4,6.6", "下一个 · Enter", () => StepSearch(1)));
-        row.Children.Add(GlyphButton("M4.5,4.5 L11.5,11.5 M11.5,4.5 L4.5,11.5", "关闭 · Esc", HideSearch));
+        row.Children.Add(GlyphButton("M4.6,9.4 L8,6 L11.4,9.4", Loc.T("上一个 · Shift+Enter"), () => StepSearch(-1)));
+        row.Children.Add(GlyphButton("M4.6,6.6 L8,10 L11.4,6.6", Loc.T("下一个 · Enter"), () => StepSearch(1)));
+        row.Children.Add(GlyphButton("M4.5,4.5 L11.5,11.5 M11.5,4.5 L4.5,11.5", Loc.T("关闭 · Esc"), HideSearch));
 
         var bar = new Border
         {
@@ -452,7 +452,7 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
         catch (Exception ex)
         {
             AppLog.Write($"打开会话 {Title} 失败: {ex}");
-            Terminal.Feed(Encoding.UTF8.GetBytes($"打开会话失败: {ex.Message}\r\n"));
+            Terminal.Feed(Encoding.UTF8.GetBytes(Loc.T($"打开会话失败: {ex.Message}\r\n")));
             return false;
         }
 

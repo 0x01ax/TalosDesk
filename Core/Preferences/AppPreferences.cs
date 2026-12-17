@@ -54,6 +54,9 @@ public sealed partial class AppPreferences
     /// <summary>配色主题 id,见 <see cref="ThemeCatalog"/>。</summary>
     public string Theme { get; set; } = ThemeCatalog.Default;
 
+    /// <summary>界面语言:"zh" 中文,"en" 英文。默认中文。</summary>
+    public string Language { get; set; } = Loc.Chinese;
+
     /// <summary>
     /// 快捷键覆盖表:动作 id → 键位文本(比如 "Ctrl+Shift+F")。
     ///
@@ -316,6 +319,7 @@ public sealed partial class AppPreferences
         prefs.TerminalBackground = NormalizeColor(prefs.TerminalBackground, "#000000");
         // 旧 id(dark/light/contrast)在这里迁到规范 id,未知值回落到默认主题。
         prefs.Theme = ThemeCatalog.Normalize(prefs.Theme) ?? ThemeCatalog.Default;
+        prefs.Language = Loc.Normalize(prefs.Language);
         if (!TerminalColorScheme.IsKnown(prefs.TerminalScheme))
             prefs.TerminalScheme = TerminalColorScheme.FollowThemeId;
         prefs.Shortcuts ??= new Dictionary<string, string>();

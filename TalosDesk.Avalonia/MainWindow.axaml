@@ -1,4 +1,4 @@
-<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="TalosDesk.MainWindow"
         x:CompileBindings="False"
@@ -59,23 +59,23 @@
         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
           <!-- 菜单栏收起时才露出来的「菜单」键:一键叫回来,不让开关成为单向门。 -->
           <Button x:Name="MenuFallbackButton" Classes="topTool" IsVisible="False"
-                  ToolTip.Tip="显示菜单栏">
+                  ToolTip.Tip="{loc:T '显示菜单栏'}">
             <Path Classes="glyph glyphFit" Width="12" Height="12" Fill="Transparent"
                   Stroke="{Binding $parent[Button].Foreground}"
                   Data="{StaticResource IconMenu}" />
           </Button>
           <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,4,0">
-            <Button x:Name="SplitButton" Classes="topTool" Click="OnSplit" ToolTip.Tip="左右分屏">
+            <Button x:Name="SplitButton" Classes="topTool" Click="OnSplit" ToolTip.Tip="{loc:T '左右分屏'}">
               <Path Classes="glyph glyphFit" Width="12" Height="12" Fill="Transparent"
                     Stroke="{Binding $parent[Button].Foreground}"
                     Data="{StaticResource IconSplitH}" />
             </Button>
-            <Button Classes="topTool" Click="OnOpenSettings" ToolTip.Tip="设置">
+            <Button Classes="topTool" Click="OnOpenSettings" ToolTip.Tip="{loc:T '设置'}">
               <Path Classes="glyph glyphFit" Width="12" Height="12" Fill="Transparent"
                     Stroke="{Binding $parent[Button].Foreground}"
                     Data="{StaticResource IconSliders}" />
             </Button>
-            <Button x:Name="AgentToggleButton" Classes="topTool" ToolTip.Tip="小塔">
+            <Button x:Name="AgentToggleButton" Classes="topTool" ToolTip.Tip="{loc:T '小塔'}">
               <Path Classes="glyph glyphFit" Width="12" Height="12" Fill="Transparent"
                     Stroke="{Binding $parent[Button].Foreground}"
                     Data="{StaticResource IconAgent}" />
@@ -83,17 +83,17 @@
           </StackPanel>
 
           <StackPanel Orientation="Horizontal">
-            <Button x:Name="MinimizeButton" Classes="caption" Click="OnMinimizeWindow" ToolTip.Tip="最小化">
+            <Button x:Name="MinimizeButton" Classes="caption" Click="OnMinimizeWindow" ToolTip.Tip="{loc:T '最小化'}">
               <Path Classes="glyph" Width="12" Height="12" StrokeThickness="1.4" Fill="Transparent"
                     Stroke="{Binding $parent[Button].Foreground}"
                     Data="{StaticResource IconWinMin}" />
             </Button>
-            <Button x:Name="MaximizeButton" Classes="caption" Click="OnToggleMaximize" ToolTip.Tip="最大化">
+            <Button x:Name="MaximizeButton" Classes="caption" Click="OnToggleMaximize" ToolTip.Tip="{loc:T '最大化'}">
               <Path x:Name="MaximizeGlyph" Classes="glyph" Width="12" Height="12" StrokeThickness="1.4" Fill="Transparent"
                     Stroke="{Binding $parent[Button].Foreground}"
                     Data="{StaticResource IconWinMax}" />
             </Button>
-            <Button x:Name="CloseWindowButton" Classes="caption" Tag="close" Click="OnCloseWindow" ToolTip.Tip="关闭">
+            <Button x:Name="CloseWindowButton" Classes="caption" Tag="close" Click="OnCloseWindow" ToolTip.Tip="{loc:T '关闭'}">
               <Path Classes="glyph" Width="12" Height="12" StrokeThickness="1.4" Fill="Transparent"
                     Stroke="{Binding $parent[Button].Foreground}"
                     Data="{StaticResource IconWinClose}" />
@@ -140,37 +140,37 @@
             <Border Classes="segTrack">
               <StackPanel Orientation="Horizontal">
                 <Button x:Name="PaneSessionsButton" Classes="paneTab" Tag="active"
-                        Click="OnPaneSessions" ToolTip.Tip="会话与主机树">
+                        Click="OnPaneSessions" ToolTip.Tip="{loc:T '会话与主机树'}">
                   <StackPanel Orientation="Horizontal">
                     <Path Classes="glyph glyphFit" Data="{StaticResource IconTree}"
                           Width="10" Height="10" Margin="0,0,3,0" Fill="Transparent"
                           Stroke="{Binding $parent[Button].Foreground}" />
-                    <TextBlock Text="会话" VerticalAlignment="Center" />
+                    <TextBlock Text="{loc:T '会话'}" VerticalAlignment="Center" />
                   </StackPanel>
                 </Button>
                 <Button x:Name="PaneToolsButton" Classes="paneTab"
-                        Click="OnPaneTools" ToolTip.Tip="工具页面清单">
+                        Click="OnPaneTools" ToolTip.Tip="{loc:T '工具页面清单'}">
                   <StackPanel Orientation="Horizontal">
                     <Path Classes="glyph glyphFit" Data="{StaticResource IconGrid}"
                           Width="10" Height="10" Margin="0,0,3,0" Fill="Transparent"
                           Stroke="{Binding $parent[Button].Foreground}" />
-                    <TextBlock Text="工具" VerticalAlignment="Center" />
+                    <TextBlock Text="{loc:T '工具'}" VerticalAlignment="Center" />
                   </StackPanel>
                 </Button>
                 <Button x:Name="PaneTransfersButton" Classes="paneTab"
-                        Click="OnPaneTransfers" ToolTip.Tip="文件传输记录">
+                        Click="OnPaneTransfers" ToolTip.Tip="{loc:T '文件传输记录'}">
                   <StackPanel Orientation="Horizontal">
                     <Path Classes="glyph glyphFit" Data="{StaticResource IconTransfer}"
                           Width="10" Height="10" Margin="0,0,3,0" Fill="Transparent"
                           Stroke="{Binding $parent[Button].Foreground}" />
-                    <TextBlock Text="传输" VerticalAlignment="Center" />
+                    <TextBlock Text="{loc:T '传输'}" VerticalAlignment="Center" />
                   </StackPanel>
                 </Button>
               </StackPanel>
             </Border>
             <Button x:Name="PaneCollapseButton" Classes="topToolIcon"
                     HorizontalAlignment="Right"
-                    Click="OnCollapseLeftColumn" ToolTip.Tip="收起左栏">
+                    Click="OnCollapseLeftColumn" ToolTip.Tip="{loc:T '收起左栏'}">
               <Path Classes="glyph glyphFit" Width="10" Height="10" Fill="Transparent"
                     Data="{StaticResource IconCollapseLeft}"
                     Stroke="{Binding $parent[Button].Foreground}" />
@@ -199,13 +199,13 @@
                   Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.1"
                   StrokeLineCap="Round" StrokeJoin="Round"
                   Stretch="Uniform" HorizontalAlignment="Center" />
-            <TextBox Text="没有会话" FontSize="10.5" FontWeight="SemiBold"
+            <TextBox Text="{loc:T '没有会话'}" FontSize="10.5" FontWeight="SemiBold"
                      Classes="selectable" TextWrapping="NoWrap"
                      HorizontalAlignment="Center" Foreground="{DynamicResource TextDimBrush}"
                      Margin="0,10,0,0" />
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,12,0,0">
               <Button Classes="primary" Click="OnLocalPowerShell"
-                      Content="本机 PowerShell" />
+                      Content="{loc:T '本机 PowerShell'}" />
             </StackPanel>
           </StackPanel>
         </Grid>
@@ -229,7 +229,7 @@
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
           <Ellipse x:Name="StatusDot" Classes="statusDot"
                    Fill="{DynamicResource TextFaintBrush}" />
-          <TextBox x:Name="StatusSession" Text="就绪" Margin="5,0,0,0"
+          <TextBox x:Name="StatusSession" Text="{loc:T '就绪'}" Margin="5,0,0,0"
                    Classes="selectable" TextWrapping="NoWrap"
                    VerticalAlignment="Center"
                    Foreground="{DynamicResource TextFaintBrush}" FontSize="9.5" />
@@ -251,7 +251,7 @@
                    Classes="selectable" TextWrapping="NoWrap"
                    FontFamily="{StaticResource MonoFont}" FontSize="9.5"
                    Foreground="{DynamicResource TextFaintBrush}"
-                   VerticalAlignment="Center" ToolTip.Tip="程序版本" />
+                   VerticalAlignment="Center" ToolTip.Tip="{loc:T '程序版本'}" />
         </StackPanel>
       </Grid>
     </Border>

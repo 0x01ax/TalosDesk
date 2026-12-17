@@ -32,12 +32,12 @@ public partial class PromptDialog : Window
 
     /// <summary>弹出并返回输入值;取消时返回 null。</summary>
     public static async Task<string?> AskAsync(Window owner, string title, string caption,
-        string initial = "", string confirmText = "确定", string hint = "")
+        string initial = "", string? confirmText = null, string hint = "")
     {
         var dialog = new PromptDialog { Title = title };
         dialog.CaptionText.Text = caption;
         dialog.Input.Text = initial;
-        dialog.OkButton.Content = confirmText;
+        dialog.OkButton.Content = confirmText ?? Loc.T("确定");
         dialog.HintText.Text = hint;
         dialog.HintText.IsVisible = !string.IsNullOrWhiteSpace(hint);
         dialog.OkButton.IsEnabled = dialog.Value.Length > 0;

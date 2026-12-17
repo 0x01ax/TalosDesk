@@ -221,7 +221,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         ClipToBounds = true;
 
         // 状态/报错落在遮罩上:断开原因要能拖选复制,不靠截图转述。
-        _status = ViewText.Plain("正在连接…", 12, "TextDimBrush");
+        _status = ViewText.Plain(Loc.T("正在连接…"), 12, "TextDimBrush");
         _status.HorizontalAlignment = HorizontalAlignment.Center;
         _status.TextAlignment = TextAlignment.Center;
         _status.MaxWidth = 640;
@@ -377,7 +377,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 {
                     // 服务端「没顾上」的偶发毛病,断开重连基本就好。
                     AppLog.Write($"打开远程会话 {Title} 偶发失败(第 {attempt} 次,自动重试):{ex.Message}");
-                    Dispatcher.UIThread.Post(() => _status.Text = $"连接被服务端打断,正在重试(第 {attempt + 1} 次)…");
+                    Dispatcher.UIThread.Post(() => _status.Text = Loc.T($"连接被服务端打断,正在重试(第 {attempt + 1} 次)…"));
                     Thread.Sleep(700);
                 }
                 catch (Exception ex)
@@ -407,7 +407,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             AppLog.Write($"打开远程会话 {Title} 失败: {ex}");
             // 连不上也得让人看见,还得给人一个再试一次的机会。
             ShowDisconnectOverlay(-1);
-            _status.Text = "连接失败: " + ex.Message;
+            _status.Text = Loc.T("连接失败: ") + ex.Message;
             return;
         }
 
@@ -472,7 +472,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         var button = new Button
         {
             Classes = { "outline" },
-            Content = "重新连接",
+            Content = Loc.T("重新连接"),
             Margin = new Thickness(0, 12, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Center,
             Padding = new Thickness(14, 5, 14, 5),
@@ -498,17 +498,17 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// <summary>把断开原因翻译成一句人话(画面遮罩上用,完整一句)。</summary>
     private static string DisconnectMessage(int code) => code switch
     {
-        0 => "远程主机已正常关闭会话",
-        -1 => "远程会话被中断",
-        _ => $"与远程主机的连接已断开(退出码 {code})",
+        0 => Loc.T("远程主机已正常关闭会话"),
+        -1 => Loc.T("远程会话被中断"),
+        _ => Loc.T($"与远程主机的连接已断开(退出码 {code})"),
     };
 
     /// <summary>把断开原因翻译成一句人话(提示条正文用,短一点)。</summary>
     public static string DescribeDisconnect(int code) => code switch
     {
-        0 => "远程主机已正常关闭会话",
-        -1 => "远程会话被中断",
-        _ => $"退出码 {code}",
+        0 => Loc.T("远程主机已正常关闭会话"),
+        -1 => Loc.T("远程会话被中断"),
+        _ => Loc.T($"退出码 {code}"),
     };
 
     /// <summary>
@@ -525,7 +525,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             _reconnectButton.IsEnabled = false;
 
         _status.Foreground = ThemeLookup.Brush("TextDimBrush");
-        _status.Text = "正在重新连接…";
+        _status.Text = Loc.T("正在重新连接…");
         _overlay.IsVisible = true;
 
         _closed = false;
@@ -794,9 +794,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }
 
         AppLog.Write($"远程首屏就绪: 覆盖 {covered}/{total}  静默期内被碰 {touched}  " +
-            $"最新一块距今 {(tick - newest) * 1000.0 / Stopwatch.Frequency:F0} ms  " +
-            $"静默期 {need * 1000.0 / Stopwatch.Frequency:F0} ms  " +
-            $"主色占比 {dominant * 100:F1}%  超时={expired}");
+            Loc.T($"最新一块距今 {(tick - newest) * 1000.0 / Stopwatch.Frequency:F0} ms  ") +
+            Loc.T($"静默期 {need * 1000.0 / Stopwatch.Frequency:F0} ms  ") +
+            Loc.T($"主色占比 {dominant * 100:F1}%  超时={expired}"));
 
         SchedulePresent("watcher");
         _firstScreenTimer.Stop();
@@ -847,8 +847,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             lock (_gate)
             {
                 var sample = string.Join(";", _dirty.Take(8).Select(d => $"({d.L},{d.T})-({d.R},{d.B})"));
-                state = $"画布={_bitmap?.PixelSize.Width}x{_bitmap?.PixelSize.Height} 后备={_backW}x{_backH} " +
-                    $"脏盒={_dirty.Count}[{sample}]";
+                state = Loc.T($"画布={_bitmap?.PixelSize.Width}x{_bitmap?.PixelSize.Height} 后备={_backW}x{_backH} ") +
+                    Loc.T($"脏盒={_dirty.Count}[{sample}]");
             }
 
             AppLog.Write($"上屏异常(已兜底,下一帧重试): {ex.Message} | {state} | {ex.StackTrace}");
@@ -2081,10 +2081,10 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }
 
         entries.Add(("", null, false));
-        entries.Add((_actualPixels ? "✓ 实际像素" : "实际像素",
+        entries.Add((_actualPixels ? Loc.T("✓ 实际像素") : Loc.T("实际像素"),
             () => SetActualPixels(!_actualPixels), true));
         entries.Add(("", null, false));
-        entries.Add(("自定义…", () => RemoteKeyDialog.Edit(TopLevel.GetTopLevel(this) as Window), true));
+        entries.Add((Loc.T("自定义…"), () => RemoteKeyDialog.Edit(TopLevel.GetTopLevel(this) as Window), true));
 
         PopupMenu.Show(this, this, entries, 210);
     }

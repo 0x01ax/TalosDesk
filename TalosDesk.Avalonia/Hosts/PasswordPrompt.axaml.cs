@@ -34,15 +34,15 @@ public partial class PasswordPrompt : Window
         InitializeComponent();
 
         // 带上协议名 —— SSH/RDP/VNC 的密码不是一回事,得让用户知道在给哪种登录输密码。
-        TargetText.Text = $"{device.ProtocolName} · {device.Target}:{device.Port}";
+        TargetText.Text = Loc.T($"{device.ProtocolName} · {device.Target}:{device.Port}");
 
         NeedsUser = !askKeyPassphrase && device.Protocol is HostProtocol.Ssh or HostProtocol.Rdp;
         if (askKeyPassphrase)
         {
-            SecretLabel.Text = "私钥口令";
-            RememberBox.Content = "记住私钥口令";
+            SecretLabel.Text = Loc.T("私钥口令");
+            RememberBox.Content = Loc.T("记住私钥口令");
             RememberBox.IsChecked = false;
-            TargetText.Text = $"{device.ProtocolName} 私钥 · {device.Target}:{device.Port} · {device.KeyPath}";
+            TargetText.Text = Loc.T($"{device.ProtocolName} 私钥 · {device.Target}:{device.Port} · {device.KeyPath}");
         }
         if (NeedsUser)
         {

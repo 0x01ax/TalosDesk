@@ -23,7 +23,7 @@ internal sealed class PasteTextDialog : Window
 
     private PasteTextDialog()
     {
-        Title = "粘贴文本入库";
+        Title = Loc.T("粘贴文本入库");
         Width = 560;
         Height = 440;
         MinWidth = 420;
@@ -49,7 +49,7 @@ internal sealed class PasteTextDialog : Window
         root.Children.Add(body);
 
         var intro = ViewText.Plain(
-            "把一段故障记录、命令输出或笔记贴进来,命名后入库,助手检索知识库时就能命中。",
+            Loc.T("把一段故障记录、命令输出或笔记贴进来,命名后入库,助手检索知识库时就能命中。"),
             11.5, "TextDimBrush");
         intro.Margin = new Thickness(0, 0, 0, 10);
         body.Children.Add(intro);
@@ -63,9 +63,9 @@ internal sealed class PasteTextDialog : Window
             FontSize = 11,
             CornerRadius = new CornerRadius(8),
             Margin = new Thickness(0, 0, 0, 8),
-            PlaceholderText = "资料名称",
+            PlaceholderText = Loc.T("资料名称"),
         };
-        AutomationProperties.SetName(_nameBox, "资料名称");
+        AutomationProperties.SetName(_nameBox, Loc.T("资料名称"));
         Grid.SetRow(_nameBox, 1);
         body.Children.Add(_nameBox);
 
@@ -79,7 +79,7 @@ internal sealed class PasteTextDialog : Window
             Padding = new Thickness(8, 6),
             FontSize = 11,
         };
-        AutomationProperties.SetName(_bodyBox, "正文");
+        AutomationProperties.SetName(_bodyBox, Loc.T("正文"));
         Grid.SetRow(_bodyBox, 2);
         body.Children.Add(_bodyBox);
 
@@ -95,7 +95,7 @@ internal sealed class PasteTextDialog : Window
         var cancel = new Button
         {
             Classes = { "flat" },
-            Content = "取消",
+            Content = Loc.T("取消"),
             Margin = new Thickness(0, 0, 6, 0),
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
@@ -105,9 +105,9 @@ internal sealed class PasteTextDialog : Window
         _okButton = new Button
         {
             Classes = { "primary" },
-            Content = "入库",
+            Content = Loc.T("入库"),
         };
-        AutomationProperties.SetName(_okButton, "入库");
+        AutomationProperties.SetName(_okButton, Loc.T("入库"));
         _okButton.Click += (_, _) => Close(true);
         buttons.Children.Add(_okButton);
 

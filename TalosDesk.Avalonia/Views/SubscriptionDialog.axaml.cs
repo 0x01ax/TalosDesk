@@ -60,7 +60,7 @@ public partial class SubscriptionDialog : Window
         _editing = existing is not null;
         _source = existing is null ? new SubscriptionSource() : Copy(existing);
 
-        Title = _editing ? "编辑订阅源" : "导入订阅";
+        Title = _editing ? Loc.T("编辑订阅源") : Loc.T("导入订阅");
         NameBox.Text = _source.Name;
         UrlBox.Text = _source.Url;
         IntervalBox.Text = _source.IntervalMinutes.ToString();
@@ -71,10 +71,10 @@ public partial class SubscriptionDialog : Window
             // 编辑既有订阅源时总是要写回它自己,这个勾选框只会让人以为可以「不保存」。
             SaveSourceCheck.IsChecked = true;
             SaveSourceCheck.IsEnabled = false;
-            ToolTip.SetTip(SaveSourceCheck, "编辑既有订阅源会直接保存");
+            ToolTip.SetTip(SaveSourceCheck, Loc.T("编辑既有订阅源会直接保存"));
 
             if (_source.UrlUnreadable)
-                Warn("这个订阅源的地址解不开了(换了机器或用户?),请重新填一次。");
+                Warn(Loc.T("这个订阅源的地址解不开了(换了机器或用户?),请重新填一次。"));
         }
 
         Opened += (_, _) => UrlBox.Focus();
@@ -127,17 +127,17 @@ public partial class SubscriptionDialog : Window
         var url = (UrlBox.Text ?? "").Trim();
         if (url.Length == 0)
         {
-            Warn("先填订阅地址。");
+            Warn(Loc.T("先填订阅地址。"));
             UrlBox.Focus();
             return;
         }
 
-        SetBusy(true, "正在拉取订阅…");
+        SetBusy(true, Loc.T("正在拉取订阅…"));
         try
         {
             var entries = await SubscriptionSync.FetchEntriesAsync(url, CancellationToken.None);
             ShowPreview(entries);
-            StatusText.Text = $"拉取成功,共 {entries.Count} 条。不可用的会在行尾写明原因。";
+            StatusText.Text = Loc.T($"拉取成功,共 {entries.Count} 条。不可用的会在行尾写明原因。");
         }
         catch (Exception ex)
         {
@@ -153,7 +153,7 @@ public partial class SubscriptionDialog : Window
     {
         if (string.IsNullOrWhiteSpace(PasteBox.Text))
         {
-            Warn("先把订阅内容粘进来。");
+            Warn(Loc.T("先把订阅内容粘进来。"));
             return;
         }
 
@@ -161,7 +161,7 @@ public partial class SubscriptionDialog : Window
         {
             var entries = SubscriptionSync.ParseText(PasteBox.Text ?? "");
             ShowPreview(entries);
-            StatusText.Text = $"解析出 {entries.Count} 条。";
+            StatusText.Text = Loc.T($"解析出 {entries.Count} 条。");
         }
         catch (Exception ex)
         {
@@ -178,13 +178,13 @@ public partial class SubscriptionDialog : Window
         // 同一条可能同时落进「新增」和「不可用」以外的多个集合里?不会 —— Plan 每条只归类一次。
         var status = new Dictionary<SubscriptionEntry, string>();
         foreach (var entry in plan.New)
-            status[entry] = "新增";
+            status[entry] = Loc.T("新增");
         foreach (var entry in plan.Refreshed)
-            status[entry] = "更新";
+            status[entry] = Loc.T("更新");
         foreach (var entry in plan.Unchanged)
-            status[entry] = "已导入";
+            status[entry] = Loc.T("已导入");
         foreach (var entry in plan.Unsupported)
-            status[entry] = "不可用";
+            status[entry] = Loc.T("不可用");
 
         _summary = plan.Summary;
         PreviewHost.Children.Clear();
@@ -207,7 +207,7 @@ public partial class SubscriptionDialog : Window
     {
         var usable = entry.Usable;
         var title = string.IsNullOrWhiteSpace(entry.Name)
-            ? $"({(entry.RawType.Length > 0 ? entry.RawType : "未知类型")})"
+            ? Loc.T($"({(entry.RawType.Length > 0 ? entry.RawType : Loc.T("未知类型"))})")
             : entry.Name;
 
         var label = new TextBlock
@@ -221,7 +221,7 @@ public partial class SubscriptionDialog : Window
         var box = new CheckBox
         {
             Classes = { "checkItem" },
-            IsChecked = tag is "新增" or "更新",
+            IsChecked = tag == Loc.T("新增") || tag == Loc.T("更新"),
             IsEnabled = usable,
             Content = label,
         };
@@ -231,15 +231,15 @@ public partial class SubscriptionDialog : Window
         // 钉扎要有 pin 才说「已钉扎」—— 单写 pin 不写 insecure 时链校验照样会失败,所以两者分开标。
         var security = entry.Node switch
         {
-            { PinSha256.Length: 64 } => " · 证书已钉扎",
-            { AllowInsecure: true } => " · 不校验证书",
+            { PinSha256.Length: 64 } => Loc.T(" · 证书已钉扎"),
+            { AllowInsecure: true } => Loc.T(" · 不校验证书"),
             _ => "",
         };
 
         var detail = ViewText.Plain(
             usable
-                ? $"{tag} · {entry.RawType} {entry.Endpoint}{security}"
-                : $"{tag} · {entry.RawType} {entry.Endpoint} · {entry.Unsupported}",
+                ? Loc.T($"{tag} · {entry.RawType} {entry.Endpoint}{security}")
+                : Loc.T($"{tag} · {entry.RawType} {entry.Endpoint} · {entry.Unsupported}"),
             10.5, usable ? "TextFaintBrush" : "DangerBrush");
         detail.Margin = new Thickness(20, 2, 0, 0);
 
@@ -279,8 +279,8 @@ public partial class SubscriptionDialog : Window
     private void UpdateCount()
     {
         var picked = _rows.Count(r => r.Box.IsEnabled && r.Box.IsChecked == true);
-        PreviewCount.Text = _summary.Length > 0 ? $"{_summary} · 已选 {picked}" : "";
-        ImportButton.Content = picked > 0 ? $"导入选中 ({picked})" : "导入选中";
+        PreviewCount.Text = _summary.Length > 0 ? Loc.T($"{_summary} · 已选 {picked}") : "";
+        ImportButton.Content = picked > 0 ? Loc.T($"导入选中 ({picked})") : Loc.T("导入选中");
     }
 
     // ---- 延迟测试 ----
@@ -295,7 +295,7 @@ public partial class SubscriptionDialog : Window
         var targets = _rows.Where(r => r.Box.IsEnabled && r.Box.IsChecked == true).ToList();
         if (targets.Count == 0)
         {
-            Warn("先勾选至少一条可用节点再测。");
+            Warn(Loc.T("先勾选至少一条可用节点再测。"));
             return;
         }
 
@@ -317,29 +317,29 @@ public partial class SubscriptionDialog : Window
                 try
                 {
                     var result = row.Entry.Node is null
-                        ? LatencyResult.Fail("这条不是隧道节点")
+                        ? LatencyResult.Fail(Loc.T("这条不是隧道节点"))
                         : await LatencyProbe.MeasureAsync(row.Entry.Node, CancellationToken.None);
 
                     if (result.Ok)
                     {
-                        row.Detail.Text = $"{row.BaseDetail} · 延迟 {result.Milliseconds} ms";
+                        row.Detail.Text = Loc.T($"{row.BaseDetail} · 延迟 {result.Milliseconds} ms");
                         reachable.Next();
                     }
                     else
                     {
-                        row.Detail.Text = $"{row.BaseDetail} · 不可用:{result.Error}";
+                        row.Detail.Text = Loc.T($"{row.BaseDetail} · 不可用:{result.Error}");
                         row.Detail.Foreground = ThemeLookup.Brush("DangerBrush");
                     }
                 }
                 finally
                 {
                     gate.Release();
-                    StatusText.Text = $"测延迟 {done.Next()}/{targets.Count}(通 {reachable.Value} 条)";
+                    StatusText.Text = Loc.T($"测延迟 {done.Next()}/{targets.Count}(通 {reachable.Value} 条)");
                 }
             }).ToList();
 
             await Task.WhenAll(jobs);
-            SetStatus($"测延迟结束:通 {reachable.Value} 条 / 共 {targets.Count} 条。", "TextFaintBrush");
+            SetStatus(Loc.T($"测延迟结束:通 {reachable.Value} 条 / 共 {targets.Count} 条。"), "TextFaintBrush");
         }
         finally
         {
@@ -378,14 +378,14 @@ public partial class SubscriptionDialog : Window
                 var url = (UrlBox.Text ?? "").Trim();
                 if (url.Length == 0)
                 {
-                    Warn("订阅地址不能为空。");
+                    Warn(Loc.T("订阅地址不能为空。"));
                     UrlBox.Focus();
                     return;
                 }
 
                 if (!int.TryParse((IntervalBox.Text ?? "").Trim(), out var minutes) || minutes is < 1 or > 43200)
                 {
-                    Warn("刷新间隔填 1~43200 分钟(最长 30 天)。");
+                    Warn(Loc.T("刷新间隔填 1~43200 分钟(最长 30 天)。"));
                     IntervalBox.Focus();
                     return;
                 }
@@ -414,7 +414,7 @@ public partial class SubscriptionDialog : Window
                 return;
             }
 
-            Warn("先勾选至少一个节点。");
+            Warn(Loc.T("先勾选至少一个节点。"));
             return;
         }
 

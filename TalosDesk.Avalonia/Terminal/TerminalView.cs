@@ -1233,12 +1233,12 @@ public sealed class TerminalView : Control
             Orientation = Orientation.Vertical,
             HorizontalAlignment = HorizontalAlignment.Stretch,
         };
-        stack.Children.Add(TextEntry("复制", _hasSelection, CopySelection));
-        stack.Children.Add(TextEntry("粘贴", canPaste, PasteFromClipboard));
-        stack.Children.Add(TextEntry("全选", true, SelectAll));
+        stack.Children.Add(TextEntry(Loc.T("复制"), _hasSelection, CopySelection));
+        stack.Children.Add(TextEntry(Loc.T("粘贴"), canPaste, PasteFromClipboard));
+        stack.Children.Add(TextEntry(Loc.T("全选"), true, SelectAll));
         stack.Children.Add(new Border { Classes = { "menuSeparator" } });
-        stack.Children.Add(TextEntry("查找", true, () => SearchRequested?.Invoke()));
-        stack.Children.Add(TextEntry("清屏", true, () => Feed(new byte[] { 0x0C })));
+        stack.Children.Add(TextEntry(Loc.T("查找"), true, () => SearchRequested?.Invoke()));
+        stack.Children.Add(TextEntry(Loc.T("清屏"), true, () => Feed(new byte[] { 0x0C })));
 
         var panel = new Border
         {

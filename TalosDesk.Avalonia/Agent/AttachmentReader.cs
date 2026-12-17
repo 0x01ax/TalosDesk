@@ -47,7 +47,7 @@ internal static class AttachmentReader
     /// <summary>文件选择器的类型过滤,对齐 WPF 那句「日志与文本|图片|所有文件」。</summary>
     public static FilePickerFileType[] PickerTypes => new[]
     {
-        new FilePickerFileType("日志与文本")
+        new FilePickerFileType(Loc.T("日志与文本"))
         {
             Patterns = new[]
             {
@@ -55,8 +55,8 @@ internal static class AttachmentReader
                 "*.ini", "*.conf", "*.config", "*.cs", "*.ps1", "*.sh", "*.py",
             },
         },
-        new FilePickerFileType("图片") { Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.gif" } },
-        new FilePickerFileType("所有文件") { Patterns = new[] { "*.*" } },
+        new FilePickerFileType(Loc.T("图片")) { Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.gif" } },
+        new FilePickerFileType(Loc.T("所有文件")) { Patterns = new[] { "*.*" } },
     };
 
     /// <summary>读文本附件:大小先拒,内容再判二进制,最后智能解码 + 限长。</summary>
@@ -65,7 +65,7 @@ internal static class AttachmentReader
         var length = new FileInfo(path).Length;
         if (length > MaxTextBytes)
             throw new InvalidOperationException(
-                $"文件过大({length / 1024 / 1024} MB),文本附件上限 {MaxTextBytes / 1024 / 1024} MB");
+                Loc.T($"文件过大({length / 1024 / 1024} MB),文本附件上限 {MaxTextBytes / 1024 / 1024} MB"));
 
         var bytes = File.ReadAllBytes(path);
         if (LooksBinary(bytes))
@@ -79,7 +79,7 @@ internal static class AttachmentReader
     internal static string Truncate(string text) =>
         text.Length <= MaxTextChars
             ? text
-            : text[..MaxTextChars] + $"\n…(附件超长,这里只有前 {MaxTextChars:N0} 字符;原件共 {text.Length:N0} 字符)";
+            : text[..MaxTextChars] + Loc.T($"\n…(附件超长,这里只有前 {MaxTextChars:N0} 字符;原件共 {text.Length:N0} 字符)");
 
     /// <summary>二进制判定:出现 NUL 直接算;控制字符超过 5% 也算。只抽样前 4KB。</summary>
     internal static bool LooksBinary(ReadOnlySpan<byte> bytes)
@@ -110,7 +110,7 @@ internal static class AttachmentReader
         var length = new FileInfo(path).Length;
         if (length > MaxImageBytes)
             throw new InvalidOperationException(
-                $"图片过大({length / 1024 / 1024} MB),上限 {MaxImageBytes / 1024 / 1024} MB");
+                Loc.T($"图片过大({length / 1024 / 1024} MB),上限 {MaxImageBytes / 1024 / 1024} MB"));
 
         Bitmap source;
         try

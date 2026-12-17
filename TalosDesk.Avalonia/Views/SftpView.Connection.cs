@@ -27,7 +27,7 @@ public sealed partial class SftpView
         {
             var unsupported = device.Protocol != HostProtocol.Ssh;
             var text = unsupported
-                ? $"{DisplayName(device)}  ({device.ProtocolName},不支持 SFTP)"
+                ? Loc.T($"{DisplayName(device)}  ({device.ProtocolName},不支持 SFTP)")
                 : $"{DisplayName(device)}  ({device.Target}:{device.Port})";
             var pick = device;
             entries.Add((text, unsupported ? null : () => SelectDevice(pick), !unsupported));
@@ -36,7 +36,7 @@ public sealed partial class SftpView
         if (entries.Count > 0)
             entries.Add(("", null, true)); // 分隔线
 
-        entries.Add(("快速连接…", () => _ = AskManualAsync(), true));
+        entries.Add((Loc.T("快速连接…"), () => _ = AskManualAsync(), true));
 
         PopupMenu.Show(_popupHost, _hostPicker, entries);
     }
@@ -58,7 +58,7 @@ public sealed partial class SftpView
         {
             if (dialog.Protocol != HostProtocol.Ssh)
             {
-                SetStatus("SFTP 只能连 SSH —— Telnet 和串口没有文件服务");
+                SetStatus(Loc.T("SFTP 只能连 SSH —— Telnet 和串口没有文件服务"));
                 return;
             }
 
@@ -66,7 +66,7 @@ public sealed partial class SftpView
         }
         else if (device.Protocol != HostProtocol.Ssh)
         {
-            SetStatus("SFTP 只能连 SSH —— Telnet 和串口没有文件服务");
+            SetStatus(Loc.T("SFTP 只能连 SSH —— Telnet 和串口没有文件服务"));
             return;
         }
 
@@ -82,7 +82,7 @@ public sealed partial class SftpView
         if (_client is not null || _connectionCts is not null)
             Disconnect();
 
-        SetStatus("可以连接了");
+        SetStatus(Loc.T("可以连接了"));
     }
 
     // ---- 连接 ----
@@ -95,7 +95,7 @@ public sealed partial class SftpView
         var device = _device;
         if (device is null)
         {
-            SetStatus("先选一台主机,或者快速连接一台");
+            SetStatus(Loc.T("先选一台主机,或者快速连接一台"));
             return;
         }
 
@@ -144,7 +144,7 @@ public sealed partial class SftpView
         var generation = _connectionGeneration;
         var contextPublished = false;
         UpdateButtons();
-        SetStatus("正在连接…");
+        SetStatus(Loc.T("正在连接…"));
 
         try
         {
@@ -162,8 +162,8 @@ public sealed partial class SftpView
             _clientContext = context;
             contextPublished = true;
             _remotePath = client.Home;
-            SetRemoteTitle($"远端 · {label}");
-            SetStatus($"已连接 {options.Host}:{options.Port}");
+            SetRemoteTitle(Loc.T($"远端 · {label}"));
+            SetStatus(Loc.T($"已连接 {options.Host}:{options.Port}"));
             UpdateButtons();
             await ReloadRemoteAsync(context);
         }
@@ -176,7 +176,7 @@ public sealed partial class SftpView
             if (generation == _connectionGeneration && !_disposed)
             {
                 InvalidateConnection();
-                SetStatus(ex is OperationCanceledException ? "连接已取消" : $"连接失败: {ex.Message}");
+                SetStatus(ex is OperationCanceledException ? Loc.T("连接已取消") : Loc.T($"连接失败: {ex.Message}"));
             }
         }
         finally
@@ -235,7 +235,7 @@ public sealed partial class SftpView
     private void OnCancel()
     {
         Disconnect();
-        SetStatus("已取消,当前连接已作废");
+        SetStatus(Loc.T("已取消,当前连接已作废"));
     }
 
     private void Disconnect()
@@ -244,12 +244,12 @@ public sealed partial class SftpView
         _remoteItems.Clear();
         _remoteSelection.Clear();
         _remoteAnchor = -1;
-        SetRemoteTitle("远端");
+        SetRemoteTitle(Loc.T("远端"));
         _remotePath = "/";
         SetRemotePathText("/");
-        RenderRemotePlaceholder("已经断开。");
+        RenderRemotePlaceholder(Loc.T("已经断开。"));
         UpdateButtons();
-        SetStatus("未连接");
+        SetStatus(Loc.T("未连接"));
     }
 
     public void Dispose()

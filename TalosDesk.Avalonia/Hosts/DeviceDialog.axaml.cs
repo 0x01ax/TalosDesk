@@ -41,7 +41,7 @@ public partial class DeviceDialog : Window
 
         Record = existing?.Clone() ?? new DeviceRecord();
         _protocol = Record.Protocol;
-        Title = existing is null || asNew ? "新建设备" : "编辑设备";
+        Title = existing is null || asNew ? Loc.T("新建设备") : Loc.T("编辑设备");
 
         NameBox.Text = Record.Name;
         HostBox.Text = Record.Host;
@@ -109,7 +109,7 @@ public partial class DeviceDialog : Window
         var vnc = _protocol == HostProtocol.Vnc;
         var rdp = _protocol == HostProtocol.Rdp;
 
-        HostLabel.Text = serial ? "串口" : "主机";
+        HostLabel.Text = serial ? Loc.T("串口") : Loc.T("主机");
         PortPanel.IsVisible = !serial;
         BaudPanel.IsVisible = serial;
         SerialListPanel.IsVisible = serial;
@@ -121,7 +121,7 @@ public partial class DeviceDialog : Window
         if (serial)
             RefreshSerialPorts();
 
-        SecretLabel.Text = vnc ? "VNC 密码" : rdp ? "密码(RDP 登录)" : ssh ? "密码" : "密码(设备登录)";
+        SecretLabel.Text = vnc ? Loc.T("VNC 密码") : rdp ? Loc.T("密码(RDP 登录)") : ssh ? Loc.T("密码") : Loc.T("密码(设备登录)");
 
         var text = (PortBox.Text ?? "").Trim();
         if (text.Length == 0 || text is "22" or "23" or "5900" or "3389")
@@ -153,7 +153,7 @@ public partial class DeviceDialog : Window
             SerialListPanel.Children.Add(new TextBox
             {
                 Classes = { "selectable" },
-                Text = "没检测到串口",
+                Text = Loc.T("没检测到串口"),
                 FontSize = 11,
                 Foreground = ThemeLookup.Brush("TextFaintBrush"),
                 TextWrapping = TextWrapping.NoWrap,
@@ -185,11 +185,11 @@ public partial class DeviceDialog : Window
 
             var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = "选 SSH 私钥",
+                Title = Loc.T("选 SSH 私钥"),
                 AllowMultiple = false,
                 FileTypeFilter = new[]
                 {
-                    new FilePickerFileType("私钥文件") { Patterns = new[] { "id_*", "*.pem", "*.key" } },
+                    new FilePickerFileType(Loc.T("私钥文件")) { Patterns = new[] { "id_*", "*.pem", "*.key" } },
                     FilePickerFileTypes.All,
                 },
             });
@@ -213,8 +213,8 @@ public partial class DeviceDialog : Window
         var keys = KeyStore.Instance.Keys;
         if (keys.Count == 0)
         {
-            await MessageDialog.ShowAsync(this, "密钥库为空",
-                "密钥库还是空的。先到工作区的「密钥」页登记一把私钥。");
+            await MessageDialog.ShowAsync(this, Loc.T("密钥库为空"),
+                Loc.T("密钥库还是空的。先到工作区的「密钥」页登记一把私钥。"));
             return;
         }
 
@@ -251,7 +251,7 @@ public partial class DeviceDialog : Window
         var host = (HostBox.Text ?? "").Trim();
         if (host.Length == 0)
         {
-            await WarnAsync(_protocol == HostProtocol.Serial ? "串口不能为空,比如 COM3" : "主机地址不能为空");
+            await WarnAsync(_protocol == HostProtocol.Serial ? Loc.T("串口不能为空,比如 COM3") : Loc.T("主机地址不能为空"));
             HostBox.Focus();
             return false;
         }
@@ -260,7 +260,7 @@ public partial class DeviceDialog : Window
         if (_protocol != HostProtocol.Serial
             && (!int.TryParse((PortBox.Text ?? "").Trim(), out port) || port is <= 0 or > 65535))
         {
-            await WarnAsync("端口需要是 1-65535 之间的数字");
+            await WarnAsync(Loc.T("端口需要是 1-65535 之间的数字"));
             PortBox.Focus();
             return false;
         }
@@ -269,7 +269,7 @@ public partial class DeviceDialog : Window
         if (_protocol == HostProtocol.Serial
             && (!int.TryParse((BaudBox.Text ?? "").Trim(), out baud) || baud is < 300 or > 921600))
         {
-            await WarnAsync("波特率需要是 300-921600 之间的数字");
+            await WarnAsync(Loc.T("波特率需要是 300-921600 之间的数字"));
             BaudBox.Focus();
             return false;
         }
@@ -277,7 +277,7 @@ public partial class DeviceDialog : Window
         // RDP 要「账号 + 密码」,空用户名存下来双击连接必然卡在远端登录。
         if (_protocol == HostProtocol.Rdp && (UserBox.Text ?? "").Trim().Length == 0)
         {
-            await WarnAsync("RDP 需要用户名,比如 administrator");
+            await WarnAsync(Loc.T("RDP 需要用户名,比如 administrator"));
             UserBox.Focus();
             return false;
         }
@@ -321,19 +321,19 @@ public partial class DeviceDialog : Window
 
     private void OnCancel(object? sender, RoutedEventArgs e) => Close(false);
 
-    private Task WarnAsync(string message) => MessageDialog.ShowAsync(this, "设备", message);
+    private Task WarnAsync(string message) => MessageDialog.ShowAsync(this, Loc.T("设备"), message);
 
     // ---- 代理设置 ----
 
     private void RefreshProxyButton() => ProxyButton.Content = _proxy is null
-        ? "直连"
+        ? Loc.T("直连")
         : $"{_proxy.DisplayName}    {_proxy.KindName} {_proxy.Endpoint}";
 
     private void OnPickProxy(object? sender, RoutedEventArgs e)
     {
         var entries = new List<Control>
         {
-            BuildMenuEntry("直连(不经过任何中间站)", null, () =>
+            BuildMenuEntry(Loc.T("直连(不经过任何中间站)"), null, () =>
             {
                 _proxy = null;
                 RefreshProxyButton();

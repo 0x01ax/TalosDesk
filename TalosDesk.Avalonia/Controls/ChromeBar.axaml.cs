@@ -147,7 +147,7 @@ public partial class ChromeBar : UserControl
 
         var maximized = _host.WindowState == WindowState.Maximized;
         MaximizeGlyph.Data = (Geometry)this.FindResource(maximized ? "IconWinRestore" : "IconWinMax")!;
-        ToolTip.SetTip(MaximizeButton, maximized ? "还原" : "最大化");
+        ToolTip.SetTip(MaximizeButton, maximized ? Loc.T("还原") : Loc.T("最大化"));
     }
 
     private void OnBarPointerPressed(object? sender, PointerPressedEventArgs e)

@@ -146,7 +146,7 @@ public partial class VaultView
         if (facts is null)
         {
             return ViewText.Plain(
-                error is null ? "正在读取本机信息…" : $"本机信息读取失败:{error}",
+                error is null ? Loc.T("正在读取本机信息…") : Loc.T($"本机信息读取失败:{error}"),
                 11.5, error is null ? "TextDimBrush" : "WarnBrush");
         }
 
@@ -170,22 +170,22 @@ public partial class VaultView
         };
         avatar.Child = initial;
 
-        var name = ViewText.Plain(facts.Machine.Length > 0 ? facts.Machine : "本机", 16, wrap: false);
+        var name = ViewText.Plain(facts.Machine.Length > 0 ? facts.Machine : Loc.T("本机"), 16, wrap: false);
         name.FontWeight = FontWeight.SemiBold;
 
-        var os = ViewText.Plain(facts.Os.Length > 0 ? facts.Os : "未知系统", 11.5, "TextDimBrush");
+        var os = ViewText.Plain(facts.Os.Length > 0 ? facts.Os : Loc.T("未知系统"), 11.5, "TextDimBrush");
         os.Margin = new Thickness(0, 3, 0, 0);
 
-        var cpu = ViewText.Plain($"{facts.Cpu} · {facts.Cores} 线程", 11, "TextFaintBrush");
+        var cpu = ViewText.Plain(Loc.T($"{facts.Cpu} · {facts.Cores} 线程"), 11, "TextFaintBrush");
         cpu.Margin = new Thickness(0, 4, 0, 0);
 
         // 胶囊按「是什么 → 有多少 → 在哪」排;地址用等宽字,IP 里数字对齐才好扫。
         var chips = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
-        chips.Children.Add(BuildBadge(facts.Elevated ? "管理员" : "普通权限", facts.Elevated));
+        chips.Children.Add(BuildBadge(facts.Elevated ? Loc.T("管理员") : Loc.T("普通权限"), facts.Elevated));
         chips.Children.Add(BuildFactChip(facts.User));
-        chips.Children.Add(BuildFactChip($"内存 {LocalFormat.Bytes(facts.RamTotal)}"));
-        chips.Children.Add(BuildFactChip($"磁盘 {LocalFormat.Bytes(facts.DiskTotal)}"));
-        chips.Children.Add(BuildFactChip($"已开机 {LocalFormat.Span(facts.Uptime)}"));
+        chips.Children.Add(BuildFactChip(Loc.T($"内存 {LocalFormat.Bytes(facts.RamTotal)}")));
+        chips.Children.Add(BuildFactChip(Loc.T($"磁盘 {LocalFormat.Bytes(facts.DiskTotal)}")));
+        chips.Children.Add(BuildFactChip(Loc.T($"已开机 {LocalFormat.Span(facts.Uptime)}")));
         foreach (var address in facts.Addresses)
             chips.Children.Add(BuildMonoChip(address));
 
@@ -210,7 +210,7 @@ public partial class VaultView
     }
 
     private static string MachineInitial(string machine) =>
-        machine.Length > 0 ? char.ToUpperInvariant(machine[0]).ToString() : "本";
+        machine.Length > 0 ? char.ToUpperInvariant(machine[0]).ToString() : Loc.T("本");
 
     // ---- 实时指标磁贴 ----
 
@@ -231,7 +231,7 @@ public partial class VaultView
 
         var title = new TextBlock
         {
-            Text = "实时",
+            Text = Loc.T("实时"),
             FontSize = 11,
             FontWeight = FontWeight.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
@@ -239,7 +239,7 @@ public partial class VaultView
         };
         head.Children.Add(title);
 
-        var note = ViewText.Plain("每秒刷新 · 离开本页停止", 10.5, "TextFaintBrush", wrap: false);
+        var note = ViewText.Plain(Loc.T("每秒刷新 · 离开本页停止"), 10.5, "TextFaintBrush", wrap: false);
         note.Margin = new Thickness(8, 0, 0, 0);
         note.VerticalAlignment = VerticalAlignment.Center;
         head.Children.Add(note);
@@ -262,7 +262,7 @@ public partial class VaultView
     private Border BuildCpuTile()
     {
         var stack = new StackPanel();
-        stack.Children.Add(TileCaption("CPU · 最近 60 秒"));
+        stack.Children.Add(TileCaption(Loc.T("CPU · 最近 60 秒")));
         _cpuValue = TileValue("—");
         stack.Children.Add(_cpuValue);
 
@@ -299,7 +299,7 @@ public partial class VaultView
     private Border BuildRamTile()
     {
         var stack = new StackPanel();
-        stack.Children.Add(TileCaption("内存"));
+        stack.Children.Add(TileCaption(Loc.T("内存")));
         _ramValue = TileValue("—");
         stack.Children.Add(_ramValue);
 
@@ -318,7 +318,7 @@ public partial class VaultView
     private Border BuildNetTile()
     {
         var stack = new StackPanel();
-        stack.Children.Add(TileCaption("网络 · 全机合计"));
+        stack.Children.Add(TileCaption(Loc.T("网络 · 全机合计")));
 
         _netValue = TileValue("—");
         stack.Children.Add(_netValue);
@@ -332,7 +332,7 @@ public partial class VaultView
     private Border BuildCommitTile()
     {
         var stack = new StackPanel();
-        stack.Children.Add(TileCaption("提交内存"));
+        stack.Children.Add(TileCaption(Loc.T("提交内存")));
         _commitValue = TileValue("—");
         stack.Children.Add(_commitValue);
 
@@ -398,41 +398,41 @@ public partial class VaultView
     private Control BuildLocalHardwareCard(LocalFacts? facts, string? error)
     {
         var stack = new StackPanel();
-        stack.Children.Add(CardHeader("硬件与系统"));
+        stack.Children.Add(CardHeader(Loc.T("硬件与系统")));
 
         if (facts is null)
         {
             stack.Children.Add(FactLine(
-                error is null ? "正在读取本机信息…" : "读取失败:" + error,
+                error is null ? Loc.T("正在读取本机信息…") : Loc.T("读取失败:") + error,
                 error is null ? "TextFaintBrush" : "WarnBrush"));
             return LocalCard(stack);
         }
 
-        stack.Children.Add(GroupCaption("设备"));
+        stack.Children.Add(GroupCaption(Loc.T("设备")));
         var device = new WrapPanel { Margin = new Thickness(0, 4, 0, 2) };
-        AddFact(device, "整机型号", Fallback(facts.SystemModel));
-        AddFact(device, "主板", Fallback(facts.Board));
+        AddFact(device, Loc.T("整机型号"), Fallback(facts.SystemModel));
+        AddFact(device, Loc.T("主板"), Fallback(facts.Board));
         AddFact(device, "BIOS", Fallback(facts.Bios));
-        AddFact(device, "显卡", Fallback(facts.Gpu));
-        AddFact(device, "处理器", Fallback(facts.Cpu));
-        AddFact(device, "核心",
-            $"{facts.PhysicalCores} 物理 / {facts.Cores} 线程" +
-            (facts.CpuMhz > 0 ? $" · {facts.CpuMhz / 1000.0:0.0#} GHz" : ""));
-        AddFact(device, "屏幕", facts.ScreenWidth > 0
-            ? $"{facts.ScreenWidth} × {facts.ScreenHeight} · {facts.Dpi * 100 / 96}%"
+        AddFact(device, Loc.T("显卡"), Fallback(facts.Gpu));
+        AddFact(device, Loc.T("处理器"), Fallback(facts.Cpu));
+        AddFact(device, Loc.T("核心"),
+            Loc.T($"{facts.PhysicalCores} 物理 / {facts.Cores} 线程") +
+            (facts.CpuMhz > 0 ? Loc.T($" · {facts.CpuMhz / 1000.0:0.0#} GHz") : ""));
+        AddFact(device, Loc.T("屏幕"), facts.ScreenWidth > 0
+            ? Loc.T($"{facts.ScreenWidth} × {facts.ScreenHeight} · {facts.Dpi * 100 / 96}%")
             : "—");
-        AddFact(device, "电源", PowerText(facts));
+        AddFact(device, Loc.T("电源"), PowerText(facts));
         stack.Children.Add(device);
 
-        stack.Children.Add(GroupCaption("系统"));
+        stack.Children.Add(GroupCaption(Loc.T("系统")));
         var system = new WrapPanel { Margin = new Thickness(0, 4, 0, 2) };
-        AddFact(system, "系统安装", facts.InstalledAt?.ToString("yyyy-MM-dd") ?? "—");
-        AddFact(system, "启动时间", facts.BootAt.ToString("MM-dd HH:mm"));
-        AddFact(system, "时区", Fallback(facts.TimeZone));
-        AddFact(system, "语言", Fallback(facts.Culture));
-        AddFact(system, "架构", Fallback(facts.Arch));
-        AddFact(system, "运行库", Fallback(facts.Runtime));
-        AddFact(system, "系统目录", Environment.SystemDirectory);
+        AddFact(system, Loc.T("系统安装"), facts.InstalledAt?.ToString("yyyy-MM-dd") ?? "—");
+        AddFact(system, Loc.T("启动时间"), facts.BootAt.ToString("MM-dd HH:mm"));
+        AddFact(system, Loc.T("时区"), Fallback(facts.TimeZone));
+        AddFact(system, Loc.T("语言"), Fallback(facts.Culture));
+        AddFact(system, Loc.T("架构"), Fallback(facts.Arch));
+        AddFact(system, Loc.T("运行库"), Fallback(facts.Runtime));
+        AddFact(system, Loc.T("系统目录"), Environment.SystemDirectory);
         stack.Children.Add(system);
 
         return LocalCard(stack);
@@ -471,10 +471,10 @@ public partial class VaultView
     private static string PowerText(LocalFacts facts)
     {
         if (!facts.HasBattery)
-            return facts.OnAc ? "交流供电" : "无电池";
+            return facts.OnAc ? Loc.T("交流供电") : Loc.T("无电池");
 
-        var percent = facts.BatteryPercent >= 0 ? $" · 电池 {facts.BatteryPercent}%" : "";
-        return (facts.OnAc ? "交流供电" : "电池供电") + percent;
+        var percent = facts.BatteryPercent >= 0 ? Loc.T($" · 电池 {facts.BatteryPercent}%") : "";
+        return (facts.OnAc ? Loc.T("交流供电") : Loc.T("电池供电")) + percent;
     }
 
     // ---- 网络接口 ----
@@ -486,9 +486,9 @@ public partial class VaultView
 
         if (adapters is null)
         {
-            stack.Children.Add(CardHeader("网络接口"));
+            stack.Children.Add(CardHeader(Loc.T("网络接口")));
             stack.Children.Add(FactLine(
-                error is null ? "正在读取网卡…" : "读取失败:" + error,
+                error is null ? Loc.T("正在读取网卡…") : Loc.T("读取失败:") + error,
                 error is null ? "TextFaintBrush" : "WarnBrush"));
             return LocalCard(stack);
         }
@@ -497,14 +497,14 @@ public partial class VaultView
         // 本页只摆摘要:六块足够看清「这台机器从哪儿上网」,全部明细与启停都在网络设置页。
         var visible = adapters.Take(shown).ToList();
         var note = adapters.Count > visible.Count
-            ? $"{adapters.Count} 个 · 显示前 {visible.Count}"
-            : adapters.Count > 0 ? $"{adapters.Count} 个适配器" : null;
+            ? Loc.T($"{adapters.Count} 个 · 显示前 {visible.Count}")
+            : adapters.Count > 0 ? Loc.T($"{adapters.Count} 个适配器") : null;
 
-        stack.Children.Add(CardHeader("网络接口", note));
+        stack.Children.Add(CardHeader(Loc.T("网络接口"), note));
 
         if (visible.Count == 0)
         {
-            stack.Children.Add(FactLine("没有可读的网卡", "TextFaintBrush"));
+            stack.Children.Add(FactLine(Loc.T("没有可读的网卡"), "TextFaintBrush"));
             return LocalCard(stack);
         }
 
@@ -528,7 +528,7 @@ public partial class VaultView
         if (adapters.Count > visible.Count)
         {
             stack.Children.Add(FactLine(
-                $"还有 {adapters.Count - visible.Count} 个未列出，到「网络设置 → 网卡」看全部与启停。",
+                Loc.T($"还有 {adapters.Count - visible.Count} 个未列出，到「网络设置 → 网卡」看全部与启停。"),
                 "TextFaintBrush"));
         }
 
@@ -575,10 +575,10 @@ public partial class VaultView
         var parts = new List<string> { adapter.Kind };
         if (adapter.Speed > 0)
             parts.Add(FormatSpeed(adapter.Speed));
-        parts.Add(adapter.Up ? "已连接" : "未连接");
+        parts.Add(adapter.Up ? Loc.T("已连接") : Loc.T("未连接"));
         if (adapter.Description.Length > 0)
             parts.Add(adapter.Description);
-        return string.Join(" · ", parts);
+        return string.Join(Loc.T(" · "), parts);
     }
 
     private static string FormatSpeed(long bitsPerSecond) => bitsPerSecond switch
@@ -597,10 +597,10 @@ public partial class VaultView
         if (adapter.Mac.Length > 0)
             parts.Add(adapter.Mac);
         if (adapter.Gateway.Length > 0)
-            parts.Add($"网关 {adapter.Gateway}");
+            parts.Add(Loc.T($"网关 {adapter.Gateway}"));
         if (adapter.Dns.Length > 0)
             parts.Add($"DNS {adapter.Dns}");
-        return parts.Count > 0 ? string.Join(" · ", parts) : "无地址";
+        return parts.Count > 0 ? string.Join(Loc.T(" · "), parts) : Loc.T("无地址");
     }
 
     // ---- 存储与进程 ----
@@ -636,7 +636,7 @@ public partial class VaultView
     private Control BuildLocalVolumeCard()
     {
         var stack = new StackPanel();
-        stack.Children.Add(CardHeader("磁盘"));
+        stack.Children.Add(CardHeader(Loc.T("磁盘")));
 
         var host = new StackPanel { Margin = new Thickness(0, 2, 0, 0) };
         _volumeHost = host;
@@ -647,7 +647,7 @@ public partial class VaultView
     private Control BuildLocalProcessCard()
     {
         var stack = new StackPanel();
-        stack.Children.Add(CardHeader("进程 · 内存"));
+        stack.Children.Add(CardHeader(Loc.T("进程 · 内存")));
 
         _procSummary = ViewText.Plain("—", 10.5, "TextFaintBrush");
         _procSummary.Margin = new Thickness(0, 0, 0, 4);
@@ -662,7 +662,7 @@ public partial class VaultView
     private Control BuildLocalCpuProcessCard()
     {
         var stack = new StackPanel();
-        stack.Children.Add(CardHeader("进程 · CPU", "本拍"));
+        stack.Children.Add(CardHeader(Loc.T("进程 · CPU"), Loc.T("本拍")));
 
         var host = new StackPanel { Margin = new Thickness(0, 2, 0, 0) };
         _procCpuHost = host;
@@ -714,7 +714,7 @@ public partial class VaultView
         _volumeHost.Children.Clear();
         if (volumes.Count == 0)
         {
-            _volumeHost.Children.Add(FactLine("没有可读的卷", "TextFaintBrush"));
+            _volumeHost.Children.Add(FactLine(Loc.T("没有可读的卷"), "TextFaintBrush"));
             return;
         }
 
@@ -728,7 +728,7 @@ public partial class VaultView
 
             // 文件系统与卷类型不是主角,但看磁盘时经常要:挂在盘符下面一行小字。
             var formatText = volume.Kind.Length > 0
-                ? $"{volume.Format} · {volume.Kind}"
+                ? Loc.T($"{volume.Format} · {volume.Kind}")
                 : volume.Format;
             var format = ViewText.Plain(formatText, 9.5, "TextFaintBrush");
             format.Margin = new Thickness(0, 1, 0, 0);
@@ -761,7 +761,7 @@ public partial class VaultView
             value.Children.Add(percentText);
 
             var freeText = ViewText.Plain(
-                $"剩 {LocalFormat.Bytes(volume.Free)} / {LocalFormat.Bytes(volume.Total)}",
+                Loc.T($"剩 {LocalFormat.Bytes(volume.Free)} / {LocalFormat.Bytes(volume.Total)}"),
                 10.5, "TextFaintBrush", wrap: false);
             freeText.Margin = new Thickness(8, 0, 0, 0);
             freeText.VerticalAlignment = VerticalAlignment.Center;
@@ -803,8 +803,8 @@ public partial class VaultView
         if (_procSummary is not null)
         {
             _procSummary.Text = count > 0
-                ? $"共 {count} 个进程 · {threads:N0} 线程 · {handles:N0} 句柄"
-                : "进程列表读不到";
+                ? Loc.T($"共 {count} 个进程 · {threads:N0} 线程 · {handles:N0} 句柄")
+                : Loc.T("进程列表读不到");
         }
 
         for (var i = 0; i < topMemory.Count; i++)
@@ -821,7 +821,7 @@ public partial class VaultView
         // 第一拍没有累计时间的基线,CPU 榜从第二拍才有数。
         if (topCpu.Count == 0)
         {
-            _procCpuHost.Children.Add(FactLine("首拍基线,下一秒出现", "TextFaintBrush"));
+            _procCpuHost.Children.Add(FactLine(Loc.T("首拍基线,下一秒出现"), "TextFaintBrush"));
             return;
         }
 
@@ -916,7 +916,7 @@ public partial class VaultView
             // 采集失败不该把页面打死:保留上一拍,只把原因写在卡片底部。
             if (CurrentSection == VaultSection.Local && _localNote is not null)
             {
-                _localNote.Text = "采样失败:" + ex.Message;
+                _localNote.Text = Loc.T("采样失败:") + ex.Message;
                 _localNote.IsVisible = true;
             }
         }
@@ -940,11 +940,11 @@ public partial class VaultView
         var ramPercent = LocalFormat.Percent(tick.RamUsed, tick.RamTotal);
         _ramValue.Text = $"{ramPercent:0}%";
         _ramDetail.Text = $"{LocalFormat.Bytes(tick.RamUsed)} / {LocalFormat.Bytes(tick.RamTotal)}";
-        _ramExtra.Text = $"可用 {LocalFormat.Bytes(tick.RamAvailable)} · 缓存 {LocalFormat.Bytes(tick.CacheBytes)}";
+        _ramExtra.Text = Loc.T($"可用 {LocalFormat.Bytes(tick.RamAvailable)} · 缓存 {LocalFormat.Bytes(tick.CacheBytes)}");
         SetBar(_ramBar, ramPercent, ramPercent >= 90 ? "DangerBrush" : "AccentBrush");
 
         _commitValue.Text = LocalFormat.Bytes(tick.CommitUsed);
-        _commitDetail.Text = $"上限 {LocalFormat.Bytes(tick.CommitLimit)}";
+        _commitDetail.Text = Loc.T($"上限 {LocalFormat.Bytes(tick.CommitLimit)}");
         var commitPercent = LocalFormat.Percent(tick.CommitUsed, tick.CommitLimit);
         SetBar(_commitBar, commitPercent, commitPercent >= 90 ? "DangerBrush" : "AccentBrush");
 

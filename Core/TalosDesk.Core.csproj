@@ -14,6 +14,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- 界面英文文案表:以中文原文为键,英文为目标,由 Loc 装载。 -->
+    <EmbeddedResource Include="Localization\en.json" LogicalName="TalosDesk.Localization.en.json" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <PackageReference Include="System.IO.Ports" Version="10.0.14" />
     <!-- 知识库 PDF 文本提取(Apache-2.0)。扫描版无文本层时明确提示,不做 OCR。 -->

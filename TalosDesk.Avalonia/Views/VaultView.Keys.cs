@@ -23,10 +23,10 @@ public partial class VaultView
         var keys = KeyStore.Instance.Keys;
         if (keys.Count == 0)
         {
-            RenderPlaceholder("还没有登记私钥",
-                "私钥认证不需要在每次连接时重新填路径:在这里登记一次,新增主机时就能直接选。" +
-                "支持 OpenSSH(ed25519 / rsa / ecdsa)与 PEM;带密码的 OpenSSH 新格式需要先转成 PEM。" +
-                "推荐配合 ssh-agent 使用,私钥可以完全不落在这台机器上。");
+            RenderPlaceholder(Loc.T("还没有登记私钥"),
+                Loc.T("私钥认证不需要在每次连接时重新填路径:在这里登记一次,新增主机时就能直接选。") +
+                Loc.T("支持 OpenSSH(ed25519 / rsa / ecdsa)与 PEM;带密码的 OpenSSH 新格式需要先转成 PEM。") +
+                Loc.T("推荐配合 ssh-agent 使用,私钥可以完全不落在这台机器上。"));
             return;
         }
 
@@ -47,7 +47,7 @@ public partial class VaultView
         title.FontWeight = FontWeight.SemiBold;
         title.VerticalAlignment = VerticalAlignment.Center;
         titleRow.Children.Add(title);
-        titleRow.Children.Add(BuildKeyChip(string.IsNullOrWhiteSpace(key.Summary) ? "未知类型" : key.Summary));
+        titleRow.Children.Add(BuildKeyChip(string.IsNullOrWhiteSpace(key.Summary) ? Loc.T("未知类型") : key.Summary));
         left.Children.Add(titleRow);
 
         var path = ViewText.Plain(key.Path, 11, "TextDimBrush", mono: true, wrap: false);
@@ -77,7 +77,7 @@ public partial class VaultView
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        actions.Children.Add(BuildGhostButton("删除", () => DeleteKey(key)));
+        actions.Children.Add(BuildGhostButton(Loc.T("删除"), () => DeleteKey(key)));
 
         Grid.SetColumn(actions, 1);
         root.Children.Add(left);
@@ -122,7 +122,7 @@ public partial class VaultView
         };
 
         var text = ViewText.Plain(
-            key.Exists ? "文件在位" : "文件已经不在了 —— 用到它的主机会退回密码认证",
+            key.Exists ? Loc.T("文件在位") : Loc.T("文件已经不在了 —— 用到它的主机会退回密码认证"),
             11, key.Exists ? "TextFaintBrush" : "DangerBrush");
         text.Margin = new Thickness(5, 0, 0, 0);
 
@@ -142,11 +142,11 @@ public partial class VaultView
         {
             var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = "选择私钥文件",
+                Title = Loc.T("选择私钥文件"),
                 AllowMultiple = false,
                 FileTypeFilter = new[]
                 {
-                    new FilePickerFileType("私钥文件") { Patterns = new[] { "id_*", "*.pem", "*.key" } },
+                    new FilePickerFileType(Loc.T("私钥文件")) { Patterns = new[] { "id_*", "*.pem", "*.key" } },
                     FilePickerFileTypes.All,
                 },
             });
@@ -172,7 +172,7 @@ public partial class VaultView
         {
             // 解析失败的消息本身就有处置办法(转格式/去密码),原样带给用户比重新造句有用。
             if (TopLevel.GetTopLevel(this) is Window owner)
-                _ = MessageDialog.ShowAsync(owner, "这个私钥用不了", ex.Message);
+                _ = MessageDialog.ShowAsync(owner, Loc.T("这个私钥用不了"), ex.Message);
         }
     }
 
@@ -182,8 +182,8 @@ public partial class VaultView
         if (owner is null)
             return;
 
-        var message = $"从密钥库移除「{key.DisplayName}」?\n\n只删除这里的登记,磁盘上的私钥文件不受影响。";
-        if (!await ConfirmDialog.AskAsync(owner, "移除私钥", message))
+        var message = Loc.T($"从密钥库移除「{key.DisplayName}」?\n\n只删除这里的登记,磁盘上的私钥文件不受影响。");
+        if (!await ConfirmDialog.AskAsync(owner, Loc.T("移除私钥"), message))
             return;
 
         KeyStore.Instance.Remove(key);

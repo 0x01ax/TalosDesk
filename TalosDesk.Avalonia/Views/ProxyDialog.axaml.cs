@@ -32,7 +32,7 @@ public partial class ProxyDialog : Window
         _kind = _proxy.Kind;
         _device = DeviceStore.Instance.Devices.FirstOrDefault(d => d.Id == _proxy.DeviceId);
 
-        Title = existing is null ? "新建代理设置" : "编辑代理设置";
+        Title = existing is null ? Loc.T("新建代理设置") : Loc.T("编辑代理设置");
         NameBox.Text = _proxy.Name;
         HostBox.Text = _proxy.Host;
         PortBox.Text = (_proxy.Port == 0 ? _proxy.DefaultPort : _proxy.Port).ToString();
@@ -40,7 +40,7 @@ public partial class ProxyDialog : Window
 
         // 密码不回填到输入框:它不是给人看的。留空表示沿用已存的那份。
         if (!string.IsNullOrEmpty(_proxy.PasswordCipher))
-            ToolTip.SetTip(PasswordBox, "已存密码,留空表示不改");
+            ToolTip.SetTip(PasswordBox, Loc.T("已存密码,留空表示不改"));
 
         ApplyKind();
         RefreshDeviceButton();
@@ -85,46 +85,46 @@ public partial class ProxyDialog : Window
         HintText.Text = _kind switch
         {
             ProxyKind.Jump =>
-                "先登到这台设备,再用它的 SSH 通道往目标拨。跳板设备自己也可以挂代理设置,多跳就是这样串起来的。",
+                Loc.T("先登到这台设备,再用它的 SSH 通道往目标拨。跳板设备自己也可以挂代理设置,多跳就是这样串起来的。"),
             ProxyKind.Socks5 =>
-                "只做 SOCKS5 的 CONNECT,不走 UDP。私有代理要用户名密码的话填在下面两格。",
+                Loc.T("只做 SOCKS5 的 CONNECT,不走 UDP。私有代理要用户名密码的话填在下面两格。"),
             ProxyKind.Tunnel =>
-                "节点参数由订阅导入,这个窗口只改名字与备注。要换节点请在「代理设置」里重新导入订阅;" +
-                "改成其他类型会丢掉这个节点的参数。",
+                Loc.T("节点参数由订阅导入,这个窗口只改名字与备注。要换节点请在「代理设置」里重新导入订阅;") +
+                Loc.T("改成其他类型会丢掉这个节点的参数。"),
             _ =>
-                "只做 HTTP CONNECT 隧道,不转发普通 HTTP 请求。代理要认证时填用户名与密码(Basic)。",
+                Loc.T("只做 HTTP CONNECT 隧道,不转发普通 HTTP 请求。代理要认证时填用户名与密码(Basic)。"),
         };
     }
 
     private static string DescribeNode(TunnelNode? node)
     {
         if (node is null)
-            return "(这条设置里没有节点参数 —— 重新导入订阅,或删掉它重建)";
+            return Loc.T("(这条设置里没有节点参数 —— 重新导入订阅,或删掉它重建)");
 
         var lines = new List<string>
         {
-            $"协议    {node.ProtocolName}",
-            $"传输    {node.TransportName}",
-            $"地址    {node.Endpoint}",
-            $"加密    {(node.Method.Length > 0 ? node.Method : "—")}",
+            Loc.T($"协议    {node.ProtocolName}"),
+            Loc.T($"传输    {node.TransportName}"),
+            Loc.T($"地址    {node.Endpoint}"),
+            Loc.T($"加密    {(node.Method.Length > 0 ? node.Method : "—")}"),
         };
 
         if (node.Sni.Length > 0)
             lines.Add($"SNI     {node.Sni}");
         if (node.Path.Length > 0)
-            lines.Add($"路径    {node.Path}");
+            lines.Add(Loc.T($"路径    {node.Path}"));
         if (node.ServiceName.Length > 0)
-            lines.Add($"服务名  {node.ServiceName}");
+            lines.Add(Loc.T($"服务名  {node.ServiceName}"));
 
         if (node.SourceId.Length > 0)
         {
             var source = SubscriptionStore.Instance.Find(node.SourceId);
-            lines.Add($"来源    {source?.DisplayName ?? "(订阅已删除)"}");
+            lines.Add(Loc.T($"来源    {source?.DisplayName ?? Loc.T("(订阅已删除)")}"));
         }
 
         var problem = TunnelRules.Unusable(node);
         if (problem is not null)
-            lines.Add($"不可用  {problem}");
+            lines.Add(Loc.T($"不可用  {problem}"));
 
         return string.Join("\n", lines);
     }
@@ -132,7 +132,7 @@ public partial class ProxyDialog : Window
     private void RefreshDeviceButton()
     {
         DeviceButton.Content = _device is null
-            ? "还没有 SSH 设备,先去工作区加一台"
+            ? Loc.T("还没有 SSH 设备,先去工作区加一台")
             : $"{DisplayName(_device)}    {_device.Target}:{_device.Port}";
     }
 
@@ -154,7 +154,7 @@ public partial class ProxyDialog : Window
 
         if (entries.Count == 0)
         {
-            await MessageDialog.ShowAsync(this, "没有可用设备", "主机清单里还没有 SSH 设备。");
+            await MessageDialog.ShowAsync(this, Loc.T("没有可用设备"), Loc.T("主机清单里还没有 SSH 设备。"));
             return;
         }
 
@@ -167,7 +167,7 @@ public partial class ProxyDialog : Window
         {
             if (_proxy.Node is null)
             {
-                await MessageDialog.ShowAsync(this, "没有节点", "这条设置里没有节点参数,先在「代理设置」里导入订阅再来改名字。");
+                await MessageDialog.ShowAsync(this, Loc.T("没有节点"), Loc.T("这条设置里没有节点参数,先在「代理设置」里导入订阅再来改名字。"));
                 return;
             }
         }
@@ -175,7 +175,7 @@ public partial class ProxyDialog : Window
         {
             if (_device is null)
             {
-                await MessageDialog.ShowAsync(this, "跳板机要选一台 SSH 设备,否则没有地方跳。", "还缺设备");
+                await MessageDialog.ShowAsync(this, Loc.T("跳板机要选一台 SSH 设备,否则没有地方跳。"), Loc.T("还缺设备"));
                 return;
             }
 
@@ -184,8 +184,8 @@ public partial class ProxyDialog : Window
                 .FirstOrDefault(d => d.ProxyId == _proxy.Id && d.Id == _device.Id);
             if (selfLoop is not null)
             {
-                await MessageDialog.ShowAsync(this, "成了个环",
-                    $"「{DisplayName(selfLoop)}」正在用这条代理设置,不能让它再经自己跳。换一台跳板设备。");
+                await MessageDialog.ShowAsync(this, Loc.T("成了个环"),
+                    Loc.T($"「{DisplayName(selfLoop)}」正在用这条代理设置,不能让它再经自己跳。换一台跳板设备。"));
                 return;
             }
         }
@@ -193,14 +193,14 @@ public partial class ProxyDialog : Window
         {
             if (string.IsNullOrWhiteSpace(HostBox.Text))
             {
-                await MessageDialog.ShowAsync(this, "代理地址不能为空。", "还缺地址");
+                await MessageDialog.ShowAsync(this, Loc.T("代理地址不能为空。"), Loc.T("还缺地址"));
                 HostBox.Focus();
                 return;
             }
 
             if (!int.TryParse((PortBox.Text ?? "").Trim(), out var port) || port is < 1 or > 65535)
             {
-                await MessageDialog.ShowAsync(this, "端口要填 1~65535。", "端口不合法");
+                await MessageDialog.ShowAsync(this, Loc.T("端口要填 1~65535。"), Loc.T("端口不合法"));
                 PortBox.Focus();
                 return;
             }

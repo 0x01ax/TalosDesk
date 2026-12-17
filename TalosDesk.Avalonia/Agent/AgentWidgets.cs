@@ -107,9 +107,9 @@ internal sealed class AgentToolGroup
     private void RenderHeader()
     {
         // 全是命令就叫「命令」,掺了界面/文件操作就叫「操作」—— 话术跟着实际内容。
-        var noun = _onlyCommands ? "命令" : "操作";
-        _header.Text = (_expanded ? "▾ " : "▸ ") + _count + " 条" + noun
-            + (_total > TimeSpan.Zero ? " · " + Elapsed.Describe(_total) : "");
+        var noun = _onlyCommands ? Loc.T("命令") : Loc.T("操作");
+        _header.Text = (_expanded ? "▾ " : "▸ ") + _count + Loc.T(" 条") + noun
+            + (_total > TimeSpan.Zero ? Loc.T(" · ") + Elapsed.Describe(_total) : "");
     }
 }
 
@@ -144,7 +144,7 @@ internal sealed class AgentToolEntry
             return;
         _done = true;
         if (elapsed is { } span)
-            _line.Text = _label + " · " + Elapsed.Describe(span);
+            _line.Text = _label + Loc.T(" · ") + Elapsed.Describe(span);
         _group.OnEntryDone(elapsed);
 
         if (string.IsNullOrWhiteSpace(result))
@@ -156,7 +156,7 @@ internal sealed class AgentToolEntry
             Root.Children.Add(ViewText.Plain(
                 text.Length <= MaxShownChars
                     ? text.TrimEnd()
-                    : text[..MaxShownChars] + $"\n…(共 {text.Length} 字符,界面只显示前 {MaxShownChars} 字符)…",
+                    : text[..MaxShownChars] + Loc.T($"\n…(共 {text.Length} 字符,界面只显示前 {MaxShownChars} 字符)…"),
                 10.5, "TextDimBrush", mono: true));
         }
 
@@ -238,7 +238,7 @@ internal sealed class AgentThinkingCard
     private readonly Stopwatch _sw = Stopwatch.StartNew();
     private readonly StringBuilder _text = new();
     private bool _expanded = true;
-    private string _label = "思考中…";
+    private string _label = Loc.T("思考中…");
 
     public Border Root { get; }
 
@@ -278,7 +278,7 @@ internal sealed class AgentThinkingCard
         if (text.Length > 0)
         {
             // 历史重画:拿不到当初的耗时,只报「思考过程」。
-            _label = "思考过程";
+            _label = Loc.T("思考过程");
             Collapse();
         }
         else
@@ -299,8 +299,8 @@ internal sealed class AgentThinkingCard
     {
         _expanded = false;
         _body.IsVisible = false;
-        if (_label == "思考中…")
-            _label = $"思考了 {Elapsed.Describe(_sw.Elapsed)}";
+        if (_label == Loc.T("思考中…"))
+            _label = Loc.T($"思考了 {Elapsed.Describe(_sw.Elapsed)}");
         _header.Text = RenderHeader();
     }
 

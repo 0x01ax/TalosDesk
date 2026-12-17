@@ -1,9 +1,9 @@
-<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctrl="clr-namespace:TalosDesk.Controls"
         x:Class="TalosDesk.Views.CloseDialog"
         x:CompileBindings="False"
-        Title="关闭 Talos Desk"
+        Title="{loc:T '关闭 Talos Desk'}"
         Width="344"
         SizeToContent="Height"
         CanResize="False"
@@ -112,19 +112,19 @@
         </Border>
       </Grid>
 
-      <TextBlock Text="关闭 Talos Desk？"
+      <TextBlock Text="{loc:T '关闭 Talos Desk？'}"
                  FontSize="14.5" FontWeight="SemiBold"
                  Foreground="{DynamicResource TextBrush}"
                  HorizontalAlignment="Center" Margin="0,14,0,0" />
 
       <Grid Margin="0,20,0,0" ColumnDefinitions="*,*,*">
-        <Button Grid.Column="0" Classes="choice danger" Content="退出"
+        <Button Grid.Column="0" Classes="choice danger" Content="{loc:T '退出'}"
                 Click="OnExit" Margin="0,0,4,0" />
-        <Button Grid.Column="1" Classes="choice" Content="取消"
+        <Button Grid.Column="1" Classes="choice" Content="{loc:T '取消'}"
                 Click="OnCancel" Margin="4,0,4,0" />
         <!-- 默认按钮是「最小化到托盘」:这一下来的多是手滑关窗,会话不能就这么断了。 -->
         <Button Grid.Column="2" x:Name="TrayButton" Classes="choice primary"
-                Content="最小化到托盘" IsDefault="True" Click="OnTray" Margin="4,0,0,0" />
+                Content="{loc:T '最小化到托盘'}" IsDefault="True" Click="OnTray" Margin="4,0,0,0" />
       </Grid>
     </StackPanel>
   </Grid>

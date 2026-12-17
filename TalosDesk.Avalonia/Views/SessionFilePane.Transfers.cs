@@ -41,7 +41,7 @@ public sealed partial class SessionFilePane
     {
         if (CurrentContext is null)
         {
-            SetStatus("还没连上远端");
+            SetStatus(Loc.T("还没连上远端"));
             return;
         }
 
@@ -57,7 +57,7 @@ public sealed partial class SessionFilePane
     {
         if (CurrentContext is null)
         {
-            SetStatus("还没连上远端");
+            SetStatus(Loc.T("还没连上远端"));
             return;
         }
 
@@ -122,12 +122,12 @@ public sealed partial class SessionFilePane
                 catch (OperationCanceledException)
                 {
                     _jobs.Clear();
-                    SetStatus(context.Token.IsCancellationRequested ? "连接已断开,传输中止" : "已取消传输");
+                    SetStatus(context.Token.IsCancellationRequested ? Loc.T("连接已断开,传输中止") : Loc.T("已取消传输"));
                     break;
                 }
                 catch (Exception ex)
                 {
-                    SetStatus($"{job.Title} 失败:{ex.Message}");
+                    SetStatus(Loc.T($"{job.Title} 失败:{ex.Message}"));
                 }
                 finally
                 {
@@ -209,11 +209,11 @@ public sealed partial class SessionFilePane
             case Key.F2:
                 e.Handled = true;
                 if (_lastSide != PaneSide.Remote)
-                    SetStatus("改名只在远端那一栏");
+                    SetStatus(Loc.T("改名只在远端那一栏"));
                 else if (SingleRemote() is { } rename)
                     _ = RenameRemoteAsync(rename);
                 else
-                    SetStatus("先选中一个条目再改名");
+                    SetStatus(Loc.T("先选中一个条目再改名"));
                 break;
 
             case Key.Delete:
@@ -221,7 +221,7 @@ public sealed partial class SessionFilePane
                 if (_lastSide == PaneSide.Remote)
                     _ = DeleteSelectedRemoteAsync();
                 else
-                    SetStatus("面板只删远端;本机的文件请在资源管理器里删");
+                    SetStatus(Loc.T("面板只删远端;本机的文件请在资源管理器里删"));
                 break;
 
             case Key.A when ctrl:
@@ -271,21 +271,21 @@ public sealed partial class SessionFilePane
             var picks = SelectedRemotePayloads();
             if (picks.Length == 0)
             {
-                SetStatus("先选中要复制的条目");
+                SetStatus(Loc.T("先选中要复制的条目"));
                 return;
             }
 
             _clipFromRemote = true;
             _clipRemote = picks;
             _clipLocal = Array.Empty<(string, string, bool)>();
-            SetStatus($"已复制 {picks.Length} 项");
+            SetStatus(Loc.T($"已复制 {picks.Length} 项"));
             return;
         }
 
         var paths = SelectedLocalPaths();
         if (paths.Length == 0)
         {
-            SetStatus("先选中要复制的文件");
+            SetStatus(Loc.T("先选中要复制的文件"));
             return;
         }
 
@@ -294,7 +294,7 @@ public sealed partial class SessionFilePane
             .Select(p => (p, System.IO.Path.GetFileName(p), Directory.Exists(p)))
             .ToArray();
         _clipRemote = Array.Empty<RemoteDragPayload>();
-        SetStatus($"已复制 {paths.Length} 项");
+        SetStatus(Loc.T($"已复制 {paths.Length} 项"));
     }
 
     /// <summary>把选中条目的远端路径抄进系统剪贴板(行内文字选不中,只能从这里取)。</summary>
@@ -303,7 +303,7 @@ public sealed partial class SessionFilePane
         var paths = SelectedRemotePayloads();
         if (paths.Length == 0)
         {
-            SetStatus("先选中要复制的条目");
+            SetStatus(Loc.T("先选中要复制的条目"));
             return;
         }
 
@@ -338,13 +338,13 @@ public sealed partial class SessionFilePane
         {
             if (_clipRemote.Length == 0)
             {
-                SetStatus("剪贴板是空的");
+                SetStatus(Loc.T("剪贴板是空的"));
                 return;
             }
 
             if (_lastSide == PaneSide.Remote)
             {
-                SetStatus("同栏粘贴没有意义 —— 换到左边那一栏再粘");
+                SetStatus(Loc.T("同栏粘贴没有意义 —— 换到左边那一栏再粘"));
                 return;
             }
 
@@ -354,13 +354,13 @@ public sealed partial class SessionFilePane
 
         if (_clipLocal.Length == 0)
         {
-            SetStatus("剪贴板是空的");
+            SetStatus(Loc.T("剪贴板是空的"));
             return;
         }
 
         if (_lastSide == PaneSide.Local)
         {
-            SetStatus("同栏粘贴没有意义 —— 换到右边那一栏再粘");
+            SetStatus(Loc.T("同栏粘贴没有意义 —— 换到右边那一栏再粘"));
             return;
         }
 
@@ -379,19 +379,19 @@ public sealed partial class SessionFilePane
         var context = CurrentContext;
         if (context is null)
         {
-            SetStatus("还没连上远端");
+            SetStatus(Loc.T("还没连上远端"));
             return;
         }
 
         var picks = SelectedRemotePayloads();
         if (picks.Length == 0)
         {
-            SetStatus("先选中要删的条目");
+            SetStatus(Loc.T("先选中要删的条目"));
             return;
         }
 
-        var what = picks.Length == 1 ? $"「{picks[0].Name}」" : $"这 {picks.Length} 项";
-        if (Owner is { } owner && !await ConfirmDialog.AskAsync(owner, "删除", $"删除远端{what}?"))
+        var what = picks.Length == 1 ? Loc.T($"「{picks[0].Name}」") : Loc.T($"这 {picks.Length} 项");
+        if (Owner is { } owner && !await ConfirmDialog.AskAsync(owner, Loc.T("删除"), Loc.T($"删除远端{what}?")))
             return;
 
         var failed = 0;
@@ -419,8 +419,8 @@ public sealed partial class SessionFilePane
         }
 
         SetStatus(failed == 0
-            ? $"已删除 {picks.Length} 项"
-            : $"删了 {picks.Length - failed} 项,{failed} 项失败(目录非空或有权限限制)");
+            ? Loc.T($"已删除 {picks.Length} 项")
+            : Loc.T($"删了 {picks.Length - failed} 项,{failed} 项失败(目录非空或有权限限制)"));
 
         await ReloadRemoteAsync();
     }
@@ -434,13 +434,13 @@ public sealed partial class SessionFilePane
         if (Owner is not { } owner)
             return;
 
-        var name = await PromptDialog.AskAsync(owner, "重命名", $"重命名「{entry.Name}」为:", entry.Name, "重命名");
+        var name = await PromptDialog.AskAsync(owner, Loc.T("重命名"), Loc.T($"重命名「{entry.Name}」为:"), entry.Name, Loc.T("重命名"));
         if (name is null || name == entry.Name)
             return;
 
         if (name.Contains('/') || name is "." or "..")
         {
-            SetStatus("名字里不能带 /,也不能是 . 或 ..");
+            SetStatus(Loc.T("名字里不能带 /,也不能是 . 或 .."));
             return;
         }
 
@@ -450,7 +450,7 @@ public sealed partial class SessionFilePane
             await Task.Run(() => context.Client.Rename(entry.FullPath, target, context.Token), context.Token);
             if (!IsCurrent(context))
                 return;
-            SetStatus($"已重命名为 {name}");
+            SetStatus(Loc.T($"已重命名为 {name}"));
             await ReloadRemoteAsync(context);
         }
         catch (Exception ex)
@@ -458,7 +458,7 @@ public sealed partial class SessionFilePane
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"重命名失败:{ex.Message}");
+                SetStatus(Loc.T($"重命名失败:{ex.Message}"));
         }
     }
 
@@ -476,7 +476,7 @@ public sealed partial class SessionFilePane
         var context = CurrentContext;
         if (context is null)
         {
-            SetStatus("还没连上远端");
+            SetStatus(Loc.T("还没连上远端"));
             return;
         }
 
@@ -500,7 +500,7 @@ public sealed partial class SessionFilePane
             if (ex is OperationCanceledException && context.Token.IsCancellationRequested)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"上传失败:{ex.Message}");
+                SetStatus(Loc.T($"上传失败:{ex.Message}"));
         }
     }
 
@@ -509,7 +509,7 @@ public sealed partial class SessionFilePane
     {
         if (!IsCurrent(context))
             return false;
-        ShowJobStatus($"正在上传目录 {System.IO.Path.GetFileName(localDir)}…");
+        ShowJobStatus(Loc.T($"正在上传目录 {System.IO.Path.GetFileName(localDir)}…"));
 
         try
         {
@@ -529,7 +529,7 @@ public sealed partial class SessionFilePane
             else
                 AppLog.Write($"建远端目录失败: {remoteDir} {ex.Message}");
             if (IsCurrent(context))
-                SetStatus($"上传目录失败:{ex.Message}");
+                SetStatus(Loc.T($"上传目录失败:{ex.Message}"));
             return false;
         }
 
@@ -559,7 +559,7 @@ public sealed partial class SessionFilePane
             else
                 AppLog.Write($"递归上传失败: {localDir} {ex.Message}");
             if (IsCurrent(context))
-                SetStatus($"递归上传失败:{ex.Message}");
+                SetStatus(Loc.T($"递归上传失败:{ex.Message}"));
             return false;
         }
     }
@@ -603,16 +603,16 @@ public sealed partial class SessionFilePane
             SafePath.EnsureLocalSourceFile(localPath);
             var name = System.IO.Path.GetFileName(localPath);
             var size = new FileInfo(localPath).Length;
-            ShowJobStatus($"正在上传 {name}…");
+            ShowJobStatus(Loc.T($"正在上传 {name}…"));
 
-            journal = TransferJournal.Start($"↑ {name}", "上传", size);
+            journal = TransferJournal.Start($"↑ {name}", Loc.T("上传"), size);
 
             await Task.Run(() => context.Client.Upload(localPath, remotePath,
                 done => ReportProgress(journal, done, size), token, resume: true, overwrite: true,
                 checkpointChanged: ticket => TransferJournal.BindTicket(journal, ticket.Id)), token);
             TransferJournal.Finish(journal, ok: true);
             if (IsCurrent(context))
-                ShowJobStatus($"已上传 {name}");
+                ShowJobStatus(Loc.T($"已上传 {name}"));
             return true;
         }
         catch (Exception ex)
@@ -624,7 +624,7 @@ public sealed partial class SessionFilePane
             if (ex is OperationCanceledException && context.Token.IsCancellationRequested)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"上传失败:{ex.Message}");
+                SetStatus(Loc.T($"上传失败:{ex.Message}"));
             return false;
         }
     }
@@ -641,7 +641,7 @@ public sealed partial class SessionFilePane
         var context = CurrentContext;
         if (context is null)
         {
-            SetStatus("还没连上远端");
+            SetStatus(Loc.T("还没连上远端"));
             return false;
         }
 
@@ -657,7 +657,7 @@ public sealed partial class SessionFilePane
             if (ex is OperationCanceledException && context.Token.IsCancellationRequested)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"下载失败:{ex.Message}");
+                SetStatus(Loc.T($"下载失败:{ex.Message}"));
             return false;
         }
     }
@@ -667,7 +667,7 @@ public sealed partial class SessionFilePane
     {
         if (!IsCurrent(context))
             return false;
-        ShowJobStatus($"正在下载目录 {System.IO.Path.GetFileName(remoteDir)}…");
+        ShowJobStatus(Loc.T($"正在下载目录 {System.IO.Path.GetFileName(remoteDir)}…"));
 
         try
         {
@@ -682,7 +682,7 @@ public sealed partial class SessionFilePane
             if (ex is OperationCanceledException && context.Token.IsCancellationRequested)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"建本机目录失败:{ex.Message}");
+                SetStatus(Loc.T($"建本机目录失败:{ex.Message}"));
             return false;
         }
 
@@ -696,7 +696,7 @@ public sealed partial class SessionFilePane
             if (ex is OperationCanceledException && context.Token.IsCancellationRequested)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"读远端目录失败:{ex.Message}");
+                SetStatus(Loc.T($"读远端目录失败:{ex.Message}"));
             return false;
         }
 
@@ -727,7 +727,7 @@ public sealed partial class SessionFilePane
                 if (ex is OperationCanceledException && context.Token.IsCancellationRequested)
                     DisconnectIfCurrent(context);
                 if (IsCurrent(context))
-                    SetStatus($"递归下载失败:{ex.Message}");
+                    SetStatus(Loc.T($"递归下载失败:{ex.Message}"));
                 return false;
             }
         }
@@ -744,9 +744,9 @@ public sealed partial class SessionFilePane
         if (!IsCurrent(context))
             return false;
         var name = System.IO.Path.GetFileName(localPath);
-        ShowJobStatus($"正在下载 {name}…");
+        ShowJobStatus(Loc.T($"正在下载 {name}…"));
 
-        var journal = TransferJournal.Start($"↓ {remotePath}", "下载", size);
+        var journal = TransferJournal.Start($"↓ {remotePath}", Loc.T("下载"), size);
 
         try
         {
@@ -756,7 +756,7 @@ public sealed partial class SessionFilePane
                 checkpointChanged: ticket => TransferJournal.BindTicket(journal, ticket.Id)), token);
             TransferJournal.Finish(journal, ok: true);
             if (IsCurrent(context))
-                ShowJobStatus($"已下载 {name}");
+                ShowJobStatus(Loc.T($"已下载 {name}"));
             return true;
         }
         catch (Exception ex)
@@ -765,7 +765,7 @@ public sealed partial class SessionFilePane
             if (ex is OperationCanceledException && context.Token.IsCancellationRequested)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"下载失败:{ex.Message}");
+                SetStatus(Loc.T($"下载失败:{ex.Message}"));
             return false;
         }
     }
@@ -776,14 +776,14 @@ public sealed partial class SessionFilePane
     {
         if (CurrentContext is null)
         {
-            SetStatus("还没连上远端");
+            SetStatus(Loc.T("还没连上远端"));
             return;
         }
 
         var paths = SelectedLocalPaths();
         if (paths.Length == 0)
         {
-            SetStatus("先在左边选文件(Ctrl/Shift 可多选)");
+            SetStatus(Loc.T("先在左边选文件(Ctrl/Shift 可多选)"));
             return;
         }
 
@@ -794,14 +794,14 @@ public sealed partial class SessionFilePane
     {
         if (CurrentContext is null)
         {
-            SetStatus("还没连上远端");
+            SetStatus(Loc.T("还没连上远端"));
             return;
         }
 
         var picks = SelectedRemotePayloads();
         if (picks.Length == 0)
         {
-            SetStatus("先在右边选条目(Ctrl/Shift 可多选)");
+            SetStatus(Loc.T("先在右边选条目(Ctrl/Shift 可多选)"));
             return;
         }
 

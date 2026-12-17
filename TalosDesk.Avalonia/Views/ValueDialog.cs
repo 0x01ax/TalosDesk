@@ -24,10 +24,12 @@ internal static class ValueDialog
         string title,
         string caption,
         IReadOnlyList<ValueField> fields,
-        string confirmText = "确定")
+        string? confirmText = null)
     {
         if (owner is null)
             return null;
+
+        var confirmLabel = confirmText ?? Loc.T("确定");
 
         var window = new Window
         {
@@ -107,7 +109,7 @@ internal static class ValueDialog
         var cancel = new Button
         {
             Classes = { "dialog" },
-            Content = "取消",
+            Content = Loc.T("取消"),
             Margin = new Thickness(0, 0, 6, 0),
         };
         cancel.Click += (_, _) => window.Close(false);
@@ -116,9 +118,9 @@ internal static class ValueDialog
         var confirm = new Button
         {
             Classes = { "primary" },
-            Content = confirmText,
+            Content = confirmLabel,
         };
-        AutomationProperties.SetName(confirm, confirmText);
+        AutomationProperties.SetName(confirm, confirmLabel);
         confirm.Click += (_, _) => window.Close(true);
         buttons.Children.Add(confirm);
 
@@ -155,6 +157,6 @@ internal static class ValueDialog
 
     /// <summary>只有一句说明、两个按钮的确认框。危险动作把 confirmText 写成动词(删除/禁用)。</summary>
     public static async Task<bool> ConfirmAsync(Window? owner, string title, string message,
-        string confirmText = "确定") =>
+        string? confirmText = null) =>
         await TryAskAsync(owner, title, message, Array.Empty<ValueField>(), confirmText) is not null;
 }

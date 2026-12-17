@@ -37,68 +37,68 @@ public partial class MainWindow
 
         var currentTheme = ThemeController.Current?.Id ?? AppPreferences.Instance.Theme;
         var themeEntries = ThemePalette.All
-            .Select(p => new MenuEntry($"主题: {p.Name}", IsCheckable: true, IsChecked: p.Id == currentTheme,
+            .Select(p => new MenuEntry(Loc.T("主题: ") + Loc.T(p.Name), IsCheckable: true, IsChecked: p.Id == currentTheme,
                 Action: () => SwitchTheme(p.Id)))
             .ToArray();
 
         var menus = new List<TopMenu>
         {
-            new("文件", new MenuEntry[]
+            new(Loc.T("文件"), new MenuEntry[]
             {
-                new("新建主机…", Action: NewHost),
-                new("导入主机…", Action: ImportHosts),
+                new(Loc.T("新建主机…"), Action: NewHost),
+                new(Loc.T("导入主机…"), Action: ImportHosts),
                 new(""),
-                new("分离当前会话到独立窗口", Action: DetachActiveTab),
-                new("关闭当前标签", Action: CloseActiveTab),
+                new(Loc.T("分离当前会话到独立窗口"), Action: DetachActiveTab),
+                new(Loc.T("关闭当前标签"), Action: CloseActiveTab),
                 new(""),
-                new("退出", Action: Quit),
+                new(Loc.T("退出"), Action: Quit),
             }),
-            new("编辑", new MenuEntry[]
+            new(Loc.T("编辑"), new MenuEntry[]
             {
-                new("复制", Hint: "Ctrl+Shift+C", Action: CopyFromTerminal),
-                new("粘贴", Hint: "Ctrl+Shift+V", Action: PasteToTerminal),
+                new(Loc.T("复制"), Hint: "Ctrl+Shift+C", Action: CopyFromTerminal),
+                new(Loc.T("粘贴"), Hint: "Ctrl+Shift+V", Action: PasteToTerminal),
                 new(""),
-                new("在终端里查找", Hint: "Ctrl+F", Action: FindInTerminal),
+                new(Loc.T("在终端里查找"), Hint: "Ctrl+F", Action: FindInTerminal),
             }),
-            new("查看", new MenuEntry[]
+            new(Loc.T("查看"), new MenuEntry[]
             {
-                new("收起/展开左栏", Action: ToggleLeftColumn),
+                new(Loc.T("收起/展开左栏"), Action: ToggleLeftColumn),
                 new(""),
-                new("显示菜单栏", IsCheckable: true, IsChecked: _menuBarVisible, Action: ToggleMenuBar),
-                new("显示工具栏", IsCheckable: true, IsChecked: _toolBarVisible, Action: ToggleToolBar),
+                new(Loc.T("显示菜单栏"), IsCheckable: true, IsChecked: _menuBarVisible, Action: ToggleMenuBar),
+                new(Loc.T("显示工具栏"), IsCheckable: true, IsChecked: _toolBarVisible, Action: ToggleToolBar),
                 new(""),
             }.Concat(themeEntries).ToArray()),
-            new("工具", ToolCatalog.All
-                .Select(t => new MenuEntry(t.Label, Action: () => ShowTool(t.Kind)))
-                .Append(new MenuEntry("知识库…", Action: OpenKnowledgeWindow))
+            new(Loc.T("工具"), ToolCatalog.All
+                .Select(t => new MenuEntry(t.DisplayLabel, Action: () => ShowTool(t.Kind)))
+                .Append(new MenuEntry(Loc.T("知识库…"), Action: OpenKnowledgeWindow))
                 .ToArray()),
-            new("标签页", new MenuEntry[]
+            new(Loc.T("标签页"), new MenuEntry[]
             {
-                new("下一个标签", Hint: "Ctrl+Tab", Action: () => CycleTab(1)),
-                new("上一个标签", Hint: "Ctrl+Shift+Tab", Action: () => CycleTab(-1)),
-                new("重新连接断开的会话", Hint: "Ctrl+Shift+R", Action: ReconnectActivePane),
+                new(Loc.T("下一个标签"), Hint: "Ctrl+Tab", Action: () => CycleTab(1)),
+                new(Loc.T("上一个标签"), Hint: "Ctrl+Shift+Tab", Action: () => CycleTab(-1)),
+                new(Loc.T("重新连接断开的会话"), Hint: "Ctrl+Shift+R", Action: ReconnectActivePane),
                 new(""),
-                new("左右分屏", Hint: "Alt+Shift+D", Action: () => SplitWorkspace(GroupDirection.Horizontal)),
-                new("上下分屏", Hint: "Alt+Shift+V", Action: OnSplitVertical),
-                new("关闭分屏", Hint: "Alt+Shift+W", Action: CloseActiveGroup),
+                new(Loc.T("左右分屏"), Hint: "Alt+Shift+D", Action: () => SplitWorkspace(GroupDirection.Horizontal)),
+                new(Loc.T("上下分屏"), Hint: "Alt+Shift+V", Action: OnSplitVertical),
+                new(Loc.T("关闭分屏"), Hint: "Alt+Shift+W", Action: CloseActiveGroup),
                 new(""),
-                new("关闭当前标签", Action: CloseActiveTab),
-                new("关闭其他标签", Action: CloseOtherTabs),
-                new("关闭全部标签", Action: CloseAllTabsInWindow),
+                new(Loc.T("关闭当前标签"), Action: CloseActiveTab),
+                new(Loc.T("关闭其他标签"), Action: CloseOtherTabs),
+                new(Loc.T("关闭全部标签"), Action: CloseAllTabsInWindow),
             }),
-            new("窗口", new MenuEntry[]
+            new(Loc.T("窗口"), new MenuEntry[]
             {
-                new("最小化", Action: () => WindowState = WindowState.Minimized),
-                new("最大化 / 还原", Action: ToggleMaximize),
+                new(Loc.T("最小化"), Action: () => WindowState = WindowState.Minimized),
+                new(Loc.T("最大化 / 还原"), Action: ToggleMaximize),
                 new(""),
-                new("收回当前会话到主窗口", Action: ReattachActiveTab),
-                new("小塔", IsCheckable: true, IsChecked: _agentOpen || _agentWindow is not null, Action: ToggleAgent),
+                new(Loc.T("收回当前会话到主窗口"), Action: ReattachActiveTab),
+                new(Loc.T("小塔"), IsCheckable: true, IsChecked: _agentOpen || _agentWindow is not null, Action: ToggleAgent),
             }),
-            new("帮助", new MenuEntry[]
+            new(Loc.T("帮助"), new MenuEntry[]
             {
-                new("快捷键一览", Action: ShowShortcutsDialog),
+                new(Loc.T("快捷键一览"), Action: ShowShortcutsDialog),
                 new(""),
-                new("关于 TalosDesk", Action: ShowAboutDialog),
+                new(Loc.T("关于 TalosDesk"), Action: ShowAboutDialog),
             }),
         };
 

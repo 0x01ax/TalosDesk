@@ -31,7 +31,7 @@ public sealed partial class SftpView
 
         public string Title { get; }
         public Action? Retry { get; }
-        public string StateText { get; set; } = "进行中";
+        public string StateText { get; set; } = Loc.T("进行中");
         public bool Ok { get; set; } = true;
         public bool Finished { get; set; }
 
@@ -65,7 +65,7 @@ public sealed partial class SftpView
         var retry = new Button
         {
             Classes = { "outline" },
-            Content = "续传",
+            Content = Loc.T("续传"),
             FontSize = 11,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
             Padding = new Thickness(8, 2, 8, 2),
@@ -75,7 +75,7 @@ public sealed partial class SftpView
         };
         retry.Click += (_, _) =>
         {
-            item.StateText = "进行中";
+            item.StateText = Loc.T("进行中");
             item.Finished = false;
             item.Ok = true;
             ApplyTransferState(item);
@@ -178,14 +178,14 @@ public sealed partial class SftpView
     {
         if (CurrentContext is null)
         {
-            SetStatus("先连一台主机");
+            SetStatus(Loc.T("先连一台主机"));
             return;
         }
 
         var picks = _localItems.Where(t => _localSelection.Contains(t.Row)).ToList();
         if (picks.Count == 0)
         {
-            SetStatus("先在左边选文件或目录(Ctrl/Shift 可多选)");
+            SetStatus(Loc.T("先在左边选文件或目录(Ctrl/Shift 可多选)"));
             return;
         }
 
@@ -198,14 +198,14 @@ public sealed partial class SftpView
         var context = CurrentContext;
         if (context is null)
         {
-            SetStatus("先连一台主机");
+            SetStatus(Loc.T("先连一台主机"));
             return;
         }
 
         var picks = _remoteItems.Where(t => _remoteSelection.Contains(t.Row)).Select(t => t.Entry).ToList();
         if (picks.Count == 0)
         {
-            SetStatus("先在右边选文件或目录(Ctrl/Shift 可多选)");
+            SetStatus(Loc.T("先在右边选文件或目录(Ctrl/Shift 可多选)"));
             return;
         }
 
@@ -237,7 +237,7 @@ public sealed partial class SftpView
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"下载失败:{ex.Message}");
+                SetStatus(Loc.T($"下载失败:{ex.Message}"));
         }
     }
 
@@ -249,7 +249,7 @@ public sealed partial class SftpView
         var context = CurrentContext;
         if (context is null)
         {
-            SetStatus("先连一台主机");
+            SetStatus(Loc.T("先连一台主机"));
             return;
         }
 
@@ -277,7 +277,7 @@ public sealed partial class SftpView
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"上传失败:{ex.Message}");
+                SetStatus(Loc.T($"上传失败:{ex.Message}"));
             return;
         }
 
@@ -289,7 +289,7 @@ public sealed partial class SftpView
     {
         if (!IsCurrent(context))
             return false;
-        SetStatus($"正在上传目录 {System.IO.Path.GetFileName(localDir)}…");
+        SetStatus(Loc.T($"正在上传目录 {System.IO.Path.GetFileName(localDir)}…"));
 
         try
         {
@@ -309,7 +309,7 @@ public sealed partial class SftpView
             else
                 AppLog.Write($"建远端目录失败: {remoteDir} {ex.Message}");
             if (IsCurrent(context))
-                SetStatus($"上传目录失败:{ex.Message}");
+                SetStatus(Loc.T($"上传目录失败:{ex.Message}"));
             return false;
         }
 
@@ -336,7 +336,7 @@ public sealed partial class SftpView
             else
                 AppLog.Write($"递归上传失败: {localDir} {ex.Message}");
             if (IsCurrent(context))
-                SetStatus($"递归上传失败:{ex.Message}");
+                SetStatus(Loc.T($"递归上传失败:{ex.Message}"));
             return false;
         }
     }
@@ -356,7 +356,7 @@ public sealed partial class SftpView
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"上传失败:{ex.Message}");
+                SetStatus(Loc.T($"上传失败:{ex.Message}"));
             return false;
         }
     }
@@ -369,7 +369,7 @@ public sealed partial class SftpView
         var context = CurrentContext;
         if (context is null)
         {
-            SetStatus("先连一台主机");
+            SetStatus(Loc.T("先连一台主机"));
             return false;
         }
 
@@ -388,7 +388,7 @@ public sealed partial class SftpView
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"下载失败:{ex.Message}");
+                SetStatus(Loc.T($"下载失败:{ex.Message}"));
             return false;
         }
     }
@@ -397,7 +397,7 @@ public sealed partial class SftpView
     {
         if (!IsCurrent(context))
             return false;
-        SetStatus($"正在下载目录 {System.IO.Path.GetFileName(remoteDir)}…");
+        SetStatus(Loc.T($"正在下载目录 {System.IO.Path.GetFileName(remoteDir)}…"));
 
         try
         {
@@ -412,7 +412,7 @@ public sealed partial class SftpView
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"建本机目录失败:{ex.Message}");
+                SetStatus(Loc.T($"建本机目录失败:{ex.Message}"));
             return false;
         }
 
@@ -426,7 +426,7 @@ public sealed partial class SftpView
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"读远端目录失败:{ex.Message}");
+                SetStatus(Loc.T($"读远端目录失败:{ex.Message}"));
             return false;
         }
 
@@ -457,7 +457,7 @@ public sealed partial class SftpView
                 if (ex is OperationCanceledException)
                     DisconnectIfCurrent(context);
                 if (IsCurrent(context))
-                    SetStatus($"递归下载失败:{ex.Message}");
+                    SetStatus(Loc.T($"递归下载失败:{ex.Message}"));
                 return false;
             }
         }
@@ -486,14 +486,16 @@ public sealed partial class SftpView
         {
             if (!IsCurrent(context))
             {
-                SetStatus("连接已变化,请重新选择文件后续传");
+                SetStatus(Loc.T("连接已变化,请重新选择文件后续传"));
                 return;
             }
             _ = RunTransferAsync(context, upload, localPath, remotePath, size, resume: true);
         });
-        SetStatus($"正在{(upload ? "上传" : "下载")} {name}{(resume ? "(续传)" : "")}");
+        SetStatus(upload
+            ? (resume ? Loc.T($"正在上传(续传) {name}") : Loc.T($"正在上传 {name}"))
+            : (resume ? Loc.T($"正在下载(续传) {name}") : Loc.T($"正在下载 {name}")));
 
-        // 全局流水也记一笔。
+        // 全局流水也记一笔;方向保留内部中文值,显示侧再翻。
         var journal = TransferJournal.Start(title, upload ? "上传" : "下载", size);
 
         try
@@ -516,20 +518,20 @@ public sealed partial class SftpView
                         resume, overwrite: true, localRoot: _localPath, checkpointChanged: Checkpoint);
             }, context.Token);
 
-            FinishTransfer(view, "完成", ok: true);
+            FinishTransfer(view, Loc.T("完成"), ok: true);
             TransferJournal.Finish(journal, ok: true);
             if (IsCurrent(context))
-                SetStatus($"已{(upload ? "上传" : "下载")} {name}");
+                SetStatus(upload ? Loc.T($"已上传 {name}") : Loc.T($"已下载 {name}"));
             return true;
         }
         catch (Exception ex)
         {
-            FinishTransfer(view, ex is OperationCanceledException ? "已取消" : $"失败: {ex.Message}", ok: false);
+            FinishTransfer(view, ex is OperationCanceledException ? Loc.T("已取消") : Loc.T($"失败: {ex.Message}"), ok: false);
             TransferJournal.Finish(journal, ok: false, ex.Message);
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"{(upload ? "上传" : "下载")}失败:{ex.Message}");
+                SetStatus(upload ? Loc.T($"上传失败:{ex.Message}") : Loc.T($"下载失败:{ex.Message}"));
             return false;
         }
     }

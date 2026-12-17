@@ -21,27 +21,27 @@ public partial class MainWindow
         ToolBarHost.Children.Clear();
 
         // 左栏开关常驻工具栏:整栏收起后,这是唯一的展开入口。
-        _leftPaneToggle = AddToolButton("IconSidebar", "左栏", ToggleLeftColumn);
+        _leftPaneToggle = AddToolButton("IconSidebar", Loc.T("左栏"), ToggleLeftColumn);
         AddToolSeparator();
 
-        AddToolButton("IconLink", "连接", ConnectManual, dropdown: true);
-        AddToolButton("IconPlus", "新建主机", NewHost);
+        AddToolButton("IconLink", Loc.T("连接"), ConnectManual, dropdown: true);
+        AddToolButton("IconPlus", Loc.T("新建主机"), NewHost);
 
         AddToolSeparator();
 
-        AddToolButton("IconUnlink", "断开", DisconnectActiveTab);
-        AddToolButton("IconSplitH", "左右分屏", () => SplitWorkspace(GroupDirection.Horizontal));
-        AddToolButton("IconSplitV", "上下分屏", OnSplitVertical);
+        AddToolButton("IconUnlink", Loc.T("断开"), DisconnectActiveTab);
+        AddToolButton("IconSplitH", Loc.T("左右分屏"), () => SplitWorkspace(GroupDirection.Horizontal));
+        AddToolButton("IconSplitV", Loc.T("上下分屏"), OnSplitVertical);
 
         _remoteKeysButton = AddRemoteKeysButton();
         RefreshRemoteKeysButton();
 
         AddToolSeparator();
 
-        _sftpButton = AddToolButton("IconSftp", "文件传输", () => ShowTool(ToolKind.Sftp));
-        AddToolButton("IconFolder", "会话文件面板", ToggleActiveFilePane);
-        _agentToolButton = AddToolButton("IconAgent", "小塔", ToggleAgent);
-        AddToolButton("IconSliders", "设置", OpenSettingsDialog);
+        _sftpButton = AddToolButton("IconSftp", Loc.T("文件传输"), () => ShowTool(ToolKind.Sftp));
+        AddToolButton("IconFolder", Loc.T("会话文件面板"), ToggleActiveFilePane);
+        _agentToolButton = AddToolButton("IconAgent", Loc.T("小塔"), ToggleAgent);
+        AddToolButton("IconSliders", Loc.T("设置"), OpenSettingsDialog);
     }
 
     /// <summary>
@@ -125,7 +125,7 @@ public partial class MainWindow
             Classes = { "toolbarIcon" },
             Width = 28,
         };
-        ToolTip.SetTip(button, "远程按键");
+        ToolTip.SetTip(button, Loc.T("远程按键"));
 
         var keyboard = MakeToolIcon(button, "IconCad", 11);
 

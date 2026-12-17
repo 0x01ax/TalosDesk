@@ -1,9 +1,9 @@
-<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctrl="clr-namespace:TalosDesk.Controls"
         x:Class="TalosDesk.Views.ForwardDialog"
         x:CompileBindings="False"
-        Title="端口转发"
+        Title="{loc:T '端口转发'}"
         Width="452"
         SizeToContent="Height"
         CanResize="False"
@@ -25,22 +25,22 @@
     <ctrl:ChromeBar Grid.Row="0" ShowMaximize="False" />
 
     <StackPanel Grid.Row="1" Margin="20,18,20,16">
-      <TextBlock Text="名称" Foreground="{DynamicResource TextDimBrush}"
+      <TextBlock Text="{loc:T '名称'}" Foreground="{DynamicResource TextDimBrush}"
                  FontSize="10.5" Margin="0,0,0,6" />
       <TextBox x:Name="NameBox" Classes="field" />
 
-      <TextBlock Text="经由设备" Foreground="{DynamicResource TextDimBrush}"
+      <TextBlock Text="{loc:T '经由设备'}" Foreground="{DynamicResource TextDimBrush}"
                  FontSize="10.5" Margin="0,14,0,6" />
       <Button x:Name="DeviceButton" Classes="outline" Height="26"
               HorizontalContentAlignment="Left" HorizontalAlignment="Stretch"
-              Click="OnPickDevice" Content="选择设备" />
+              Click="OnPickDevice" Content="{loc:T '选择设备'}" />
 
-      <TextBlock Text="方向" Foreground="{DynamicResource TextDimBrush}"
+      <TextBlock Text="{loc:T '方向'}" Foreground="{DynamicResource TextDimBrush}"
                  FontSize="10.5" Margin="0,14,0,6" />
       <StackPanel Orientation="Horizontal">
-        <Button x:Name="LocalButton" Classes="viewTab" Content="-L 本地转发"
+        <Button x:Name="LocalButton" Classes="viewTab" Content="{loc:T '-L 本地转发'}"
                 Click="OnPickLocal" Tag="active" />
-        <Button x:Name="RemoteButton" Classes="viewTab" Content="-R 远端转发"
+        <Button x:Name="RemoteButton" Classes="viewTab" Content="{loc:T '-R 远端转发'}"
                 Click="OnPickRemote" Margin="4,0,0,0" />
       </StackPanel>
 
@@ -51,13 +51,13 @@
         </Grid.ColumnDefinitions>
 
         <StackPanel>
-          <TextBlock x:Name="ListenHostLabel" Text="监听地址" Foreground="{DynamicResource TextDimBrush}"
+          <TextBlock x:Name="ListenHostLabel" Text="{loc:T '监听地址'}" Foreground="{DynamicResource TextDimBrush}"
                      FontSize="10.5" Margin="0,0,0,6" />
           <TextBox x:Name="ListenHostBox" Classes="field" Text="127.0.0.1" />
         </StackPanel>
 
         <StackPanel Grid.Column="1" Margin="10,0,0,0">
-          <TextBlock Text="监听端口" Foreground="{DynamicResource TextDimBrush}"
+          <TextBlock Text="{loc:T '监听端口'}" Foreground="{DynamicResource TextDimBrush}"
                      FontSize="10.5" Margin="0,0,0,6" />
           <TextBox x:Name="ListenPortBox" Classes="field" Text="0" />
         </StackPanel>
@@ -70,13 +70,13 @@
         </Grid.ColumnDefinitions>
 
         <StackPanel>
-          <TextBlock x:Name="TargetHostLabel" Text="目标地址" Foreground="{DynamicResource TextDimBrush}"
+          <TextBlock x:Name="TargetHostLabel" Text="{loc:T '目标地址'}" Foreground="{DynamicResource TextDimBrush}"
                      FontSize="10.5" Margin="0,0,0,6" />
           <TextBox x:Name="TargetHostBox" Classes="field" Text="127.0.0.1" />
         </StackPanel>
 
         <StackPanel Grid.Column="1" Margin="10,0,0,0">
-          <TextBlock Text="目标端口" Foreground="{DynamicResource TextDimBrush}"
+          <TextBlock Text="{loc:T '目标端口'}" Foreground="{DynamicResource TextDimBrush}"
                      FontSize="10.5" Margin="0,0,0,6" />
           <TextBox x:Name="TargetPortBox" Classes="field" Text="80" />
         </StackPanel>
@@ -86,8 +86,8 @@
                Margin="0,12,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
-        <Button Classes="dialog" Content="取消" Click="OnCancel" Margin="0,0,6,0" />
-        <Button x:Name="SaveButton" Classes="primary" Content="保存"
+        <Button Classes="dialog" Content="{loc:T '取消'}" Click="OnCancel" Margin="0,0,6,0" />
+        <Button x:Name="SaveButton" Classes="primary" Content="{loc:T '保存'}"
                 IsDefault="True" Click="OnSave" />
       </StackPanel>
     </StackPanel>

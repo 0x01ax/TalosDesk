@@ -54,13 +54,13 @@ public sealed partial class SftpView
             info = new DirectoryInfo(_localPath);
             if (!info.Exists)
             {
-                AddEmptyRow(_localList, "这个目录已经不在了");
+                AddEmptyRow(_localList, Loc.T("这个目录已经不在了"));
                 return;
             }
         }
         catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
         {
-            AddEmptyRow(_localList, $"打不开: {ex.Message}");
+            AddEmptyRow(_localList, Loc.T($"打不开: {ex.Message}"));
             return;
         }
 
@@ -78,7 +78,7 @@ public sealed partial class SftpView
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            AddEmptyRow(_localList, $"读不下去: {ex.Message}");
+            AddEmptyRow(_localList, Loc.T($"读不下去: {ex.Message}"));
         }
 
         AddLocalChunk(specs, 0, gen, Stopwatch.StartNew());
@@ -143,8 +143,8 @@ public sealed partial class SftpView
         if (!up)
             AttachRowMenu(row, () => new (string Text, Action? Action, bool Enabled)[]
             {
-                ("复制路径", () => CopyPathToClipboard(fullPath), true),
-                ("重命名", () => _ = RenameLocalAsync(fullPath, isDirectory), true),
+                (Loc.T("复制路径"), () => CopyPathToClipboard(fullPath), true),
+                (Loc.T("重命名"), () => _ = RenameLocalAsync(fullPath, isDirectory), true),
             });
 
         return row;
@@ -323,7 +323,7 @@ public sealed partial class SftpView
         if (Directory.Exists(typed))
             NavigateLocal(typed);
         else
-            SetStatus($"本机没有这个目录: {typed}");
+            SetStatus(Loc.T($"本机没有这个目录: {typed}"));
 
         e.Handled = true;
     }
@@ -333,7 +333,7 @@ public sealed partial class SftpView
         if (Owner is not { } owner)
             return;
 
-        var name = await PromptDialog.AskAsync(owner, "新建文件夹", $"在 {_localPath} 下新建文件夹:", "", "创建");
+        var name = await PromptDialog.AskAsync(owner, Loc.T("新建文件夹"), Loc.T($"在 {_localPath} 下新建文件夹:"), "", Loc.T("创建"));
         if (name is null)
             return;
 
@@ -343,11 +343,11 @@ public sealed partial class SftpView
             var target = SafePath.CombineLocal(_localPath, name);
             SafePath.EnsureLocalDirectoryTarget(target, _localPath);
             LoadLocal();
-            SetStatus($"已创建 {target}");
+            SetStatus(Loc.T($"已创建 {target}"));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            SetStatus($"新建文件夹失败: {ex.Message}");
+            SetStatus(Loc.T($"新建文件夹失败: {ex.Message}"));
         }
     }
 
@@ -357,7 +357,7 @@ public sealed partial class SftpView
             return;
 
         var current = System.IO.Path.GetFileName(fullPath);
-        var name = await PromptDialog.AskAsync(owner, "重命名", $"重命名「{current}」为:", current, "重命名");
+        var name = await PromptDialog.AskAsync(owner, Loc.T("重命名"), Loc.T($"重命名「{current}」为:"), current, Loc.T("重命名"));
         if (name is null || name == current)
             return;
 
@@ -374,11 +374,11 @@ public sealed partial class SftpView
                 File.Move(fullPath, target);
 
             LoadLocal();
-            SetStatus($"已重命名为 {name}");
+            SetStatus(Loc.T($"已重命名为 {name}"));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            SetStatus($"重命名失败: {ex.Message}");
+            SetStatus(Loc.T($"重命名失败: {ex.Message}"));
         }
     }
 
@@ -411,12 +411,12 @@ public sealed partial class SftpView
             if (ex is OperationCanceledException)
             {
                 DisconnectIfCurrent(context);
-                SetStatus("已取消,当前连接已作废");
+                SetStatus(Loc.T("已取消,当前连接已作废"));
                 return;
             }
 
-            AddEmptyRow(_remoteList, $"列目录失败: {ex.Message}");
-            SetStatus($"列目录失败: {ex.Message}");
+            AddEmptyRow(_remoteList, Loc.T($"列目录失败: {ex.Message}"));
+            SetStatus(Loc.T($"列目录失败: {ex.Message}"));
             return;
         }
 
@@ -427,7 +427,7 @@ public sealed partial class SftpView
             _remoteList.Children.Add(BuildRemoteRow("..", true, "", RemoteParent(path), isParent: true));
 
         AddRemoteChunk(entries, 0, gen, Stopwatch.StartNew());
-        SetStatus($"{path} · {entries.Count} 项");
+        SetStatus(Loc.T($"{path} · {entries.Count} 项"));
     }
 
     private void AddRemoteChunk(IReadOnlyList<SftpEntry> entries, int start, int gen, Stopwatch sw)
@@ -497,14 +497,14 @@ public sealed partial class SftpView
         {
             AttachRowMenu(row, () => new (string Text, Action? Action, bool Enabled)[]
             {
-                ("复制路径", () => CopyPathToClipboard(entry.FullPath), true),
-                ("重命名", () => _ = RenameRemoteAsync(entry), true),
+                (Loc.T("复制路径"), () => CopyPathToClipboard(entry.FullPath), true),
+                (Loc.T("重命名"), () => _ = RenameRemoteAsync(entry), true),
                 // 建在当前目录里,不是建在选中项里面 —— 选中的是文件时后者根本说不通。
-                ("在此新建目录", () => _ = NewRemoteFolderAsync(), true),
-                ("下载到本机",
+                (Loc.T("在此新建目录"), () => _ = NewRemoteFolderAsync(), true),
+                (Loc.T("下载到本机"),
                     () => _ = DownloadRemoteAsync(new RemoteDragPayload(entry.FullPath, entry.Name,
                         entry.IsDirectory, entry.Size)), true),
-                ("删除", () => _ = DeleteEntryAsync(entry), true),
+                (Loc.T("删除"), () => _ = DeleteEntryAsync(entry), true),
             });
         }
 
@@ -529,14 +529,14 @@ public sealed partial class SftpView
         var context = CurrentContext;
         if (context is null)
         {
-            SetStatus("先连一台主机");
+            SetStatus(Loc.T("先连一台主机"));
             return;
         }
 
         if (Owner is not { } owner)
             return;
 
-        var name = await PromptDialog.AskAsync(owner, "新建目录", $"在 {_remotePath} 下新建目录:", "", "创建");
+        var name = await PromptDialog.AskAsync(owner, Loc.T("新建目录"), Loc.T($"在 {_remotePath} 下新建目录:"), "", Loc.T("创建"));
         if (name is null)
             return;
 
@@ -547,7 +547,7 @@ public sealed partial class SftpView
         }
         catch (ArgumentException ex)
         {
-            SetStatus($"目录名不合法: {ex.Message}");
+            SetStatus(Loc.T($"目录名不合法: {ex.Message}"));
             return;
         }
 
@@ -557,7 +557,7 @@ public sealed partial class SftpView
             await Task.Run(() => context.Client.CreateDirectory(target, context.Token), context.Token);
             if (!IsCurrent(context))
                 return;
-            SetStatus($"已创建目录 {target}");
+            SetStatus(Loc.T($"已创建目录 {target}"));
             await ReloadRemoteAsync(context);
         }
         catch (Exception ex)
@@ -565,7 +565,7 @@ public sealed partial class SftpView
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"新建目录失败: {ex.Message}");
+                SetStatus(Loc.T($"新建目录失败: {ex.Message}"));
         }
     }
 
@@ -578,7 +578,7 @@ public sealed partial class SftpView
         if (Owner is not { } owner)
             return;
 
-        var name = await PromptDialog.AskAsync(owner, "重命名", $"重命名「{entry.Name}」为:", entry.Name, "重命名");
+        var name = await PromptDialog.AskAsync(owner, Loc.T("重命名"), Loc.T($"重命名「{entry.Name}」为:"), entry.Name, Loc.T("重命名"));
         if (name is null || name == entry.Name)
             return;
 
@@ -589,7 +589,7 @@ public sealed partial class SftpView
         }
         catch (ArgumentException ex)
         {
-            SetStatus($"名称不合法: {ex.Message}");
+            SetStatus(Loc.T($"名称不合法: {ex.Message}"));
             return;
         }
 
@@ -598,7 +598,7 @@ public sealed partial class SftpView
             await Task.Run(() => context.Client.Rename(entry.FullPath, target, context.Token), context.Token);
             if (!IsCurrent(context))
                 return;
-            SetStatus($"已重命名为 {target}");
+            SetStatus(Loc.T($"已重命名为 {target}"));
             await ReloadRemoteAsync(context);
         }
         catch (Exception ex)
@@ -606,7 +606,7 @@ public sealed partial class SftpView
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"重命名失败: {ex.Message}");
+                SetStatus(Loc.T($"重命名失败: {ex.Message}"));
         }
     }
 
@@ -618,7 +618,7 @@ public sealed partial class SftpView
 
         // 远端没有回收站,删掉就是删掉 —— 先问一句。
         if (Owner is { } owner
-            && !await ConfirmDialog.AskAsync(owner, "删除", $"删除「{entry.Name}」?"))
+            && !await ConfirmDialog.AskAsync(owner, Loc.T("删除"), Loc.T($"删除「{entry.Name}」?")))
             return;
 
         try
@@ -633,7 +633,7 @@ public sealed partial class SftpView
 
             if (!IsCurrent(context))
                 return;
-            SetStatus($"已删除 {entry.Name}");
+            SetStatus(Loc.T($"已删除 {entry.Name}"));
             await ReloadRemoteAsync(context);
         }
         catch (Exception ex)
@@ -641,7 +641,7 @@ public sealed partial class SftpView
             if (ex is OperationCanceledException)
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
-                SetStatus($"删除失败: {ex.Message}");
+                SetStatus(Loc.T($"删除失败: {ex.Message}"));
         }
     }
 

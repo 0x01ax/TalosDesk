@@ -157,7 +157,7 @@ public sealed class SessionTab
                 if (Ssh is not null)
                     RaiseSshDisconnected(p);
                 IsDisconnected = true;
-                DisconnectReason = "连接已断开,可回车或 Ctrl+Shift+R 原地重连";
+                DisconnectReason = Loc.T("连接已断开,可回车或 Ctrl+Shift+R 原地重连");
             }
 
             PaneExited?.Invoke(this, p, code);

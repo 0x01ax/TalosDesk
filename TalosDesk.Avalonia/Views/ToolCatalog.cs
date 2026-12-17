@@ -20,7 +20,11 @@ public sealed record ToolEntry(
     ToolKind Kind,
     VaultSection? Section,
     string Label,
-    string IconKey);
+    string IconKey)
+{
+    /// <summary>当前语言下的展示名(Label 本身是中立原文,静态清单不能提前翻)。</summary>
+    public string DisplayLabel => Loc.T(Label);
+}
 
 /// <summary>
 /// 工具页的单一注册表(对齐 WPF 壳 ToolCatalog)。
@@ -53,9 +57,9 @@ public static class ToolCatalog
 
     /// <summary>状态栏页名(未选页 null 或查不到,都回「工作区」)。</summary>
     public static string PageName(ToolKind? kind) =>
-        kind is { } k ? All.FirstOrDefault(e => e.Kind == k)?.Label ?? "工作区" : "工作区";
+        kind is { } k ? All.FirstOrDefault(e => e.Kind == k)?.DisplayLabel ?? Loc.T("工作区") : Loc.T("工作区");
 
     /// <summary>工作区页面标题(查不到回空串)。</summary>
     public static string SectionTitle(VaultSection section) =>
-        All.FirstOrDefault(e => e.Section == section)?.Label ?? "";
+        All.FirstOrDefault(e => e.Section == section)?.DisplayLabel ?? "";
 }

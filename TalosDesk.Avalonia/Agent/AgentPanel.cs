@@ -82,7 +82,7 @@ internal sealed partial class AgentPanel : UserControl
         """;
 
     /// <summary>没配模型时统一用这一句:三个入口说法一致。</summary>
-    private const string NotConfiguredHint = "尚未配置模型。";
+    private static string NotConfiguredHint => Loc.T("尚未配置模型。");
 
     private const string KnowledgePromptSection = """
 
@@ -320,7 +320,7 @@ internal sealed partial class AgentPanel : UserControl
 
         var title = new TextBlock
         {
-            Text = "小塔",
+            Text = Loc.T("小塔"),
             FontSize = 11,
             FontWeight = FontWeight.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
@@ -342,19 +342,19 @@ internal sealed partial class AgentPanel : UserControl
             Spacing = 4,
         };
 
-        _newChatButton = HeaderButton("IconCompose", "新对话");
+        _newChatButton = HeaderButton("IconCompose", Loc.T("新对话"));
         _newChatButton.Click += (_, _) => OnNewChat();
         buttons.Children.Add(_newChatButton);
 
-        var history = HeaderButton("IconHistory", "历史");
+        var history = HeaderButton("IconHistory", Loc.T("历史"));
         history.Click += (_, _) => OnToggleHistory();
         buttons.Children.Add(history);
 
-        var model = HeaderButton("IconSliders", "模型设置");
+        var model = HeaderButton("IconSliders", Loc.T("模型设置"));
         model.Click += (_, _) => ShowSettingsDialog(modelPage: true);
         buttons.Children.Add(model);
 
-        _detachButton = HeaderButton("IconDetach", "脱离为独立窗口");
+        _detachButton = HeaderButton("IconDetach", Loc.T("脱离为独立窗口"));
         _detachButton.Click += (_, _) => DetachRequested?.Invoke();
         buttons.Children.Add(_detachButton);
 
@@ -465,7 +465,7 @@ internal sealed partial class AgentPanel : UserControl
         var drawerHead = new Grid();
         var title = new TextBlock
         {
-            Text = "对话历史",
+            Text = Loc.T("对话历史"),
             FontSize = 10.5,
             FontWeight = FontWeight.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
@@ -473,7 +473,7 @@ internal sealed partial class AgentPanel : UserControl
         };
         drawerHead.Children.Add(title);
 
-        var close = HeaderButton("IconX", "关闭");
+        var close = HeaderButton("IconX", Loc.T("关闭"));
         close.HorizontalAlignment = HorizontalAlignment.Right;
         close.Click += (_, _) => OnCloseHistory();
         drawerHead.Children.Add(close);
@@ -484,7 +484,7 @@ internal sealed partial class AgentPanel : UserControl
             Classes = { "field" },
             FontSize = 11,
             Margin = new Thickness(0, 8, 0, 8),
-            PlaceholderText = "搜索对话…",
+            PlaceholderText = Loc.T("搜索对话…"),
         };
         _historySearch.TextChanged += (_, _) => OnHistorySearch();
         Grid.SetRow(_historySearch, 1);
@@ -530,7 +530,7 @@ internal sealed partial class AgentPanel : UserControl
             },
         };
 
-        var label = ViewText.Plain("小塔", 10.5, "TextDimBrush", wrap: false);
+        var label = ViewText.Plain(Loc.T("小塔"), 10.5, "TextDimBrush", wrap: false);
         label.FontWeight = FontWeight.SemiBold;
         label.HorizontalAlignment = HorizontalAlignment.Center;
         label.Margin = new Thickness(0, 10, 0, 0);
@@ -583,7 +583,7 @@ internal sealed partial class AgentPanel : UserControl
             MaxHeight = 140,
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
-            PlaceholderText = "给小塔发消息…",
+            PlaceholderText = Loc.T("给小塔发消息…"),
         };
         _input.AddHandler(InputElement.KeyDownEvent, OnInputKeyDown, RoutingStrategies.Tunnel);
         _input.TextChanged += (_, _) => UpdateActionButton();
@@ -610,9 +610,9 @@ internal sealed partial class AgentPanel : UserControl
             Background = ThemeLookup.Brush("Surface2Brush"),
             BorderBrush = ThemeLookup.Brush("LineBrush"),
         };
-        _approvalCombo.Items.Add(new ComboBoxItem { Content = "人工确认", Tag = "manual" });
-        _approvalCombo.Items.Add(new ComboBoxItem { Content = "智能确认", Tag = "smart" });
-        _approvalCombo.Items.Add(new ComboBoxItem { Content = "自动执行", Tag = "auto" });
+        _approvalCombo.Items.Add(new ComboBoxItem { Content = Loc.T("人工确认"), Tag = "manual" });
+        _approvalCombo.Items.Add(new ComboBoxItem { Content = Loc.T("智能确认"), Tag = "smart" });
+        _approvalCombo.Items.Add(new ComboBoxItem { Content = Loc.T("自动执行"), Tag = "auto" });
         _approvalCombo.SelectionChanged += OnApprovalChanged;
         bar.Children.Add(_approvalCombo);
 
@@ -675,15 +675,15 @@ internal sealed partial class AgentPanel : UserControl
             Foreground = ThemeLookup.Brush("TextFaintBrush"),
             Content = _usageLabel,
         };
-        ToolTip.SetTip(_usageButton, "上下文用量");
+        ToolTip.SetTip(_usageButton, Loc.T("上下文用量"));
         _usageButton.Click += (_, _) => OnUsageClick();
         _barRightHost.Children.Add(_usageButton);
 
-        _attachButton = IconButton("附件", "IconAttach");
+        _attachButton = IconButton(Loc.T("附件"), "IconAttach");
         _attachButton.Click += (_, _) => OnAttachClick();
         _barRightHost.Children.Add(_attachButton);
 
-        _optimizeButton = IconButton("优化提示词", "IconWand");
+        _optimizeButton = IconButton(Loc.T("优化提示词"), "IconWand");
         _optimizeButton.Click += (_, _) => OnOptimizePrompt();
         _barRightHost.Children.Add(_optimizeButton);
 
@@ -698,8 +698,8 @@ internal sealed partial class AgentPanel : UserControl
             Foreground = ThemeLookup.Brush("OnAccentBrush"),
         };
         _actionButton.Content = BoundGlyph(_actionButton, "IconSend", 14, 1.6);
-        ToolTip.SetTip(_actionButton, "发送");
-        AutomationProperties.SetName(_actionButton, "发送");
+        ToolTip.SetTip(_actionButton, Loc.T("发送"));
+        AutomationProperties.SetName(_actionButton, Loc.T("发送"));
         _actionButton.Click += (_, _) => OnAction();
         _barRightHost.Children.Add(_actionButton);
         bar.Children.Add(_barRightHost);
@@ -748,7 +748,7 @@ internal sealed partial class AgentPanel : UserControl
         var compact = new Button
         {
             Classes = { "flat" },
-            Content = "压缩当前会话",
+            Content = Loc.T("压缩当前会话"),
             FontSize = 10.5,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
@@ -757,7 +757,7 @@ internal sealed partial class AgentPanel : UserControl
         var newSession = new Button
         {
             Classes = { "flat" },
-            Content = "新建会话",
+            Content = Loc.T("新建会话"),
             FontSize = 10.5,
             Margin = new Thickness(6, 0, 0, 0),
             Foreground = ThemeLookup.Brush("TextDimBrush"),
@@ -861,7 +861,7 @@ internal sealed partial class AgentPanel : UserControl
     {
         var ep = _settings.ActiveEndpoint();
         var configured = _settings.ProviderOf(_settings.ActiveProviderId).Enabled && ep.IsConfigured;
-        var label = configured ? ep.Model : "选择模型";
+        var label = configured ? ep.Model : Loc.T("选择模型");
         _modelPickLabel.Text = label;
         ToolTip.SetTip(_modelPickButton, label);
         RefreshUsageLabel();
@@ -950,7 +950,7 @@ internal sealed partial class AgentPanel : UserControl
         {
             var empty = new TextBlock
             {
-                Text = "还没有启用的厂商。",
+                Text = Loc.T("还没有启用的厂商。"),
                 FontSize = 11,
                 Foreground = ThemeLookup.Brush("TextDimBrush"),
                 Margin = new Thickness(8, 6, 8, 4),
@@ -960,7 +960,7 @@ internal sealed partial class AgentPanel : UserControl
 
         var settingsRow = new TextBlock
         {
-            Text = "配置模型与启用厂商…",
+            Text = Loc.T("配置模型与启用厂商…"),
             FontSize = 10.5,
             Margin = new Thickness(10, 8, 6, 6),
             Foreground = ThemeLookup.Brush("TextDimBrush"),
@@ -1026,7 +1026,7 @@ internal sealed partial class AgentPanel : UserControl
                 Data = ThemeLookup.IconGeometry("IconEye"),
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            ToolTip.SetTip(eye, "视觉");
+            ToolTip.SetTip(eye, Loc.T("视觉"));
             namePanel.Children.Add(eye);
         }
         Grid.SetColumn(namePanel, 0);
@@ -1045,8 +1045,8 @@ internal sealed partial class AgentPanel : UserControl
         };
         edit.Content = BoundGlyph(edit, "IconEdit", 12, 1.25);
         BrightenOnHover(edit);
-        ToolTip.SetTip(edit, "模型参数");
-        AutomationProperties.SetName(edit, "模型参数");
+        ToolTip.SetTip(edit, Loc.T("模型参数"));
+        AutomationProperties.SetName(edit, Loc.T("模型参数"));
         edit.Click += (_, _) => OnEditModelParams(view.Id, view.Name, model);
         Grid.SetColumn(edit, 1);
         grid.Children.Add(edit);
@@ -1095,16 +1095,16 @@ internal sealed partial class AgentPanel : UserControl
 
         var caps = new List<string>();
         if (ModelCapabilities.SupportsVision(view.Id, model))
-            caps.Add("视觉");
+            caps.Add(Loc.T("视觉"));
         if (ModelCapabilities.SupportsThinking(view.Id, format, model))
-            caps.Add("思考");
+            caps.Add(Loc.T("思考"));
 
         var sb = new StringBuilder();
         sb.Append(model).Append('\n');
-        sb.Append("厂商: ").Append(view.Name).Append('\n');
-        sb.Append("上下文窗口: ").Append(ctx is { } c ? c.ToString("N0") : "未设置").Append(" tokens").Append('\n');
-        sb.Append("最大输出: ").Append(maxOut is > 0 ? maxOut.Value.ToString("N0") + " tokens" : "接口默认").Append('\n');
-        sb.Append("能力: ").Append(caps.Count > 0 ? string.Join(" · ", caps) : "纯文本");
+        sb.Append(Loc.T("厂商: ")).Append(view.Name).Append('\n');
+        sb.Append(Loc.T("上下文窗口: ")).Append(ctx is { } c ? c.ToString("N0") : Loc.T("未设置")).Append(" tokens").Append('\n');
+        sb.Append(Loc.T("最大输出: ")).Append(maxOut is > 0 ? maxOut.Value.ToString("N0") + " tokens" : Loc.T("接口默认")).Append('\n');
+        sb.Append(Loc.T("能力: ")).Append(caps.Count > 0 ? string.Join(Loc.T(" · "), caps) : Loc.T("纯文本"));
         return sb.ToString();
     }
 

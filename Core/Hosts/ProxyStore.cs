@@ -63,10 +63,10 @@ public sealed class ProxyRecord
     [JsonIgnore]
     public string KindName => Kind switch
     {
-        ProxyKind.Jump => "跳板机",
+        ProxyKind.Jump => Loc.T("跳板机"),
         ProxyKind.Socks5 => "SOCKS5",
-        ProxyKind.Http => "HTTP 代理",
-        _ => Node?.ProtocolName ?? "隧道节点",
+        ProxyKind.Http => Loc.T("HTTP 代理"),
+        _ => Node?.ProtocolName ?? Loc.T("隧道节点"),
     };
 
     [JsonIgnore]
@@ -93,8 +93,8 @@ public sealed class ProxyRecord
             if (Kind != ProxyKind.Jump)
                 return "";
             if (string.IsNullOrWhiteSpace(DeviceId))
-                return "(还没选跳板设备)";
-            return DeviceStore.Instance.Devices.FirstOrDefault(d => d.Id == DeviceId)?.Name ?? "(跳板设备已删除)";
+                return Loc.T("(还没选跳板设备)");
+            return DeviceStore.Instance.Devices.FirstOrDefault(d => d.Id == DeviceId)?.Name ?? Loc.T("(跳板设备已删除)");
         }
     }
 
@@ -103,8 +103,8 @@ public sealed class ProxyRecord
     public string Endpoint => Kind switch
     {
         ProxyKind.Jump => JumpDeviceName,
-        ProxyKind.Tunnel => Node?.Endpoint ?? "(还没导入节点)",
-        _ => string.IsNullOrWhiteSpace(Host) ? "(还没填地址)" : $"{Host}:{Port}",
+        ProxyKind.Tunnel => Node?.Endpoint ?? Loc.T("(还没导入节点)"),
+        _ => string.IsNullOrWhiteSpace(Host) ? Loc.T("(还没填地址)") : $"{Host}:{Port}",
     };
 
     /// <summary>选代理设置的下拉里显示的那一行。</summary>

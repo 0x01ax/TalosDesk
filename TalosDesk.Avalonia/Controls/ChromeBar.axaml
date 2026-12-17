@@ -1,4 +1,4 @@
-<UserControl xmlns="https://github.com/avaloniaui"
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="TalosDesk.Controls.ChromeBar"
              x:CompileBindings="False"
@@ -33,19 +33,19 @@
 
       <StackPanel Grid.Column="3" Orientation="Horizontal">
         <Button x:Name="MinimizeButton" Classes="caption" Width="46" Height="32"
-                Click="OnMinimize" ToolTip.Tip="最小化">
+                Click="OnMinimize" ToolTip.Tip="{loc:T '最小化'}">
           <Path Classes="glyph" Width="12" Height="12" StrokeThickness="1.25" Fill="Transparent"
                 Stroke="{Binding $parent[Button].Foreground}"
                 Data="{StaticResource IconWinMin}" />
         </Button>
         <Button x:Name="MaximizeButton" Classes="caption" Width="46" Height="32"
-                Click="OnToggleMaximize" ToolTip.Tip="最大化">
+                Click="OnToggleMaximize" ToolTip.Tip="{loc:T '最大化'}">
           <Path x:Name="MaximizeGlyph" Classes="glyph" Width="12" Height="12" StrokeThickness="1.25" Fill="Transparent"
                 Stroke="{Binding $parent[Button].Foreground}"
                 Data="{StaticResource IconWinMax}" />
         </Button>
         <Button x:Name="CloseButton" Classes="caption" Tag="close" Width="46" Height="32"
-                Click="OnClose" ToolTip.Tip="关闭">
+                Click="OnClose" ToolTip.Tip="{loc:T '关闭'}">
           <Path Classes="glyph" Width="12" Height="12" StrokeThickness="1.25" Fill="Transparent"
                 Stroke="{Binding $parent[Button].Foreground}"
                 Data="{StaticResource IconWinClose}" />

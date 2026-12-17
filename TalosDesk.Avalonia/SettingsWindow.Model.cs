@@ -108,7 +108,7 @@ public partial class SettingsWindow
         var custom = view.Custom;
         var entry = EditEntry(view.Id);
 
-        ProviderNote.Text = view.Note;
+        ProviderNote.Text = Loc.T(view.Note);
         EnableCheck.IsChecked = entry.Enabled;
         RemoveCustomButton.IsVisible = custom;
         NamePanel.IsVisible = custom;
@@ -175,13 +175,13 @@ public partial class SettingsWindow
     {
         public string Id => View.Id;
 
-        public override string ToString() => View.Name;
+        public override string ToString() => Loc.T(View.Name);
     }
 
     /// <summary>模型下拉项:小眼睛改成文字尾巴,免得依赖图标字体。</summary>
     private sealed record ModelChoice(string Name, bool Vision)
     {
-        public override string ToString() => Vision ? Name + "   · 可看图" : Name;
+        public override string ToString() => Vision ? Name + Loc.T("   · 可看图") : Name;
     }
 
     /// <summary>
@@ -193,11 +193,11 @@ public partial class SettingsWindow
     {
         var choices = new List<ProxyChoice>
         {
-            new("", includeFollowGlobal ? "跟随全局设置" : "直连(不用代理)"),
+            new("", includeFollowGlobal ? Loc.T("跟随全局设置") : Loc.T("直连(不用代理)")),
         };
 
         if (includeFollowGlobal)
-            choices.Add(new(Settings.DirectProxyId, "不用代理(强制直连)"));
+            choices.Add(new(Settings.DirectProxyId, Loc.T("不用代理(强制直连)")));
 
         foreach (var proxy in ProxyStore.Instance.Proxies
                      .OrderBy(p => p.DisplayName, StringComparer.CurrentCultureIgnoreCase))
@@ -205,7 +205,7 @@ public partial class SettingsWindow
 
         if (currentId.Length > 0 && currentId != Settings.DirectProxyId
             && choices.All(c => c.Id != currentId))
-            choices.Add(new(currentId, "(这条代理设置已被删除)"));
+            choices.Add(new(currentId, Loc.T("(这条代理设置已被删除)")));
 
         return choices;
     }
@@ -302,8 +302,8 @@ public partial class SettingsWindow
         if (!view.Custom)
             return;
 
-        var ok = await Controls.ConfirmDialog.AskAsync(this, "删除厂商",
-            $"删除自定义厂商「{view.Name}」?它的密钥与模型配置会一起移除。");
+        var ok = await Controls.ConfirmDialog.AskAsync(this, Loc.T("删除厂商"),
+            Loc.T($"删除自定义厂商「{view.Name}」?它的密钥与模型配置会一起移除。"));
         if (!ok)
             return;
 
@@ -382,12 +382,12 @@ public partial class SettingsWindow
 
         if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(apiKey))
         {
-            FetchStateText.Text = "先填接口地址与 API Key,再拉模型清单。";
+            FetchStateText.Text = Loc.T("先填接口地址与 API Key,再拉模型清单。");
             return;
         }
 
         FetchModelsButton.IsEnabled = false;
-        FetchStateText.Text = "正在拉模型清单…";
+        FetchStateText.Text = Loc.T("正在拉模型清单…");
 
         // 代理 id 在 UI 线程上先算好:后台任务里不应该再去读正在被编辑的字典。
         var proxyId = ResolveEditingProxy(target);
@@ -405,8 +405,8 @@ public partial class SettingsWindow
                     return;
 
                 FetchStateText.Text = result.Ok
-                    ? $"已从接口拉到 {result.Models.Count} 个模型。"
-                    : result.Error ?? "拉取失败。";
+                    ? Loc.T($"已从接口拉到 {result.Models.Count} 个模型。")
+                    : result.Error ?? Loc.T("拉取失败。");
                 if (result.Ok)
                     RepopulateModels();
             });
@@ -435,8 +435,8 @@ public partial class SettingsWindow
     {
         var cached = ModelCatalog.Cached(_editingProviderId);
         FetchStateText.Text = cached is null
-            ? "模型清单从厂商接口 GET /models 实时拉取;预制清单只是没网时的回落。"
-            : $"接口清单 {cached.Count} 个模型;下拉里也能直接选。";
+            ? Loc.T("模型清单从厂商接口 GET /models 实时拉取;预制清单只是没网时的回落。")
+            : Loc.T($"接口清单 {cached.Count} 个模型;下拉里也能直接选。");
     }
 
     private void UpdateThinkingState()
@@ -468,7 +468,7 @@ public partial class SettingsWindow
 
         var show = box.PasswordChar != '\0';
         box.PasswordChar = show ? '\0' : '●';
-        reveal.Content = show ? "隐藏" : "显示";
+        reveal.Content = show ? Loc.T("隐藏") : Loc.T("显示");
         if (show)
             box.Focus();
     }
@@ -479,14 +479,14 @@ public partial class SettingsWindow
     {
         var open = !VisionPanel.IsVisible;
         VisionPanel.IsVisible = open;
-        VisionHeader.Text = open ? "视觉模型 ▴" : "视觉模型 ▾";
+        VisionHeader.Text = open ? Loc.T("视觉模型 ▴") : Loc.T("视觉模型 ▾");
     }
 
     private void OnToggleEmbed(object? sender, PointerPressedEventArgs e)
     {
         var open = !EmbedPanel.IsVisible;
         EmbedPanel.IsVisible = open;
-        EmbedHeader.Text = open ? "知识库 Embedding ▴" : "知识库 Embedding ▾";
+        EmbedHeader.Text = open ? Loc.T("知识库 Embedding ▴") : Loc.T("知识库 Embedding ▾");
     }
 
     // ---- 保存 ----

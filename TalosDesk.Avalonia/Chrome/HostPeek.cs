@@ -45,28 +45,28 @@ internal static class HostPeek
         panel.Children.Add(Separator());
 
         // ---- 身:关键字段 ----
-        panel.Children.Add(Field("协议", device.ProtocolName));
+        panel.Children.Add(Field(Loc.T("协议"), Loc.T(device.ProtocolName)));
 
         // 挂了代理设置才单独占一行:直连是默认,不必每台都提醒一遍。
         if (device.Protocol == HostProtocol.Ssh && ProxyStore.Instance.Find(device.ProxyId) is { } route)
-            panel.Children.Add(Field("连路", $"经{route.KindName} {route.Endpoint}"));
+            panel.Children.Add(Field(Loc.T("连路"), Loc.T($"经{Loc.T(route.KindName)} {Loc.T(route.Endpoint)}")));
 
-        panel.Children.Add(Field("主机", device.Host, mono: true));
+        panel.Children.Add(Field(Loc.T("主机"), device.Host, mono: true));
         panel.Children.Add(device.Protocol == HostProtocol.Serial
-            ? Field("波特率", device.BaudRate.ToString(), mono: true)
-            : Field("端口", device.Port.ToString(), mono: true));
-        panel.Children.Add(Field("用户", string.IsNullOrWhiteSpace(device.User) ? "—" : device.User, mono: true));
-        panel.Children.Add(Field("分组", string.IsNullOrWhiteSpace(device.Group) ? HostGroups.Ungrouped : device.Group));
+            ? Field(Loc.T("波特率"), device.BaudRate.ToString(), mono: true)
+            : Field(Loc.T("端口"), device.Port.ToString(), mono: true));
+        panel.Children.Add(Field(Loc.T("用户"), string.IsNullOrWhiteSpace(device.User) ? "—" : device.User, mono: true));
+        panel.Children.Add(Field(Loc.T("分组"), string.IsNullOrWhiteSpace(device.Group) ? Loc.T(HostGroups.Ungrouped) : device.Group));
 
         // 类型是连上之后自己认出来的,没认过就不占一行 —— 宁可少一行,不写「未知」。
         if (!string.IsNullOrWhiteSpace(device.DetectedLabel))
-            panel.Children.Add(Field("类型", device.DetectedLabel));
+            panel.Children.Add(Field(Loc.T("类型"), Loc.T(device.DetectedLabel)));
 
-        panel.Children.Add(Field("密码", device.PasswordCipher is null ? "未保存" : "已保存(DPAPI)"));
-        panel.Children.Add(Field("最近连接", device.LastConnectedAt is { } time ? Humanize(time) : "还没连过"));
+        panel.Children.Add(Field(Loc.T("密码"), device.PasswordCipher is null ? Loc.T("未保存") : Loc.T("已保存(DPAPI)")));
+        panel.Children.Add(Field(Loc.T("最近连接"), device.LastConnectedAt is { } time ? Humanize(time) : Loc.T("还没连过")));
 
         if (!string.IsNullOrWhiteSpace(device.Note))
-            panel.Children.Add(Field("备注", device.Note));
+            panel.Children.Add(Field(Loc.T("备注"), device.Note));
 
         // known_hosts 里存的就是 "SHA256:..." 全称(和 OpenSSH 的显示一致),别再拼一遍。
         var fingerprint = KnownHosts.Get(device.Host, device.Port);
@@ -75,7 +75,7 @@ internal static class HostPeek
             null or "" => "—",
             _ => fingerprint.StartsWith("SHA256:", StringComparison.OrdinalIgnoreCase) ? fingerprint : $"SHA256:{fingerprint}",
         };
-        panel.Children.Add(Field("指纹", shown, mono: true));
+        panel.Children.Add(Field(Loc.T("指纹"), shown, mono: true));
 
         panel.Children.Add(Separator());
 
@@ -85,14 +85,14 @@ internal static class HostPeek
             Orientation = Orientation.Horizontal,
             HorizontalAlignment = HorizontalAlignment.Right,
         };
-        actions.Children.Add(GhostButton("编辑", "TextDimBrush", onEdit));
-        actions.Children.Add(PrimaryButton("连接", onConnect));
+        actions.Children.Add(GhostButton(Loc.T("编辑"), "TextDimBrush", onEdit));
+        actions.Children.Add(PrimaryButton(Loc.T("连接"), onConnect));
 
         var footer = new Grid();
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var remove = GhostButton("删除", "DangerBrush", onDelete);
+        var remove = GhostButton(Loc.T("删除"), "DangerBrush", onDelete);
         footer.Children.Add(remove);
         Grid.SetColumn(actions, 1);
         footer.Children.Add(actions);
@@ -193,13 +193,13 @@ internal static class HostPeek
     {
         var span = DateTime.Now - time;
         if (span < TimeSpan.FromMinutes(1))
-            return "刚刚";
+            return Loc.T("刚刚");
         if (span < TimeSpan.FromHours(1))
-            return $"{(int)span.TotalMinutes} 分钟前";
+            return Loc.T($"{(int)span.TotalMinutes} 分钟前");
         if (span < TimeSpan.FromDays(1))
-            return $"{(int)span.TotalHours} 小时前";
+            return Loc.T($"{(int)span.TotalHours} 小时前");
         if (span < TimeSpan.FromDays(7))
-            return $"{(int)span.TotalDays} 天前";
+            return Loc.T($"{(int)span.TotalDays} 天前");
         return time.ToString("MM-dd HH:mm");
     }
 }

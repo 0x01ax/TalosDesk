@@ -379,7 +379,7 @@ public partial class MainWindow
         var text = pane.GetSelectedText();
         if (string.IsNullOrEmpty(text))
         {
-            Notify("先在终端里选中一段文字", null, ToastKind.Info);
+            Notify(Loc.T("先在终端里选中一段文字"), null, ToastKind.Info);
             return;
         }
 
@@ -393,11 +393,11 @@ public partial class MainWindow
         }
         catch
         {
-            Notify("剪贴板被占用", null, ToastKind.Info);
+            Notify(Loc.T("剪贴板被占用"), null, ToastKind.Info);
             return;
         }
 
-        Notify("已复制", $"{text.Length} 个字符", ToastKind.Success);
+        Notify(Loc.T("已复制"), Loc.T($"{text.Length} 个字符"), ToastKind.Success);
     }
 
     private async void PasteToTerminal()
@@ -422,7 +422,7 @@ public partial class MainWindow
 
         if (string.IsNullOrEmpty(text))
         {
-            Notify("剪贴板里没有文字", null, ToastKind.Info);
+            Notify(Loc.T("剪贴板里没有文字"), null, ToastKind.Info);
             return;
         }
 
@@ -482,7 +482,7 @@ public partial class MainWindow
         };
         icon.Bind(Shape.StrokeProperty, new Binding(nameof(Foreground)) { Source = add });
         add.Content = icon;
-        ToolTip.SetTip(add, "新建会话");
+        ToolTip.SetTip(add, Loc.T("新建会话"));
         add.Click += (_, _) => NewTab("powershell");
         return add;
     }
@@ -500,7 +500,7 @@ public partial class MainWindow
         };
         glyph.Bind(Shape.StrokeProperty, new Binding(nameof(Foreground)) { Source = button });
         button.Content = glyph;
-        ToolTip.SetTip(button, "关闭分屏");
+        ToolTip.SetTip(button, Loc.T("关闭分屏"));
         button.Click += (_, _) => CloseGroup(group);
         return button;
     }
@@ -594,12 +594,12 @@ public partial class MainWindow
             });
 
         var entries = new List<MenuEntry>();
-        entries.Add(Item("分离到独立窗口", () => DetachTab(tab)));
+        entries.Add(Item(Loc.T("分离到独立窗口"), () => DetachTab(tab)));
         if (tab.ActivePane is { } logPane)
         {
             if (logPane.IsRecording)
             {
-                entries.Add(Item("停止会话日志录制", () =>
+                entries.Add(Item(Loc.T("停止会话日志录制"), () =>
                 {
                     logPane.ToggleRecording();
                     UpdateStatus();
@@ -607,12 +607,12 @@ public partial class MainWindow
             }
             else
             {
-                entries.Add(Item("录制会话日志", () =>
+                entries.Add(Item(Loc.T("录制会话日志"), () =>
                 {
                     logPane.ToggleRecording();
                     UpdateStatus();
                 }));
-                entries.Add(Item("录制到指定文件…", () => PromptRecordingPath(logPane)));
+                entries.Add(Item(Loc.T("录制到指定文件…"), () => PromptRecordingPath(logPane)));
             }
         }
 
@@ -622,7 +622,7 @@ public partial class MainWindow
         // 不用先回工具栏选目标,右键哪个标签就是发给哪个。
         AddRemoteKeyEntries(entries, tab, (header, action) => Item(header, action));
 
-        entries.Add(Item("关闭会话", () => CloseTab(tab)));
+        entries.Add(Item(Loc.T("关闭会话"), () => CloseTab(tab)));
 
         var popup = new Popup
         {
@@ -672,13 +672,13 @@ public partial class MainWindow
 
             var file = await storage.SaveFilePickerAsync(new FilePickerSaveOptions
             {
-                Title = "录制会话日志到",
+                Title = Loc.T("录制会话日志到"),
                 SuggestedFileName = SessionRecorder.DefaultFileName(pane.Title),
                 SuggestedStartLocation = await storage.TryGetFolderFromPathAsync(dir),
                 DefaultExtension = "log",
                 FileTypeChoices = new[]
                 {
-                    new FilePickerFileType("会话日志") { Patterns = new[] { "*.log" } },
+                    new FilePickerFileType(Loc.T("会话日志")) { Patterns = new[] { "*.log" } },
                     FilePickerFileTypes.All,
                 },
                 ShowOverwritePrompt = false,
@@ -734,7 +734,7 @@ public partial class MainWindow
             {
                 var opened = _tabs.Count;
                 await ConnectManualAsync(preset);
-                return _tabs.Count > opened ? "ok" : "err 连接未建立(已取消或参数不足)";
+                return _tabs.Count > opened ? "ok" : Loc.T("err 连接未建立(已取消或参数不足)");
             }
 
             return "err " + error;
@@ -745,7 +745,7 @@ public partial class MainWindow
 
         // 取消密码弹窗/认证前置校验不过时不会开标签:给 shell 一句回执,
         // 不然用户敲完命令看着没反应,以为命令丢了。
-        return _tabs.Count > before ? "ok" : "err 连接未建立(已取消或参数不足)";
+        return _tabs.Count > before ? "ok" : Loc.T("err 连接未建立(已取消或参数不足)");
     }
 
     private async Task<bool> ConnectDeviceAsync(DeviceRecord device, string? passwordOverride = null, string? keyPassphraseOverride = null)
@@ -959,7 +959,7 @@ public partial class MainWindow
 
         if (_view != AppViewKind.Terminal)
         {
-            StatusSession.Text = _view == AppViewKind.Vault ? ToolCatalog.PageName(_tool) : "文件传输";
+            StatusSession.Text = _view == AppViewKind.Vault ? ToolCatalog.PageName(_tool) : Loc.T("文件传输");
             StatusSize.Text = "— × —";
             return;
         }
@@ -970,15 +970,15 @@ public partial class MainWindow
             var (width, height) = remote.ScreenSize;
             StatusSize.Text = width > 0 && height > 0 ? $"{width} × {height}" : "— × —";
             StatusSession.Text = _active.IsSplit
-                ? $"{remote.Title} · {remote.Subtitle} · 分屏"
-                : $"{remote.Title} · {remote.Subtitle}";
+                ? Loc.T($"{remote.Title} · {remote.Subtitle} · 分屏")
+                : Loc.T($"{remote.Title} · {remote.Subtitle}");
 
             if (!remote.IsAlive)
             {
                 var danger = BrushOf("DangerBrush");
                 StatusDot.Fill = danger;
                 StatusSession.Foreground = danger;
-                StatusSession.Text += " · 已断开";
+                StatusSession.Text += Loc.T(" · 已断开");
             }
 
             // 远程画面不拆屏(一个标签就是一整块桌面)。
@@ -990,7 +990,7 @@ public partial class MainWindow
         var pane = _active?.ActivePane;
         if (_active is null || pane is null)
         {
-            StatusSession.Text = "没有会话";
+            StatusSession.Text = Loc.T("没有会话");
             StatusSize.Text = "— × —";
             return;
         }
@@ -998,8 +998,8 @@ public partial class MainWindow
         var (cols, rows) = pane.Terminal.GridSize;
         StatusSize.Text = $"{cols} × {rows}";
         StatusSession.Text = _active.IsSplit
-            ? $"{pane.Title} · {pane.Subtitle} · 分屏"
-            : $"{pane.Title} · {pane.Subtitle}";
+            ? Loc.T($"{pane.Title} · {pane.Subtitle} · 分屏")
+            : Loc.T($"{pane.Title} · {pane.Subtitle}");
 
         // 本机 shell 退出是正常收工,不标红;远端会话断了才要标。
         if (!pane.IsLocal && !pane.IsAlive)
@@ -1007,14 +1007,14 @@ public partial class MainWindow
             var danger = BrushOf("DangerBrush");
             StatusDot.Fill = danger;
             StatusSession.Foreground = danger;
-            StatusSession.Text += " · 已断开";
+            StatusSession.Text += Loc.T(" · 已断开");
         }
 
         // 录制中要有明示:状态栏跟一句录到哪个文件,悬停看全路径。
         if (pane.IsRecording)
         {
             var recPath = pane.RecordingPath;
-            StatusSession.Text += $" · 录制中 → {System.IO.Path.GetFileName(recPath)}";
+            StatusSession.Text += Loc.T($" · 录制中 → {System.IO.Path.GetFileName(recPath)}");
             ToolTip.SetTip(StatusSession, recPath);
         }
 

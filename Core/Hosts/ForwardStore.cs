@@ -42,11 +42,11 @@ public sealed class ForwardRule
     public string Note { get; set; } = "";
 
     [JsonIgnore]
-    public string DirectionLabel => Direction == ForwardDirection.Local ? "-L 本地" : "-R 远端";
+    public string DirectionLabel => Direction == ForwardDirection.Local ? Loc.T("-L 本地") : Loc.T("-R 远端");
 
     [JsonIgnore]
     public string RouteText =>
-        $"{BindHost}:{(ListenPort == 0 ? "自动" : ListenPort.ToString())} → {TargetHost}:{TargetPort}";
+        $"{BindHost}:{(ListenPort == 0 ? Loc.T("自动") : ListenPort.ToString())} → {TargetHost}:{TargetPort}";
 }
 
 /// <summary>规则清单,落在 %APPDATA%\TalosDesk\forwards.json。不含任何凭据。</summary>

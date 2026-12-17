@@ -58,8 +58,12 @@ public partial class MainWindow : Window
         InitAgent();
         InitChrome();
 
+        // 语言切换后菜单/工具栏等代码构筑的入口重新按新语言生成(其余文本由 LocWalker 原地刷)。
+        Loc.Changed += OnLocaleChanged;
+
         Closed += (_, _) =>
         {
+            Loc.Changed -= OnLocaleChanged;
             CancelAllSftpProbes();
             _sftpView?.Dispose();
             CloseAgentOnExit();
@@ -163,7 +167,7 @@ public partial class MainWindow : Window
 
         var maximized = WindowState == WindowState.Maximized;
         MaximizeGlyph.Data = (Geometry)this.FindResource(maximized ? "IconWinRestore" : "IconWinMax")!;
-        ToolTip.SetTip(MaximizeButton, maximized ? "还原" : "最大化");
+        ToolTip.SetTip(MaximizeButton, maximized ? Loc.T("还原") : Loc.T("最大化"));
     }
 
     private static bool IsInsideButton(object? source)
@@ -340,23 +344,42 @@ public partial class MainWindow : Window
         UpdateStatus();
     }
 
+    /// <summary>语言切换:菜单标题、主题项、工具项等建好的入口重新生成。</summary>
+    private void OnLocaleChanged()
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(OnLocaleChanged);
+            return;
+        }
+
+        BuildMenuBar();
+        UpdateWindowStateVisual();
+        RebuildTabStrip();
+        UpdateStatus();
+        RebuildTree();
+        RefreshToolsTheme();
+    }
+
     /// <summary>快捷键一览。</summary>
     private void ShowShortcutsDialog()
     {
         var text = string.Join(Environment.NewLine, ShortcutCatalog.All
-            .OrderBy(a => a.Category)
-            .ThenBy(a => a.Name)
-            .Select(a => $"{a.Category} · {a.Name}    {a.DefaultGesture}"));
+            .OrderBy(a => Loc.T(a.Category), StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(a => Loc.T(a.Name), StringComparer.CurrentCultureIgnoreCase)
+            .Select(a => $"{Loc.T(a.Category)} · {Loc.T(a.Name)}    {a.DefaultGesture}"));
 
-        _ = MessageDialog.ShowAsync(this, "快捷键一览", text);
+        _ = MessageDialog.ShowAsync(this, Loc.T("快捷键一览"), text);
     }
 
     /// <summary>关于对话框。</summary>
     private void ShowAboutDialog()
     {
-        _ = MessageDialog.ShowAsync(this,
-            "关于 TalosDesk",
-            $"TalosDesk {AppVersion()}\n\nSSH / Telnet / 串口 / RDP / VNC 多协议运维终端。\n\nGitHub: https://github.com/0x01ax/TalosDesk\nGitee: https://gitee.com/zhq0201/talos-desk\n合作邮箱: zhqaqaqq@163.com");
+        var text = $"TalosDesk {AppVersion()}\n\n"
+            + Loc.T("SSH / Telnet / 串口 / RDP / VNC 多协议运维终端。")
+            + "\n\nGitHub: https://github.com/0x01ax/TalosDesk\nGitee: https://gitee.com/zhq0201/talos-desk\n"
+            + Loc.T("合作邮箱: ") + "zhqaqaqq@163.com";
+        _ = MessageDialog.ShowAsync(this, Loc.T("关于 TalosDesk"), text);
     }
 
     // ---- 快捷键 ----

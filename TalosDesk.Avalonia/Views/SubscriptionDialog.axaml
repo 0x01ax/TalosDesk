@@ -1,9 +1,9 @@
-<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctrl="clr-namespace:TalosDesk.Controls"
         x:Class="TalosDesk.Views.SubscriptionDialog"
         x:CompileBindings="False"
-        Title="导入订阅"
+        Title="{loc:T '导入订阅'}"
         Width="660" Height="640"
         CanResize="False"
         ShowInTaskbar="False"
@@ -36,15 +36,15 @@
       </Grid.RowDefinitions>
 
       <StackPanel Grid.Row="0">
-        <TextBlock Text="订阅源名称" Foreground="{DynamicResource TextDimBrush}"
+        <TextBlock Text="{loc:T '订阅源名称'}" Foreground="{DynamicResource TextDimBrush}"
                    FontSize="10.5" Margin="0,0,0,6" />
         <TextBox x:Name="NameBox" Classes="field" />
       </StackPanel>
 
       <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,14,0,0">
-        <Button x:Name="UrlTab" Classes="viewTab" Content="订阅链接"
+        <Button x:Name="UrlTab" Classes="viewTab" Content="{loc:T '订阅链接'}"
                 Click="OnPickUrlMode" Tag="active" />
-        <Button x:Name="PasteTab" Classes="viewTab" Content="粘贴内容"
+        <Button x:Name="PasteTab" Classes="viewTab" Content="{loc:T '粘贴内容'}"
                 Click="OnPickPasteMode" Margin="4,0,0,0" />
       </StackPanel>
 
@@ -56,10 +56,10 @@
               <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
-            <TextBox x:Name="UrlBox" Classes="field" ToolTip.Tip="机场给的订阅地址" />
+            <TextBox x:Name="UrlBox" Classes="field" ToolTip.Tip="{loc:T '机场给的订阅地址'}" />
 
             <Button x:Name="FetchButton" Grid.Column="1" Classes="primary"
-                    Content="拉取并预览" Margin="8,0,0,0" Height="26" Click="OnFetch" />
+                    Content="{loc:T '拉取并预览'}" Margin="8,0,0,0" Height="26" Click="OnFetch" />
           </Grid>
         </StackPanel>
 
@@ -72,7 +72,7 @@
                    Foreground="{DynamicResource TextBrush}"
                    BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
                    Padding="8" CaretBrush="{DynamicResource TextBrush}" />
-          <Button x:Name="ParseButton" Classes="primary" Content="解析内容"
+          <Button x:Name="ParseButton" Classes="primary" Content="{loc:T '解析内容'}"
                   HorizontalAlignment="Left" Height="26" Margin="0,8,0,0" Click="OnParsePaste" />
         </StackPanel>
       </StackPanel>
@@ -88,7 +88,7 @@
           <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
 
-        <TextBlock x:Name="PreviewHeading" Text="预览" FontWeight="SemiBold" FontSize="11"
+        <TextBlock x:Name="PreviewHeading" Text="{loc:T '预览'}" FontWeight="SemiBold" FontSize="11"
                    VerticalAlignment="Center" Foreground="{DynamicResource TextBrush}" />
 
         <TextBox x:Name="PreviewCount" Grid.Column="1" Classes="selectable"
@@ -98,7 +98,7 @@
         <StackPanel Grid.Column="2" Orientation="Horizontal">
           <!-- 不在这里写 IsChecked:设值会立刻触发事件,而初始勾选在构造函数里设。 -->
           <CheckBox x:Name="SelectAllBox" Classes="checkItem"
-                    Content="全选可用" VerticalAlignment="Center" />
+                    Content="{loc:T '全选可用'}" VerticalAlignment="Center" />
         </StackPanel>
       </Grid>
 
@@ -119,12 +119,12 @@
         </Grid.ColumnDefinitions>
 
         <CheckBox x:Name="SaveSourceCheck" Classes="checkItem"
-                  Content="保存为订阅源" VerticalAlignment="Center" IsChecked="True" />
+                  Content="{loc:T '保存为订阅源'}" VerticalAlignment="Center" IsChecked="True" />
         <CheckBox x:Name="AutoSyncCheck" Grid.Column="1" Classes="checkItem"
-                  Content="定时刷新" VerticalAlignment="Center" Margin="14,0,0,0" IsChecked="True" />
+                  Content="{loc:T '定时刷新'}" VerticalAlignment="Center" Margin="14,0,0,0" IsChecked="True" />
         <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="14,0,0,0"
                     VerticalAlignment="Center">
-          <TextBlock Text="每" FontSize="10.5" VerticalAlignment="Center"
+          <TextBlock Text="{loc:T '每'}" FontSize="10.5" VerticalAlignment="Center"
                      Foreground="{DynamicResource TextDimBrush}" />
           <TextBox x:Name="IntervalBox" Width="58" Height="26" Margin="6,0,6,0"
                    Text="360" FontSize="10.5"
@@ -133,17 +133,17 @@
                    Foreground="{DynamicResource TextBrush}"
                    BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
                    Padding="0" CaretBrush="{DynamicResource TextBrush}" />
-          <TextBlock Text="分钟" FontSize="10.5" VerticalAlignment="Center"
+          <TextBlock Text="{loc:T '分钟'}" FontSize="10.5" VerticalAlignment="Center"
                      Foreground="{DynamicResource TextDimBrush}" />
         </StackPanel>
       </Grid>
 
       <StackPanel Grid.Row="7" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
-        <Button x:Name="LatencyButton" Classes="dialog" Content="测延迟"
+        <Button x:Name="LatencyButton" Classes="dialog" Content="{loc:T '测延迟'}"
                 Margin="0,0,6,0" Click="OnMeasureLatency" />
-        <Button Classes="dialog" Content="取消" Click="OnCancel"
+        <Button Classes="dialog" Content="{loc:T '取消'}" Click="OnCancel"
                 Margin="0,0,6,0" />
-        <Button x:Name="ImportButton" Classes="primary" Content="导入选中"
+        <Button x:Name="ImportButton" Classes="primary" Content="{loc:T '导入选中'}"
                 IsDefault="True" Click="OnImport" />
       </StackPanel>
     </Grid>

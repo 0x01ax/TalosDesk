@@ -86,7 +86,7 @@ public partial class ToolsPanel : UserControl
 
         var label = new TextBlock
         {
-            Text = item.Label,
+            Text = Loc.T(item.Label),
             FontSize = 10.5,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
             VerticalAlignment = VerticalAlignment.Center,
@@ -107,9 +107,9 @@ public partial class ToolsPanel : UserControl
             Content = row,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
         };
-        ToolTip.SetTip(button, item.Label);
+        ToolTip.SetTip(button, Loc.T(item.Label));
 
-        AutomationProperties.SetName(button, item.Label);
+        AutomationProperties.SetName(button, Loc.T(item.Label));
         button.Click += (_, _) => Selected?.Invoke(item);
 
         return button;

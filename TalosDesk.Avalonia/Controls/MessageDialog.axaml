@@ -1,4 +1,4 @@
-<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctrl="clr-namespace:TalosDesk.Controls"
         x:Class="TalosDesk.Controls.MessageDialog"
@@ -33,7 +33,7 @@
             BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0"
             Padding="14,10,14,10">
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-        <Button Classes="primary" Content="确定" Click="OnOk" />
+        <Button Classes="primary" Content="{loc:T '确定'}" Click="OnOk" />
       </StackPanel>
     </Border>
   </Grid>

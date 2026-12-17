@@ -203,10 +203,10 @@ public partial class MainWindow
 
         if (targets.Count == 0)
         {
-            entries.Add(("没有在线的远程桌面会话", null, false));
+            entries.Add((Loc.T("没有在线的远程桌面会话"), null, false));
             entries.Add(("", null, false));
             // 没会话也该能先把组合键配好,不用等连上再回来。
-            entries.Add(("自定义…", () => RemoteKeyDialog.Edit(this), true));
+            entries.Add((Loc.T("自定义…"), () => RemoteKeyDialog.Edit(this), true));
             PopupMenu.Show(ToolBarHost, anchor, entries, 230);
             return;
         }
@@ -219,7 +219,7 @@ public partial class MainWindow
 
         if (targets.Count > 1)
         {
-            entries.Add(("发送到", null, false));
+            entries.Add((Loc.T("发送到"), null, false));
             foreach (var t in targets)
             {
                 var captured = t;
@@ -236,7 +236,7 @@ public partial class MainWindow
         else
         {
             // 只有一个远程时不用选,但把目标标在顶上,心里有数。
-            entries.Add(($"发送到：{target.Title}", null, false));
+            entries.Add((Loc.T($"发送到：{target.Title}"), null, false));
             entries.Add(("", null, false));
         }
 
@@ -247,7 +247,7 @@ public partial class MainWindow
         }
 
         entries.Add(("", null, false));
-        entries.Add(("自定义…", () => RemoteKeyDialog.Edit(this), true));
+        entries.Add((Loc.T("自定义…"), () => RemoteKeyDialog.Edit(this), true));
 
         PopupMenu.Show(ToolBarHost, anchor, entries, 230);
     }
@@ -271,14 +271,14 @@ public partial class MainWindow
         if (tab.Remote is not { IsAlive: true } remote)
             return;
 
-        entries.Add(new MenuEntry("远程按键", null, IsEnabled: false));
+        entries.Add(new MenuEntry(Loc.T("远程按键"), null, IsEnabled: false));
         foreach (var command in RemoteKeys.All)
         {
             var captured = command;
             entries.Add(item(captured.Label, () => remote.SendKeyCombo(captured)));
         }
 
-        entries.Add(item("自定义…", () => RemoteKeyDialog.Edit(this)));
+        entries.Add(item(Loc.T("自定义…"), () => RemoteKeyDialog.Edit(this)));
         entries.Add(new MenuEntry(""));
     }
 

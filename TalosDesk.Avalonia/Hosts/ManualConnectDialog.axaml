@@ -1,9 +1,9 @@
-<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctrl="clr-namespace:TalosDesk.Controls"
         x:Class="TalosDesk.Hosts.ManualConnectDialog"
         x:CompileBindings="False"
-        Title="快速连接"
+        Title="{loc:T '快速连接'}"
         Width="840"
         SizeToContent="Height"
         Icon="/Assets/TalosDesk.ico"
@@ -54,7 +54,7 @@
                 IsHitTestVisible="False" Fill="Transparent"
                 Data="{StaticResource IconSearch}"
                 Stroke="{DynamicResource TextDimBrush}" />
-          <TextBlock x:Name="PickHint" Text="搜索主机" FontSize="11"
+          <TextBlock x:Name="PickHint" Text="{loc:T '搜索主机'}" FontSize="11"
                      Margin="39,0,0,0" VerticalAlignment="Center"
                      Foreground="{DynamicResource TextFaintBrush}"
                      IsHitTestVisible="False" />
@@ -76,7 +76,7 @@
                   Click="OnPickSsh" Tag="active" />
           <Button x:Name="ProtoTelnet" Classes="viewTab" Content="Telnet"
                   Click="OnPickTelnet" />
-          <Button x:Name="ProtoSerial" Classes="viewTab" Content="串口"
+          <Button x:Name="ProtoSerial" Classes="viewTab" Content="{loc:T '串口'}"
                   Click="OnPickSerial" />
           <Button x:Name="ProtoVnc" Classes="viewTab" Content="VNC"
                   Click="OnPickVnc" />
@@ -91,19 +91,19 @@
           </Grid.ColumnDefinitions>
 
           <StackPanel>
-            <TextBlock x:Name="HostLabel" Text="主机 / IP" FontSize="10.5" FontWeight="SemiBold" Margin="0,0,0,7"
+            <TextBlock x:Name="HostLabel" Text="{loc:T '主机 / IP'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,0,0,7"
                        Foreground="{DynamicResource TextDimBrush}" />
             <TextBox x:Name="HostBox" Classes="field" TextChanged="OnProbeInputChanged" />
           </StackPanel>
 
           <StackPanel x:Name="PortPanel" Grid.Column="1" Margin="10,0,0,0">
-            <TextBlock Text="端口" FontSize="10.5" FontWeight="SemiBold" Margin="0,0,0,7"
+            <TextBlock Text="{loc:T '端口'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,0,0,7"
                        Foreground="{DynamicResource TextDimBrush}" />
             <TextBox x:Name="PortBox" Classes="field" Text="22" TextChanged="OnProbeInputChanged" />
           </StackPanel>
 
           <StackPanel x:Name="BaudPanel" Grid.Column="1" Margin="10,0,0,0" IsVisible="False">
-            <TextBlock Text="波特率" FontSize="10.5" FontWeight="SemiBold" Margin="0,0,0,7"
+            <TextBlock Text="{loc:T '波特率'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,0,0,7"
                        Foreground="{DynamicResource TextDimBrush}" />
             <TextBox x:Name="BaudBox" Classes="field" Text="9600" />
           </StackPanel>
@@ -111,7 +111,7 @@
 
         <StackPanel x:Name="ProbePanel" Margin="0,14,0,0">
           <StackPanel Orientation="Horizontal">
-            <Button x:Name="ProbeButton" Classes="outline" Content="检测"
+            <Button x:Name="ProbeButton" Classes="outline" Content="{loc:T '检测'}"
                     Width="78" Click="OnProbe" />
           </StackPanel>
           <TextBox x:Name="ProbeResultText" Classes="selectable" FontSize="10.5"
@@ -122,19 +122,19 @@
         <WrapPanel x:Name="SerialListPanel" Margin="0,12,0,0" IsVisible="False" />
 
         <StackPanel x:Name="UserPanel">
-          <TextBlock Text="用户名" FontSize="10.5" FontWeight="SemiBold" Margin="0,18,0,7"
+          <TextBlock Text="{loc:T '用户名'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,18,0,7"
                      Foreground="{DynamicResource TextDimBrush}" />
           <TextBox x:Name="UserBox" Classes="field" />
         </StackPanel>
 
         <StackPanel x:Name="SecretPanel">
-          <TextBlock x:Name="SecretLabel" Text="密码" FontSize="10.5" FontWeight="SemiBold" Margin="0,18,0,7"
+          <TextBlock x:Name="SecretLabel" Text="{loc:T '密码'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,18,0,7"
                      Foreground="{DynamicResource TextDimBrush}" />
           <TextBox x:Name="SecretInput" Classes="field password" />
         </StackPanel>
 
         <StackPanel x:Name="KeyPanel" IsVisible="False">
-          <TextBlock Text="私钥" FontSize="10.5" FontWeight="SemiBold" Margin="0,18,0,7"
+          <TextBlock Text="{loc:T '私钥'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,18,0,7"
                      Foreground="{DynamicResource TextDimBrush}" />
           <Grid>
             <Grid.ColumnDefinitions>
@@ -142,17 +142,17 @@
               <ColumnDefinition Width="74" />
             </Grid.ColumnDefinitions>
             <TextBox x:Name="KeyBox" Classes="field" />
-            <Button Grid.Column="1" Classes="outline" Content="浏览"
+            <Button Grid.Column="1" Classes="outline" Content="{loc:T '浏览'}"
                     Margin="10,0,0,0" Click="OnBrowseKey" />
           </Grid>
         </StackPanel>
 
         <StackPanel x:Name="KeyPassphrasePanel" Margin="0,18,0,0">
-          <TextBlock Text="私钥口令" FontSize="10.5" FontWeight="SemiBold" Margin="0,0,0,7"
+          <TextBlock Text="{loc:T '私钥口令'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,0,0,7"
                      Foreground="{DynamicResource TextDimBrush}" />
           <TextBox x:Name="KeyPassphraseInput" Classes="field password" />
           <CheckBox x:Name="RememberKeyPassphraseCheck" Classes="checkItem"
-                    Content="记住私钥口令" Margin="0,14,0,0" />
+                    Content="{loc:T '记住私钥口令'}" Margin="0,14,0,0" />
         </StackPanel>
 
         <TextBox x:Name="ErrorText" Classes="selectable"
@@ -160,9 +160,9 @@
                  FontSize="10.5" Margin="0,14,0,0" IsVisible="False" />
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,22,0,0">
-          <Button Classes="dialog" Content="取消"
+          <Button Classes="dialog" Content="{loc:T '取消'}"
                   Click="OnCancel" Margin="0,0,10,0" />
-          <Button x:Name="ConnectButton" Classes="primary" Content="连接"
+          <Button x:Name="ConnectButton" Classes="primary" Content="{loc:T '连接'}"
                   MinWidth="116" Click="OnConfirm" />
         </StackPanel>
       </StackPanel>

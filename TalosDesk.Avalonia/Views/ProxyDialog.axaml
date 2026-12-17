@@ -1,9 +1,9 @@
-<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctrl="clr-namespace:TalosDesk.Controls"
         x:Class="TalosDesk.Views.ProxyDialog"
         x:CompileBindings="False"
-        Title="代理设置"
+        Title="{loc:T '代理设置'}"
         Width="508"
         SizeToContent="Height"
         CanResize="False"
@@ -25,29 +25,29 @@
     <ctrl:ChromeBar Grid.Row="0" ShowMaximize="False" />
 
     <StackPanel Grid.Row="1" Margin="20,18,20,16">
-      <TextBlock Text="名称" Foreground="{DynamicResource TextDimBrush}"
+      <TextBlock Text="{loc:T '名称'}" Foreground="{DynamicResource TextDimBrush}"
                  FontSize="10.5" Margin="0,0,0,6" />
       <TextBox x:Name="NameBox" Classes="field" />
 
-      <TextBlock Text="类型" Foreground="{DynamicResource TextDimBrush}"
+      <TextBlock Text="{loc:T '类型'}" Foreground="{DynamicResource TextDimBrush}"
                  FontSize="10.5" Margin="0,14,0,6" />
       <StackPanel Orientation="Horizontal">
-        <Button x:Name="JumpButton" Classes="viewTab" Content="跳板机"
+        <Button x:Name="JumpButton" Classes="viewTab" Content="{loc:T '跳板机'}"
                 Click="OnPickJump" Tag="active" />
         <Button x:Name="SocksButton" Classes="viewTab" Content="SOCKS5"
                 Click="OnPickSocks" Margin="4,0,0,0" />
-        <Button x:Name="HttpButton" Classes="viewTab" Content="HTTP 代理"
+        <Button x:Name="HttpButton" Classes="viewTab" Content="{loc:T 'HTTP 代理'}"
                 Click="OnPickHttp" Margin="4,0,0,0" />
-        <Button x:Name="TunnelButton" Classes="viewTab" Content="隧道节点"
+        <Button x:Name="TunnelButton" Classes="viewTab" Content="{loc:T '隧道节点'}"
                 Click="OnPickTunnel" Margin="4,0,0,0" />
       </StackPanel>
 
       <StackPanel x:Name="JumpPanel" Margin="0,14,0,0">
-        <TextBlock Text="经哪台设备跳" Foreground="{DynamicResource TextDimBrush}"
+        <TextBlock Text="{loc:T '经哪台设备跳'}" Foreground="{DynamicResource TextDimBrush}"
                    FontSize="10.5" Margin="0,0,0,6" />
         <Button x:Name="DeviceButton" Classes="outline" Height="26"
                 HorizontalContentAlignment="Left" HorizontalAlignment="Stretch"
-                Click="OnPickDevice" Content="选择设备" />
+                Click="OnPickDevice" Content="{loc:T '选择设备'}" />
       </StackPanel>
 
       <StackPanel x:Name="SocketPanel" Margin="0,14,0,0" IsVisible="False">
@@ -58,13 +58,13 @@
           </Grid.ColumnDefinitions>
 
           <StackPanel>
-            <TextBlock Text="代理地址" Foreground="{DynamicResource TextDimBrush}"
+            <TextBlock Text="{loc:T '代理地址'}" Foreground="{DynamicResource TextDimBrush}"
                        FontSize="10.5" Margin="0,0,0,6" />
             <TextBox x:Name="HostBox" Classes="field" />
           </StackPanel>
 
           <StackPanel Grid.Column="1" Margin="10,0,0,0">
-            <TextBlock Text="端口" Foreground="{DynamicResource TextDimBrush}"
+            <TextBlock Text="{loc:T '端口'}" Foreground="{DynamicResource TextDimBrush}"
                        FontSize="10.5" Margin="0,0,0,6" />
             <TextBox x:Name="PortBox" Classes="field" />
           </StackPanel>
@@ -77,13 +77,13 @@
           </Grid.ColumnDefinitions>
 
           <StackPanel>
-            <TextBlock Text="用户名" Foreground="{DynamicResource TextDimBrush}"
+            <TextBlock Text="{loc:T '用户名'}" Foreground="{DynamicResource TextDimBrush}"
                        FontSize="10.5" Margin="0,0,0,6" />
             <TextBox x:Name="UserBox" Classes="field" />
           </StackPanel>
 
           <StackPanel Grid.Column="1" Margin="10,0,0,0">
-            <TextBlock Text="密码" Foreground="{DynamicResource TextDimBrush}"
+            <TextBlock Text="{loc:T '密码'}" Foreground="{DynamicResource TextDimBrush}"
                        FontSize="10.5" Margin="0,0,0,6" />
             <TextBox x:Name="PasswordBox" Classes="field password" />
           </StackPanel>
@@ -91,7 +91,7 @@
       </StackPanel>
 
       <StackPanel x:Name="TunnelPanel" Margin="0,14,0,0" IsVisible="False">
-        <TextBlock Text="节点参数" Foreground="{DynamicResource TextDimBrush}"
+        <TextBlock Text="{loc:T '节点参数'}" Foreground="{DynamicResource TextDimBrush}"
                    FontSize="10.5" Margin="0,0,0,6" />
         <Border BorderThickness="1" CornerRadius="6" Padding="10,8"
                 Background="{DynamicResource BgInsetBrush}"
@@ -106,8 +106,8 @@
                Margin="0,12,0,0" Foreground="{DynamicResource TextFaintBrush}" />
 
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
-        <Button Classes="dialog" Content="取消" Click="OnCancel" Margin="0,0,6,0" />
-        <Button x:Name="SaveButton" Classes="primary" Content="保存"
+        <Button Classes="dialog" Content="{loc:T '取消'}" Click="OnCancel" Margin="0,0,6,0" />
+        <Button x:Name="SaveButton" Classes="primary" Content="{loc:T '保存'}"
                 IsDefault="True" Click="OnSave" />
       </StackPanel>
     </StackPanel>

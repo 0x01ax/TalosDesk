@@ -1,9 +1,9 @@
-<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ctrl="clr-namespace:TalosDesk.Controls"
         x:Class="TalosDesk.Controls.PromptDialog"
         x:CompileBindings="False"
-        Title="输入"
+        Title="{loc:T '输入'}"
         Width="400"
         SizeToContent="Height"
         CanResize="False"
@@ -34,8 +34,8 @@
                Foreground="{DynamicResource TextFaintBrush}" Margin="0,8,0,0" />
 
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
-        <Button Classes="dialog" Content="取消" Click="OnCancel" Margin="0,0,6,0" />
-        <Button x:Name="OkButton" Classes="primary" Content="确定" Click="OnConfirm" />
+        <Button Classes="dialog" Content="{loc:T '取消'}" Click="OnCancel" Margin="0,0,6,0" />
+        <Button x:Name="OkButton" Classes="primary" Content="{loc:T '确定'}" Click="OnConfirm" />
       </StackPanel>
     </StackPanel>
   </Grid>

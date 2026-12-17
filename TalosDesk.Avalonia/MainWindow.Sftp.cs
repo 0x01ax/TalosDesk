@@ -26,7 +26,7 @@ public partial class MainWindow
     {
         if (_active is not { } tab)
         {
-            Notify("当前没有会话", "先开一个会话");
+            Notify(Loc.T("当前没有会话"), Loc.T("先开一个会话"));
             return;
         }
 
@@ -46,7 +46,7 @@ public partial class MainWindow
 
         if (tab.Ssh is not { } options)
         {
-            Notify("这个会话没有文件服务", "只有 SSH 会话才有文件面板");
+            Notify(Loc.T("这个会话没有文件服务"), Loc.T("只有 SSH 会话才有文件面板"));
             return;
         }
 
@@ -147,7 +147,7 @@ public partial class MainWindow
             if (pane.HasActiveConnection)
                 return;
             tab.DetachFilePane();
-            Notify("这台设备不提供文件服务", $"{options.Host} 没有 SFTP 子系统", ToastKind.Warn);
+            Notify(Loc.T("这台设备不提供文件服务"), Loc.T($"{options.Host} 没有 SFTP 子系统"), ToastKind.Warn);
             return;
         }
 

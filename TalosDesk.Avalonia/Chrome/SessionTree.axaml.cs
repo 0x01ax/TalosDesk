@@ -119,11 +119,11 @@ public partial class SessionTree : UserControl
     {
         InitializeComponent();
 
-        AutomationProperties.SetName(SearchBox, "搜索主机");
-        AutomationProperties.SetName(SearchClear, "清空搜索");
-        AutomationProperties.SetName(NewSessionButton, "新建会话");
-        AutomationProperties.SetName(NewGroupButton, "新建分组");
-        AutomationProperties.SetName(NewHostButton, "新建主机");
+        AutomationProperties.SetName(SearchBox, Loc.T("搜索主机"));
+        AutomationProperties.SetName(SearchClear, Loc.T("清空搜索"));
+        AutomationProperties.SetName(NewSessionButton, Loc.T("新建会话"));
+        AutomationProperties.SetName(NewGroupButton, Loc.T("新建分组"));
+        AutomationProperties.SetName(NewHostButton, Loc.T("新建主机"));
 
         // 搜索框的外观:外壳自己画,这里只管「什么时候换什么样子」。
         SearchBox.GotFocus += (_, _) => UpdateSearchChrome();
@@ -320,7 +320,7 @@ public partial class SessionTree : UserControl
 
         if (_tabs.Count == 0)
         {
-            var empty = ViewText.Plain("还没有打开的会话", 10.5, "TextFaintBrush");
+            var empty = ViewText.Plain(Loc.T("还没有打开的会话"), 10.5, "TextFaintBrush");
             empty.Margin = new Thickness(14, 4, 8, 6);
             SessionList.Children.Add(empty);
             return;
@@ -378,7 +378,7 @@ public partial class SessionTree : UserControl
         {
             row.Children.Add(new TextBlock
             {
-                Text = "分屏",
+                Text = Loc.T("分屏"),
                 FontSize = 9.5,
                 Margin = new Thickness(5, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -391,7 +391,7 @@ public partial class SessionTree : UserControl
         {
             row.Children.Add(new TextBlock
             {
-                Text = "独立窗口",
+                Text = Loc.T("独立窗口"),
                 FontSize = 9.5,
                 Margin = new Thickness(5, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -409,7 +409,7 @@ public partial class SessionTree : UserControl
             Tag = ReferenceEquals(tab, _active) ? "active" : null,
         };
         ToolTip.SetTip(chip, detached
-            ? $"{tab.Title} —— 已经在独立窗口里,关掉那个窗口就会回到这里"
+            ? Loc.T($"{tab.Title} —— 已经在独立窗口里,关掉那个窗口就会回到这里")
             : tab.Title);
         AutomationProperties.SetName(chip, tab.Title);
         chip.Click += (_, _) => SessionActivated?.Invoke(tab);
@@ -439,7 +439,7 @@ public partial class SessionTree : UserControl
     /// <summary>会话行右边那个小动作按钮(分离 / 收回)。</summary>
     private Button BuildSessionAction(SessionTab tab, bool detached)
     {
-        var action = detached ? "收回主窗口" : "分离到独立窗口";
+        var action = detached ? Loc.T("收回主窗口") : Loc.T("分离到独立窗口");
 
         var icon = new Path
         {
@@ -490,7 +490,7 @@ public partial class SessionTree : UserControl
         var persisted = AppPreferences.Instance.HostGroups;
         if (hosts.Count == 0 && persisted.Count == 0)
         {
-            var empty = ViewText.Plain("还没有保存的设备", 10.5, "TextDimBrush");
+            var empty = ViewText.Plain(Loc.T("还没有保存的设备"), 10.5, "TextDimBrush");
             empty.Margin = new Thickness(14, 6, 8, 6);
             HostList.Children.Add(empty);
             return;
@@ -530,7 +530,7 @@ public partial class SessionTree : UserControl
         // 搜了个空:什么都不剩 —— 说清楚是「没匹配上」而不是「树空了」。
         if (_visibleHostCount == 0 && _filter.Length > 0)
         {
-            var text = ViewText.Plain($"没有匹配「{_filter}」的主机", 10.5, "TextDimBrush");
+            var text = ViewText.Plain(Loc.T($"没有匹配「{_filter}」的主机"), 10.5, "TextDimBrush");
             text.Margin = new Thickness(14, 6, 8, 6);
             HostList.Children.Add(text);
         }
@@ -640,10 +640,10 @@ public partial class SessionTree : UserControl
 
         // 悬停详情:名称(起过名的才带) · 协议 · 账号@地址 · 识别类型。
         var tip = string.IsNullOrWhiteSpace(host.Name) || host.Name == host.Host
-            ? $"{host.ProtocolName} · {host.Target}"
-            : $"{host.Name} · {host.ProtocolName} · {host.Target}";
+            ? Loc.T($"{host.ProtocolName} · {host.Target}")
+            : Loc.T($"{host.Name} · {host.ProtocolName} · {host.Target}");
         if (!string.IsNullOrWhiteSpace(host.DetectedLabel))
-            tip += $" · {host.DetectedLabel}";
+            tip += Loc.T($" · {host.DetectedLabel}");
         ToolTip.SetTip(chip, tip);
 
         // UIA 名字取**显示出来的那个**。有的设备没起名字,界面上显示的是地址。
@@ -702,10 +702,10 @@ public partial class SessionTree : UserControl
     {
         var entries = new List<TreeMenuEntry>
         {
-            new("连接", () => HostActivated?.Invoke(host)),
-            new("编辑", () => HostEditRequested?.Invoke(host)),
+            new(Loc.T("连接"), () => HostActivated?.Invoke(host)),
+            new(Loc.T("编辑"), () => HostEditRequested?.Invoke(host)),
             new(""),
-            new("移动到分组"),
+            new(Loc.T("移动到分组")),
         };
 
         // 移动到分组:拖拽归组的保底路 —— 拖不动/够不着时右键也能归组。
@@ -715,11 +715,11 @@ public partial class SessionTree : UserControl
                      .Append(HostGroups.Ungrouped))
         {
             var captured = name;
-            entries.Add(new(captured, () => MoveHostToGroup(host, captured), SameGroup(captured, current)));
+            entries.Add(new(Loc.T(captured), () => MoveHostToGroup(host, captured), SameGroup(captured, current)));
         }
 
         entries.Add(new(""));
-        entries.Add(new("删除", () => HostDeleteRequested?.Invoke(host)));
+        entries.Add(new(Loc.T("删除"), () => HostDeleteRequested?.Invoke(host)));
 
         ShowTreeMenu(target, entries);
     }
@@ -728,12 +728,12 @@ public partial class SessionTree : UserControl
     {
         var entries = new List<TreeMenuEntry>();
         if (detached)
-            entries.Add(new("收回主窗口", () => ReattachRequested?.Invoke(tab)));
+            entries.Add(new(Loc.T("收回主窗口"), () => ReattachRequested?.Invoke(tab)));
         else
-            entries.Add(new("分离到独立窗口", () => DetachRequested?.Invoke(tab)));
+            entries.Add(new(Loc.T("分离到独立窗口"), () => DetachRequested?.Invoke(tab)));
 
         entries.Add(new(""));
-        entries.Add(new("关闭会话", () => CloseRequested?.Invoke(tab)));
+        entries.Add(new(Loc.T("关闭会话"), () => CloseRequested?.Invoke(tab)));
 
         ShowTreeMenu(target, entries);
     }
@@ -743,15 +743,15 @@ public partial class SessionTree : UserControl
     {
         var entries = new List<TreeMenuEntry>
         {
-            new("在此新建主机…",
+            new(Loc.T("在此新建主机…"),
                 () => HostCreateInGroupRequested?.Invoke(name == HostGroups.Ungrouped ? "" : name)),
         };
 
         if (name != HostGroups.Ungrouped)
         {
             entries.Add(new(""));
-            entries.Add(new("重命名分组", () => RenameGroup(name)));
-            entries.Add(new("删除分组", () => DeleteGroup(name)));
+            entries.Add(new(Loc.T("重命名分组"), () => RenameGroup(name)));
+            entries.Add(new(Loc.T("删除分组"), () => DeleteGroup(name)));
         }
 
         ShowTreeMenu(header, entries);
@@ -949,13 +949,13 @@ public partial class SessionTree : UserControl
         if (TopLevel.GetTopLevel(this) is not Window owner)
             return;
 
-        var name = await PromptDialog.AskAsync(owner, "新建分组", "分组名称", hint: "建好后可以把主机拖进去");
+        var name = await PromptDialog.AskAsync(owner, Loc.T("新建分组"), Loc.T("分组名称"), hint: Loc.T("建好后可以把主机拖进去"));
         if (name is null)
             return;
 
         if (name == HostGroups.Ungrouped)
         {
-            await MessageDialog.ShowAsync(owner, "新建分组", $"「{HostGroups.Ungrouped}」是保留名,换一个吧。");
+            await MessageDialog.ShowAsync(owner, Loc.T("新建分组"), Loc.T($"「{Loc.T(HostGroups.Ungrouped)}」是保留名,换一个吧。"));
             return;
         }
 
@@ -976,13 +976,13 @@ public partial class SessionTree : UserControl
         if (TopLevel.GetTopLevel(this) is not Window owner)
             return;
 
-        var newName = await PromptDialog.AskAsync(owner, "重命名分组", "新分组名称", name);
+        var newName = await PromptDialog.AskAsync(owner, Loc.T("重命名分组"), Loc.T("新分组名称"), name);
         if (newName is null || SameGroup(newName, name))
             return;
 
         if (newName == HostGroups.Ungrouped)
         {
-            await MessageDialog.ShowAsync(owner, "重命名分组", $"「{HostGroups.Ungrouped}」是保留名,换一个吧。");
+            await MessageDialog.ShowAsync(owner, Loc.T("重命名分组"), Loc.T($"「{Loc.T(HostGroups.Ungrouped)}」是保留名,换一个吧。"));
             return;
         }
 
@@ -1013,9 +1013,9 @@ public partial class SessionTree : UserControl
 
         // 删的是文件夹,不是里面的机器 —— 问清楚它们会去哪。
         var message = affected.Count > 0
-            ? $"删除分组「{name}」?组内 {affected.Count} 台主机会移到{HostGroups.Ungrouped},不会被删除。"
-            : $"删除空分组「{name}」?";
-        if (!await ConfirmDialog.AskAsync(owner, "删除分组", message))
+            ? Loc.T($"删除分组「{name}」?组内 {affected.Count} 台主机会移到{Loc.T(HostGroups.Ungrouped)},不会被删除。")
+            : Loc.T($"删除空分组「{name}」?");
+        if (!await ConfirmDialog.AskAsync(owner, Loc.T("删除分组"), message))
             return;
 
         var prefs = AppPreferences.Instance;
@@ -1071,7 +1071,7 @@ public partial class SessionTree : UserControl
 
         var text = new TextBlock
         {
-            Text = name,
+            Text = Loc.T(name),
             FontSize = 10.5,
             FontWeight = FontWeight.Medium,
             Foreground = ThemeLookup.Brush("TextDimBrush"),

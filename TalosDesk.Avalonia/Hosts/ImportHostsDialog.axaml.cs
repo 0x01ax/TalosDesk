@@ -49,8 +49,8 @@ public partial class ImportHostsDialog : Window
         }
 
         SummaryText.Text = total == 0
-            ? "本机没找到可导入的会话"
-            : $"扫到 {total} 台 · 已在清单 {existing} 台";
+            ? Loc.T("本机没找到可导入的会话")
+            : Loc.T($"扫到 {total} 台 · 已在清单 {existing} 台");
 
         UpdateSelected();
     }
@@ -90,7 +90,7 @@ public partial class ImportHostsDialog : Window
 
         var source = new TextBlock
         {
-            Text = candidate.Exists ? "已在清单" : candidate.SourceName,
+            Text = candidate.Exists ? Loc.T("已在清单") : candidate.SourceName,
             FontSize = 10,
             Foreground = ThemeLookup.Brush("TextFaintBrush"),
             VerticalAlignment = VerticalAlignment.Center,
@@ -118,7 +118,7 @@ public partial class ImportHostsDialog : Window
     private void UpdateSelected()
     {
         var count = _rows.Count(r => r.Box.IsChecked == true);
-        SelectedText.Text = $"已选 {count} 台";
+        SelectedText.Text = Loc.T($"已选 {count} 台");
         ImportButton.IsEnabled = count > 0;
     }
 

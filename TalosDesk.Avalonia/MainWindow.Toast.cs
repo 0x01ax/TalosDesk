@@ -98,7 +98,7 @@ public partial class MainWindow
 
             RemoveToast(toast);
         };
-        ToolTip.SetTip(toast, "点击关闭");
+        ToolTip.SetTip(toast, Loc.T("点击关闭"));
         toast.Tag = key;
 
         ToastStack.Children.Add(toast);

@@ -184,7 +184,7 @@ public sealed class TunnelNode
     };
 
     [JsonIgnore]
-    public string Endpoint => string.IsNullOrWhiteSpace(Server) ? "(还没填地址)" : $"{Server}:{Port}";
+    public string Endpoint => string.IsNullOrWhiteSpace(Server) ? Loc.T("(还没填地址)") : $"{Server}:{Port}";
 
     /// <summary>这个节点要不要走 REALITY(能不能用另说,见 <see cref="TunnelRules"/>)。</summary>
     [JsonIgnore]

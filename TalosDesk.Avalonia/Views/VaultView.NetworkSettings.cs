@@ -78,9 +78,9 @@ public partial class VaultView
             Orientation = Orientation.Horizontal,
             Margin = new Thickness(2, 2, 0, 8),
         };
-        row.Children.Add(NetworkTab("路由", NetworkPane.Routes));
-        row.Children.Add(NetworkTab("网卡", NetworkPane.Adapters));
-        row.Children.Add(NetworkTab("系统代理", NetworkPane.Proxy));
+        row.Children.Add(NetworkTab(Loc.T("路由"), NetworkPane.Routes));
+        row.Children.Add(NetworkTab(Loc.T("网卡"), NetworkPane.Adapters));
+        row.Children.Add(NetworkTab(Loc.T("系统代理"), NetworkPane.Proxy));
         return row;
     }
 
@@ -136,7 +136,7 @@ public partial class VaultView
 
         (string Text, bool? Ok) flash = result.Ok
             ? (success, true)
-            : result.Canceled ? (result.Output, null) : ("失败:" + result.Summary(), false);
+            : result.Canceled ? (result.Output, null) : (Loc.T("失败:") + result.Summary(), false);
 
         // 先重画再亮回执:回执不跟着页面走,切标签回来不会再翻出来。
         RenderNetworkSettingsPage();
@@ -237,7 +237,7 @@ public partial class VaultView
     private Control BuildRouteAddCard()
     {
         var stack = new StackPanel();
-        stack.Children.Add(CardHeader("添加路由"));
+        stack.Children.Add(CardHeader(Loc.T("添加路由")));
 
         // 一行摆完:四格输入 + 保留 + 添加。标签与控件各占一行,
         // 靠 Grid 的行列对齐,不再用「上边距 23」这种一换字号就歪的手法。
@@ -251,22 +251,22 @@ public partial class VaultView
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var destination = NetworkField(grid, 0, "目的网络", "");
-        var mask = NetworkField(grid, 1, "掩码", "255.255.255.0");
-        var gateway = NetworkField(grid, 2, "网关", "");
-        var metric = NetworkField(grid, 3, "跃点数", "1");
+        var destination = NetworkField(grid, 0, Loc.T("目的网络"), "");
+        var mask = NetworkField(grid, 1, Loc.T("掩码"), "255.255.255.0");
+        var gateway = NetworkField(grid, 2, Loc.T("网关"), "");
+        var metric = NetworkField(grid, 3, Loc.T("跃点数"), "1");
 
         var persistent = new CheckBox
         {
             Classes = { "checkItem" },
-            Content = "重启后保留",
+            Content = Loc.T("重启后保留"),
             IsChecked = false,
             Height = 30,
             FontSize = 11,
             Margin = new Thickness(6, 0, 14, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        AutomationProperties.SetName(persistent, "重启后保留");
+        AutomationProperties.SetName(persistent, Loc.T("重启后保留"));
         Grid.SetColumn(persistent, 4);
         Grid.SetRow(persistent, 1);
         grid.Children.Add(persistent);
@@ -274,12 +274,12 @@ public partial class VaultView
         var add = new Button
         {
             Classes = { "accent" },
-            Content = "添加",
+            Content = Loc.T("添加"),
             Height = 30,
             Padding = new Thickness(16, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        AutomationProperties.SetName(add, "添加路由");
+        AutomationProperties.SetName(add, Loc.T("添加路由"));
         add.Click += (_, _) => _ = AddRouteFromInputsAsync(destination.Text ?? "", mask.Text ?? "", gateway.Text ?? "",
             metric.Text ?? "", persistent.IsChecked == true);
         Grid.SetColumn(add, 5);
@@ -288,7 +288,7 @@ public partial class VaultView
 
         stack.Children.Add(grid);
         stack.Children.Add(FactLine(
-            "掩码可写 255.255.255.0，也可只写前缀长度 24；勾选「重启后保留」会写进永久路由表。",
+            Loc.T("掩码可写 255.255.255.0，也可只写前缀长度 24；勾选「重启后保留」会写进永久路由表。"),
             "TextFaintBrush"));
 
         return LocalCard(stack);
@@ -299,7 +299,7 @@ public partial class VaultView
     {
         if (!int.TryParse(metricText.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var metric))
         {
-            ShowNetworkFlash("跃点数要填数字", false);
+            ShowNetworkFlash(Loc.T("跃点数要填数字"), false);
             return;
         }
 
@@ -311,7 +311,7 @@ public partial class VaultView
         try
         {
             var result = await HostNetwork.AddRouteAsync(destination, mask, gateway, metric, persistent);
-            CompleteNetworkAction($"已添加路由 {destination.Trim()}", result);
+            CompleteNetworkAction(Loc.T($"已添加路由 {destination.Trim()}"), result);
         }
         finally
         {
@@ -325,17 +325,17 @@ public partial class VaultView
         var all = _routes;
         if (all is null)
         {
-            stack.Children.Add(CardHeader("路由表"));
-            stack.Children.Add(FactLine("正在读取路由表…", "TextFaintBrush"));
+            stack.Children.Add(CardHeader(Loc.T("路由表")));
+            stack.Children.Add(FactLine(Loc.T("正在读取路由表…"), "TextFaintBrush"));
             _ = LoadRoutesAsync();
             return LocalCard(stack);
         }
 
-        stack.Children.Add(CardHeader("路由表", all.Count > 0 ? $"{all.Count} 条" : null));
+        stack.Children.Add(CardHeader(Loc.T("路由表"), all.Count > 0 ? Loc.T($"{all.Count} 条") : null));
 
         if (all.Count == 0)
         {
-            stack.Children.Add(FactLine("读不到路由表", "TextFaintBrush"));
+            stack.Children.Add(FactLine(Loc.T("读不到路由表"), "TextFaintBrush"));
             return LocalCard(stack);
         }
 
@@ -384,12 +384,12 @@ public partial class VaultView
     {
         var grid = RouteGrid();
         grid.Margin = new Thickness(0, 0, 0, 2);
-        RouteCell(grid, "目的网络", 0, "TextFaintBrush", 10.5, mono: false);
-        RouteCell(grid, "掩码 / 前缀", 1, "TextFaintBrush", 10.5, mono: false);
-        RouteCell(grid, "网关", 2, "TextFaintBrush", 10.5, mono: false);
-        RouteCell(grid, "接口", 3, "TextFaintBrush", 10.5, mono: false);
-        RouteCell(grid, "跃点", 4, "TextFaintBrush", 10.5, mono: false);
-        RouteCell(grid, "类型", 5, "TextFaintBrush", 10.5, mono: false);
+        RouteCell(grid, Loc.T("目的网络"), 0, "TextFaintBrush", 10.5, mono: false);
+        RouteCell(grid, Loc.T("掩码 / 前缀"), 1, "TextFaintBrush", 10.5, mono: false);
+        RouteCell(grid, Loc.T("网关"), 2, "TextFaintBrush", 10.5, mono: false);
+        RouteCell(grid, Loc.T("接口"), 3, "TextFaintBrush", 10.5, mono: false);
+        RouteCell(grid, Loc.T("跃点"), 4, "TextFaintBrush", 10.5, mono: false);
+        RouteCell(grid, Loc.T("类型"), 5, "TextFaintBrush", 10.5, mono: false);
         return grid;
     }
 
@@ -402,7 +402,7 @@ public partial class VaultView
         RouteCell(grid, route.InterfaceIp.Length > 0 ? route.InterfaceIp : "—", 3, "TextFaintBrush");
         RouteCell(grid, route.Metric.ToString(CultureInfo.InvariantCulture), 4, "TextFaintBrush");
 
-        var kind = route.OnLink ? "直连" : route.Persistent ? "永久" : "活动";
+        var kind = route.OnLink ? Loc.T("直连") : route.Persistent ? Loc.T("永久") : Loc.T("活动");
         RouteCell(grid, kind, 5, "TextFaintBrush", 10.5);
 
         // 直连路由由系统维护,不给删除入口 —— 按钮置灰比删了又蹦回来更诚实。
@@ -414,13 +414,13 @@ public partial class VaultView
                 Classes = { "flat" },
                 Content = new TextBlock
                 {
-                    Text = "删除",
+                    Text = Loc.T("删除"),
                     FontSize = 11,
                     Foreground = ThemeLookup.Brush("TextDimBrush"),
                 },
                 HorizontalAlignment = HorizontalAlignment.Right,
             };
-            AutomationProperties.SetName(remove, $"删除路由 {route.Destination}");
+            AutomationProperties.SetName(remove, Loc.T($"删除路由 {route.Destination}"));
             remove.Click += (_, _) => _ = DeleteRouteAsync(route);
             Grid.SetColumn(remove, 6);
             grid.Children.Add(remove);
@@ -432,8 +432,8 @@ public partial class VaultView
     private async Task DeleteRouteAsync(RouteRow route)
     {
         var owner = TopLevel.GetTopLevel(this) as Window;
-        if (!await ValueDialog.ConfirmAsync(owner, "删除路由",
-                $"从路由表删除 {route.Destination} mask {route.Mask} → {route.Gateway}？", "删除"))
+        if (!await ValueDialog.ConfirmAsync(owner, Loc.T("删除路由"),
+                Loc.T($"从路由表删除 {route.Destination} mask {route.Mask} → {route.Gateway}？"), Loc.T("删除")))
         {
             return;
         }
@@ -445,7 +445,7 @@ public partial class VaultView
         try
         {
             var result = await HostNetwork.DeleteRouteAsync(route);
-            CompleteNetworkAction($"已删除路由 {route.Destination}", result);
+            CompleteNetworkAction(Loc.T($"已删除路由 {route.Destination}"), result);
         }
         finally
         {
@@ -463,20 +463,20 @@ public partial class VaultView
         var adapters = _adapters;
         if (adapters is null)
         {
-            _networkBody.Children.Add(LocalCard(FactLine("正在读取网卡…", "TextFaintBrush")));
+            _networkBody.Children.Add(LocalCard(FactLine(Loc.T("正在读取网卡…"), "TextFaintBrush")));
             _ = LoadAdaptersAsync();
             return;
         }
 
         if (adapters.Count == 0)
         {
-            _networkBody.Children.Add(LocalCard(FactLine("读不到网卡", "TextFaintBrush")));
+            _networkBody.Children.Add(LocalCard(FactLine(Loc.T("读不到网卡"), "TextFaintBrush")));
             return;
         }
 
         // 一块网卡一行,同在一张卡里用细线隔开。
         var stack = new StackPanel();
-        stack.Children.Add(CardHeader("网卡", $"{adapters.Count} 块"));
+        stack.Children.Add(CardHeader(Loc.T("网卡"), Loc.T($"{adapters.Count} 块")));
 
         for (var i = 0; i < adapters.Count; i++)
         {
@@ -543,23 +543,23 @@ public partial class VaultView
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(14, 0, 0, 0),
         };
-        buttons.Children.Add(AdapterAction(adapter.AdminEnabled ? "禁用" : "启用", adapter.Name,
-            adapter.AdminEnabled ? "禁用后这块网卡上的连接会立即断开。" : "重新启用这块网卡。",
-            adapter.AdminEnabled ? "禁用" : "启用",
+        buttons.Children.Add(AdapterAction(adapter.AdminEnabled ? Loc.T("禁用") : Loc.T("启用"), adapter.Name,
+            adapter.AdminEnabled ? Loc.T("禁用后这块网卡上的连接会立即断开。") : Loc.T("重新启用这块网卡。"),
+            adapter.AdminEnabled ? Loc.T("禁用") : Loc.T("启用"),
             async () => await HostNetwork.SetAdapterEnabledAsync(adapter.Name, !adapter.AdminEnabled),
-            $"已{(adapter.AdminEnabled ? "禁用" : "启用")} {adapter.Name}",
+            adapter.AdminEnabled ? Loc.T($"已禁用 {adapter.Name}") : Loc.T($"已启用 {adapter.Name}"),
             confirm: adapter.AdminEnabled));
 
-        buttons.Children.Add(AdapterAction("DHCP", adapter.Name, "地址与 DNS 都改回自动获取。", "改为自动",
-            async () => await HostNetwork.SetDhcpAsync(adapter.Name), $"「{adapter.Name}」已改为自动获取",
+        buttons.Children.Add(AdapterAction("DHCP", adapter.Name, Loc.T("地址与 DNS 都改回自动获取。"), Loc.T("改为自动"),
+            async () => await HostNetwork.SetDhcpAsync(adapter.Name), Loc.T($"「{adapter.Name}」已改为自动获取"),
             confirm: true, enabled: adapter.AdminEnabled));
 
-        buttons.Children.Add(AdapterAction("静态 IP", adapter.Name, "设置固定地址与网关。", "应用",
-            () => SetAdapterStaticAddress(adapter), $"「{adapter.Name}」地址已更新",
+        buttons.Children.Add(AdapterAction(Loc.T("静态 IP"), adapter.Name, Loc.T("设置固定地址与网关。"), Loc.T("应用"),
+            () => SetAdapterStaticAddress(adapter), Loc.T($"「{adapter.Name}」地址已更新"),
             confirm: false, enabled: adapter.AdminEnabled));
 
-        buttons.Children.Add(AdapterAction("DNS", adapter.Name, "设置主 / 备用 DNS。", "应用",
-            () => SetAdapterDns(adapter), $"「{adapter.Name}」DNS 已更新",
+        buttons.Children.Add(AdapterAction("DNS", adapter.Name, Loc.T("设置主 / 备用 DNS。"), Loc.T("应用"),
+            () => SetAdapterDns(adapter), Loc.T($"「{adapter.Name}」DNS 已更新"),
             confirm: false, enabled: adapter.AdminEnabled));
 
         var grid = new Grid();
@@ -578,26 +578,26 @@ public partial class VaultView
     {
         var parts = new List<string>
         {
-            adapter.Cidr.Length > 0 ? $"IPv4 {adapter.Cidr}" : "未配置 IPv4",
+            adapter.Cidr.Length > 0 ? $"IPv4 {adapter.Cidr}" : Loc.T("未配置 IPv4"),
         };
         if (adapter.Gateway.Length > 0)
-            parts.Add($"网关 {adapter.Gateway}");
+            parts.Add(Loc.T($"网关 {adapter.Gateway}"));
         if (adapter.Dns.Length > 0)
             parts.Add($"DNS {adapter.Dns}");
-        return string.Join(" · ", parts);
+        return string.Join(Loc.T(" · "), parts);
     }
 
     private static string AdapterIpv6Detail(AdapterRow adapter)
     {
         var parts = new List<string>
         {
-            adapter.Ipv6.Length > 0 ? $"IPv6 {adapter.Ipv6}" : "未配置 IPv6",
+            adapter.Ipv6.Length > 0 ? $"IPv6 {adapter.Ipv6}" : Loc.T("未配置 IPv6"),
         };
         if (adapter.Ipv6Gateway.Length > 0)
-            parts.Add($"网关 {adapter.Ipv6Gateway}");
+            parts.Add(Loc.T($"网关 {adapter.Ipv6Gateway}"));
         if (adapter.Ipv6Dns.Length > 0)
             parts.Add($"DNS {adapter.Ipv6Dns}");
-        return string.Join(" · ", parts);
+        return string.Join(Loc.T(" · "), parts);
     }
 
     private static string AdapterSubLine(AdapterRow adapter)
@@ -605,11 +605,11 @@ public partial class VaultView
         var parts = new List<string>();
         if (adapter.Mac.Length > 0)
             parts.Add($"MAC {adapter.Mac}");
-        parts.Add(adapter.Dhcp ? "DHCP 自动" : "静态地址");
+        parts.Add(adapter.Dhcp ? Loc.T("DHCP 自动") : Loc.T("静态地址"));
         var speed = SpeedText(adapter.Speed);
         if (speed.Length > 0)
             parts.Add(speed);
-        return string.Join(" · ", parts);
+        return string.Join(Loc.T(" · "), parts);
     }
 
     private static string SpeedText(long bitsPerSecond) => bitsPerSecond switch
@@ -689,13 +689,13 @@ public partial class VaultView
         var owner = TopLevel.GetTopLevel(this) as Window;
         var fields = new[]
         {
-            new ValueField("IPv4 地址", adapter.Ipv4, "例如 192.168.1.50"),
-            new ValueField("掩码", mask, "点分或前缀"),
-            new ValueField("默认网关", adapter.Gateway, "留空表示不配网关"),
+            new ValueField(Loc.T("IPv4 地址"), adapter.Ipv4, Loc.T("例如 192.168.1.50")),
+            new ValueField(Loc.T("掩码"), mask, Loc.T("点分或前缀")),
+            new ValueField(Loc.T("默认网关"), adapter.Gateway, Loc.T("留空表示不配网关")),
         };
 
-        var values = await ValueDialog.TryAskAsync(owner, $"「{adapter.Name}」静态 IP",
-            "设置固定地址与网关。DNS 请在单独的按钮里设置。", fields, "应用");
+        var values = await ValueDialog.TryAskAsync(owner, Loc.T($"「{adapter.Name}」静态 IP"),
+            Loc.T("设置固定地址与网关。DNS 请在单独的按钮里设置。"), fields, Loc.T("应用"));
         if (values is null)
             return null;
 
@@ -711,12 +711,12 @@ public partial class VaultView
         var owner = TopLevel.GetTopLevel(this) as Window;
         var fields = new[]
         {
-            new ValueField("主 DNS", current.Length > 0 ? current[0] : "", "例如 223.5.5.5"),
-            new ValueField("备用 DNS", current.Length > 1 ? current[1] : "", "可留空"),
+            new ValueField(Loc.T("主 DNS"), current.Length > 0 ? current[0] : "", Loc.T("例如 223.5.5.5")),
+            new ValueField(Loc.T("备用 DNS"), current.Length > 1 ? current[1] : "", Loc.T("可留空")),
         };
 
-        var values = await ValueDialog.TryAskAsync(owner, $"「{adapter.Name}」DNS", "留空两个框 = 改回自动获取。",
-            fields, "应用");
+        var values = await ValueDialog.TryAskAsync(owner, Loc.T($"「{adapter.Name}」DNS"), Loc.T("留空两个框 = 改回自动获取。"),
+            fields, Loc.T("应用"));
         if (values is null)
             return null;
 
@@ -740,17 +740,17 @@ public partial class VaultView
     private Control BuildSystemProxyCard(SystemProxyState state)
     {
         var stack = new StackPanel();
-        stack.Children.Add(CardHeader("系统代理", state.Enabled ? "已启用" : "未启用"));
+        stack.Children.Add(CardHeader(Loc.T("系统代理"), state.Enabled ? Loc.T("已启用") : Loc.T("未启用")));
 
         var toggle = new CheckBox
         {
             Classes = { "checkItem" },
-            Content = "启用系统代理",
+            Content = Loc.T("启用系统代理"),
             IsChecked = state.Enabled,
             FontSize = 11,
             Margin = new Thickness(0, 2, 0, 8),
         };
-        AutomationProperties.SetName(toggle, "启用系统代理");
+        AutomationProperties.SetName(toggle, Loc.T("启用系统代理"));
         stack.Children.Add(toggle);
 
         // 服务器与绕过列表按 1:2 分宽:绕过列表天生就长(分号串一串域名)。
@@ -760,22 +760,22 @@ public partial class VaultView
         row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var server = NetworkField(row, 0, "服务器", state.Server);
-        var bypass = NetworkField(row, 1, "绕过列表", state.Bypass, last: true);
+        var server = NetworkField(row, 0, Loc.T("服务器"), state.Server);
+        var bypass = NetworkField(row, 1, Loc.T("绕过列表"), state.Bypass, last: true);
         stack.Children.Add(row);
         stack.Children.Add(FactLine(
-            "服务器可写 127.0.0.1:7890，也可写 http=…;https=… 分协议指定；绕过列表用分号分隔。",
+            Loc.T("服务器可写 127.0.0.1:7890，也可写 http=…;https=… 分协议指定；绕过列表用分号分隔。"),
             "TextFaintBrush"));
 
         var apply = new Button
         {
             Classes = { "accent" },
-            Content = "保存并生效",
+            Content = Loc.T("保存并生效"),
             Height = 28,
             Padding = new Thickness(16, 0),
             Margin = new Thickness(0, 2, 8, 0),
         };
-        AutomationProperties.SetName(apply, "保存系统代理");
+        AutomationProperties.SetName(apply, Loc.T("保存系统代理"));
         apply.Click += (_, _) =>
         {
             var enabled = toggle.IsChecked == true;
@@ -786,12 +786,12 @@ public partial class VaultView
         var clear = new Button
         {
             Classes = { "outline" },
-            Content = "关闭并清除",
+            Content = Loc.T("关闭并清除"),
             Height = 28,
             Padding = new Thickness(12, 0),
             Margin = new Thickness(0, 2, 0, 0),
         };
-        AutomationProperties.SetName(clear, "关闭并清除系统代理");
+        AutomationProperties.SetName(clear, Loc.T("关闭并清除系统代理"));
         clear.Click += (_, _) => _ = ClearSystemProxyAsync();
 
         var actions = new StackPanel
@@ -804,13 +804,13 @@ public partial class VaultView
         stack.Children.Add(actions);
 
         stack.Children.Add(FactLine(
-            "写的是当前用户的 WinINET 设置（HKCU），保存后立即通知系统，浏览器等程序无需重启。",
+            Loc.T("写的是当前用户的 WinINET 设置（HKCU），保存后立即通知系统，浏览器等程序无需重启。"),
             "TextFaintBrush"));
 
         if (state.PacUrl.Length > 0)
         {
             stack.Children.Add(FactLine(
-                $"另有自动配置脚本（PAC）：{state.PacUrl}，本页不改动它。", "TextFaintBrush"));
+                Loc.T($"另有自动配置脚本（PAC）：{state.PacUrl}，本页不改动它。"), "TextFaintBrush"));
         }
 
         return LocalCard(stack);
@@ -819,14 +819,14 @@ public partial class VaultView
     private async Task ClearSystemProxyAsync()
     {
         var owner = TopLevel.GetTopLevel(this) as Window;
-        if (!await ValueDialog.ConfirmAsync(owner, "关闭系统代理",
-                "关闭当前用户的系统代理,并清掉已保存的服务器与绕过列表。", "关闭"))
+        if (!await ValueDialog.ConfirmAsync(owner, Loc.T("关闭系统代理"),
+                Loc.T("关闭当前用户的系统代理,并清掉已保存的服务器与绕过列表。"), Loc.T("关闭")))
         {
             return;
         }
 
         var result = HostNetwork.ClearSystemProxy();
-        CompleteNetworkAction("系统代理已关闭并清除", result);
+        CompleteNetworkAction(Loc.T("系统代理已关闭并清除"), result);
     }
 
     /// <summary>
@@ -835,7 +835,7 @@ public partial class VaultView
     private Control BuildProxyInfoCard()
     {
         var stack = new StackPanel();
-        stack.Children.Add(CardHeader("环境变量与本机监听", "只读"));
+        stack.Children.Add(CardHeader(Loc.T("环境变量与本机监听"), Loc.T("只读")));
 
         var grid = new Grid { Margin = new Thickness(0, 4, 0, 0) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -852,7 +852,7 @@ public partial class VaultView
             row.Children.Add(label);
 
             var text = ViewText.Plain(
-                value.Length > 0 ? value : "未设置",
+                value.Length > 0 ? value : Loc.T("未设置"),
                 11, value.Length > 0 ? "TextBrush" : "TextFaintBrush", mono: true, wrap: false);
             Grid.SetColumn(text, 1);
             row.Children.Add(text);
@@ -865,7 +865,7 @@ public partial class VaultView
         var ports = new StackPanel { Margin = new Thickness(20, 0, 0, 0) };
         var portsCaption = new TextBlock
         {
-            Text = "本机回环监听",
+            Text = Loc.T("本机回环监听"),
             FontSize = 10.5,
             Margin = new Thickness(0, 3, 0, 0),
             Foreground = ThemeLookup.Brush("TextDimBrush"),
@@ -875,12 +875,12 @@ public partial class VaultView
         var loopback = _loopbackPorts;
         if (loopback is null)
         {
-            ports.Children.Add(FactLine("正在读取…", "TextFaintBrush"));
+            ports.Children.Add(FactLine(Loc.T("正在读取…"), "TextFaintBrush"));
             _ = LoadLoopbackPortsAsync();
         }
         else if (loopback.Count == 0)
         {
-            ports.Children.Add(FactLine("没有只在本机回环上监听的端口。", "TextFaintBrush"));
+            ports.Children.Add(FactLine(Loc.T("没有只在本机回环上监听的端口。"), "TextFaintBrush"));
         }
         else
         {
@@ -894,7 +894,7 @@ public partial class VaultView
             ports.Children.Add(chips);
 
             if (loopback.Count > 12)
-                ports.Children.Add(FactLine($"另有 {loopback.Count - 12} 个未列出。", "TextFaintBrush"));
+                ports.Children.Add(FactLine(Loc.T($"另有 {loopback.Count - 12} 个未列出。"), "TextFaintBrush"));
         }
 
         Grid.SetColumn(ports, 1);
@@ -902,8 +902,8 @@ public partial class VaultView
         stack.Children.Add(grid);
 
         stack.Children.Add(FactLine(
-            "代理变量在应用启动时从父进程继承，改了要重启应用才生效，因此这里只展示；" +
-            "回环监听常见于本地代理、DNS 与开发服务。",
+            Loc.T("代理变量在应用启动时从父进程继承，改了要重启应用才生效，因此这里只展示；") +
+            Loc.T("回环监听常见于本地代理、DNS 与开发服务。"),
             "TextFaintBrush"));
         return LocalCard(stack);
     }

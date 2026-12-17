@@ -1,4 +1,4 @@
-<UserControl xmlns="https://github.com/avaloniaui"
+<UserControl xmlns="https://github.com/avaloniaui" xmlns:loc="using:TalosDesk.Localization"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="TalosDesk.Views.TransfersPanel"
              x:CompileBindings="False"
@@ -17,12 +17,12 @@
     </Grid.RowDefinitions>
 
     <Grid Grid.Row="0" Margin="14,12,10,4">
-      <TextBlock Text="传输" FontSize="10.5" FontWeight="SemiBold"
+      <TextBlock Text="{loc:T '传输'}" FontSize="10.5" FontWeight="SemiBold"
                  Foreground="{DynamicResource TextFaintBrush}"
                  VerticalAlignment="Center" />
       <Button Classes="toolbarIcon" Width="24" Height="24"
               HorizontalAlignment="Right" VerticalAlignment="Center"
-              Click="OnClear" ToolTip.Tip="清掉已结束的记录">
+              Click="OnClear" ToolTip.Tip="{loc:T '清掉已结束的记录'}">
         <Path Width="11" Height="11" Stretch="Uniform" Fill="Transparent"
               StrokeThickness="1.3" StrokeLineCap="Round" StrokeJoin="Round"
               Stroke="{Binding $parent[Button].Foreground}"
@@ -35,7 +35,7 @@
     </ScrollViewer>
 
     <TextBox x:Name="Empty" Grid.Row="1" Margin="22,10,10,10"
-             Classes="selectable" Text="还没有传输记录" FontSize="10.5"
+             Classes="selectable" Text="{loc:T '还没有传输记录'}" FontSize="10.5"
              Foreground="{DynamicResource TextFaintBrush}" />
   </Grid>
 </UserControl>

@@ -43,6 +43,7 @@ public partial class SettingsWindow : Window
 
     private List<FontItem> _fontItems = new();
     private readonly List<ShortcutItem> _shortcutItems = new();
+    private int _currentTab;
 
     /// <summary>标题栏上的三个页签。建在代码里(见 <see cref="BuildTabStrip"/>)。</summary>
     private Button _tabAppearanceButton = null!;
@@ -79,6 +80,7 @@ public partial class SettingsWindow : Window
         AddHandler(KeyDownEvent, OnPreviewKeyDown, RoutingStrategies.Tunnel);
 
         // 模型页在建完控件后载入:_loading 还是 true,写控件不会被当成用户操作。
+        BuildLanguageList();
         BuildFontList();
         BuildThemeList();
         BuildSchemeList();
@@ -136,14 +138,14 @@ public partial class SettingsWindow : Window
         };
         texts.Children.Add(new TextBlock
         {
-            Text = palette.Name,
+            Text = Loc.T(palette.Name),
             FontSize = 11,
             FontWeight = FontWeight.SemiBold,
             Foreground = BrushOf("TextBrush"),
         });
         texts.Children.Add(new TextBlock
         {
-            Text = palette.Description,
+            Text = Loc.T(palette.Description),
             FontSize = 9.5,
             Foreground = BrushOf("TextFaintBrush"),
             Margin = new Thickness(0, 1, 0, 0),
@@ -222,7 +224,7 @@ public partial class SettingsWindow : Window
 
         var name = new TextBlock
         {
-            Text = scheme.Name,
+            Text = Loc.T(scheme.Name),
             FontSize = 10.5,
             FontWeight = FontWeight.Medium,
             Foreground = BrushOf("TextBrush"),
@@ -306,7 +308,7 @@ public partial class SettingsWindow : Window
 
         var name = new TextBlock
         {
-            Text = "自定义",
+            Text = Loc.T("自定义"),
             FontSize = 10.5,
             FontWeight = FontWeight.Medium,
             Foreground = BrushOf("TextBrush"),
@@ -386,6 +388,25 @@ public partial class SettingsWindow : Window
         return TerminalAppearance.AnsiPaletteFor(theme).Select(FromRgb).ToList();
     }
 
+    private void BuildLanguageList()
+    {
+        _syncing = true;
+        try
+        {
+            var items = new[]
+            {
+                new LanguageItem(Loc.Chinese, Loc.T("简体中文")),
+                new LanguageItem(Loc.English, "English"),
+            };
+            LanguageBox.ItemsSource = items;
+            LanguageBox.SelectedItem = items.FirstOrDefault(i => i.Id == Loc.Normalize(_prefs.Language)) ?? items[0];
+        }
+        finally
+        {
+            _syncing = false;
+        }
+    }
+
     private void BuildFontList()
     {
         _fontItems = TerminalAppearance.FontFamilies.Select(f => new FontItem(f)).ToList();
@@ -405,6 +426,8 @@ public partial class SettingsWindow : Window
             FontSizeValue.Text = $"{FontSizeSlider.Value:0}";
             UiFontSizeSlider.Value = Math.Clamp(_prefs.UiFontSize, UiFontSizeSlider.Minimum, UiFontSizeSlider.Maximum);
             UiFontSizeValue.Text = $"{UiFontSizeSlider.Value:0.#}";
+            if (LanguageBox.ItemsSource is IEnumerable<LanguageItem> languages)
+                LanguageBox.SelectedItem = languages.FirstOrDefault(i => i.Id == Loc.Normalize(_prefs.Language)) ?? languages.FirstOrDefault();
             SyncColorControlsCore();
         }
         finally
@@ -432,6 +455,48 @@ public partial class SettingsWindow : Window
         SyncAppearanceControls();
 
         AppearanceChanged?.Invoke();
+    }
+
+    private void OnLanguageChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || _syncing)
+            return;
+        if (LanguageBox.SelectedItem is not LanguageItem item)
+            return;
+        if (Loc.Normalize(_prefs.Language) == item.Id)
+            return;
+
+        _prefs.Language = item.Id;
+        Loc.SetLanguage(item.Id);
+        RefreshLocalizedContent();
+    }
+
+    /// <summary>语言切换后重建代码里动态生成的文案(主题卡、配色名、快捷键、页签、模型页下拉)。</summary>
+    private void RefreshLocalizedContent()
+    {
+        BuildFontList();
+        BuildThemeList();
+        BuildSchemeList();
+        BuildShortcutList();
+        BuildTabStrip();
+        ShowTab(_currentTab);
+
+        FlushProviderFields();
+        var providerId = _editingProviderId;
+        var wasLoading = _loading;
+        _loading = true;
+        try
+        {
+            ResetProviderList(providerId);
+            ResetGlobalProxyList();
+            LoadProviderFields();
+        }
+        finally
+        {
+            _loading = wasLoading;
+        }
+
+        SyncAppearanceControls();
     }
 
     private void OnFontFamilyChanged(object? sender, SelectionChangedEventArgs e)
@@ -584,7 +649,7 @@ public partial class SettingsWindow : Window
                 Classes = { "selectable" },
                 FontSize = 10.5,
                 FontWeight = FontWeight.Medium,
-                Text = action.Name,
+                Text = Loc.T(action.Name),
                 TextWrapping = TextWrapping.NoWrap,
                 Foreground = BrushOf("TextBrush"),
             });
@@ -592,7 +657,7 @@ public partial class SettingsWindow : Window
             {
                 Classes = { "selectable" },
                 FontSize = 9,
-                Text = action.Category,
+                Text = Loc.T(action.Category),
                 TextWrapping = TextWrapping.NoWrap,
                 Foreground = BrushOf("TextFaintBrush"),
                 Margin = new Thickness(0, 2, 0, 0),
@@ -632,7 +697,7 @@ public partial class SettingsWindow : Window
         RefreshShortcutItems();
         _recordingActionId = item.Action.Id;
         item.Recording = true;
-        item.Gesture = "按下组合键…";
+        item.Gesture = Loc.T("按下组合键…");
 
         // 录制期间要能收到按键,窗口自己拿焦点。
         Focus();
@@ -708,9 +773,9 @@ public partial class SettingsWindow : Window
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal };
 
-        _tabAppearanceButton = BuildTabButton("外观", () => ShowTab(0));
-        _tabShortcutsButton = BuildTabButton("快捷键", () => ShowTab(1));
-        _tabModelButton = BuildTabButton("模型", () => ShowTab(2));
+        _tabAppearanceButton = BuildTabButton(Loc.T("外观"), () => ShowTab(0));
+        _tabShortcutsButton = BuildTabButton(Loc.T("快捷键"), () => ShowTab(1));
+        _tabModelButton = BuildTabButton(Loc.T("模型"), () => ShowTab(2));
 
         panel.Children.Add(_tabAppearanceButton);
         panel.Children.Add(_tabShortcutsButton);
@@ -732,6 +797,7 @@ public partial class SettingsWindow : Window
 
     private void ShowTab(int index)
     {
+        _currentTab = index;
         AppearanceScroll.IsVisible = index == 0;
         ShortcutPanelHost.IsVisible = index == 1;
         ModelScroll.IsVisible = index == 2;
@@ -752,8 +818,11 @@ public partial class SettingsWindow : Window
         _prefs.TerminalForeground = "#D3D3D3";
         _prefs.TerminalBackground = "#000000";
         _prefs.Theme = ThemeCatalog.Default;
+        _prefs.Language = Loc.Chinese;
         _prefs.Shortcuts.Clear();
 
+        Loc.SetLanguage(Loc.Chinese);
+        RefreshLocalizedContent();
         UiFontScale.Apply(_prefs.UiFontSize);
         ApplyTheme(ThemePalette.ById(ThemeCatalog.Default));
         RefreshShortcutItems();
@@ -788,11 +857,13 @@ public partial class SettingsWindow : Window
         _prefs.TerminalForeground = _snapshot.TerminalForeground;
         _prefs.TerminalBackground = _snapshot.TerminalBackground;
         _prefs.Theme = _snapshot.Theme;
+        _prefs.Language = _snapshot.Language;
 
         _prefs.Shortcuts.Clear();
         foreach (var (key, value) in _snapshot.Shortcuts)
             _prefs.Shortcuts[key] = value;
 
+        Loc.SetLanguage(_snapshot.Language);
         UiFontScale.Apply(_prefs.UiFontSize);
         ApplyTheme(ThemePalette.ById(_snapshot.Theme));
         RefreshShortcutItems();
@@ -809,6 +880,7 @@ public partial class SettingsWindow : Window
         TerminalForeground = source.TerminalForeground,
         TerminalBackground = source.TerminalBackground,
         Theme = source.Theme,
+        Language = source.Language,
         Shortcuts = new Dictionary<string, string>(source.Shortcuts),
     };
 
@@ -841,8 +913,14 @@ public partial class SettingsWindow : Window
         {
             // 下拉里显示字体自己的名字,后面跟上等宽标记。
             var name = Family.Split(',')[0].Trim();
-            return $"{name}  (等宽)";
+            return Loc.T($"{name}  (等宽)");
         }
+    }
+
+    /// <summary>界面语言下拉项:Id 存偏好,Name 原样显示,不进翻译表。</summary>
+    private sealed record LanguageItem(string Id, string Name)
+    {
+        public override string ToString() => Name;
     }
 
     /// <summary>快捷键列表里的一项。</summary>

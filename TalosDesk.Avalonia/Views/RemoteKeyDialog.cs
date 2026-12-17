@@ -38,7 +38,7 @@ internal static class RemoteKeyDialog
     {
         var window = new Window
         {
-            Title = "远程按键",
+            Title = Loc.T("远程按键"),
             Width = 420,
             SizeToContent = SizeToContent.Height,
             CanResize = false,
@@ -81,7 +81,7 @@ internal static class RemoteKeyDialog
         private readonly Button _addButton = new()
         {
             Classes = { "dialog" },
-            Content = "添加组合键",
+            Content = Loc.T("添加组合键"),
             HorizontalAlignment = HorizontalAlignment.Left,
         };
 
@@ -128,10 +128,10 @@ internal static class RemoteKeyDialog
             var done = new Button
             {
                 Classes = { "primary" },
-                Content = "完成",
+                Content = Loc.T("完成"),
                 HorizontalAlignment = HorizontalAlignment.Right,
             };
-            AutomationProperties.SetName(done, "完成");
+            AutomationProperties.SetName(done, Loc.T("完成"));
             done.Click += (_, _) => _window.Close();
             Grid.SetColumn(done, 1);
             buttons.Children.Add(done);
@@ -169,7 +169,7 @@ internal static class RemoteKeyDialog
             }
             else
             {
-                var empty = ViewText.Plain("还没有自定义组合键", 11.5, "TextFaintBrush");
+                var empty = ViewText.Plain(Loc.T("还没有自定义组合键"), 11.5, "TextFaintBrush");
                 empty.Margin = new Thickness(2, 4, 0, 4);
                 _rowHost.Children.Add(empty);
             }
@@ -210,7 +210,7 @@ internal static class RemoteKeyDialog
                     HorizontalContentAlignment = HorizontalAlignment.Center,
                     VerticalContentAlignment = VerticalAlignment.Center,
                 };
-                AutomationProperties.SetName(button, "删除 " + label);
+                AutomationProperties.SetName(button, Loc.T("删除 ") + label);
                 button.Click += (_, _) => remove();
                 Grid.SetColumn(button, 1);
                 row.Children.Add(button);
@@ -245,7 +245,7 @@ internal static class RemoteKeyDialog
             }
 
             _capturing = true;
-            _addButton.Content = "按下组合键，Esc 取消";
+            _addButton.Content = Loc.T("按下组合键，Esc 取消");
             _addButton.Foreground = ThemeLookup.Brush("AccentBrush");
             _addButton.Focus();
         }
@@ -253,7 +253,7 @@ internal static class RemoteKeyDialog
         private void CancelCapture()
         {
             _capturing = false;
-            _addButton.Content = "添加组合键";
+            _addButton.Content = Loc.T("添加组合键");
             // 清掉本地值,前景色回到 dialog 样式给的 TextBrush。
             _addButton.ClearValue(TemplatedControl.ForegroundProperty);
         }

@@ -30,6 +30,9 @@ public partial class App : Application
         PlatformBootstrap.Register();
 
         AppPreferences.Load();
+        Loc.SetLanguage(AppPreferences.Instance.Language);
+        // 语言切换:把已经建好的窗口原地翻一遍(对话框/设置页随后自行重建动态列表)。
+        Loc.Changed += () => Localization.LocWalker.TranslateAll(Loc.IsEnglish);
         UiFontScale.Install();
         UiFontScale.Apply(AppPreferences.Instance.UiFontSize);
 

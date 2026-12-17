@@ -39,13 +39,13 @@ internal sealed partial class AgentPanel
         {
             var host = context.Sessions().FirstOrDefault(s => ReferenceEquals(s.Terminal, pane));
             if (host is not null)
-                parts.Add($"活动会话: {host.Protocol} · {host.Title}");
+                parts.Add(Loc.T($"活动会话: {host.Protocol} · {host.Title}"));
         }
 
         if (!string.IsNullOrWhiteSpace(requestText))
         {
             var ask = requestText!.Trim().ReplaceLineEndings(" ");
-            parts.Add("用户本轮请求: " + (ask.Length > 200 ? ask[..200] + "…" : ask));
+            parts.Add(Loc.T("用户本轮请求: ") + (ask.Length > 200 ? ask[..200] + Loc.T("…") : ask));
         }
 
         return string.Join("\n", parts);
@@ -110,16 +110,16 @@ internal sealed partial class AgentPanel
         for (var i = 0; i < items.Count; i++)
         {
             body.Append(i + 1).Append('.');
-            if (items[i].Title != "命令执行确认")
+            if (items[i].Title != Loc.T("命令执行确认"))
                 body.Append(' ').Append(items[i].Title);
             body.Append('\n').Append(items[i].Detail.Trim());
             // 每条带上定档理由:一张卡里混着不同风险的操作,理由要能一眼对上号。
             if (!string.IsNullOrWhiteSpace(items[i].Reason))
-                body.Append("\n助手判定: ").Append(items[i].Reason!.Trim());
+                body.Append(Loc.T("\n助手判定: ")).Append(items[i].Reason!.Trim());
             body.Append("\n\n");
         }
 
-        return ShowApprovalCard($"本步 {items.Count} 项操作确认", body.ToString().TrimEnd(), null, ct);
+        return ShowApprovalCard(Loc.T($"本步 {items.Count} 项操作确认"), body.ToString().TrimEnd(), null, ct);
     }
 
     /// <summary>
@@ -159,8 +159,8 @@ internal sealed partial class AgentPanel
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
         };
 
-        var approve = MakeButton("允许", "AccentFillBrush");
-        var reject = MakeButton("拒绝", null);
+        var approve = MakeButton(Loc.T("允许"), "AccentFillBrush");
+        var reject = MakeButton(Loc.T("拒绝"), null);
 
         var buttons = new StackPanel
         {
@@ -176,7 +176,7 @@ internal sealed partial class AgentPanel
         stack.Children.Add(detailViewport);
         if (!string.IsNullOrWhiteSpace(reason))
         {
-            var reasonText = ViewText.Plain("助手判定: " + reason, 11, "TextDimBrush");
+            var reasonText = ViewText.Plain(Loc.T("助手判定: ") + reason, 11, "TextDimBrush");
             reasonText.Margin = new Thickness(0, 6, 0, 0);
             stack.Children.Add(reasonText);
         }
@@ -200,7 +200,7 @@ internal sealed partial class AgentPanel
 
             buttons.IsVisible = false;
 
-            var verdict = ViewText.Plain(ok ? "已允许" : "已拒绝", 11, "TextFaintBrush", wrap: false);
+            var verdict = ViewText.Plain(ok ? Loc.T("已允许") : Loc.T("已拒绝"), 11, "TextFaintBrush", wrap: false);
             verdict.HorizontalAlignment = HorizontalAlignment.Right;
             verdict.Margin = new Thickness(0, 6, 0, 0);
             stack.Children.Add(verdict);

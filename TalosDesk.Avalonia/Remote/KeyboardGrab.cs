@@ -146,8 +146,8 @@ internal static class KeyboardGrab
 
         _hook = SetWindowsHookExW(WhKeyboardLl, _proc, IntPtr.Zero, 0);
         AppLog.Write(_hook != IntPtr.Zero
-            ? "键盘托管钩子已安装"
-            : $"键盘托管钩子安装失败 err={Marshal.GetLastWin32Error()}");
+            ? Loc.T("键盘托管钩子已安装")
+            : Loc.T($"键盘托管钩子安装失败 err={Marshal.GetLastWin32Error()}"));
     }
 
     public static void Uninstall()

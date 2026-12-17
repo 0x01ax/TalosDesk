@@ -60,9 +60,9 @@ public static class DeviceFingerprint
     /// <summary>界面上显示的类型名。</summary>
     public static string KindLabel(DeviceKind kind) => kind switch
     {
-        DeviceKind.Server => "服务器",
-        DeviceKind.Windows => "Windows 主机",
-        DeviceKind.Network => "网络设备",
+        DeviceKind.Server => Loc.T("服务器"),
+        DeviceKind.Windows => Loc.T("Windows 主机"),
+        DeviceKind.Network => Loc.T("网络设备"),
         _ => "",
     };
 

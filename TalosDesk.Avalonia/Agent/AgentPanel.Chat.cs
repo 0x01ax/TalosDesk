@@ -88,7 +88,7 @@ internal sealed partial class AgentPanel
         {
             if (_attachments.Count > 0)
             {
-                AddNotice("带附件的消息要等本轮结束再发。");
+                AddNotice(Loc.T("带附件的消息要等本轮结束再发。"));
                 return;
             }
 
@@ -111,7 +111,7 @@ internal sealed partial class AgentPanel
         }
         catch (OperationCanceledException)
         {
-            AddNotice("已取消读取附件,文字与附件都留着。");
+            AddNotice(Loc.T("已取消读取附件,文字与附件都留着。"));
             return;
         }
         finally
@@ -141,9 +141,9 @@ internal sealed partial class AgentPanel
     /// <summary>读附件的取消源:视觉接口没有流式超时,卡住时只能靠用户点停。</summary>
     private CancellationTokenSource? _composeCts;
 
-    private const string AttachImagePrompt =
-        "这是用户附在运维对话里的一张图片(可能是截图、报错窗口或拓扑图)。"
-        + "用中文客观描述:画面里所有可读文字原样拄出,以及界面元素、关键状态和报错信息;不要猜没显示的内容。";
+    private static string AttachImagePrompt =>
+        Loc.T("这是用户附在运维对话里的一张图片(可能是截图、报错窗口或拓扑图)。")
+        + Loc.T("用中文客观描述:画面里所有可读文字原样拄出,以及界面元素、关键状态和报错信息;不要猜没显示的内容。");
 
     private async void OnAttachClick()
     {
@@ -152,7 +152,7 @@ internal sealed partial class AgentPanel
 
         var files = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "添加附件",
+            Title = Loc.T("添加附件"),
             AllowMultiple = true,
             FileTypeFilter = AttachmentReader.PickerTypes,
         });
@@ -164,20 +164,20 @@ internal sealed partial class AgentPanel
 
             if (_attachments.Count >= 6)
             {
-                AddNotice("一次最多带 6 个附件。");
+                AddNotice(Loc.T("一次最多带 6 个附件。"));
                 break;
             }
 
             var isImage = AttachmentReader.IsImage(path);
             if (!isImage && !AttachmentReader.IsText(path))
             {
-                AddNotice($"「{System.IO.Path.GetFileName(path)}」不是日志/文本/图片,没有添加。");
+                AddNotice(Loc.T($"「{System.IO.Path.GetFileName(path)}」不是日志/文本/图片,没有添加。"));
                 continue;
             }
 
             if (isImage && !_settings.IsVisionAvailable)
             {
-                AddNotice("图片要配视觉模型才能读:在「模型」里填视觉端点,或换到自带视觉的模型。");
+                AddNotice(Loc.T("图片要配视觉模型才能读:在「模型」里填视觉端点,或换到自带视觉的模型。"));
                 continue;
             }
 
@@ -226,8 +226,8 @@ internal sealed partial class AgentPanel
             };
             close.Content = BoundGlyph(close, "IconX", 9, 1.3);
             BrightenOnHover(close);
-            ToolTip.SetTip(close, "移除附件");
-            Avalonia.Automation.AutomationProperties.SetName(close, "移除附件");
+            ToolTip.SetTip(close, Loc.T("移除附件"));
+            Avalonia.Automation.AutomationProperties.SetName(close, Loc.T("移除附件"));
             close.Click += (_, _) => OnRemoveAttachment(index);
 
             var chip = new StackPanel { Orientation = Orientation.Horizontal };
@@ -277,12 +277,12 @@ internal sealed partial class AgentPanel
             {
                 section = attachment.IsImage
                     ? await DescribeImageAsync(attachment, ct)
-                    : "\n\n--- 附件 " + attachment.Name + " ---\n```\n"
+                    : Loc.T("\n\n--- 附件 ") + attachment.Name + " ---\n```\n"
                       + AttachmentReader.ReadText(attachment.Path) + "\n```";
             }
             catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException)
             {
-                AddNotice($"附件「{attachment.Name}」没读成: {ex.Message}");
+                AddNotice(Loc.T($"附件「{attachment.Name}」没读成: {ex.Message}"));
                 return (null, null);
             }
 
@@ -294,7 +294,7 @@ internal sealed partial class AgentPanel
 
         var display = names.Count == 0
             ? text
-            : (text.Length == 0 ? "" : text + "\n\n") + "[附件] " + string.Join(" · ", names);
+            : (text.Length == 0 ? "" : text + "\n\n") + Loc.T("[附件] ") + string.Join(Loc.T(" · "), names);
         return (body.ToString().Trim(), display);
     }
 
@@ -307,7 +307,7 @@ internal sealed partial class AgentPanel
         var png = AttachmentReader.PrepareImage(attachment.Path);
         var client = ChatClients.Create(_settings.EffectiveVisionEndpoint());
         var description = await client.VisionAsync(png, AttachImagePrompt, ct);
-        return "\n\n--- 图片 " + attachment.Name + " ---\n" + description;
+        return Loc.T("\n\n--- 图片 ") + attachment.Name + " ---\n" + description;
     }
 
     // ---- 对话循环 ----
@@ -402,7 +402,7 @@ internal sealed partial class AgentPanel
         var draft = (_input.Text ?? "").Trim();
         _input.Text = draft.Length == 0 ? pending : pending + "\n\n" + draft;
         _input.CaretIndex = _input.Text.Length;
-        AddNotice($"本轮中止,{count} 条排队已退回输入框。");
+        AddNotice(Loc.T($"本轮中止,{count} 条排队已退回输入框。"));
     }
 
     /// <summary>自动压缩:当历史 token 超阈值时,把旧消息摘要为一条「[上下文摘要]」,保留近期消息。</summary>
@@ -417,12 +417,12 @@ internal sealed partial class AgentPanel
         if (old.Count == 0)
             return;
 
-        AddNotice("正在压缩上下文…");
+        AddNotice(Loc.T("正在压缩上下文…"));
         var summary = await ContextCompactor.SummarizeAsync(client, old, ct);
         if (summary is null)
         {
             if (!ct.IsCancellationRequested)
-                AddNotice("压缩失败:模型没返回摘要,本轮按窗口裁剪兜底。");
+                AddNotice(Loc.T("压缩失败:模型没返回摘要,本轮按窗口裁剪兜底。"));
             return;
         }
 
@@ -432,7 +432,7 @@ internal sealed partial class AgentPanel
         // 历史已被替换:不重画的话 _drawnStart 还是旧值,点「加载更早」会白屏。
         RedrawDialog();
         SaveChat();
-        AddNotice("上下文已压缩。");
+        AddNotice(Loc.T("上下文已压缩。"));
     }
 
     /// <summary>
@@ -443,8 +443,8 @@ internal sealed partial class AgentPanel
     private static ChatMessage SummaryMessage(string summary) => new()
     {
         Role = "system",
-        Content = "[上下文摘要] 以下是本会话早期对话的压缩摘要(不是用户新输入),用于延续上下文:\n" + summary,
-        Display = $"上下文已压缩 · 摘要 {summary.Length} 字",
+        Content = Loc.T("[上下文摘要] 以下是本会话早期对话的压缩摘要(不是用户新输入),用于延续上下文:\n") + summary,
+        Display = Loc.T($"上下文已压缩 · 摘要 {summary.Length} 字"),
     };
 
     /// <summary>单条消息的一次完整往返(含多步工具循环)。返回 false 表示被取消或出错,驱动据此停。</summary>
@@ -498,7 +498,7 @@ internal sealed partial class AgentPanel
                     _history.Add(new ChatMessage
                     {
                         Role = "user",
-                        Content = "[系统] 已达单轮步数上限。请基于以上工具结果总结已完成进度与未完成事项,给出下一步建议;不要再调用工具。",
+                        Content = Loc.T("[系统] 已达单轮步数上限。请基于以上工具结果总结已完成进度与未完成事项,给出下一步建议;不要再调用工具。"),
                     });
                     var wrap = new AgentLiveReply(this);
                     ChatMessage closing;
@@ -513,7 +513,7 @@ internal sealed partial class AgentPanel
                     _history.Add(closing);
                     wrap.RenderFinal(closing);
                     lastUsage = client.LastUsage;
-                    AddNotice("已达单轮步数上限,模型已总结进度。");
+                    AddNotice(Loc.T("已达单轮步数上限,模型已总结进度。"));
                     break;
                 }
 
@@ -541,13 +541,13 @@ internal sealed partial class AgentPanel
                         catch (InvalidOperationException ex)
                         {
                             // 损坏 JSON/未知字段在审批前就失败关闭,不能靠用户点允许来绕过。
-                            invalid = $"SFTP 参数无效,操作未执行: {ex.Message}";
+                            invalid = Loc.T($"SFTP 参数无效,操作未执行: {ex.Message}");
                         }
                     }
 
                     var payload = sftpIntent?.Summary ?? ApprovalPayload(call);
-                    var title = call.Function.Name == "run_command" ? "命令执行确认"
-                        : SftpTools.IsSftpTool(call.Function.Name) ? "文件操作确认" : "操作确认";
+                    var title = call.Function.Name == "run_command" ? Loc.T("命令执行确认")
+                        : SftpTools.IsSftpTool(call.Function.Name) ? Loc.T("文件操作确认") : Loc.T("操作确认");
                     var plan = new ToolPlan(call, payload ?? "", title) { Invalid = invalid };
 
                     if (invalid is null)
@@ -580,7 +580,7 @@ internal sealed partial class AgentPanel
                         }
                         else if (_grantedThisTurn.Contains(key))
                         {
-                            plan.JudgeNote = "本轮已允许";
+                            plan.JudgeNote = Loc.T("本轮已允许");
                         }
                         else if (risk.Class == RiskClass.Reversible
                             && mode == ApprovalMode.Smart && call.Function.Name == "run_command")
@@ -592,17 +592,17 @@ internal sealed partial class AgentPanel
                             var verdict = await JudgeCachedAsync(payload ?? "", judgeContext, client, ct);
                             if (verdict is not null && !verdict.IsDestructive && !(hard && verdict.IsReadOnly))
                             {
-                                plan.JudgeNote = (verdict.IsReadOnly ? "只读" : "可逆")
+                                plan.JudgeNote = (verdict.IsReadOnly ? Loc.T("只读") : Loc.T("可逆"))
                                     + (verdict.Reason.Length > 0 ? ": " + verdict.Reason : "");
                                 _grantedThisTurn.Add(key);
                             }
                             else
                             {
                                 plan.NeedsHuman = true;
-                                plan.JudgeReason = verdict is null ? "裁判未返回判定,按人工确认"
-                                    : hard && verdict.IsReadOnly ? "含重定向或写开关,模型判只读仍需人工确认"
+                                plan.JudgeReason = verdict is null ? Loc.T("裁判未返回判定,按人工确认")
+                                    : hard && verdict.IsReadOnly ? Loc.T("含重定向或写开关,模型判只读仍需人工确认")
                                     : verdict.Reason.Length > 0 ? verdict.Reason
-                                    : "模型判为不可逆操作";
+                                    : Loc.T("模型判为不可逆操作");
                             }
                         }
                         // 其余:可逆的界面/文件/连接操作。智能与自动档直接放行。
@@ -644,7 +644,7 @@ internal sealed partial class AgentPanel
                     var call = plan.Call;
                     if (plan.Invalid is not null)
                     {
-                        AddToolEntry(call, "参数无效").Done(plan.Invalid, null);
+                        AddToolEntry(call, Loc.T("参数无效")).Done(plan.Invalid, null);
                         _history.Add(new ChatMessage
                         {
                             Role = "tool",
@@ -659,8 +659,8 @@ internal sealed partial class AgentPanel
                         entry = AddToolEntry(call, plan.JudgeNote);
 
                     var toolSw = System.Diagnostics.Stopwatch.StartNew();
-                    var result = plan.PreDenied ? "本轮已拒绝过相同操作,未执行"
-                        : plan.NeedsHuman && !plan.Approved ? "用户拒绝了这次操作"
+                    var result = plan.PreDenied ? Loc.T("本轮已拒绝过相同操作,未执行")
+                        : plan.NeedsHuman && !plan.Approved ? Loc.T("用户拒绝了这次操作")
                         : await RouteAsync(call, context, ct);
 
                     // 结果回填到这一条下面(默认收在组里),不另开一块。
@@ -680,7 +680,7 @@ internal sealed partial class AgentPanel
             }
 
             if (lastUsage is { } usage)
-                AddNotice($"本次用量:输入 {usage.PromptTokens} · 输出 {usage.CompletionTokens} tokens");
+                AddNotice(Loc.T($"本次用量:输入 {usage.PromptTokens} · 输出 {usage.CompletionTokens} tokens"));
 
             return true;
         }
@@ -688,7 +688,7 @@ internal sealed partial class AgentPanel
         {
             // 停止时把已收到的半截回答留在历史里,续聊时模型知道自己说过什么。
             KeepInterruptedReply(live);
-            AddNotice("已停止。");
+            AddNotice(Loc.T("已停止。"));
             return false;
         }
         catch (Exception ex)
@@ -696,7 +696,7 @@ internal sealed partial class AgentPanel
             // 断流/协议错同样把已收到的半截回答留住:屏幕上可见的字不能
             // 在上下文里蒸发,否则下一轮模型接着答会重复劳动。
             KeepInterruptedReply(live);
-            AddNotice("出错: " + ex.Message);
+            AddNotice(Loc.T("出错: ") + ex.Message);
             AppLog.Write($"智能体失败: {ex}");
             return false;
         }
@@ -745,11 +745,11 @@ internal sealed partial class AgentPanel
             }
             catch (OperationCanceledException)
             {
-                results[i] = "已取消";
+                results[i] = Loc.T("已取消");
             }
             catch (Exception ex)
             {
-                results[i] = $"工具执行失败: {ex.Message}";
+                results[i] = Loc.T($"工具执行失败: {ex.Message}");
             }
             finally
             {
@@ -796,7 +796,7 @@ internal sealed partial class AgentPanel
                 && ChatRetry.IsTransient(ex) && !ct.IsCancellationRequested)
             {
                 var delay = ChatRetry.DelayFor(attempt, (ex as ChatHttpException)?.RetryAfterSeconds);
-                AddNotice($"模型接口瞬时错误,{delay.TotalSeconds:0} 秒后重试({attempt}/{ChatRetry.MaxAttempts - 1})…");
+                AddNotice(Loc.T($"模型接口瞬时错误,{delay.TotalSeconds:0} 秒后重试({attempt}/{ChatRetry.MaxAttempts - 1})…"));
                 await Task.Delay(delay, ct);
             }
         }
