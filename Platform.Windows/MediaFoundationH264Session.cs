@@ -97,8 +97,9 @@ internal sealed class MediaFoundationH264Session : IH264Session
 
         for (var i = 0; i < 8; i++)
         {
+            // 把上一帧的缓冲传进去复用:尺寸不变时原地写入,稳态零分配。
             if (!MediaFoundationH264.TryTakeOutput(
-                transform, _width, _height, out var frame, out _))
+                transform, _width, _height, _lastFrame, out var frame, out _))
                 break;
 
             _lastFrame = frame;

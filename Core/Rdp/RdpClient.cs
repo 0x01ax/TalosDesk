@@ -243,6 +243,38 @@ public sealed class RdpClient : IRemoteSession
     /// </summary>
     private int _wheelRemainder;
 
+    // ---- 输入发送线程 ----
+    //
+    // 【为什么输入不在调用线程(UI 线程)直接写 TLS】
+    // SendRaw 要拿 _sendLock 做一次同步 SslStream.Write + Flush,而读线程回
+    // FRAME_ACKNOWLEDGE 也要拿同一把锁。整屏刷新时读线程高频回 ack、鼠标又被
+    // 快速拖动,两边在锁和 socket 写上互相阻塞 —— UI 线程一卡,鼠标就不跟手。
+    // 改成 FIFO 队列 + 专用输入线程:调用线程只入队(微秒级),写网络在后台做。
+    // 顺序仍与调用顺序一致;连续的无按键悬停移动在出队时合并成最新位置。
+    private readonly object _inputLock = new();
+    private readonly LinkedList<InputOp> _inputQueue = new();
+    private readonly AutoResetEvent _inputSignal = new(false);
+    private Thread? _inputThread;
+    private bool _inputStop;
+
+    private enum InputKind { Pointer, Key, Text, Wheel }
+
+    private readonly record struct InputOp(
+        InputKind Kind, int X, int Y, int Buttons, int Keysym, bool Down, int Delta, string? Payload)
+    {
+        public static InputOp PointerAt(int x, int y, int buttons) =>
+            new(InputKind.Pointer, x, y, buttons, 0, false, 0, null);
+
+        public static InputOp KeyEvent(bool down, int keysym) =>
+            new(InputKind.Key, 0, 0, 0, keysym, down, 0, null);
+
+        public static InputOp TextEvent(string text) =>
+            new(InputKind.Text, 0, 0, 0, 0, false, 0, text);
+
+        public static InputOp WheelEvent(int x, int y, int delta) =>
+            new(InputKind.Wheel, x, y, 0, 0, false, delta, null);
+    }
+
     public event Action<RemoteFrame>? Frame;
     public event Action<string>? Status;
     public event Action<int>? Closed;
@@ -1072,7 +1104,11 @@ public sealed class RdpClient : IRemoteSession
         {
             // 改分辨率会换掉整个帧缓冲;旧 surface 的尺寸也随之作废,服务端会重发 CREATE_SURFACE。
             _gfx = new RdpGfxRenderer(_frame.Pixels, _frame.Width, _frame.Height);
-            _gfx.H264BlockReceived = (codec, bytes) => H264BlockReceived?.Invoke(codec, bytes);
+            // 没人订阅诊断事件就别挂委托:RdpGfxRenderer 每碰到一块 H.264
+            // 都会 ToArray() 一份码流再回调,整屏刷新时这也是白扔的大对象垃圾。
+            _gfx.H264BlockReceived = H264BlockReceived is null
+                ? null
+                : (codec, bytes) => H264BlockReceived?.Invoke(codec, bytes);
             _gfx.CanvasResize = OnGfxCanvasResize;
             _gfxLoggedFrame = 0;
             _gfxCapsLogged = false;
@@ -2696,6 +2732,14 @@ public sealed class RdpClient : IRemoteSession
 
     public void SendKey(bool down, int keysym)
     {
+        if (!_alive || !RdpKeymap.TryMap(keysym, out _, out _))
+            return;
+
+        EnqueueInput(InputOp.KeyEvent(down, keysym));
+    }
+
+    private void SendKeyCore(bool down, int keysym)
+    {
         if (!_alive || !RdpKeymap.TryMap(keysym, out var scanCode, out var extended))
             return;
 
@@ -2719,6 +2763,14 @@ public sealed class RdpClient : IRemoteSession
     /// 保证 down/up 不会被拆到两条 PDU 的边界上。
     /// </summary>
     public void SendText(string text)
+    {
+        if (!_alive || string.IsNullOrEmpty(text))
+            return;
+
+        EnqueueInput(InputOp.TextEvent(text));
+    }
+
+    private void SendTextCore(string text)
     {
         if (!_alive || string.IsNullOrEmpty(text))
             return;
@@ -2759,6 +2811,14 @@ public sealed class RdpClient : IRemoteSession
     /// 位置变化单独发一条 MOVE 事件(同一 PDU 里排在前面),和参考实现一致。
     /// </summary>
     public void SendPointer(int x, int y, int buttons)
+    {
+        if (!_alive)
+            return;
+
+        EnqueueInput(InputOp.PointerAt(x, y, buttons));
+    }
+
+    private void SendPointerCore(int x, int y, int buttons)
     {
         if (!_alive)
             return;
@@ -2804,6 +2864,14 @@ public sealed class RdpClient : IRemoteSession
         if (!_alive || delta == 0)
             return;
 
+        EnqueueInput(InputOp.WheelEvent(x, y, delta));
+    }
+
+    private void SendWheelCore(int x, int y, int delta)
+    {
+        if (!_alive || delta == 0)
+            return;
+
         // 一格 = WHEEL_DELTA(120)。零碎增量先攒着,凑满一格才发。
         // 反向时丢掉上一方向的零头,不然往回滚的第一格会被它抵掉。
         if (_wheelRemainder != 0 && Math.Sign(_wheelRemainder) != Math.Sign(delta))
@@ -2834,6 +2902,100 @@ public sealed class RdpClient : IRemoteSession
         }
     }
 
+    /// <summary>把一条输入事件追加到输入队列(调用线程只做入队,不碰网络)。</summary>
+    private void EnqueueInput(InputOp op)
+    {
+        if (!_alive)
+            return;
+
+        lock (_inputLock)
+        {
+            if (_inputStop || !_alive)
+                return;
+
+            if (_inputThread is null)
+            {
+                var thread = new Thread(InputLoop)
+                {
+                    IsBackground = true,
+                    Name = "rdp-input",
+                    Priority = ThreadPriority.AboveNormal,
+                };
+                _inputThread = thread;
+                thread.Start();
+            }
+
+            _inputQueue.AddLast(op);
+        }
+
+        _inputSignal.Set();
+    }
+
+    /// <summary>输入发送线程主循环:按 FIFO 取事件,悬停移动合并后交给核心发送。</summary>
+    private void InputLoop()
+    {
+        while (true)
+        {
+            InputOp op;
+
+            while (true)
+            {
+                lock (_inputLock)
+                {
+                    if (_inputStop)
+                        return;
+
+                    if (_inputQueue.First is null)
+                        break; // 队列空:出锁等信号
+
+                    var node = _inputQueue.First;
+                    op = node.Value;
+                    _inputQueue.RemoveFirst();
+
+                    // hover 移动合并:当前没有按任何键时,连续的无按键移动只需要
+                    // 最新位置 —— 中间那些位置没人会观察到,徒增网络与远端处理。
+                    // 只合并「纯悬停」:一旦跨到按键/滚轮/键盘事件就停,顺序语义不变。
+                    if (op.Kind == InputKind.Pointer && op.Buttons == 0 && _lastButtons == 0)
+                    {
+                        while (_inputQueue.First is { } next &&
+                            next.Value.Kind == InputKind.Pointer && next.Value.Buttons == 0)
+                        {
+                            op = next.Value;
+                            _inputQueue.RemoveFirst();
+                        }
+                    }
+                }
+
+                ExecuteInput(op);
+            }
+
+            _inputSignal.WaitOne(100);
+        }
+    }
+
+    private void ExecuteInput(InputOp op)
+    {
+        if (!_alive)
+            return;
+
+        switch (op.Kind)
+        {
+            case InputKind.Pointer:
+                SendPointerCore(op.X, op.Y, op.Buttons);
+                break;
+            case InputKind.Key:
+                SendKeyCore(op.Down, op.Keysym);
+                break;
+            case InputKind.Text:
+                if (op.Payload is not null)
+                    SendTextCore(op.Payload);
+                break;
+            case InputKind.Wheel:
+                SendWheelCore(op.X, op.Y, op.Delta);
+                break;
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -2841,6 +3003,14 @@ public sealed class RdpClient : IRemoteSession
 
         _disposed = true;
         _alive = false;
+
+        Thread? input;
+        lock (_inputLock)
+        {
+            _inputStop = true;
+            input = _inputThread;
+        }
+        _inputSignal.Set();
 
         try
         {
@@ -2853,6 +3023,12 @@ public sealed class RdpClient : IRemoteSession
 
         if (_loop is { IsAlive: true } && _loop != Thread.CurrentThread)
             _loop.Join(500);
+
+        if (input is { IsAlive: true } && input != Thread.CurrentThread)
+            input.Join(500);
+
+        if (input is null || !input.IsAlive)
+            _inputSignal.Dispose();
 
         // 接收线程停了再收尾在途的文件取回,免得两边同时碰 _clipFetchStream。
         AbortClipFileFetch();

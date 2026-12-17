@@ -509,43 +509,61 @@ internal static class RdpAvc444Decoder
     /// 整数定点和浮点的误差在 ±1 以内 —— 8 bit 量化之后完全看不出来,
     /// 但实测这一步从 24.9ms 降到 **3.5ms** 左右。
     /// </summary>
+    // 16.16 定点系数(BT.709 full range,规范 3.3.8.3.1)。
+    private const int RV = 103213;   // 1.5748
+    private const int GU = -12275;   // -0.1873
+    private const int GV = -30677;   // -0.4681
+    private const int BU = 121624;   // 1.8556
+
+    // R = Y + rV*V/65536,V = V-128
+    // G = Y + gU*U/65536 + gV*V/65536
+    // B = Y + bU*U/65536
+    //
+    // 把「U-128」「V-128」的偏移折进表里:表的索引是色度原值(0~255),
+    // 值就是它对 R/G/B 的贡献(已减掉 128 的中心值,并含定点缩放)。
+    // 表是常量,建一次全局复用 —— 每帧 new 四个 int[256] 也是垃圾。
+    private static readonly int[] RTable = BuildTable(RV);
+    private static readonly int[] GTableU = BuildTable(GU);
+    private static readonly int[] GTableV = BuildTable(GV);
+    private static readonly int[] BTable = BuildTable(BU);
+
+    private static int[] BuildTable(int coeff)
+    {
+        var table = new int[256];
+        for (var i = 0; i < 256; i++)
+            table[i] = (coeff * (i - 128)) >> 16;
+        return table;
+    }
+
     internal static byte[] Yuv444ToBgra(byte[] y, byte[] u, byte[] v, int width, int height)
     {
+        var bgra = new byte[width * height * 4];
+        Yuv444ToBgra(y, u, v, width, height, bgra);
+        return bgra;
+    }
+
+    /// <summary>
+    /// 同三参版本,但把结果写进调用方给的缓冲。
+    ///
+    /// 【为什么要有复用重载】全屏 BGRA 在 2560×1440 约 14MB/帧,
+    /// 每帧 new 一块是纯粹的大对象堆垃圾 —— 30fps 下几百 MB/s,
+    /// Gen2 GC 一停顿,输入、解码、上屏会一起僵住(整屏刷新时最明显)。
+    /// </summary>
+    internal static void Yuv444ToBgra(byte[] y, byte[] u, byte[] v, int width, int height, byte[] bgra)
+    {
         var count = width * height;
-        var bgra = new byte[count * 4];
+        if (bgra.Length < count * 4)
+            throw new ArgumentException($"BGRA 缓冲不足 {bgra.Length} < {count * 4}", nameof(bgra));
 
-        // 16.16 定点系数(BT.709 full range,规范 3.3.8.3.1)。
-        const int rV = 103213;   // 1.5748
-        const int gU = -12275;   // -0.1873
-        const int gV = -30677;   // -0.4681
-        const int bU = 121624;   // 1.8556
-
-        // R = Y + rV*V/65536,V = V-128
-        // G = Y + gU*U/65536 + gV*V/65536
-        // B = Y + bU*U/65536
-        //
-        // 把「U-128」「V-128」的偏移折进表里:表的索引是色度原值(0~255),
-        // 值就是它对 R/G/B 的贡献(已减掉 128 的中心值,并含定点缩放)。
-        var rTable = new int[256];
-        var gTableU = new int[256];
-        var gTableV = new int[256];
-        var bTable = new int[256];
-
-        for (var i = 0; i < 256; i++)
-        {
-            var uu = i - 128;
-            var vv = i - 128;
-
-            rTable[i] = (rV * vv) >> 16;
-            gTableU[i] = (gU * uu) >> 16;
-            gTableV[i] = (gV * vv) >> 16;
-            bTable[i] = (bU * uu) >> 16;
-        }
-
-        var dst = bgra.AsSpan();
+        var dst = bgra.AsSpan(0, count * 4);
         var src = y.AsSpan(0, Math.Min(count, y.Length));
         var srcU = u.AsSpan(0, Math.Min(count, u.Length));
         var srcV = v.AsSpan(0, Math.Min(count, v.Length));
+
+        var rTable = RTable;
+        var gTableU = GTableU;
+        var gTableV = GTableV;
+        var bTable = BTable;
 
         var limit = Math.Min(count, Math.Min(src.Length, Math.Min(srcU.Length, srcV.Length)));
 
@@ -571,8 +589,6 @@ internal static class RdpAvc444Decoder
             dst[o + 2] = 0;
             dst[o + 3] = 0xFF;
         }
-
-        return bgra;
     }
 
     /// <summary>把整数夹到 0~255。</summary>

@@ -986,6 +986,18 @@ internal static class MediaFoundationH264
     /// </summary>
     internal static bool TryTakeOutput(
         IMFTransform transform, int alignedWidth, int alignedHeight,
+        out byte[] frame, out string note) =>
+        TryTakeOutput(transform, alignedWidth, alignedHeight, null, out frame, out note);
+
+    /// <summary>
+    /// 取一帧输出,可复用调用方给的 NV12 缓冲(尺寸一致时原地写入)。
+    ///
+    /// 【为什么要复用】全屏 NV12 约 2.4MB/帧,每帧 new 一块直接进大对象堆,
+    /// 整屏刷新时会把 Gen2 GC 逼到停顿。常驻会话(MediaFoundationH264Session)
+    /// 把上一帧缓冲传回来,稳态零分配。
+    /// </summary>
+    internal static bool TryTakeOutput(
+        IMFTransform transform, int alignedWidth, int alignedHeight, byte[]? reuse,
         out byte[] frame, out string note)
     {
         frame = [];
@@ -1090,7 +1102,7 @@ internal static class MediaFoundationH264
                     var outW = mfW > 0 ? mfW : alignedWidth;
                     var outH = mfH > 0 ? mfH : alignedHeight;
 
-                    if (!TryExtract(outputs[0].pSample, outW, outH, stride,
+                    if (!TryExtract(outputs[0].pSample, outW, outH, stride, reuse,
                             out frame, out note))
                         return false;
 
@@ -1132,7 +1144,8 @@ internal static class MediaFoundationH264
     /// <param name="height">画面高(按 16 对齐)。</param>
     /// <param name="stride">解码器给的行距;0 或负数表示「等于宽度」。</param>
     private static bool TryExtract(
-        IMFSample sample, int width, int height, int stride, out byte[] nv12, out string note)
+        IMFSample sample, int width, int height, int stride, byte[]? reuse,
+        out byte[] nv12, out string note)
     {
         nv12 = [];
         note = "";
@@ -1185,7 +1198,10 @@ internal static class MediaFoundationH264
 
                     var yLen = width * height;
                     var uvLen = width * height / 2;
-                    nv12 = new byte[yLen + uvLen];
+                    // 复用缓冲长度必须刚好:不足或尺寸变了就新分配。
+                    nv12 = reuse is { } buf && buf.Length == yLen + uvLen
+                        ? buf
+                        : new byte[yLen + uvLen];
 
                     // Y 平面:逐行拷,每行 width 字节。
                     for (var y = 0; y < height; y++)

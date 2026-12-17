@@ -50,6 +50,9 @@ internal sealed class RdpAvc444Session : IDisposable
     private byte[]? _u444;
     private byte[]? _v444;
 
+    /// <summary>BGRA 输出缓冲(按尺寸复用,避免每帧几 MB 的大对象堆分配)。</summary>
+    private byte[]? _bgra;
+
     /// <summary>
     /// 有没有收到过主视图(LC=1 或 LC=0 的第一路)。
     ///
@@ -303,7 +306,19 @@ internal sealed class RdpAvc444Session : IDisposable
                     RdpAvc444Decoder.ChromaV1ToYuv444(chroma, _u444!, _v444!, width, height);
             }
 
-            bgra = RdpAvc444Decoder.Yuv444ToBgra(_y444!, _u444!, _v444!, width, height);
+            // 【★ BGRA 也复用】全屏 BGRA 在 1710×930 约 6.4MB(2560×1440 约 14MB),
+            // 每帧 new 一块会直接进大对象堆;整屏刷新 30fps 下几百 MB/s 的垃圾
+            // 会触发 Gen2 GC 停顿,鼠标输入和上屏一起卡住。
+            var needBgra = width * height * 4;
+            var bgraBuf = _bgra;
+            if (bgraBuf is null || bgraBuf.Length != needBgra)
+            {
+                bgraBuf = new byte[needBgra];
+                _bgra = bgraBuf;
+            }
+
+            RdpAvc444Decoder.Yuv444ToBgra(_y444!, _u444!, _v444!, width, height, bgraBuf);
+            bgra = bgraBuf;
             LastFrame = bgra;
             _width = destWidth;
             _height = destHeight;

@@ -54,8 +54,6 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// <summary>首屏等待的兜底上限。</summary>
     private static readonly TimeSpan FirstFrameTimeout = TimeSpan.FromSeconds(3);
 
-    private const int PointerSendIntervalMs = 16;
-
     private static readonly bool _kbdTrace = Environment.GetEnvironmentVariable("TALOS_KBD_TRACE") == "1";
 
     // ---- 视觉树 ----
@@ -76,11 +74,25 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         RenderTransformOrigin = RelativePoint.TopLeft,
     };
 
-    /// <summary>远端光标叠加层(只 RDP 给形状)。</summary>
+    /// <summary>远端光标叠加层(只 RDP 给形状;原生光标不可用时的回退)。</summary>
     private readonly Canvas _cursorLayer = new() { IsHitTestVisible = false };
     private readonly Image _cursorImage = new() { IsHitTestVisible = false };
+    private readonly TranslateTransform _cursorTranslate = new();
     private Cursor? _hiddenCursor;
     private bool _hiddenCursorTried;
+
+    // ---- 原生系统光标 ----
+    //
+    // 【为什么优先用系统原生光标】叠加层是靠本端 UI/渲染线程重画一个 Image 来“演”光标,
+    // 整屏刷新时 UI 线程被上屏挤满,光标就会掉帧、显得粘手。原生光标(HICURSOR)
+    // 由 Windows/DWM 直接画和移动,与本端渲染管线解耦。
+    private Cursor? _nativeCursor;
+    private IDisposable? _nativeCursorBitmap;
+    private RemotePointerShape? _nativeCursorShape;
+    private double _nativeCursorScaleX;
+    private double _nativeCursorScaleY;
+    private double _nativeCursorDpi;
+    private bool _nativeCursorFailed;
 
     private readonly Border _overlay;
     private readonly TextBox _status;
@@ -140,8 +152,6 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private int _buttons;
     private (int X, int Y)? _localPointer;
     private (int X, int Y)? _serverPointer;
-    private (int X, int Y)? _pendingPointer;
-    private DateTime _lastPointerSentAt;
     private RemotePointerState? _pointer;
     private RemotePointerShape? _cursorShape;
     private bool _cursorShapeDirty;
@@ -152,7 +162,6 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private readonly DispatcherTimer _sizeLockTimer;
     private readonly DispatcherTimer _presentTimer;
     private readonly DispatcherTimer _firstScreenTimer;
-    private readonly DispatcherTimer _pointerFlushTimer;
 
     /// <summary>标签与状态栏上的标题。</summary>
     public string Title { get; }
@@ -238,6 +247,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         };
 
         _host.Children.Add(_view);
+        _cursorImage.RenderTransformOrigin = RelativePoint.TopLeft;
+        _cursorImage.RenderTransform = _cursorTranslate;
         _cursorLayer.Children.Add(_cursorImage);
         Children.Add(_host);
         Children.Add(_cursorLayer);
@@ -267,19 +278,6 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _presentTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = FrameInterval };
         _presentTimer.Tick += (_, _) => Present();
 
-        // 悬停鼠标位置的补发计时器:要跟的是人的手,不是渲染。
-        _pointerFlushTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(PointerSendIntervalMs) };
-        _pointerFlushTimer.Tick += (_, _) =>
-        {
-            _pointerFlushTimer.Stop();
-            if (_pendingPointer is not { } pending)
-                return;
-
-            _pendingPointer = null;
-            _session?.SendPointer(pending.X, pending.Y, _buttons);
-            _lastPointerSentAt = DateTime.UtcNow;
-        };
-
         // 首屏的守望者:周期性地问一句「画面静止了吗」。
         // 服务端铺完纯色块就停手的话,就没有「下一帧」来触发检查了。
         _firstScreenTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(75) };
@@ -287,7 +285,11 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         // 宿主画布尺寸变了要重摆画面:画面是在连接之后才到的,
         // 那时宿主可能早就量好了,窗格的 SizeChanged 不会再触发。
-        _host.SizeChanged += (_, _) => UpdateViewTransform();
+        _host.SizeChanged += (_, _) =>
+        {
+            UpdateViewTransform();
+            UpdateCursorOverlay();
+        };
 
         AttachedToVisualTree += (_, _) => EnsureStarted();
         SizeChanged += (_, _) => OnSizeChanged();
@@ -656,39 +658,40 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             if (!(rebuilt && BlitWhole(frame)))
                 Blit(frame);
 
-            // 首屏覆盖图:记下这块贴片覆盖了哪些格子,以及它什么时候到的。
-            var tick = Stopwatch.GetTimestamp();
-            var quietTicks = (long)(FirstScreenQuiet.TotalSeconds * Stopwatch.Frequency);
-
-            if (_coverage is null)
-            {
-                _coverage = new RdpScreenCoverage(frame.ScreenWidth, frame.ScreenHeight);
-                _firstFrameSince = DateTime.UtcNow;
-
-                // 首帧到了,开始计时:万一后面服务端不再发贴片,
-                // 到点也会把已收到的部分上屏,不会一直黑着。
-                Dispatcher.UIThread.Post(StartFirstScreenWatch, DispatcherPriority.Render);
-            }
-            else if (_coverage.Width != frame.ScreenWidth || _coverage.Height != frame.ScreenHeight)
-            {
-                // 分辨率变了 —— 服务端会重发一整屏。
-                //
-                // 【必须把 _sawFrame 打回 false】,不然闸门就失效了:
-                // _sawFrame 为 true 时闸门整段被跳过,服务端每发一块贴片就立刻上屏一次,
-                // 画面又变成一块一块往上爬。覆盖图也要重置,旧尺寸的进度不算数。
-                _coverage.Reset(frame.ScreenWidth, frame.ScreenHeight);
-                _sawFrame = false;
-                _firstFrameSince = DateTime.UtcNow;
-
-                Dispatcher.UIThread.Post(StartFirstScreenWatch, DispatcherPriority.Render);
-            }
-
-            _coverage.Mark(frame.X, frame.Y,
-                frame.X + frame.Width - 1, frame.Y + frame.Height - 1, tick);
-
-            // 首屏还没画完就先不上屏 —— 等画面静止了再整块呈现,和系统自带远程桌面一个样子。
+            // 首屏覆盖图只服务于首屏闸门:放行之后就不必再每帧维护 405 个格子+计时,
+            // 也不需要每帧取 Stopwatch —— 那都是白做在上屏热路径上的开销。
             if (!_sawFrame)
             {
+                var tick = Stopwatch.GetTimestamp();
+                var quietTicks = (long)(FirstScreenQuiet.TotalSeconds * Stopwatch.Frequency);
+
+                if (_coverage is null)
+                {
+                    _coverage = new RdpScreenCoverage(frame.ScreenWidth, frame.ScreenHeight);
+                    _firstFrameSince = DateTime.UtcNow;
+
+                    // 首帧到了,开始计时:万一后面服务端不再发贴片,
+                    // 到点也会把已收到的部分上屏,不会一直黑着。
+                    Dispatcher.UIThread.Post(StartFirstScreenWatch, DispatcherPriority.Render);
+                }
+                else if (_coverage.Width != frame.ScreenWidth || _coverage.Height != frame.ScreenHeight)
+                {
+                    // 分辨率变了 —— 服务端会重发一整屏。
+                    //
+                    // 【必须把 _sawFrame 打回 false】,不然闸门就失效了:
+                    // _sawFrame 为 true 时闸门整段被跳过,服务端每发一块贴片就立刻上屏一次,
+                    // 画面又变成一块一块往上爬。覆盖图也要重置,旧尺寸的进度不算数。
+                    _coverage.Reset(frame.ScreenWidth, frame.ScreenHeight);
+                    _sawFrame = false;
+                    _firstFrameSince = DateTime.UtcNow;
+
+                    Dispatcher.UIThread.Post(StartFirstScreenWatch, DispatcherPriority.Render);
+                }
+
+                _coverage.Mark(frame.X, frame.Y,
+                    frame.X + frame.Width - 1, frame.Y + frame.Height - 1, tick);
+
+                // 首屏还没画完就先不上屏 —— 等画面静止了再整块呈现,和系统自带远程桌面一个样子。
                 // 注意 IsQuiet 要拿**当前时刻**去比,不是拿这一帧的到达时刻。
                 var now = Stopwatch.GetTimestamp();
                 var need = _coverage.AdaptiveQuietTicks(quietTicks);
@@ -924,6 +927,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             _sizeLockTimer.Stop();
             GridChanged?.Invoke(this);
             UpdateViewTransform();
+            UpdateCursorOverlay();
         }
 
         // 首屏真的贴上来了:撤遮罩,顺手告诉上层「连上了」。
@@ -947,6 +951,16 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             return;
 
         var rowBytes = (x1 - x0 + 1) * 4;
+
+        // 整宽而且后备/位图行距一致时,多行在两边都是连续内存 —— 一次 Marshal.Copy
+        // 搞定整块,不用逐行调 930 次(全屏/右键刷新时每帧都走这里)。
+        if (x0 == 0 && x1 == bw - 1 && fb.RowBytes == bw * 4)
+        {
+            var rows = y1 - y0 + 1;
+            Marshal.Copy(back, y0 * bw * 4, fb.Address + (y0 * fb.RowBytes), rows * bw * 4);
+            return;
+        }
+
         for (var y = y0; y <= y1; y++)
             Marshal.Copy(back, (y * bw + x0) * 4, fb.Address + (y * fb.RowBytes) + (x0 * 4), rowBytes);
     }
@@ -973,6 +987,31 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         var rowBytes = (x1 - x0) * 4;
         var srcStride = frame.PixelStride;
         var srcBase = frame.PixelOffset;
+
+        // 整宽且两边行距一致时,多行在两边都是连续的 —— 单次 BlockCopy 搞定整块,
+        // 避免全屏刷新时逐行 930 次调用。
+        if (x0 == 0 && x1 == _backW && frame.X == 0 && srcStride == rowBytes)
+        {
+            var srcStart = srcBase + ((y0 - frame.Y) * srcStride);
+            var len = (y1 - y0) * rowBytes;
+            if (srcStart >= 0 && srcStart + len <= source.Length)
+                Buffer.BlockCopy(source, srcStart, back, y0 * _backW * 4, len);
+            else
+            {
+                // 边界外就不整块拷了,退回逐行(逐行有截断保护)。
+                for (var y = y0; y < y1; y++)
+                {
+                    var srcRow = srcStart + ((y - y0) * srcStride);
+                    if (srcRow < 0 || srcRow + rowBytes > source.Length)
+                        break;
+                    Buffer.BlockCopy(source, srcRow, back, y * _backW * 4, rowBytes);
+                }
+            }
+
+            AddDirty(x0, y0, x1 - 1, y1 - 1);
+            return;
+        }
+
         for (var y = y0; y < y1; y++)
         {
             var srcRow = srcBase + ((y - frame.Y) * srcStride) + ((x0 - frame.X) * 4);
@@ -1452,30 +1491,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         UpdateCursorOverlay();
 
         // 【没按键也要上报】只在按下时才发的话,远端悬停效果不出现、光标形状不跟着变。
-        // 【但要合并】框架的 PointerMoved 按显示器刷新率来,每次都发会把带宽和远端的
-        // 输入处理打满。所以按固定间隔合并,只发最新的位置。
-        if (_buttons != 0)
-        {
-            // 按住的时候必须每次都发 —— 拖拽要跟手,不能合并。
-            _session?.SendPointer(x, y, _buttons);
-            _lastPointerSentAt = DateTime.UtcNow;
-            _pendingPointer = null;
-            return;
-        }
-
-        var now = DateTime.UtcNow;
-        if ((now - _lastPointerSentAt).TotalMilliseconds >= PointerSendIntervalMs)
-        {
-            _session?.SendPointer(x, y, _buttons);
-            _lastPointerSentAt = now;
-            _pendingPointer = null;
-            return;
-        }
-
-        // 还没到发送间隔 —— 记下最新位置,到点补发。
-        _pendingPointer = (x, y);
-        if (!_pointerFlushTimer.IsEnabled)
-            _pointerFlushTimer.Start();
+        // 合并交给 RdpClient 的输入线程(FIFO 队列里连续的无按键移动只留最新位置),
+        // 这里直接入队 —— UI 线程不再等节流计时器,也不会同步写网络阻住自己。
+        _session?.SendPointer(x, y, _buttons);
     }
 
     private void Press(int mask, Point at)
@@ -1488,11 +1506,6 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _serverPointer = null;
         UpdateCursorOverlay();
         _session?.SendPointer(x, y, _buttons);
-
-        // 按下/抬起也发过位置,把节流时钟拨到当前 —— 否则紧跟着的一次移动
-        // 会因为「距上次发送不到 16ms」而被攒住,按下去的那一下反而没跟上。
-        _lastPointerSentAt = DateTime.UtcNow;
-        _pendingPointer = null;
     }
 
     private void Release(int mask, Point at)
@@ -1505,8 +1518,6 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _serverPointer = null;
         UpdateCursorOverlay();
         _session?.SendPointer(x, y, _buttons);
-        _lastPointerSentAt = DateTime.UtcNow;
-        _pendingPointer = null;
     }
 
     /// <summary>
@@ -1634,8 +1645,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     }
 
     /// <summary>
-    /// 按当前状态摆光标叠加层。没形状/被远端隐藏 → 本地箭头照常;
-    /// 有形状 → 画形状并藏起本地箭头(不然屏幕上两个指针)。
+    /// 按当前状态摆光标。没形状/被远端隐藏 → 本地箭头照常;
+    /// 有形状 → 优先创建系统原生光标(Windows 自己画和移动,不跟本端渲染管线抢时间,
+    /// 整屏刷新时也跟手);原生创建失败或尺寸超限才退回叠加层。
     /// </summary>
     private void UpdateCursorOverlay()
     {
@@ -1645,8 +1657,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         if (shape is null || _pointer is { Visible: false } || pos is null ||
             !TryMapPointBack(pos.Value.X, pos.Value.Y, out var at))
         {
-            _cursorLayer.IsVisible = false;
-            Cursor = null;
+            HideCursorVisual();
             return;
         }
 
@@ -1660,8 +1671,28 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 return;
         }
 
-        _cursorImage.Width = shape.Width * scaleX;
-        _cursorImage.Height = shape.Height * scaleY;
+        if (TryApplyNativeCursor(shape, scaleX, scaleY))
+        {
+            if (_cursorLayer.IsVisible)
+                _cursorLayer.IsVisible = false;
+            return;
+        }
+
+        // 原生光标不可用(或尺寸超限):退回叠加层。
+        ReleaseNativeCursor();
+        ApplyOverlayCursor(shape, scaleX, scaleY, at);
+    }
+
+    /// <summary>回退叠加层:把形状位图画进 Image,并用平移摆到光标位置。</summary>
+    private void ApplyOverlayCursor(RemotePointerShape shape, double scaleX, double scaleY, Point at)
+    {
+        var width = shape.Width * scaleX;
+        var height = shape.Height * scaleY;
+        // 【尺寸只在变了才写】不必每次鼠标移动都触发一次布局通知。
+        if (_cursorImage.Width != width)
+            _cursorImage.Width = width;
+        if (_cursorImage.Height != height)
+            _cursorImage.Height = height;
 
         // 【位图只在形状真的变了才重写】每次鼠标移动都写一遍位图,
         // 高频跑在 UI 线程上就是「光标一动就卡」。形状不变时只挪位置就够了。
@@ -1696,11 +1727,185 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             _cursorShapeDirty = false;
         }
 
-        Canvas.SetLeft(_cursorImage, at.X - (shape.HotspotX * scaleX));
-        Canvas.SetTop(_cursorImage, at.Y - (shape.HotspotY * scaleY));
+        // 位置走 RenderTransform:不触发 Canvas 布局,只重绘。
+        _cursorTranslate.X = at.X - (shape.HotspotX * scaleX);
+        _cursorTranslate.Y = at.Y - (shape.HotspotY * scaleY);
 
         _cursorLayer.IsVisible = true;
-        Cursor = HiddenCursor();
+        var hidden = HiddenCursor();
+        if (!ReferenceEquals(Cursor, hidden))
+            Cursor = hidden;
+    }
+
+    /// <summary>没有远端光标要画:收起叠加层/原生光标,恢复本地箭头。</summary>
+    private void HideCursorVisual()
+    {
+        if (_cursorLayer.IsVisible)
+            _cursorLayer.IsVisible = false;
+
+        if (_nativeCursor is not null)
+        {
+            ReleaseNativeCursor();
+            return;
+        }
+
+        if (Cursor is not null)
+            Cursor = null;
+    }
+
+    /// <summary>
+    /// 把远端光标形状做成系统原生光标。
+    ///
+    /// 位图按「远端形状 × 画面缩放 × 渲染缩放」生成物理像素尺寸,热区同步换算;
+    /// 像素用预乘 alpha 写入(Premul),半透明边缘不会锯齿。
+    /// 同一形状/缩放只用重建一次,之后鼠标移动不再碰它。
+    /// </summary>
+    private bool TryApplyNativeCursor(RemotePointerShape shape, double scaleX, double scaleY)
+    {
+        if (_nativeCursorFailed)
+            return false;
+
+        var dpi = RenderScaling;
+        if (_nativeCursor is not null &&
+            ReferenceEquals(_nativeCursorShape, shape) &&
+            _nativeCursorScaleX == scaleX && _nativeCursorScaleY == scaleY &&
+            _nativeCursorDpi == dpi)
+        {
+            if (!ReferenceEquals(Cursor, _nativeCursor))
+                Cursor = _nativeCursor;
+            return true;
+        }
+
+        var pxW = Math.Max(1, (int)Math.Round(shape.Width * scaleX * dpi));
+        var pxH = Math.Max(1, (int)Math.Round(shape.Height * scaleY * dpi));
+
+        // Windows 光标位图太大(极端放大)时不折腾原生光标,交给叠加层。
+        if (pxW > 256 || pxH > 256)
+            return false;
+
+        WriteableBitmap? bitmap = null;
+        try
+        {
+            bitmap = new WriteableBitmap(new PixelSize(pxW, pxH), new Vector(96, 96),
+                PixelFormat.Bgra8888, AlphaFormat.Premul);
+
+            using (var fb = bitmap.Lock())
+            {
+                var srcW = shape.Width;
+                var srcH = shape.Height;
+                var src = shape.Bgra;
+                var dst = new byte[pxW * 4];
+
+                for (var y = 0; y < pxH; y++)
+                {
+                    var sy = Math.Min(srcH - 1, y * srcH / pxH);
+                    for (var x = 0; x < pxW; x++)
+                    {
+                        var sx = Math.Min(srcW - 1, x * srcW / pxW);
+                        var si = (sy * srcW + sx) * 4;
+                        var a = src[si + 3];
+                        if (a == 255)
+                        {
+                            dst[x * 4] = src[si];
+                            dst[x * 4 + 1] = src[si + 1];
+                            dst[x * 4 + 2] = src[si + 2];
+                            dst[x * 4 + 3] = 255;
+                        }
+                        else if (a == 0)
+                        {
+                            dst[x * 4] = 0;
+                            dst[x * 4 + 1] = 0;
+                            dst[x * 4 + 2] = 0;
+                            dst[x * 4 + 3] = 0;
+                        }
+                        else
+                        {
+                            dst[x * 4] = (byte)(src[si] * a / 255);
+                            dst[x * 4 + 1] = (byte)(src[si + 1] * a / 255);
+                            dst[x * 4 + 2] = (byte)(src[si + 2] * a / 255);
+                            dst[x * 4 + 3] = a;
+                        }
+                    }
+
+                    Marshal.Copy(dst, 0, fb.Address + (y * fb.RowBytes), Math.Min(dst.Length, fb.RowBytes));
+                }
+            }
+
+            var hx = Math.Clamp((int)Math.Round(shape.HotspotX * scaleX * dpi), 0, pxW - 1);
+            var hy = Math.Clamp((int)Math.Round(shape.HotspotY * scaleY * dpi), 0, pxH - 1);
+            var cursor = new Cursor(bitmap, new PixelPoint(hx, hy));
+
+            var oldCursor = _nativeCursor;
+            var oldBitmap = _nativeCursorBitmap;
+            _nativeCursor = cursor;
+            _nativeCursorBitmap = bitmap;
+            _nativeCursorShape = shape;
+            _nativeCursorScaleX = scaleX;
+            _nativeCursorScaleY = scaleY;
+            _nativeCursorDpi = dpi;
+            bitmap = null; // 已交给字段持有
+
+            Cursor = cursor;
+            try
+            {
+                oldCursor?.Dispose();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                oldBitmap?.Dispose();
+            }
+            catch
+            {
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            bitmap?.Dispose();
+            _nativeCursorFailed = true;
+            AppLog.Write($"创建系统原生光标失败(回退叠加层): {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>释放缓存的系统原生光标与其位图。</summary>
+    private void ReleaseNativeCursor()
+    {
+        if (_nativeCursor is null && _nativeCursorBitmap is null)
+            return;
+
+        if (_nativeCursor is not null && ReferenceEquals(Cursor, _nativeCursor))
+            Cursor = null;
+
+        var cursor = _nativeCursor;
+        var bitmap = _nativeCursorBitmap;
+        _nativeCursor = null;
+        _nativeCursorBitmap = null;
+        _nativeCursorShape = null;
+        _nativeCursorScaleX = 0;
+        _nativeCursorScaleY = 0;
+        _nativeCursorDpi = 0;
+
+        try
+        {
+            cursor?.Dispose();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            bitmap?.Dispose();
+        }
+        catch
+        {
+        }
     }
 
     /// <summary>藏本地箭头用的空光标。平台给不出来就返回 null(宁可两个指针,不能崩)。</summary>
@@ -1895,13 +2100,15 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _sizeLockTimer.Stop();
         _presentTimer.Stop();
         _firstScreenTimer.Stop();
-        _pointerFlushTimer.Stop();
         _session?.Dispose();
         _session = null;
         _bitmap?.Dispose();
         _bitmap = null;
+        ReleaseNativeCursor();
         (_cursorImage.Source as IDisposable)?.Dispose();
         _cursorImage.Source = null;
+        (_hiddenCursor as IDisposable)?.Dispose();
+        _hiddenCursor = null;
     }
 
     [DllImport("user32.dll")]
