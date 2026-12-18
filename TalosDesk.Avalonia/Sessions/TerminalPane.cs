@@ -541,13 +541,20 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
 
     private static ITerminalSession CreateLocalSession(string kind, int cols, int rows)
     {
+#if TALOS_WINDOWS
         var (exe, args) = kind == "cmd"
             ? (System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe"), "")
             : (ResolvePowerShell(), LocalShellArgs());
 
         return new ConPtySession($"\"{exe}\" {args}".TrimEnd(), HomeDirectory(), cols, rows);
+#else
+        // 非 Windows(Linux):PTY 里起登录交互 shell,kind 不再区分 cmd / powershell。
+        _ = kind;
+        return new LinuxPtySession(null, HomeDirectory(), cols, rows);
+#endif
     }
 
+#if TALOS_WINDOWS
     /// <summary>
     /// PowerShell 启动参数:注入启动脚本,装上 telnet 这类系统默认没有的命令。
     /// -NoExit 让脚本跑完留在交互 shell;脚本写不进时退回裸启动。
@@ -559,6 +566,8 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
             ? $"-NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -File \"{profile}\""
             : "-NoLogo -NoProfile";
     }
+
+#endif
 
     private static ITerminalSession OpenSsh(SshOptions options, int cols, int rows)
     {
@@ -587,6 +596,7 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
         _session = null;
     }
 
+#if TALOS_WINDOWS
     private static string ResolvePowerShell()
     {
         // PowerShell 7 若在,优先用它:ConPTY 下它对 ANSI 与宽字符的处理更稳。
@@ -598,6 +608,7 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
 
         return System.IO.Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
     }
+#endif
 
     private static string HomeDirectory()
     {

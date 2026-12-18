@@ -804,7 +804,11 @@ public partial class VaultView
         stack.Children.Add(actions);
 
         stack.Children.Add(FactLine(
+#if TALOS_LINUX
+            Loc.T("写的是当前用户的系统代理（GNOME gsettings / KDE kioslaverc），保存后立即生效。"),
+#else
             Loc.T("写的是当前用户的 WinINET 设置（HKCU），保存后立即通知系统，浏览器等程序无需重启。"),
+#endif
             "TextFaintBrush"));
 
         if (state.PacUrl.Length > 0)

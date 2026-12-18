@@ -10,16 +10,19 @@ namespace TalosDesk;
 /// </summary>
 public static class TerminalAppearance
 {
+    /// <summary>Linux 上不一定有 Cascadia/Consolas:默认字体串末尾带回退,中文终端也能出字形。</summary>
+    private const string LinuxMonoFallback = "DejaVu Sans Mono, Noto Sans Mono CJK SC";
+
     /// <summary>可选的等宽字体。</summary>
     public static IReadOnlyList<string> FontFamilies { get; } = new[]
     {
-        "Cascadia Mono, Consolas, Courier New",
-        "Consolas, Courier New",
-        "Cascadia Code, Consolas",
-        "Courier New",
-        "Lucida Console",
-        "NSimSun, SimSun",
-        "Microsoft YaHei Mono",
+        $"Cascadia Mono, Consolas, Courier New, {LinuxMonoFallback}",
+        $"Consolas, Courier New, {LinuxMonoFallback}",
+        $"Cascadia Code, Consolas, {LinuxMonoFallback}",
+        $"Courier New, {LinuxMonoFallback}",
+        $"Lucida Console, {LinuxMonoFallback}",
+        $"NSimSun, SimSun, {LinuxMonoFallback}",
+        $"Microsoft YaHei Mono, {LinuxMonoFallback}",
     };
 
     /// <summary>可选的字号。</summary>
@@ -37,7 +40,7 @@ public static class TerminalAppearance
         prefs ??= AppPreferences.Instance;
 
         var family = string.IsNullOrWhiteSpace(prefs.TerminalFontFamily)
-            ? "Cascadia Mono, Consolas, Courier New"
+            ? $"Cascadia Mono, Consolas, Courier New, {LinuxMonoFallback}"
             : prefs.TerminalFontFamily;
         terminal.MonoFont = new FontFamily(family);
         terminal.TerminalFontSize = prefs.TerminalFontSize;

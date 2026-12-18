@@ -29,7 +29,7 @@ public sealed class TerminalView : Control
     private readonly Dictionary<uint, SolidColorBrush> _brushes = new(64);
     private readonly uint[] _ansiPalette = BuildDefaultAnsiPalette();
 
-    private FontFamily _monoFont = new("Cascadia Mono, Consolas, Courier New");
+    private FontFamily _monoFont = new("Cascadia Mono, Consolas, Courier New, DejaVu Sans Mono, Noto Sans Mono CJK SC");
     private Typeface _typeface;
     private Typeface _typefaceBold;
     private Typeface _typefaceItalic;

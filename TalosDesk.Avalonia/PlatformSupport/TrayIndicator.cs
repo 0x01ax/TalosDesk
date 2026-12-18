@@ -49,19 +49,57 @@ internal sealed class TrayIndicator : IDisposable
         _icon.Clicked += (_, _) => open();
 
         // 图标要挂在应用上才会被平台注册;之后只靠 IsVisible 出入场。
+        // Linux 上没有 StatusNotifier 宿主(裸窗口管理器/精简桌面)时这里会抛,
+        // 托盘挂不上不应该拦着主窗口启动,只记日志。
         if (Application.Current is { } app)
-            TrayIcon.SetIcons(app, new TrayIcons { _icon });
+        {
+            try
+            {
+                TrayIcon.SetIcons(app, new TrayIcons { _icon });
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write($"托盘图标注册失败: {ex.Message}");
+            }
+        }
     }
 
     /// <summary>挂上图标(收起到托盘时调)。</summary>
-    public void Show() => _icon.IsVisible = true;
+    public void Show()
+    {
+        try
+        {
+            _icon.IsVisible = true;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"托盘图标显示失败: {ex.Message}");
+        }
+    }
 
     /// <summary>摘掉图标(主窗口回到桌面之后调)。</summary>
-    public void Hide() => _icon.IsVisible = false;
+    public void Hide()
+    {
+        try
+        {
+            _icon.IsVisible = false;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"托盘图标隐藏失败: {ex.Message}");
+        }
+    }
 
     public void Dispose()
     {
-        _icon.IsVisible = false;
-        _icon.Dispose();
+        try
+        {
+            _icon.IsVisible = false;
+            _icon.Dispose();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"托盘图标释放失败: {ex.Message}");
+        }
     }
 }

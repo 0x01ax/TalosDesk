@@ -24,6 +24,9 @@ internal static class PlatformBootstrap
 #if TALOS_WINDOWS
         WindowsPlatform.RegisterCoreServices();
 #endif
+#if TALOS_LINUX
+        LinuxPlatform.RegisterCoreServices();
+#endif
         PlatformServices.Jpeg = new AvaloniaJpegDecoder();
         PlatformServices.HostKeyAcceptor = HostKeyPrompt.Confirm;
         PlatformServices.UseSystemProxy = () => AppPreferences.Instance.UseSystemProxy;

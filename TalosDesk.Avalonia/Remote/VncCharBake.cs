@@ -36,6 +36,10 @@ internal static class VncCharBake
     /// </summary>
     internal static char ToChar(int vk, int scan, bool shift, bool caps)
     {
+        // 布局转换依赖 Win32 键盘布局;非 Windows 不做烘进,调用方用框架事件自带的字符。
+        if (!OperatingSystem.IsWindows())
+            return '\0';
+
         var state = new byte[256];
         if (shift)
             state[0x10] = 0x80;

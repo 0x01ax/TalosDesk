@@ -48,10 +48,12 @@ public partial class MainWindow
         _workspace.Changed += RebuildTabStrip;
         InitTree();
 
-        // shell 启动脚本先落盘 —— 给本机 shell 装上 telnet 这类系统没有的命令。
+        // shell 启动脚本先落盘 —— 给本机 shell 装上 telnet 这类系统没有的命令(Linux 版不注入启动脚本)。
         try
         {
+#if TALOS_WINDOWS
             Net.ShellBridge.EnsureProfile();
+#endif
             _shellBridge = new Net.ShellBridge(HandleShellCommand);
         }
         catch (Exception ex)
@@ -154,7 +156,12 @@ public partial class MainWindow
 
     private void NewTab(string kind)
     {
+#if TALOS_WINDOWS
         var name = kind == "cmd" ? "Command Prompt" : "PowerShell";
+#else
+        // Linux 上的本机终端只有一个 shell 形态,不再区分 cmd / PowerShell 名称。
+        var name = "Terminal";
+#endif
         _kindSerial.TryGetValue(kind, out var serial);
         _kindSerial[kind] = ++serial;
         var title = serial == 1 ? name : $"{name} {serial}";

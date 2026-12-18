@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Threading;
 
 namespace TalosDesk.Remote;
 
@@ -77,6 +78,13 @@ internal static class KeyboardGrab
     private static IntPtr _targetHwnd;
     private static readonly GrabState _state = new();
 
+    // ---- Linux(X11) ----
+    // X11 抓取可用时用 LinuxKeyboardGrab 读键;不可用(纯 Wayland 无 XWayland 等)
+    // 时不登记 _target,保持框架层 KeyDown/KeyUp 转发兜底。
+    private static bool _linuxX11;
+    private static bool _linuxWarned;
+    private static DispatcherTimer? _linuxGateTimer;
+
     /// <summary>上一次回调时闸门不成立:回到窗内后的第一键要先对账。</summary>
     private static bool _leftScope;
 
@@ -86,9 +94,22 @@ internal static class KeyboardGrab
     private static long _lastHookTick;
 
     /// <summary>钩子是否还活着(最近 500ms 内有过回调)。接管但钩子已死时返回 false。</summary>
-    internal static bool HookAlive =>
-        _target is not null
-        && Stopwatch.GetTimestamp() - _lastHookTick < Stopwatch.Frequency / 2;
+    internal static bool HookAlive
+    {
+        get
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                return _target is not null
+                    && _linuxX11
+                    && LinuxKeyboardGrab.HookAlive
+                    && LinuxKeyboardGrab.GrabActive;
+            }
+
+            return _target is not null
+                && Stopwatch.GetTimestamp() - _lastHookTick < Stopwatch.Frequency / 2;
+        }
+    }
 
     /// <summary>钩子是否正接管这个窗格:接管时框架层的 KeyDown/KeyUp 不再转发,只走钩子。</summary>
     internal static bool IsAttached(RemotePane pane) => ReferenceEquals(_target, pane);
@@ -108,11 +129,29 @@ internal static class KeyboardGrab
     {
         if (_target is null || HookAlive)
             return;
+        if (OperatingSystem.IsLinux())
+        {
+            ReviveLinux();
+            return;
+        }
         Uninstall();
         Install();
         if (_hook != IntPtr.Zero)
             _lastHookTick = Stopwatch.GetTimestamp();
         AppLog.Write($"键盘托管钩子心跳中断,已重装 hook={_hook != IntPtr.Zero}");
+    }
+
+    private static void ReviveLinux()
+    {
+        if (!_linuxX11 || !LinuxKeyboardGrab.HookAlive)
+        {
+            if (!EnsureLinuxX11())
+                return;
+            AppLog.Write("键盘托管:X11 键盘抓取已重新连接");
+        }
+
+        // 抓取可能尚未成功(例如 AlreadyGrabbed 被别的客户端占着):按闸门再请求一次。
+        UpdateLinuxGrab();
     }
 
     /// <summary>
@@ -135,9 +174,23 @@ internal static class KeyboardGrab
         }
     }
 
-    /// <summary>UI 线程调一次:装钩子。非 Windows 直接返回(没有可拦的层)。</summary>
+    /// <summary>UI 线程调一次:装钩子。非 Windows/Linux 直接返回(没有可拦的层)。</summary>
     public static void Install()
     {
+        if (OperatingSystem.IsLinux())
+        {
+            if (_linuxX11)
+                return;
+            if (!EnsureLinuxX11())
+            {
+                WarnLinuxUnavailable();
+                return;
+            }
+
+            AppLog.Write("键盘托管:X11 键盘抓取已就绪(焦点在远程窗格且窗口激活时接管键盘)");
+            return;
+        }
+
         if (!OperatingSystem.IsWindows())
             return;
 
@@ -152,6 +205,21 @@ internal static class KeyboardGrab
 
     public static void Uninstall()
     {
+        if (OperatingSystem.IsLinux())
+        {
+            StopLinuxGateTimer();
+            LinuxKeyboardGrab.SetGrab(false, IntPtr.Zero);
+            LinuxKeyboardGrab.KeyHandler = null;
+            LinuxKeyboardGrab.Shutdown();
+            _linuxX11 = false;
+            _target = null;
+            _targetHwnd = IntPtr.Zero;
+            _leftScope = true;
+            _state.Pending.Clear();
+            _state.UsedLocal.Clear();
+            return;
+        }
+
         if (_hook == IntPtr.Zero)
             return;
 
@@ -161,6 +229,16 @@ internal static class KeyboardGrab
 
     internal static void Attach(RemotePane pane)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            AttachLinux(pane);
+            return;
+        }
+
+        // 非 Windows 没有低层钩子可装:不登记 _target,框架层照常转发键盘事件。
+        if (!OperatingSystem.IsWindows())
+            return;
+
         // 钩子可能被 Windows 按超时静默摘过(句柄失效):接管前发现没了就重装。
         if (_hook == IntPtr.Zero)
             Install();
@@ -183,6 +261,12 @@ internal static class KeyboardGrab
     {
         if (!ReferenceEquals(_target, pane))
             return;
+        if (OperatingSystem.IsLinux())
+        {
+            StopLinuxGateTimer();
+            LinuxKeyboardGrab.SetGrab(false, IntPtr.Zero);
+        }
+
         _target = null;
         _targetHwnd = IntPtr.Zero;
         _leftScope = true;
@@ -191,9 +275,239 @@ internal static class KeyboardGrab
         AppLog.Write($"键盘托管释放: {pane.Title}");
     }
 
+    // ---- Linux(X11)接管 ----
+
+    private static bool EnsureLinuxX11()
+    {
+        if (_linuxX11 && LinuxKeyboardGrab.HookAlive)
+            return true;
+        if (_linuxX11)
+            LinuxKeyboardGrab.Shutdown();
+
+        if (!LinuxKeyboardGrab.Initialize())
+        {
+            _linuxX11 = false;
+            return false;
+        }
+
+        LinuxKeyboardGrab.KeyHandler = OnLinuxKey;
+        _linuxX11 = true;
+        return true;
+    }
+
+    private static void WarnLinuxUnavailable()
+    {
+        if (_linuxWarned)
+            return;
+        _linuxWarned = true;
+        AppLog.Write($"键盘托管:X11 抓取不可用({LinuxKeyboardGrab.Status}),远程桌面键盘走框架转发");
+    }
+
+    private static void WarnLinuxNoWindow()
+    {
+        if (_linuxWarned)
+            return;
+        _linuxWarned = true;
+        AppLog.Write("键盘托管:当前窗口没有 X11 句柄(非 X11/XWayland 会话),远程桌面键盘走框架转发");
+    }
+
+    /// <summary>取顶层窗口的 X11 XID;Avalonia 跑在 Wayland 原生后端时拿不到,返回 0。</summary>
+    private static IntPtr LinuxWindowXid(RemotePane? pane)
+    {
+        if (pane is null)
+            return IntPtr.Zero;
+        var top = TopLevel.GetTopLevel(pane);
+        var handle = top?.TryGetPlatformHandle();
+        if (handle is null
+            || !string.Equals(handle.HandleDescriptor, "XID", StringComparison.OrdinalIgnoreCase))
+        {
+            return IntPtr.Zero;
+        }
+
+        return handle.Handle;
+    }
+
+    private static void AttachLinux(RemotePane pane)
+    {
+        // X11 抓取不可用:不登记 _target,保持框架层转发(否则 Linux 上 Held 查不到
+        // 物理修饰键,框架兜底的 ReleaseHeldModifiers 会把刚按下的 Ctrl 放掉)。
+        if (!EnsureLinuxX11())
+        {
+            WarnLinuxUnavailable();
+            return;
+        }
+
+        // 抓取要落在应用窗口的 XID 上;拿不到(如 Wayland 原生后端)也不接管。
+        if (LinuxWindowXid(pane) == IntPtr.Zero)
+        {
+            WarnLinuxNoWindow();
+            return;
+        }
+
+        _target = pane;
+        _targetHwnd = IntPtr.Zero;
+        _leftScope = true;
+        _state.Pending.Clear();
+        _state.UsedLocal.Clear();
+        _state.IsForwarded = pane.IsKeyForwarded;
+        _state.Send = pane.ForwardKey;
+        _state.TryBake = pane.TryBakeKey;
+        _state.SyncShift = pane.SyncShiftWithPhysical;
+        SeedHeldModifiers();
+        StartLinuxGateTimer();
+        AppLog.Write($"键盘托管接管(X11): {pane.Title}");
+    }
+
+    /// <summary>闸门是否成立:窗格可见 + 焦点在窗格本身 + 所在窗口是活动窗口。</summary>
+    private static bool InLinuxGate()
+    {
+        if (_target is null || !_target.IsEffectivelyVisible)
+            return false;
+        var top = TopLevel.GetTopLevel(_target);
+        if (top is not Window { IsActive: true })
+            return false;
+        if (top.FocusManager?.GetFocusedElement() is not { } focused || !ReferenceEquals(focused, _target))
+            return false;
+        return true;
+    }
+
+    private static void StartLinuxGateTimer()
+    {
+        if (_linuxGateTimer is null)
+        {
+            _linuxGateTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+            _linuxGateTimer.Tick += (_, _) => UpdateLinuxGrab();
+        }
+
+        _linuxGateTimer.Start();
+        UpdateLinuxGrab();
+    }
+
+    private static void StopLinuxGateTimer() => _linuxGateTimer?.Stop();
+
+    private static void UpdateLinuxGrab()
+    {
+        if (!OperatingSystem.IsLinux() || !_linuxX11)
+            return;
+
+        var xid = LinuxWindowXid(_target);
+        var want = _target is not null && xid != IntPtr.Zero && InLinuxGate();
+        LinuxKeyboardGrab.SetGrab(want, xid);
+
+        // 闸门不成立时抓取已释放:把账本和物理键盘对齐,免得回来时带着幽灵修饰键。
+        if (!want && _target is not null)
+            ResyncModifiers();
+    }
+
+    private static void OnLinuxKey(int keysym, bool up)
+    {
+        if (_target is null || !LinuxKeyboardGrab.GrabActive)
+            return;
+
+        ProcessKeysym(_state, keysym, up);
+
+        if (_trace)
+            AppLog.Write($"kbd(x11) ks=0x{keysym:X} up={up} mods={ModsMask(_state.Pending)} fwd={_state.IsForwarded(keysym)}");
+    }
+
+    /// <summary>
+    /// X11 事件路径的状态机:与 Windows 钩子同口径的修饰键延迟转发,但入参已经是 keysym。
+    /// 返回 true = 已处理(抓取着的时候本地本来就收不到,返回值只用于单测/追踪)。
+    /// </summary>
+    internal static bool ProcessKeysym(GrabState s, int keysym, bool up)
+    {
+        if (keysym == 0)
+            return false;
+
+        var modKeysym = NormalizeModifierKeysym(keysym);
+        if (modKeysym != 0)
+        {
+            if (up)
+            {
+                var wasPending = s.Pending.Remove(modKeysym);
+                if (s.IsForwarded(modKeysym))
+                {
+                    s.Send(false, modKeysym);
+                    s.UsedLocal.Remove(modKeysym);
+                    return true;
+                }
+
+                if (s.UsedLocal.Remove(modKeysym))
+                    return true;
+
+                if (wasPending)
+                {
+                    // 单按修饰键:补发按下+抬起,远端开始菜单等照样能开。
+                    s.Send(true, modKeysym);
+                    s.Send(false, modKeysym);
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (!s.Pending.Contains(modKeysym))
+                s.Pending.Add(modKeysym);
+            return true;
+        }
+
+        if (up)
+        {
+            if (!s.IsForwarded(keysym))
+                return false;
+            s.Send(false, keysym);
+            return true;
+        }
+
+        s.SyncShift(s);
+        foreach (var pending in s.Pending.ToArray())
+        {
+            s.Send(true, pending);
+            s.UsedLocal.Remove(pending);
+        }
+        s.Pending.Clear();
+        s.Send(true, keysym);
+        return true;
+    }
+
+    /// <summary>转成托管记状态的修饰键 keysym;不是修饰键返回 0。</summary>
+    private static int NormalizeModifierKeysym(int keysym) => keysym switch
+    {
+        0xFFE7 => 0xFFEB, // Meta_L 按 Super_L
+        0xFFE8 => 0xFFEC, // Meta_R 按 Super_R
+        0xFE03 => 0xFFEA, // ISO_Level3_Shift(AltGr)按右 Alt
+        _ when IsGrabModifier(keysym) => keysym,
+        _ => 0,
+    };
+
+    /// <summary>远端窗格的基础转发入口查询键位物理状态(Linux 靠 X11 键位快照)。</summary>
+    internal static bool IsPhysicalKeyDown(int vk)
+    {
+        if (!OperatingSystem.IsLinux())
+            return false;
+        var keysym = KeyMap.FromVirtualKey(vk);
+        return keysym != 0 && LinuxKeyboardGrab.IsKeysymPhysicallyDown(keysym);
+    }
+
     /// <summary>接管焦点那一刻物理上按着的修饰键,直接记进 Pending 当已按下。</summary>
     private static void SeedHeldModifiers()
     {
+        if (OperatingSystem.IsLinux())
+        {
+            foreach (var keysym in ModifierKeysyms)
+            {
+                if (!LinuxKeyboardGrab.IsKeysymPhysicallyDown(keysym))
+                    continue;
+                if (!_state.IsForwarded(keysym) && !_state.Pending.Contains(keysym))
+                    _state.Pending.Add(keysym);
+            }
+
+            return;
+        }
+
+        if (!OperatingSystem.IsWindows())
+            return;
+
         // 用左右区分的虚拟键查:左右 Shift/Ctrl/Alt 的 keysym 不同,查通用码会认错边。
         foreach (var vk in new[] { VkLShift, VkRShift, VkLCtrl, VkRCtrl, VkLAlt, VkRAlt, VkLWin, VkRWin })
         {
@@ -276,7 +590,11 @@ internal static class KeyboardGrab
     /// </summary>
     private static bool InGrabScope()
     {
-        if (_target is null || _targetHwnd == IntPtr.Zero)
+        if (_target is null)
+            return false;
+        if (OperatingSystem.IsLinux())
+            return LinuxKeyboardGrab.GrabActive && InLinuxGate();
+        if (_targetHwnd == IntPtr.Zero)
             return false;
         if (!_target.IsEffectivelyVisible)
             return false;
@@ -303,9 +621,14 @@ internal static class KeyboardGrab
     /// <summary>这个 keysym 是不是托管记状态的修饰键。</summary>
     private static bool IsGrabModifier(int keysym) => Array.IndexOf(ModifierKeysyms, keysym) >= 0;
 
-    /// <summary>这个修饰键此刻物理上还按着吗(按左右区分的虚拟键查)。</summary>
+    /// <summary>这个修饰键此刻物理上还按着吗(按左右区分的虚拟键查;Linux 查 X11 键位快照)。</summary>
     private static bool PhysicalDown(int keysym)
     {
+        if (OperatingSystem.IsLinux())
+            return LinuxKeyboardGrab.IsKeysymPhysicallyDown(keysym);
+        if (!OperatingSystem.IsWindows())
+            return false;
+
         var vk = keysym switch
         {
             0xFFE1 => VkLShift,

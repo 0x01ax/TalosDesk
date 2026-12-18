@@ -304,7 +304,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
             // 烘进的 Caps 初值:接管那一刻本机的 Caps 状态。用户所见即所得,
             // 远端 Caps 亮不亮不再影响打出什么字符。
-            _vncCaps = (GetAsyncKeyState(0x14) & 1) != 0;
+            // 非 Windows 没有 GetAsyncKeyState(也没有低层钩子),Caps 初值置否。
+            _vncCaps = OperatingSystem.IsWindows() && (GetAsyncKeyState(0x14) & 1) != 0;
             _bakedDown.Clear();
             Activated?.Invoke(this);
             // 激活回调里可能重建了布局、把焦点清掉:已经没有焦点了就别再挂键盘托管。
@@ -1386,7 +1387,10 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }
     }
 
-    private static bool Held(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+    private static bool Held(int vk) =>
+        OperatingSystem.IsWindows()
+            ? (GetAsyncKeyState(vk) & 0x8000) != 0
+            : OperatingSystem.IsLinux() && KeyboardGrab.IsPhysicalKeyDown(vk);
 
     /// <summary>
     /// 键盘托管的转发出口:低层钩子吞掉的击键从这里发给远端。

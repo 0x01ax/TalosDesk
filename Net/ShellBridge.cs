@@ -83,7 +83,9 @@ public sealed class ShellBridge : IDisposable
                 _server.Write(ackBytes, 0, ackBytes.Length);
                 _server.Flush();
                 // 等客户端把回执读走再断,不然它 ReadLine 会撞上半截管道。
-                _server.WaitForPipeDrain();
+                // WaitForPipeDrain 只有 Windows 实现(Linux 上命名管道走域套接字,不需要扫尾)。
+                if (OperatingSystem.IsWindows())
+                    _server.WaitForPipeDrain();
             }
             catch (ObjectDisposedException)
             {
@@ -328,7 +330,11 @@ public sealed class ShellBridge : IDisposable
         return new DeviceRecord { Protocol = HostProtocol.Serial, Host = tokens[0], Port = 0, BaudRate = baud };
     }
 
-    /// <summary>注入脚本的落盘位置,跟日志同一个应用数据目录。</summary>
+    /// <summary>
+    /// 注入脚本的落盘位置,跟日志同一个应用数据目录。
+    /// 【仅 Windows】脚本是 PowerShell 写的(Linux 版不向 shell 注入任何脚本)。
+    /// </summary>
+#if !TALOS_LINUX
     public static string ProfilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "TalosDesk", "shell-profile.ps1");
@@ -351,12 +357,17 @@ public sealed class ShellBridge : IDisposable
             AppLog.Write($"[shell桥] 启动脚本写不进: {ex.Message}");
         }
     }
+#endif
 
     /// <summary>
     /// 本机 PowerShell 的启动脚本:装上 ssh / telnet / rdp / vnc / com 五个命令。
     /// 函数不自己讲协议 —— 把命令送回主窗口,用应用自己的协议栈开标签:
     /// 一个 CLI 就能操作所有协议的连接,不依赖系统装没装客户端。
     /// 想绕过内置命令用系统自带的,敲全名 ssh.exe 即可(PowerShell 函数优先于 exe)。
+    ///
+    /// 【不包 #if !TALOS_LINUX】这段是原样字符串,里面有多行以 # 开头的 PowerShell 注释;
+    /// 非活动预处理区里的 # 行会被当成预处理指令报 CS1024。它只是字面量不依赖 Windows,
+    /// Linux 上多编译一个没人用的常量无影响。
     /// </summary>
     private const string ProfileText = """
         # TalosDesk 本机 shell 启动脚本:补上系统没有/不好用的连接命令。

@@ -1,16 +1,31 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <!--
+      目标平台判定:RID 优先 —— 在 Windows 上用 `-r linux-x64` 交叉发布时,
+      MSBuild 的 IsOSPlatform 看的是宿主而不是目标,必须按 RuntimeIdentifier 区分;
+      没给 RID 时再回退到宿主 OS。
+      既非 Windows 也非 Linux(例如 macOS 上开发)时按非 Windows 基线走,编译 Platform.Linux 的 PTY。
+    -->
+    <_TalosTargetRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier.ToLowerInvariant())</_TalosTargetRid>
+    <_TalosIsLinux Condition="'$(_TalosTargetRid)' != ''">$(_TalosTargetRid.StartsWith('linux'))</_TalosIsLinux>
+    <_TalosIsWindows Condition="'$(_TalosTargetRid)' != ''">$(_TalosTargetRid.StartsWith('win'))</_TalosIsWindows>
+    <_TalosIsWindows Condition="'$(_TalosTargetRid)' == '' and $([MSBuild]::IsOSPlatform('Windows'))">true</_TalosIsWindows>
+    <_TalosIsLinux Condition="'$(_TalosTargetRid)' == '' and $([MSBuild]::IsOSPlatform('Linux'))">true</_TalosIsLinux>
+    <_TalosIsLinux Condition="'$(_TalosIsLinux)' == '' and '$(_TalosIsWindows)' != 'true'">true</_TalosIsLinux>
+  </PropertyGroup>
+
+  <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <!-- 跨平台基线 net10.0;Windows 上改挂 net10.0-windows,才能引用 net10.0-windows 的 Platform.Windows 工程 -->
+    <!-- 跨平台基线 net10.0;Windows 目标改挂 net10.0-windows,才能引用 net10.0-windows 的 Platform.Windows 工程 -->
     <TargetFramework>net10.0</TargetFramework>
-    <TargetFramework Condition="$([MSBuild]::IsOSPlatform('Windows'))">net10.0-windows</TargetFramework>
+    <TargetFramework Condition="'$(_TalosIsWindows)' == 'true'">net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <AssemblyName>TalosDesk.Avalonia</AssemblyName>
     <RootNamespace>TalosDesk</RootNamespace>
-    <ApplicationIcon>..\Assets\TalosDesk.ico</ApplicationIcon>
+    <ApplicationIcon Condition="'$(_TalosIsWindows)' == 'true'">..\Assets\TalosDesk.ico</ApplicationIcon>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     <!-- 新主线壳:与 WPF 主工程同一道门禁,警告即错误。 -->
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
@@ -32,12 +47,20 @@
     <ProjectReference Include="..\Core\TalosDesk.Core.csproj" />
   </ItemGroup>
 
-  <!-- Windows 专有实现(DPAPI / Media Foundation)只在 Windows 上编译进来 -->
-  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+  <!-- Windows 专有实现(DPAPI / Media Foundation)只在 Windows 目标下编译进来 -->
+  <ItemGroup Condition="'$(_TalosIsWindows)' == 'true'">
     <ProjectReference Include="..\Platform.Windows\TalosDesk.Platform.Windows.csproj" />
   </ItemGroup>
-  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+  <PropertyGroup Condition="'$(_TalosIsWindows)' == 'true'">
     <DefineConstants>$(DefineConstants);TALOS_WINDOWS</DefineConstants>
+  </PropertyGroup>
+
+  <!-- Linux 专有实现(PTY / AES-GCM 密钥保护 / 本机探测 / 网络读写与提权 / FFmpeg H264) -->
+  <ItemGroup Condition="'$(_TalosIsLinux)' == 'true'">
+    <ProjectReference Include="..\Platform.Linux\TalosDesk.Platform.Linux.csproj" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(_TalosIsLinux)' == 'true'">
+    <DefineConstants>$(DefineConstants);TALOS_LINUX</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -52,18 +75,22 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- 仅依赖 BCL/PInvoke 的平台服务,与 WPF 主工程共用同一份源码 -->
-    <Compile Include="..\Terminal\ConPty.cs" Link="Terminal\ConPty.cs" />
+    <!-- 跨平台纯托管源码:与 WPF 主工程共用同一份 -->
     <Compile Include="..\Net\ShellBridge.cs" Link="Net\ShellBridge.cs" />
-    <!-- 本机采集 / 监控采集:与 WPF 主工程共用同一份源码 -->
-    <Compile Include="..\Sys\LocalProbe.cs" Link="Sys\LocalProbe.cs" />
     <Compile Include="..\Sys\LocalFormat.cs" Link="Sys\LocalFormat.cs" />
     <Compile Include="..\Views\MonitorProbe.cs" Link="Views\MonitorProbe.cs" />
-    <!-- 本机网络配置(路由 / 网卡 / 系统代理)与提权助手:与 WPF 主工程共用同一份源码 -->
-    <Compile Include="..\Sys\HostNetwork.cs" Link="Sys\HostNetwork.cs" />
-    <Compile Include="..\Sys\ElevatedNet.cs" Link="Sys\ElevatedNet.cs" />
     <!-- 双栏文件列表的选中模型:SFTP 页面与会话文件面板共用同一份行为 -->
     <Compile Include="..\Views\SelectionModel.cs" Link="Views\SelectionModel.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(_TalosIsWindows)' == 'true'">
+    <!-- Windows 专有源码:ConPTY / 本机采集 / 本机网络配置 / 提权助手;record 模型随实现一起编 -->
+    <Compile Include="..\Terminal\ConPty.cs" Link="Terminal\ConPty.cs" />
+    <Compile Include="..\Sys\LocalProbe.cs" Link="Sys\LocalProbe.cs" />
+    <Compile Include="..\Sys\LocalProbe.Models.cs" Link="Sys\LocalProbe.Models.cs" />
+    <Compile Include="..\Sys\HostNetwork.cs" Link="Sys\HostNetwork.cs" />
+    <Compile Include="..\Sys\HostNetwork.Models.cs" Link="Sys\HostNetwork.Models.cs" />
+    <Compile Include="..\Sys\ElevatedNet.cs" Link="Sys\ElevatedNet.cs" />
   </ItemGroup>
 
 </Project>

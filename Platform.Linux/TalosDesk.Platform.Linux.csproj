@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>TalosDesk.Platform.Linux</AssemblyName>
+    <RootNamespace>TalosDesk</RootNamespace>
+    <!-- Linux 专有实现(PTY / 本机探测 / 网络只读 / libsecret 替代),不引任何 Windows 包。 -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- 本工程只承担 Linux 实现,但 TFM 是跟壳对齐的跨平台 net10.0,
+         平台兼容性分析会对 File.SetUnixFileMode 这类 Unix-only API 误报 CA1416。 -->
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Core\TalosDesk.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 与 Windows 壳共用的模型类型:同一份源码,谁的目标平台谁编译它 -->
+    <Compile Include="..\Sys\LocalProbe.Models.cs" Link="Sys\LocalProbe.Models.cs" />
+    <Compile Include="..\Sys\HostNetwork.Models.cs" Link="Sys\HostNetwork.Models.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="TalosDesk.Avalonia" />
+    <InternalsVisibleTo Include="TalosDesk.Tests" />
+  </ItemGroup>
+
+</Project>

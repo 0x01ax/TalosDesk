@@ -8,6 +8,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using TalosDesk.Controls;
 using TalosDesk.Hosts;
 using TalosDesk.Sessions;
@@ -1273,12 +1274,18 @@ public partial class SessionTree : UserControl
         };
 
         // 点浮层外面就收起来;窗口失焦也收 —— 浮层不该跟着用户去别的应用。
-        // Popup 里的点击落到 Popup 的根上,不会经过宿主窗口的隧道事件;
-        // 宿主窗口收到的任何按下都在浮层之外,直接关,且不标记 Handled。
+        // 【★ 浮层里面的按下要排除掉】Avalonia 的 Popup 渲染在同一窗口的可视树里,
+        // 宿主窗口的隧道 PointerPressed 连浮层内的点击也会收到 —— 不排除掉的话,
+        // 按下「编辑/连接/删除」的瞬间就把浮层关了,按钮等不到抬起,点了没反应。
         if (TopLevel.GetTopLevel(this) is Window owner)
         {
             _peekOwner = owner;
-            _peekCloser = (_, _) => ClosePeek();
+            _peekCloser = (_, e) =>
+            {
+                if (IsInside(e.Source, shell))
+                    return;
+                ClosePeek();
+            };
             owner.AddHandler(PointerPressedEvent, _peekCloser, RoutingStrategies.Tunnel, handledEventsToo: true);
             owner.Deactivated += OnOwnerDeactivated;
         }
@@ -1295,6 +1302,18 @@ public partial class SessionTree : UserControl
         _peek = popup;
         PopupHost.Children.Add(popup);
         popup.IsOpen = true;
+    }
+
+    /// <summary>按下点(source)是否落在 container 这个可视子树里。</summary>
+    private static bool IsInside(object? source, Visual container)
+    {
+        for (var node = source as Visual; node is not null; node = node.GetVisualParent())
+        {
+            if (ReferenceEquals(node, container))
+                return true;
+        }
+
+        return false;
     }
 
     private void OnOwnerDeactivated(object? sender, EventArgs e) => ClosePeek();

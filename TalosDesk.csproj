@@ -34,6 +34,10 @@
     <Compile Remove="Platform.Windows\**" />
     <None Remove="Platform.Windows\**" />
     <Page Remove="Platform.Windows\**" />
+    <!-- Linux 平台实现在独立工程里,由 Avalonia 主线壳在非 Windows 目标下引用,不编进 WPF 壳 -->
+    <Compile Remove="Platform.Linux\**" />
+    <None Remove="Platform.Linux\**" />
+    <Page Remove="Platform.Linux\**" />
     <!-- 测试工程是独立项目,它的源码不能被应用顺手编进去(否则一个类型两处定义) -->
     <Compile Remove="TalosDesk.Tests\**" />
     <None Remove="TalosDesk.Tests\**" />

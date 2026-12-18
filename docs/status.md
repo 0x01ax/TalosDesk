@@ -37,7 +37,40 @@
 - RDP 的 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响)
 - RDP 位图的色度二次采样(AYCoCg + CS)与部分 FastPath 更新类型(调色板)
 
+## Linux 桌面版(首版)
+
+可用:主窗口与设置窗口、本机终端(POSIX PTY + 登录 shell)、SSH / SFTP / Telnet / 串口 / VNC /
+RDP(含 H.264 的 AVC420 / AVC444)、隧道与代理、主机清单、监控、助手面板。数据目录
+`$XDG_DATA_HOME/TalosDesk`(缺省 `~/.local/share/TalosDesk`),口令与接口密钥用本机
+AES-256-GCM 密钥保护。
+
+Linux 平台能力与边界(与 Windows 实现路径不同,限制如实列明):
+
+- RDP H.264 解码:动态加载系统 FFmpeg 的 libavcodec / libavutil(运行时按 soname 探测,
+  不捆绑也不在编译期依赖),软解按 `threads=1` 控延迟;AVC420 一次性解码与 AVC444 常驻会话都接通。
+  系统没装 FFmpeg 运行库时后端不可用,协议层自动不宣告 AVC,走非 H264 渲染
+- 系统网络写操作:路由与网卡启停走 `ip`,静态地址 / DHCP / DNS 走 `nmcli`
+  (需要 NetworkManager),统一经 `pkexec` 一次性提权(需要 polkit 认证代理,弹系统授权框,
+  拒绝授权时如实回「已取消或未授权」)。路由的「持久」在 Linux 上无法落地,只在本次开机内有效,
+  成功回显里已注明重启失效;IPv6 与 OnLink 路由同 Windows 一样拒绝。系统代理写当前用户的
+  GNOME(`gsettings org.gnome.system.proxy`)或 KDE(`kioslaverc`)设置,其他桌面环境或缺少
+  相应工具时只读代理环境变量,写操作回「找不到可写的系统代理设置」。只读的路由 / 网卡 /
+  回环监听 / 代理环境变量仍照旧(路由优先解析 `ip route`,无此命令时 IPv4 退回 `/proc/net/route`)
+- 远程桌面键盘抓取:X11(含 Wayland 下的 XWayland)用动态加载的 `libX11.so.6` 调
+  `XGrabKeyboard`,在远程窗格可见、焦点在窗格且所在窗口活动时接管键盘,修饰键延迟转发、
+  单按修饰键补发、物理键位对账等与 Windows 钩子同一套状态机。纯 Wayland 无 XWayland、
+  窗口没有 X11 句柄(Wayland 原生后端)或 `XOpenDisplay` 失败时退回框架层按键事件转发
+  (不登记托管目标,框架兜底完整可用)。
+  Wayland 合成器的系统快捷键(GNOME 概览 / Super 等)仍可能被合成器先截走;
+  抓取期间本地输入法不参与(组合键由远端输入法处理);VNC 字符烘进(`ToUnicodeEx`)仍只在
+  Windows 做,Linux 走 keysym 路径由远端按修饰键算字符
+- 系统级提权助手与 PowerShell 启动脚本注入:Linux 不向 shell 注入任何脚本,
+  不提供 `ssh` / `telnet` 等内建 shell 函数;提权助手只用于上述网络写操作的一次性提权
+- 托盘图标依赖桌面环境的 StatusNotifier 宿主,没有时仅记日志降级,不影响主窗口启动
+- Linux 下不跑 xUnit(测试工程仍为 Windows 目标);未做 deb / rpm / AppImage 与签名
+
 ## 工程欠账
 
 - CI 只有本地脚本(`tools/test.ps1`),不接云端流水线
 - 安装包未做代码签名;终端行内超链接未识别
+- Linux 版仅在 Windows 端完成交叉发布与产物清单校验,运行时冒烟需在 Linux 机器上按计划清单执行

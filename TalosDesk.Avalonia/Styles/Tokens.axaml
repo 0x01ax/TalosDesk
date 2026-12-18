@@ -77,8 +77,8 @@
   <SolidColorBrush x:Key="CaptionCloseHoverBrush" Color="#C42B1C" />
   <SolidColorBrush x:Key="CaptionCloseHoverForeBrush" Color="#FFFFFF" />
 
-  <!-- 字体回退:中文优先落到系统自带的黑体,等宽优先 Cascadia Mono。 -->
-  <FontFamily x:Key="UiFont">Segoe UI, PingFang SC, Noto Sans CJK SC, sans-serif</FontFamily>
-  <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Menlo, DejaVu Sans Mono, monospace</FontFamily>
+  <!-- 字体回退:中文优先落到系统自带的黑体,等宽优先 Cascadia Mono;末尾带 Linux 常见字体。 -->
+  <FontFamily x:Key="UiFont">Segoe UI, PingFang SC, Noto Sans CJK SC, WenQuanYi Micro Hei, DejaVu Sans, sans-serif</FontFamily>
+  <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Menlo, DejaVu Sans Mono, Noto Sans Mono CJK SC, monospace</FontFamily>
 
 </ResourceDictionary>

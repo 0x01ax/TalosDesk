@@ -1,7 +1,8 @@
 # Talos Desk
 
-Windows 桌面运维工作台:本机终端、远程桌面、文件传输、隧道出口与内置模型助手,
-收在同一个窗口里。Avalonia / .NET 10,核心协议层自研,单个 exe 双击即用。
+桌面运维工作台(Windows 为主,首版支持 Linux 桌面):本机终端、远程桌面、文件传输、
+隧道出口与内置模型助手,收在同一个窗口里。Avalonia / .NET 10,核心协议层自研,单个
+目录解压即用。
 
 终端归人,智能体归自己:窗口里是真正的本机会话(ConPTY),右侧面板是内置模型驱动的
 操作入口,命令要人点「执行」才发出去,审批、证据、回滚都在自己手里。
@@ -28,7 +29,8 @@ Windows 桌面运维工作台:本机终端、远程桌面、文件传输、隧�
 - **VNC**:RFB 3.8,含认证、Tight 编码与缩放、ExtendedDesktopSize 改分辨率
 - **RDP**:纯 TLS + 自研 MCS + FastPath,不用系统自带客户端
   - GFX:CA_PROGRESSIVE(RLGR1 / 逆量化 / 逆 DWT / 位平面精化)、CLEARCODEC、PLANAR、交错 RLE
-  - H.264:AVC420 / AVC444 / AVC444v2,走 Media Foundation 硬解,常驻会话跨块保留参考帧,
+  - H.264:AVC420 / AVC444 / AVC444v2,Windows 走 Media Foundation 硬解,Linux 走系统 FFmpeg
+    (`libavcodec` / `libavutil` 动态加载软解),常驻会话跨块保留参考帧,
     低延迟模式关掉解码器内部重排序缓冲
   - 光标形状(Color / New / Large)、指针缓存与反色像素
   - 剪贴板:文本与文件双向(MS-RDPECLIP),文件按 FILEGROUPDESCRIPTORW + FILECONTENTS 分块
@@ -65,7 +67,8 @@ Windows 桌面运维工作台:本机终端、远程桌面、文件传输、隧�
 ## 系统要求
 
 - Windows 10 1809 或以上(ConPTY)
-- 免安装版、安装包、单文件版都自带 .NET 运行时,目标机不需要预装
+- Linux 桌面(X11,或 Wayland 经 XWayland);首版由 Avalonia 主线壳发布 linux-x64 / linux-arm64
+- 免安装版、安装包、单文件版、Linux tar.gz 都自带 .NET 运行时,目标机不需要预装
 - 从源码构建需要 .NET SDK 10
 
 ## 安装
@@ -76,13 +79,23 @@ Windows 桌面运维工作台:本机终端、远程桌面、文件传输、隧�
 安装包装到 `%LOCALAPPDATA%\Programs\TalosDesk`,建桌面与开始菜单快捷方式,
 卸载跑安装目录里的 `uninstall.cmd`。
 
+Linux 取 `TalosDesk-<版本>-linux-x64.tar.gz`(或 `linux-arm64`),解压后:
+
+```sh
+./TalosDesk          # 直接运行
+sh install.sh        # 或安装到 ~/.local/share/talosdesk,写桌面入口与 ~/.local/bin/talosdesk
+```
+
 ## 从源码构建
 
 ```powershell
 .\tools\build.ps1           # 免安装目录 + zip
 .\tools\build.ps1 -Setup    # 再加安装包
-.\tools\test.ps1            # 全量单元测试(1835 项)
+.\tools\build-linux.ps1     # 交叉发布 Linux 自包含 tar.gz(可加 -Runtime linux-arm64)
+.\tools\test.ps1            # 全量单元测试(1860 项通过,17 项需真实主机默认跳过)
 ```
+
+在 Linux 机器上直接构建用 `./tools/build-linux.sh`(支持 `--arch arm64`、`--no-zip`)。
 
 细节见 [构建与发版](docs/build.md)。
 
@@ -98,12 +111,34 @@ Windows 桌面运维工作台:本机终端、远程桌面、文件传输、隧�
 | [完成度与缺口](docs/status.md) | 已做 / 只做一层 / 明确不支持 |
 | [品牌与主题](docs/brand-theme.md) | 色板、字号、间距与图标规范 |
 
+## Linux 版说明
+
+首版由 Avalonia 主线壳发布,Windows 上的全部远程会话(Terminal / SSH / SFTP / Telnet /
+串口 / VNC / RDP)、隧道代理、主机清单、监控与助手面板在 Linux 上同样可用,差异只在平台能力:
+
+- 本机终端走 POSIX PTY(`fork` + `/dev/ptmx`),shell 按 `$SHELL` → `/bin/bash` → `/bin/sh` 选
+- 口令与接口密钥用本机密钥 + AES-256-GCM 加密落盘,密钥在 `~/.local/share/TalosDesk/secret.key`
+- 数据目录取 `$XDG_DATA_HOME/TalosDesk`(未设则 `~/.local/share/TalosDesk`),日志 `desktop.log` 同目录
+- RDP H.264:动态加载系统 FFmpeg 运行库(`libavcodec` / `libavutil`)软解;未安装时自动回退非 H264 渲染
+- 系统网络写操作:路由 / 网卡启停走 `ip`,静态地址 / DHCP / DNS 走 `nmcli`(需 NetworkManager),
+  经 `pkexec` 一次性提权(需 polkit 认证代理,会弹系统授权框);路由的「持久」只在本次开机内有效;
+  系统代理写当前用户的 GNOME `gsettings` 或 KDE `kioslaverc` 设置
+- 远程桌面键盘抓取:X11(含 Wayland 的 XWayland)用 `libX11` 的 `XGrabKeyboard` 接管键盘,
+  修饰键延迟转发等行为与 Windows 一致;纯 Wayland / 无 X11 窗口句柄时退回框架层转发;
+  Wayland 合成器的系统快捷键仍可能被合成器先截走;
+- 中文界面与终端需要 CJK 字体,缺字形时先装 `fonts-noto-cjk`
+- 托盘图标依赖桌面环境的 StatusNotifier 宿主;没有时仅记日志,不影响主窗口启动
+
+其余平台细节与限制逐项见 [完成度与缺口](docs/status.md)。
+
 ## 已知限制
 
 - RDP 不支持 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响),位图色度二次采样未实现
 - RDP 静态虚拟通道只报一层:剪贴板拖拽传输、目录递归复制未做
 - SFTP 未做改权限与远端文本编辑;监控只采 SSH 设备且需要已存口令
 - 端口转发重连十次仍失败就停下等人点「重试」,不做无限重试
+- Linux 版 RDP H.264 依赖系统 FFmpeg 运行库,网络写操作依赖 `ip` / `nmcli` / `pkexec`(polkit)与 GNOME/KDE 代理后端,
+  远程桌面系统级抓键仅 X11/XWayland 完整生效(详见上方与 `docs/status.md`)
 - 安装包未做代码签名;CI 只有本地脚本
 - 完整清单见 [完成度与缺口](docs/status.md)
 
