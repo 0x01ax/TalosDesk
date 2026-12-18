@@ -64,6 +64,8 @@ public static class ApprovalPolicy
         "get_clipboard", "read_app_log", "app_info", "probe_connection", "list_proxies",
         // 自我升级的沉淀只写本地知识库/守则库,不碰任何远端状态,风险等同写日志。
         "save_knowledge", "save_lesson",
+        // 任务待办只改面板清单与本地存档,不碰任何主机状态。
+        "update_todos",
     };
 
     /// <summary>

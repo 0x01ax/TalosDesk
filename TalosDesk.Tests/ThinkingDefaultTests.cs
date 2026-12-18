@@ -111,6 +111,39 @@ public class ThinkingDefaultTests
     }
 
     [Fact]
+    public void ThinkingLevelDefaultsToAuto()
+    {
+        Assert.Equal("auto", new ProviderSettings().ThinkingLevel);
+        Assert.Equal("auto", new Settings().ProviderOf("deepseek").ThinkingLevel);
+    }
+
+    [Fact]
+    public void LegacyMediumThinkingLevelMigratesToAuto()
+    {
+        // 旧版默认强度是 medium;没有迁移标记时一次性归为 auto,显式高档不动。
+        var loaded = Settings.FromJson(
+            """{"activeProviderId":"deepseek","providers":{"deepseek":{"enabled":true,"baseUrl":"https://d/v1","model":"deepseek-chat","thinkingLevel":"medium"},"qwen":{"enabled":true,"baseUrl":"https://q/v1","model":"qwen-plus","thinkingLevel":"high"}}}""");
+
+        Assert.Equal("auto", loaded.Providers["deepseek"].ThinkingLevel);
+        Assert.Equal("high", loaded.Providers["qwen"].ThinkingLevel);
+        Assert.True(loaded.ThinkingLevelAutoMigrated);
+    }
+
+    [Fact]
+    public void ExplicitMediumAfterMigrationIsKept()
+    {
+        // 迁移后用户手动选回中档:落盘带标记,再读回来不再被迁成 auto。
+        var migrated = Settings.FromJson(
+            """{"activeProviderId":"deepseek","providers":{"deepseek":{"enabled":true,"baseUrl":"https://d/v1","model":"deepseek-chat","thinkingLevel":"medium"}}}""");
+
+        migrated.Providers["deepseek"].ThinkingLevel = "medium";
+        var reloaded = Settings.FromJson(migrated.ToJson());
+
+        Assert.Equal("medium", reloaded.Providers["deepseek"].ThinkingLevel);
+        Assert.Equal("medium", reloaded.ActiveEndpoint().ThinkingLevel);
+    }
+
+    [Fact]
     public void LegacyConfigWithoutMarkerMigratesFalseToAuto()
     {
         // 旧版 settings.json 没有 thinkingAutoMigrated,thinkingEnabled:false 是两态时代的默认关。

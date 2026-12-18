@@ -176,10 +176,12 @@
           <CheckBox x:Name="ThinkingCheck" Classes="checkItem" Content="{loc:T '启用思考'}"
                     VerticalAlignment="Center" />
           <ComboBox x:Name="ThinkingLevelBox" Classes="fieldCombo" Height="26"
-                    Width="90" Margin="16,0,0,0">
+                    Width="110" Margin="16,0,0,0">
+            <ComboBoxItem Content="{loc:T '自动'}" Tag="auto" />
             <ComboBoxItem Content="{loc:T '低'}" Tag="low" />
             <ComboBoxItem Content="{loc:T '中'}" Tag="medium" />
             <ComboBoxItem Content="{loc:T '高'}" Tag="high" />
+            <ComboBoxItem Content="{loc:T '极致'}" Tag="extreme" />
           </ComboBox>
         </StackPanel>
 

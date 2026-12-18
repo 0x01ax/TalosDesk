@@ -203,6 +203,7 @@ public class AgentCapabilityTests
     [InlineData("read_app_log")]
     [InlineData("app_info")]
     [InlineData("probe_connection")]
+    [InlineData("update_todos")]
     public void NewReadOnlyToolsNeverNeedApproval(string tool)
     {
         foreach (var mode in new[] { ApprovalMode.Manual, ApprovalMode.Smart, ApprovalMode.Auto })

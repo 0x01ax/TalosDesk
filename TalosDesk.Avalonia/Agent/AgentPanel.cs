@@ -47,6 +47,7 @@ internal sealed partial class AgentPanel : UserControl
         - get_clipboard / set_clipboard / remote_set_clipboard:本机剪贴板读写、向指定远程会话推剪贴板
         - read_app_log / app_info:读应用日志尾部、报应用自身状态;排查异常先看日志
         - probe_connection:诊断 IP/域名的 DNS 解析、TCP 端口可达性或 UDP 响应,返回地址、耗时与失败原因;UDP 无回复表示不确定
+        - update_todos:维护任务待办清单(items:[{content,status}],status 取 pending/in_progress/completed,整表覆盖);多步任务先列步骤,每完成一步立即更新
 
         终端与 SFTP 工具的 session 参数填 list_sessions 给出的会话 id;不填则用当前活动终端。
 
@@ -56,6 +57,7 @@ internal sealed partial class AgentPanel : UserControl
           不要在终端里跑系统远程桌面、ssh、telnet 这类客户端代替。
         - 排查「连不上」时先用 probe_connection 区分 DNS 与端口问题;它是本机直连诊断,失败不阻止继续 connect_session。
         - 先说要做什么,再调用工具;看到输出后再决定下一步。
+        - 需要三步以上操作的任务,先用 update_todos 列出待办清单并按进度更新状态;简单问答不要建待办。
         - 一次只推进一步,不要凭猜测连续下命令。
         - 命令必须能在目标 shell 里直接执行,保持单行,不要用需要交互确认的参数;
           交互式菜单/TUI/分页这类无法用单行命令完成的,改用 send_terminal_keys 逐键操作。
@@ -149,9 +151,13 @@ internal sealed partial class AgentPanel : UserControl
     private TextBox _input = null!;
     private StackPanel _queuePanel = null!;
     private WrapPanel _attachPanel = null!;
+    private AgentTodoPanel _todoPanel = null!;
+    private readonly List<TodoItem> _todos = new();
     private ComboBox _approvalCombo = null!;
     private TextBlock _modelPickLabel = null!;
     private Button _modelPickButton = null!;
+    private StackPanel _thinkingBar = null!;
+    private readonly Dictionary<string, Button> _thinkingButtons = new(StringComparer.Ordinal);
     private TextBlock _usageLabel = null!;
     private Button _usageButton = null!;
     private Button _actionButton = null!;
@@ -169,6 +175,8 @@ internal sealed partial class AgentPanel : UserControl
     private Popup? _usagePopup;
     private Popup? _modelPickPopup;
     private StackPanel _modelPickList = null!;
+    private TextBox _modelPickSearch = null!;
+    private readonly HashSet<string> _collapsedProviders = new(StringComparer.Ordinal);
     private TextBox _usageDetail = null!;
 
     private bool _loadedOnce;
@@ -234,6 +242,7 @@ internal sealed partial class AgentPanel : UserControl
         RedrawDialog();
         RefreshQueueUi();
         RefreshAttachUi();
+        _todoPanel.Update(_todos, autoExpand: false);
         UpdateActionButton();
         SyncApprovalCombo();
         RefreshModelPickLabel();
@@ -533,11 +542,14 @@ internal sealed partial class AgentPanel : UserControl
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        // 排队清单:每条可编辑/插队/删除,点条目回填到输入框编辑。
+        // 顶部:任务待办条(可折叠) + 排队清单 + 附件条。
         var top = new StackPanel();
+        _todoPanel = new AgentTodoPanel();
         _queuePanel = new StackPanel { IsVisible = false, Margin = new Thickness(0, 0, 0, 6) };
         _attachPanel = new WrapPanel { IsVisible = false, Margin = new Thickness(0, 0, 0, 6) };
+        top.Children.Add(_todoPanel.Root);
         top.Children.Add(_queuePanel);
         top.Children.Add(_attachPanel);
         grid.Children.Add(top);
@@ -559,6 +571,50 @@ internal sealed partial class AgentPanel : UserControl
         _input.LostFocus += (_, _) => _inputBox.BorderBrush = ThemeLookup.Brush("LineBrush");
         Grid.SetRow(_input, 1);
         grid.Children.Add(_input);
+
+        // 思考强度行:夹在输入区与底栏之间,不挤底栏;模型不支持思考或没配齐时整行隐藏。
+        _thinkingBar = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(0, 5, 0, 0),
+            Spacing = 2,
+            IsVisible = false,
+        };
+        _thinkingButtons.Clear();
+        _thinkingBar.Children.Add(new TextBlock
+        {
+            Text = Loc.T("思考"),
+            FontSize = AgentUi.SmallFont,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+            Margin = new Thickness(2, 0, 4, 0),
+        });
+        foreach (var (tag, text) in new[]
+        {
+            ("auto", Loc.T("自动")),
+            ("low", Loc.T("低")),
+            ("medium", Loc.T("中")),
+            ("high", Loc.T("高")),
+            ("extreme", Loc.T("极致")),
+        })
+        {
+            var level = tag;
+            var item = new Button
+            {
+                Classes = { "flat" },
+                Content = text,
+                Tag = tag,
+                FontSize = AgentUi.SmallFont,
+                Padding = new Thickness(6, 2),
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = ThemeLookup.Brush("TextFaintBrush"),
+            };
+            item.Click += (_, _) => OnPickThinkingLevel(level);
+            _thinkingButtons[tag] = item;
+            _thinkingBar.Children.Add(item);
+        }
+        Grid.SetRow(_thinkingBar, 2);
+        grid.Children.Add(_thinkingBar);
 
         var bar = new Grid { Margin = new Thickness(0, 4, 0, 0) };
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -662,7 +718,7 @@ internal sealed partial class AgentPanel : UserControl
         _barRightHost.Children.Add(_actionButton);
         bar.Children.Add(_barRightHost);
 
-        Grid.SetRow(bar, 2);
+        Grid.SetRow(bar, 3);
         grid.Children.Add(bar);
 
         _inputBox.Child = grid;
@@ -752,14 +808,31 @@ internal sealed partial class AgentPanel : UserControl
         };
         _popupHost.Children.Add(_usagePopup);
 
-        _modelPickList = new StackPanel { Margin = new Thickness(6, 6) };
+        _modelPickSearch = new TextBox
+        {
+            Classes = { "field" },
+            FontSize = AgentUi.MetaFont,
+            Height = 26,
+            MinHeight = 26,
+            Margin = new Thickness(8, 8, 8, 2),
+            PlaceholderText = Loc.T("搜索模型"),
+        };
+        _modelPickSearch.TextChanged += (_, _) => BuildModelPickList();
+
+        _modelPickList = new StackPanel { Margin = new Thickness(6, 4, 6, 6) };
         var pickScroll = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            MaxHeight = 340,
+            MaxHeight = 320,
             Content = _modelPickList,
         };
+
+        // 搜索框钉在弹层顶部,列表在下面滚动;厂商多时靠搜索和折叠找。
+        var pickHost = new DockPanel();
+        DockPanel.SetDock(_modelPickSearch, Dock.Top);
+        pickHost.Children.Add(_modelPickSearch);
+        pickHost.Children.Add(pickScroll);
 
         _modelPickPopup = new Popup
         {
@@ -770,8 +843,8 @@ internal sealed partial class AgentPanel : UserControl
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(10),
                 MinWidth = 320,
-                MaxHeight = 380,
-                Child = pickScroll,
+                MaxHeight = 420,
+                Child = pickHost,
             },
             PlacementTarget = _inputBox,
             Placement = PlacementMode.Top,
@@ -823,12 +896,59 @@ internal sealed partial class AgentPanel : UserControl
         _modelPickLabel.Text = label;
         ToolTip.SetTip(_modelPickButton, label);
         RefreshUsageLabel();
+        SyncThinkingBar();
+    }
+
+    /// <summary>
+    /// 刷新思考强度行:当前模型支持思考且配齐时才显示;显式关掉思考时整行禁用但保留选择。
+    /// </summary>
+    private void SyncThinkingBar()
+    {
+        if (_thinkingBar is null || _thinkingButtons.Count == 0)
+            return;
+
+        var providerId = _settings.ActiveProviderId;
+        var p = _settings.ProviderOf(providerId);
+        var ep = _settings.ActiveEndpoint();
+        var supported = p.Enabled && ep.IsConfigured
+            && ModelCapabilities.SupportsThinking(providerId, p.FormatEnum, p.Model);
+        _thinkingBar.IsVisible = supported;
+        if (!supported)
+            return;
+
+        var current = ThinkingWire.NormalizeLevel(p.ThinkingLevel);
+        foreach (var (tag, button) in _thinkingButtons)
+        {
+            var active = tag == current;
+            button.IsEnabled = ep.ThinkingEnabled;
+            button.FontWeight = active ? FontWeight.SemiBold : FontWeight.Normal;
+            button.Foreground = ThemeLookup.Brush(active ? "AccentBrush" : "TextFaintBrush");
+            button.Background = active ? ThemeLookup.Brush("AccentFillBrush") : Brushes.Transparent;
+        }
+    }
+
+    /// <summary>点思考强度档位:写到当前厂商配置并落盘,auto 在发请求时按问题难度解析成具体档位。</summary>
+    private void OnPickThinkingLevel(string level)
+    {
+        if (!_settings.Providers.TryGetValue(_settings.ActiveProviderId, out var entry))
+            return;
+
+        entry.ThinkingLevel = ThinkingWire.NormalizeLevel(level);
+        _settings.Save();
+        SyncThinkingBar();
     }
 
     private void OnOpenModelPick()
     {
+        _modelPickSearch.Text = "";
         BuildModelPickList();
         _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, true);
+        // 弹层开后再聚焦搜索框:弹出前焦点设不上。
+        Dispatcher.UIThread.Post(() =>
+        {
+            _modelPickSearch.Focus();
+            _modelPickSearch.CaretIndex = _modelPickSearch.Text?.Length ?? 0;
+        });
         RefreshModelListsInBackground();
     }
 
@@ -868,14 +988,18 @@ internal sealed partial class AgentPanel : UserControl
     }
 
     /// <summary>
-    /// 弹层内容:只列已启用的厂商,每家一段;当前在用的那行打勾,视觉模型带小眼睛。
+    /// 弹层内容:只列已启用的厂商,每家一段;厂商头可点折叠,当前在用的那行打勾,视觉模型带小眼睛。
+    /// 搜索框有字时按模型名/厂商名过滤并强制展开,清空恢复折叠状态。
     /// 候选:接口拉到的清单优先,预制清单是没网时的回落;已存模型不丢。
     /// </summary>
     private void BuildModelPickList()
     {
         _modelPickList.Children.Clear();
         var current = _settings.ActiveEndpoint();
-        var any = false;
+        var query = (_modelPickSearch?.Text ?? "").Trim();
+        var searching = query.Length > 0;
+        var anyProvider = false;
+        var anyMatch = false;
 
         foreach (var view in _settings.ProviderViews())
         {
@@ -883,16 +1007,7 @@ internal sealed partial class AgentPanel : UserControl
             if (!entry.Enabled)
                 continue;
 
-            any = true;
-
-            _modelPickList.Children.Add(new TextBlock
-            {
-                Text = view.Name,
-                FontSize = AgentUi.MetaFont,
-                FontWeight = FontWeight.SemiBold,
-                Foreground = ThemeLookup.Brush("TextDimBrush"),
-                Margin = new Thickness(6, 6, 6, 2),
-            });
+            anyProvider = true;
 
             var models = ModelCatalog.Cached(view.Id)?.ToList() ?? view.Models.ToList();
             if (!string.IsNullOrEmpty(entry.Model) && !models.Contains(entry.Model))
@@ -900,20 +1015,81 @@ internal sealed partial class AgentPanel : UserControl
             if (models.Count == 0)
                 models.Add("");
 
+            if (searching)
+            {
+                // 厂商名命中就整组保留;否则只留模型名命中的行。
+                if (!view.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    models = models.Where(m => m.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (models.Count == 0)
+                    continue;
+            }
+
+            anyMatch = true;
+            var collapsed = !searching && _collapsedProviders.Contains(view.Id);
+            var rows = new StackPanel { IsVisible = !collapsed };
             foreach (var model in models)
-                _modelPickList.Children.Add(BuildModelRow(view, model, current.Model));
+                rows.Children.Add(BuildModelRow(view, model, current.Model));
+
+            var chevron = new AgentIcon(collapsed ? "IconChevronRight" : "IconChevronDown", AgentUi.IconSmall)
+                .WithBrush("TextFaintBrush");
+            var header = new Grid
+            {
+                Margin = new Thickness(6, 6, 6, 2),
+                Background = Brushes.Transparent,
+            };
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.Children.Add(chevron);
+            var title = new TextBlock
+            {
+                Text = view.Name,
+                FontSize = AgentUi.MetaFont,
+                FontWeight = FontWeight.SemiBold,
+                Foreground = ThemeLookup.Brush("TextDimBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 0, 0),
+            };
+            Grid.SetColumn(title, 1);
+            header.Children.Add(title);
+
+            if (!searching)
+            {
+                header.Cursor = new Cursor(StandardCursorType.Hand);
+                header.PointerReleased += (_, e) =>
+                {
+                    if (e.InitialPressMouseButton != MouseButton.Left)
+                        return;
+                    if (!_collapsedProviders.Remove(view.Id))
+                        _collapsedProviders.Add(view.Id);
+                    var nowCollapsed = _collapsedProviders.Contains(view.Id);
+                    rows.IsVisible = !nowCollapsed;
+                    chevron.SetIcon(nowCollapsed ? "IconChevronRight" : "IconChevronDown");
+                };
+            }
+
+            _modelPickList.Children.Add(header);
+            _modelPickList.Children.Add(rows);
         }
 
-        if (!any)
+        if (!anyProvider)
         {
-            var empty = new TextBlock
+            _modelPickList.Children.Add(new TextBlock
             {
                 Text = Loc.T("还没有启用的厂商。"),
                 FontSize = AgentUi.MetaFont,
                 Foreground = ThemeLookup.Brush("TextDimBrush"),
                 Margin = new Thickness(8, 6, 8, 4),
-            };
-            _modelPickList.Children.Add(empty);
+            });
+        }
+        else if (searching && !anyMatch)
+        {
+            _modelPickList.Children.Add(new TextBlock
+            {
+                Text = Loc.T("没有匹配的模型。"),
+                FontSize = AgentUi.MetaFont,
+                Foreground = ThemeLookup.Brush("TextDimBrush"),
+                Margin = new Thickness(8, 6, 8, 4),
+            });
         }
 
         var settingsRow = new TextBlock

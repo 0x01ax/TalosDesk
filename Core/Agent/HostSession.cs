@@ -41,6 +41,12 @@ public sealed class ToolContext
     /// 模型操作画面/终端前有时需要先让那一格可见;找不到标签返回 false。
     /// </summary>
     public Func<HostSession, bool>? Focus { get; init; }
+
+    /// <summary>
+    /// 任务待办清单更新(面板实现:同步底部待办条与存档)。
+    /// update_todos 工具整表覆盖当前清单,空列表表示清空。
+    /// </summary>
+    public Action<IReadOnlyList<TodoItem>>? UpdateTodos { get; init; }
 }
 
 public static class HostSessions

@@ -364,6 +364,285 @@ internal sealed class AgentThinkingCard
 }
 
 /// <summary>
+/// 底部待办条(Qoder 式):折叠时一行「待办 ... x/y 已完成」,点开看每项状态。
+/// 有未完成项时更新后自动展开,全部完成自动收起;无待办整条隐藏。
+/// </summary>
+internal sealed class AgentTodoPanel
+{
+    private readonly AgentIcon _chevron;
+    private readonly TextBlock _title;
+    private readonly TextBlock _count;
+    private readonly Border _header;
+    private readonly StackPanel _list;
+    private readonly Border _body;
+    private bool _expanded;
+
+    public StackPanel Root { get; }
+
+    public AgentTodoPanel()
+    {
+        _chevron = new AgentIcon("IconChevronRight", AgentUi.IconSmall).WithBrush("TextFaintBrush");
+        _title = new TextBlock
+        {
+            Text = Loc.T("待办"),
+            FontSize = AgentUi.MetaFont,
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(3, 0, 0, 0),
+        };
+        _count = new TextBlock
+        {
+            FontSize = AgentUi.MetaFont,
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+
+        var headGrid = new Grid();
+        headGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headGrid.Children.Add(_chevron);
+        Grid.SetColumn(_title, 1);
+        headGrid.Children.Add(_title);
+        Grid.SetColumn(_count, 2);
+        headGrid.Children.Add(_count);
+
+        _header = new Border
+        {
+            Child = headGrid,
+            Background = Brushes.Transparent,
+            Cursor = new Cursor(StandardCursorType.Hand),
+            Padding = new Thickness(0, 1, 0, 1),
+        };
+        _header.PointerReleased += (_, e) =>
+        {
+            if (e.InitialPressMouseButton == MouseButton.Left)
+                Toggle();
+        };
+        _header.PointerEntered += (_, _) =>
+        {
+            _title.Foreground = ThemeLookup.Brush("TextDimBrush");
+            _chevron.WithBrush("TextDimBrush");
+        };
+        _header.PointerExited += (_, _) =>
+        {
+            _title.Foreground = ThemeLookup.Brush("TextFaintBrush");
+            _chevron.WithBrush("TextFaintBrush");
+        };
+
+        _list = new StackPanel();
+        _body = new Border
+        {
+            Child = _list,
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            BorderThickness = new Thickness(2, 0, 0, 0),
+            Padding = new Thickness(12, 2, 0, 2),
+            Margin = new Thickness(0, 3, 0, 0),
+        };
+
+        Root = new StackPanel { IsVisible = false, Margin = new Thickness(0, 0, 0, 6) };
+        Root.Children.Add(_header);
+        Root.Children.Add(_body);
+        Apply();
+    }
+
+    /// <summary>整表刷新;autoExpand 为 true 时按完成度自动展开/收起(刷新主题时传 false 保留用户选择)。</summary>
+    public void Update(IReadOnlyList<TodoItem> items, bool autoExpand = true)
+    {
+        _list.Children.Clear();
+        if (items.Count == 0)
+        {
+            Root.IsVisible = false;
+            _count.Text = "";
+            return;
+        }
+
+        var done = 0;
+        foreach (var item in items)
+        {
+            if (item.IsCompleted)
+                done++;
+            _list.Children.Add(BuildRow(item));
+        }
+
+        _count.Text = Loc.T($"{done}/{items.Count} 已完成");
+        if (autoExpand)
+            _expanded = done < items.Count;
+        Apply();
+        Root.IsVisible = true;
+    }
+
+    private static Control BuildRow(TodoItem item)
+    {
+        var iconKey = item.IsCompleted ? "IconCheck" : item.IsInProgress ? "IconBolt" : "IconChevronRight";
+        var brushKey = item.IsCompleted ? "OkBrush" : item.IsInProgress ? "AccentBrush" : "TextFaintBrush";
+        var icon = new AgentIcon(iconKey, AgentUi.IconInline).WithBrush(brushKey);
+        icon.HorizontalAlignment = HorizontalAlignment.Left;
+        var text = new TextBlock
+        {
+            Text = item.Content,
+            FontSize = AgentUi.SecondaryFont,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(4, 0, 0, 0),
+            Foreground = ThemeLookup.Brush(item.IsCompleted ? "TextFaintBrush" : item.IsInProgress ? "TextBrush" : "TextDimBrush"),
+            TextDecorations = item.IsCompleted ? TextDecorations.Strikethrough : null,
+        };
+        var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.Children.Add(icon);
+        Grid.SetColumn(text, 1);
+        row.Children.Add(text);
+        return row;
+    }
+
+    private void Toggle()
+    {
+        _expanded = !_expanded;
+        Apply();
+    }
+
+    private void Apply()
+    {
+        _body.IsVisible = _expanded;
+        _chevron.SetIcon(_expanded ? "IconChevronDown" : "IconChevronRight");
+    }
+}
+
+/// <summary>
+/// 一轮任务的操作时间线(Qoder 式):思考、工具调用、待办更新与压缩提示按发生顺序收进
+/// 「已处理 N 个操作」,运行中展开、结束后收起;最终答复单独挂在折叠外下方。
+/// </summary>
+internal sealed class AgentTurnTimeline
+{
+    private readonly AgentFoldHeader _header;
+    private readonly StackPanel _body;
+    private readonly Border _bodyFrame;
+    private int _ops;
+    private bool _expanded;
+
+    public StackPanel Root { get; }
+    public StackPanel Body => _body;
+    public int OperationCount => _ops;
+
+    public AgentTurnTimeline(bool expanded)
+    {
+        _expanded = expanded;
+        _header = new AgentFoldHeader(expanded);
+        _header.Margin = new Thickness(0, 0, 0, 2);
+        _header.Toggled += Toggle;
+
+        _body = new StackPanel();
+        _bodyFrame = new Border
+        {
+            Child = _body,
+            BorderThickness = new Thickness(2, 0, 0, 0),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            Padding = new Thickness(12, 2, 0, 2),
+            Margin = new Thickness(0, 0, 0, 4),
+        };
+
+        Root = new StackPanel { Margin = new Thickness(0, 0, 6, 4), IsVisible = false };
+        Root.Children.Add(_header);
+        Root.Children.Add(_bodyFrame);
+        Apply();
+        RenderHeader();
+    }
+
+    /// <summary>追加一项操作(思考卡/待办卡/提示等);纯容器(工具组外壳)传 ops=0。</summary>
+    public void Add(Control child, int ops = 1)
+    {
+        _body.Children.Add(child);
+        _ops += ops;
+        Root.IsVisible = _ops > 0;
+        RenderHeader();
+    }
+
+    /// <summary>工具组里每添一条调用记一个操作数。</summary>
+    public void Count(int ops = 1)
+    {
+        _ops += ops;
+        Root.IsVisible = _ops > 0;
+        RenderHeader();
+    }
+
+    /// <summary>本轮结束:收起成一行;一件操作都没有就整块隐藏。</summary>
+    public void Finish()
+    {
+        if (_ops <= 0)
+        {
+            Root.IsVisible = false;
+            return;
+        }
+        _expanded = false;
+        Apply();
+        RenderHeader();
+    }
+
+    public void SetExpanded(bool expanded)
+    {
+        _expanded = expanded;
+        Apply();
+        RenderHeader();
+    }
+
+    internal static string HeaderFor(int ops) => Loc.T($"已处理 {ops} 个操作");
+
+    private void Toggle()
+    {
+        _expanded = !_expanded;
+        Apply();
+        RenderHeader();
+    }
+
+    private void Apply()
+    {
+        _bodyFrame.IsVisible = _expanded;
+        _header.Expanded = _expanded;
+    }
+
+    private void RenderHeader()
+    {
+        _header.Text = HeaderFor(_ops);
+        _header.Expanded = _expanded;
+    }
+}
+
+/// <summary>
+/// 历史重画的轮次判定:哪条助手消息是最终答复,哪条用户消息是步数上限注入的伪系统提示。
+/// 纯函数,单独钉测试。
+/// </summary>
+internal static class TimelineRules
+{
+    public static bool IsPseudoUser(ChatMessage message) =>
+        message.Role == "user" && message.Content?.StartsWith("[系统] ", StringComparison.Ordinal) == true;
+
+    /// <summary>本轮最后一条带正文且不带工具调用的助手消息才是最终答复;后面同轮还有正文就不算。</summary>
+    public static bool IsFinalAnswer(IReadOnlyList<ChatMessage> history, int index)
+    {
+        if (index < 0 || index >= history.Count)
+            return false;
+        var message = history[index];
+        if (message.Role != "assistant" || message.ToolCalls is { Count: > 0 })
+            return false;
+        if (string.IsNullOrWhiteSpace(message.Content))
+            return false;
+
+        for (var i = index + 1; i < history.Count; i++)
+        {
+            var next = history[i];
+            if (next.Role == "user" && !IsPseudoUser(next))
+                break;
+            if (next.Role == "assistant" && !string.IsNullOrWhiteSpace(next.Content))
+                return false;
+        }
+        return true;
+    }
+}
+
+/// <summary>
 /// 流式增量的控件创建口径:累计内容里有非空白字符才建气泡/思考卡。
 /// 模型纯调工具前常发 "\n\n" 之类的空白增量,建了屏上就是空白圆角框/空壳。
 /// 纯函数,单独钉测试。
@@ -407,7 +686,7 @@ internal sealed class AgentLiveReply
                 if (LiveReplyGate.ShouldCreate(_thinking.ToString()))
                 {
                     _thinkCard = new AgentThinkingCard("");
-                    _panel.Dialog.Children.Add(_thinkCard.Root);
+                    _panel.AddTimelineChild(_thinkCard.Root, 1);
                     _pendingThink.Append(_thinking.ToString());
                     EnsureFlush();
                 }
@@ -490,19 +769,33 @@ internal sealed class AgentLiveReply
             _bubble.Child = ViewText.Plain(_text.ToString(), AgentUi.BodyFont);
     }
 
-    /// <summary>整轮拿到后:正文换成轻量 Markdown 渲染(代码块/标题/列表)。</summary>
+    /// <summary>
+    /// 整轮拿到后:正文换成轻量 Markdown 渲染(代码块/标题/列表)。
+    /// 最终答复留在折叠外下方;带工具调用的中间回答收进操作时间线,也不挂动作行。
+    /// </summary>
     public void RenderFinal(ChatMessage reply)
     {
         if (string.IsNullOrWhiteSpace(reply.Content))
             return;
 
+        var final = reply.ToolCalls is not { Count: > 0 };
+        var content = AgentMarkdown.Render(reply.Content!);
         if (_bubble is not null)
-            _bubble.Child = AgentMarkdown.Render(reply.Content!);
-        else
+        {
+            _bubble.Child = content;
+            if (!final)
+                _panel.MoveBubbleIntoTimeline(_bubble);
+        }
+        else if (final)
+        {
             _panel.AddMarkdownBubble(reply.Content!);
+        }
+        else
+        {
+            _bubble = _panel.AddTimelineBubble(content, 1);
+        }
 
-        // 带工具调用的中间回答不挂动作行:后面还要接工具步骤,那排「复制」会把它劈成两段。
-        if (reply.ToolCalls is not { Count: > 0 })
+        if (final)
             _panel.AddMessageActions(reply, allowRegenerate: true);
         _panel.ScrollToEnd();
     }

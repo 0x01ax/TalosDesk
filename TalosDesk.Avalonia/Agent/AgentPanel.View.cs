@@ -228,6 +228,8 @@ internal sealed partial class AgentPanel
             _drawnStart = start;
             // 历史整体重画:结果索引跟着重建。
             _toolResultIndex = null;
+            _timeline = null;
+            _lastDrawnTimeline = null;
 
             if (start > 0)
                 _dialog.Children.Add(MakeEarlierButton(start));
@@ -240,6 +242,9 @@ internal sealed partial class AgentPanel
             _suppressScroll = false;
             // 重画后没有「本轮」可言,下一轮重新建组。
             _toolGroup = null;
+            // 运行中重画(如压缩后):最后一条时间线就是当前轮,继续往里追加并保持展开。
+            _timeline = _busy ? _lastDrawnTimeline : null;
+            _timeline?.SetExpanded(true);
         }
         ScrollToEnd(force: true);
     }
@@ -285,6 +290,8 @@ internal sealed partial class AgentPanel
         _insertAt = insertIndex;
         _turnInsertAt = 0;
         _suppressScroll = true;
+        _timeline = null;
+        _lastDrawnTimeline = null;
         try
         {
             for (var i = newStart; i < _drawnStart; i++)
@@ -296,6 +303,8 @@ internal sealed partial class AgentPanel
             _turnInsertAt = null;
             _suppressScroll = false;
             _toolGroup = null;
+            _timeline = null;
+            _lastDrawnTimeline = null;
         }
         _drawnStart = newStart;
         RenumberTurns();
@@ -323,7 +332,10 @@ internal sealed partial class AgentPanel
         }
     }
 
-    /// <summary>画一条历史消息:用户/助手气泡 + 思考折叠块 + 工具行;Tag 记下标供锚定。</summary>
+    /// <summary>
+    /// 画一条历史消息:用户气泡与最终答复直接上屏;思考、工具调用、待办更新与中间正文
+    /// 按轮收进 Qoder 式操作时间线;Tag 记下标供锚定。
+    /// </summary>
     private void DrawMessage(ChatMessage message, int index)
     {
         switch (message.Role)
@@ -338,27 +350,67 @@ internal sealed partial class AgentPanel
                 AddDialogChild(note);
                 break;
             }
+            // 步数上限这类伪用户消息只是给模型的提示:画成时间线里的一行提示,不当用户提问起新轮。
+            case "user" when TimelineRules.IsPseudoUser(message):
+            {
+                if (!string.IsNullOrWhiteSpace(message.Content))
+                {
+                    _toolGroup = null;
+                    var line = ViewText.Plain(message.Content!, AgentUi.SecondaryFont, "TextFaintBrush");
+                    line.Margin = new Thickness(0, 0, 0, 6);
+                    line.Tag = index;
+                    DrawTimeline().Add(line, 1);
+                }
+                break;
+            }
             case "user" when !string.IsNullOrWhiteSpace(message.Content):
             {
-                // 换提问就是新的一轮工具组。
+                // 换提问就是新的一轮:工具组与操作时间线都重置。
                 _toolGroup = null;
+                _timeline = null;
+                _lastDrawnTimeline = null;
                 AddBubble(message.Display ?? message.Content!, mine: true).Tag = index;
                 AddMessageActions(message, allowRegenerate: false);
                 break;
             }
             case "assistant":
             {
+                // 每条助手消息对应一步:前一步的工具组收口,思考/工具落到同一条时间线里。
+                _toolGroup = null;
+    
                 if (!string.IsNullOrWhiteSpace(message.Reasoning))
-                    AddThinkingCard(message.Reasoning!).Tag = index;
-
-                var hasContent = !string.IsNullOrWhiteSpace(message.Content);
-                if (hasContent)
-                    AddMarkdownBubble(message.Content!).Tag = index;
-
-                if (message.ToolCalls is { Count: > 0 })
                 {
-                    foreach (var call in message.ToolCalls)
+                    var card = new AgentThinkingCard(message.Reasoning!);
+                    card.Root.Tag = index;
+                    DrawTimeline().Add(card.Root, 1);
+                }
+    
+                var hasContent = !string.IsNullOrWhiteSpace(message.Content);
+                var hasTools = message.ToolCalls is { Count: > 0 };
+                var final = hasContent && TimelineRules.IsFinalAnswer(_history, index);
+                if (hasContent)
+                {
+                    if (final)
                     {
+                        AddMarkdownBubble(message.Content!).Tag = index;
+                    }
+                    else
+                    {
+                        // 带工具调用的中间回答收在时间线里,最终答复才留在折叠外。
+                        var bubble = BuildBubbleCore(AgentMarkdown.Render(message.Content!), mine: false);
+                        bubble.Tag = index;
+                        DrawTimeline().Add(bubble, 1);
+                    }
+                }
+    
+                if (hasTools)
+                {
+                    var timeline = DrawTimeline();
+                    foreach (var call in message.ToolCalls!)
+                    {
+                        if (DrawTodoCall(call, timeline, index))
+                            continue;
+    
                         var entry = AddToolEntry(call);
                         entry.Root.Tag = index;
                         // 重画时把当时的结果挂回去,回看能展开核对。
@@ -366,9 +418,9 @@ internal sealed partial class AgentPanel
                             entry.Done(result, null);
                     }
                 }
-
+    
                 // 中间回答(带工具调用那条)不挂动作行;只有收尾的纯正文回答才给「复制 / 重新生成」。
-                if (hasContent && message.ToolCalls is not { Count: > 0 })
+                if (final)
                     AddMessageActions(message, CanRegenerate(index));
                 break;
             }
@@ -391,22 +443,23 @@ internal sealed partial class AgentPanel
 
     internal Border AddBubbleCore(Control child, bool mine)
     {
-        var bubble = new Border
-        {
-            Child = child,
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(10, 7),
-            // 底边只留 4:紧跟其后的动作行算这条消息的尾巴,轮与轮之间的间距交给动作行去撑。
-            Margin = mine ? new Thickness(24, 0, 0, 4) : new Thickness(0, 0, 6, 4),
-            HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            Background = ThemeLookup.Brush(mine ? "AccentFillBrush" : "BgInsetBrush"),
-        };
-
+        var bubble = BuildBubbleCore(child, mine);
         AddDialogChild(bubble);
         // 自己发的话必看;别人的回答跟随阅读位置。
         ScrollToEnd(force: mine);
         return bubble;
     }
+    
+    internal Border BuildBubbleCore(Control child, bool mine) => new Border
+    {
+        Child = child,
+        CornerRadius = new CornerRadius(8),
+        Padding = new Thickness(10, 7),
+        // 底边只留 4:紧跟其后的动作行算这条消息的尾巴,轮与轮之间的间距交给动作行去撑。
+        Margin = mine ? new Thickness(24, 0, 0, 4) : new Thickness(0, 0, 6, 4),
+        HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+        Background = ThemeLookup.Brush(mine ? "AccentFillBrush" : "BgInsetBrush"),
+    };
 
     /// <summary>
     /// 消息收尾的一行动作:每条可「复制」;用户消息可「重发」;只有最后一轮的回答可「重新生成」。
@@ -665,16 +718,131 @@ internal sealed partial class AgentPanel
         _activeTurn = active;
     }
 
-    /// <summary>思考内容的灰色折叠块:默认收起,点标题展开。</summary>
-    private StackPanel AddThinkingCard(string thinking)
+    /// <summary>当前轮的操作时间线:思考/工具/待办更新/压缩提示按序收进「已处理 N 个操作」。</summary>
+    private AgentTurnTimeline? _timeline;
+    private AgentTurnTimeline? _lastDrawnTimeline;
+
+    /// <summary>取当前轮时间线:没有就建一条(实时运行用,默认展开)。</summary>
+    private AgentTurnTimeline EnsureTimeline()
     {
-        var card = new AgentThinkingCard(thinking);
-        AddDialogChild(card.Root);
+        if (_timeline is not null)
+            return _timeline;
+        _timeline = new AgentTurnTimeline(expanded: true);
+        _lastDrawnTimeline = _timeline;
+        AddDialogChild(_timeline.Root);
         ScrollToEnd();
-        return card.Root;
+        return _timeline;
     }
 
-    /// <summary>本轮(一次提问)的工具组合:第一条调用时建,换轮时换。始终默认收起。</summary>
+    /// <summary>重画时取/建本轮时间线:历史轮次默认收起。</summary>
+    private AgentTurnTimeline DrawTimeline()
+    {
+        if (_timeline is not null)
+            return _timeline;
+        _timeline = new AgentTurnTimeline(expanded: false);
+        _lastDrawnTimeline = _timeline;
+        AddDialogChild(_timeline.Root);
+        return _timeline;
+    }
+
+    /// <summary>往当前轮时间线里加一项(思考卡/提示等),按操作计数。</summary>
+    internal void AddTimelineChild(Control child, int ops = 1)
+    {
+        EnsureTimeline().Add(child, ops);
+        ScrollToEnd();
+    }
+
+    /// <summary>直接建一个包着 child 的气泡放进时间线(无流式增量时的中间回答)。</summary>
+    internal Border AddTimelineBubble(Control child, int ops = 1)
+    {
+        var bubble = BuildBubbleCore(child, mine: false);
+        EnsureTimeline().Add(bubble, ops);
+        ScrollToEnd();
+        return bubble;
+    }
+
+    /// <summary>带工具调用的中间回答:从对话流收进时间线,最终答复才留在折叠外。</summary>
+    internal void MoveBubbleIntoTimeline(Border bubble)
+    {
+        if (bubble.Parent is Panel parent)
+            parent.Children.Remove(bubble);
+        EnsureTimeline().Add(bubble, 1);
+        ScrollToEnd();
+    }
+
+    /// <summary>时间线里的「已更新待办」卡。</summary>
+    internal void AddTodoUpdateCard(IReadOnlyList<TodoItem> items) =>
+        AddTimelineChild(BuildTodoUpdateCard(items), 1);
+
+    private static Border BuildTodoUpdateCard(IReadOnlyList<TodoItem> items)
+    {
+        var done = items.Count(i => i.IsCompleted);
+        var icon = new AgentIcon("IconList", AgentUi.IconInline).WithBrush("AccentBrush");
+        var title = new TextBlock
+        {
+            Text = Loc.T("已更新待办"),
+            FontSize = AgentUi.MetaFont,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
+            Margin = new Thickness(5, 0, 0, 0),
+        };
+        var meta = new TextBlock
+        {
+            Text = Loc.T($"{done}/{items.Count} 已完成"),
+            FontSize = AgentUi.SmallFont,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+        };
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.Children.Add(icon);
+        Grid.SetColumn(title, 1);
+        grid.Children.Add(title);
+        Grid.SetColumn(meta, 2);
+        grid.Children.Add(meta);
+        return new Border
+        {
+            Child = grid,
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            Background = ThemeLookup.Brush("BgInsetBrush"),
+            Padding = new Thickness(10, 5, 10, 5),
+            Margin = new Thickness(0, 0, 0, 6),
+        };
+    }
+
+    /// <summary>重画时把 update_todos 调用画成时间线卡片;参数无效则返回 false 走普通工具行。</summary>
+    private static bool DrawTodoCall(ToolCall call, AgentTurnTimeline timeline, int index)
+    {
+        if (call.Function.Name != TodoTools.Name)
+            return false;
+        if (!TodoTools.TryParse(call.Function.Arguments, out var items, out _))
+            return false;
+        var card = BuildTodoUpdateCard(items);
+        card.Tag = index;
+        timeline.Add(card, 1);
+        return true;
+    }
+
+    /// <summary>运行中的低优先级提示(如压缩完成)收进当前时间线;空闲时落回对话流。</summary>
+    private void AddTurnNotice(string text)
+    {
+        if (!_busy)
+        {
+            AddNotice(text);
+            return;
+        }
+        var line = ViewText.Plain(text, AgentUi.SecondaryFont, "TextFaintBrush");
+        line.Margin = new Thickness(0, 0, 0, 6);
+        EnsureTimeline().Add(line, 1);
+        ScrollToEnd();
+    }
+
+    /// <summary>本轮(一步)的工具组合:第一条调用时建,换步/换轮时换;挂进当前时间线。</summary>
     private AgentToolGroup? _toolGroup;
 
     private AgentToolGroup ToolGroup()
@@ -682,19 +850,22 @@ internal sealed partial class AgentPanel
         if (_toolGroup is null)
         {
             _toolGroup = new AgentToolGroup(expanded: false);
-            AddDialogChild(_toolGroup.Root);
+            EnsureTimeline().Add(_toolGroup.Root, ops: 0);
             ScrollToEnd();
         }
         return _toolGroup;
     }
 
-    /// <summary>组里添一条,先出命令行,结果等跑完回填。</summary>
+    /// <summary>组里添一条,先出命令行,结果等跑完回填;每条调用算一个操作数。</summary>
     private AgentToolEntry AddToolEntry(ToolCall call, string? note = null)
     {
         var label = ToolEntryLabel(call);
         if (!string.IsNullOrEmpty(note))
             label += Loc.T(" · ") + note;
-        return ToolGroup().Begin(label, call.Function.Name == "run_command");
+        var entry = ToolGroup().Begin(label, call.Function.Name == "run_command");
+        _timeline?.Count(1);
+        ScrollToEnd();
+        return entry;
     }
 
     /// <summary>命令显原文(能拖去复制重跑),别的工具显名字 —— 展开就是「跑了什么」。</summary>
@@ -703,11 +874,20 @@ internal sealed partial class AgentPanel
             ? "$ " + ReadCommand(call.Function.Arguments).Trim()
             : call.Function.Name;
 
-    /// <summary>本轮结束:工具组收起成一行。</summary>
+    /// <summary>一步结束:工具组收起成一行,下一步再建新组。</summary>
     private void EndToolGroup()
     {
         _toolGroup?.Finish();
         _toolGroup = null;
+    }
+
+    /// <summary>本轮结束:工具组与操作时间线都收起成一行。</summary>
+    private void EndTurnTimeline()
+    {
+        EndToolGroup();
+        _timeline?.Finish();
+        _timeline = null;
+        _lastDrawnTimeline = null;
     }
 
     /// <summary>tool_call_id → 结果正文的重画索引;RedrawFrom / 新对话时失效重建。</summary>

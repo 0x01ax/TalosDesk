@@ -190,7 +190,8 @@ public static class ThinkingWire
 
     public static Plan Build(ModelEndpoint ep)
     {
-        var level = NormalizeLevel(ep.ThinkingLevel);
+        // auto 在这里没有提问文本可算,先落到中档;面板发请求前会按本轮问题解析成具体档位。
+        var level = ResolveLevel(ep.ThinkingLevel, null);
 
         if (ep.Format == ChatFormat.Anthropic)
         {
@@ -216,26 +217,110 @@ public static class ThinkingWire
                 var qwen = new JsonObject
                 {
                     ["enable_thinking"] = true,
-                    ["thinking_budget"] = level switch { "low" => 4096, "high" => 32768, _ => 16384 },
+                    ["thinking_budget"] = level switch
+                    {
+                        "low" => 4096,
+                        "high" => 32768,
+                        "extreme" => 38912,
+                        _ => 16384,
+                    },
                 };
                 return new Plan(null, qwen, false, null);
 
             default:
                 // OpenAI 系:只有推理系模型收 reasoning_effort,发给普通模型会 400。
+                // 接口只认 low/medium/high,极致档在线上回落为 high,避免未知枚举被拒。
+                var effort = level == "extreme" ? "high" : level;
                 return LooksLikeReasoningModel(ep.Model)
-                    ? new Plan(null, new JsonObject { ["reasoning_effort"] = level }, true, null)
+                    ? new Plan(null, new JsonObject { ["reasoning_effort"] = effort }, true, null)
                     : new Plan(null, null, false, null);
         }
     }
 
     public static string NormalizeLevel(string? level) =>
-        level is "low" or "high" ? level : "medium";
+        level is "auto" or "low" or "medium" or "high" or "extreme" ? level : "auto";
+
+    /// <summary>自动档按提问难度挑强度;显式档位原样返回。</summary>
+    public static string ResolveLevel(string? configured, string? question)
+    {
+        var level = NormalizeLevel(configured);
+        return level == "auto" ? AutoLevelOf(question) : level;
+    }
+
+    private static readonly string[] ComplexWords =
+    {
+        "分析", "排查", "诊断", "根因", "原因", "设计", "架构", "方案", "优化", "重构",
+        "对比", "比较", "证明", "推导", "调试", "修复", "实现", "编写", "解释", "为什么",
+        "如何", "怎么", "区别", "原理", "部署", "迁移", "压测", "性能", "安全", "并发",
+        "事务", "算法", "协议", "抓包", "拓扑", "死锁", "崩溃", "超时", "丢包", "异常",
+        "排障", "验证", "评估", "规划", "审查", "测试",
+    };
+
+    private static readonly string[] ExtremeWords =
+    {
+        "全面", "系统", "深入", "彻底", "完整", "详细", "逐步", "端到端", "多层次", "逐层",
+        "复杂", "综合", "高可用", "分布式", "所有", "全部", "大量", "多个",
+    };
+
+    /// <summary>
+    /// 自动档:按提问难度估计思考强度。
+    /// 短句/寒暄→低;常规问答→中;复杂推理/设计→高;明确要求全面深入的多步任务→极致。
+    /// 纯启发式,不额外调用模型,结果可预测。
+    /// </summary>
+    public static string AutoLevelOf(string? question)
+    {
+        var text = (question ?? "").Trim();
+        if (text.Length == 0)
+            return "medium";
+
+        var complexHits = CountHits(text, ComplexWords);
+        if (text.Length <= 12 && complexHits == 0)
+            return "low";
+
+        var score = 0;
+        if (text.Length >= 80) score++;
+        if (text.Length >= 240) score++;
+        if (text.Length >= 600) score++;
+        if (text.Contains("```", StringComparison.Ordinal)) score++;
+        if (complexHits >= 1) score++;
+        if (complexHits >= 3) score++;
+        if (HasAny(text, ExtremeWords)) score++;
+        if (CountBreaks(text) >= 2) score++;
+
+        return score switch
+        {
+            <= 1 => "medium",
+            2 => "high",
+            _ => "extreme",
+        };
+    }
+
+    private static int CountHits(string text, string[] words)
+    {
+        var hits = 0;
+        foreach (var word in words)
+            if (text.Contains(word, StringComparison.OrdinalIgnoreCase))
+                hits++;
+        return hits;
+    }
+
+    private static bool HasAny(string text, string[] words) => CountHits(text, words) > 0;
+
+    private static int CountBreaks(string text)
+    {
+        var count = 0;
+        foreach (var ch in text)
+            if (ch is '\n' or '。' or '；' or ';')
+                count++;
+        return count;
+    }
 
     /// <summary>Claude extended thinking 的预算档位。max_tokens 要在它之上再加输出余量。</summary>
     public static int ClaudeBudgetOf(string level) => level switch
     {
         "low" => 4096,
         "high" => 24576,
+        "extreme" => 32768,
         _ => 10240,
     };
 

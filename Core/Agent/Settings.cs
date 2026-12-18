@@ -41,6 +41,12 @@ public sealed class Settings
     /// </summary>
     public bool ThinkingAutoMigrated { get; set; }
 
+    /// <summary>
+    /// 思考强度默认档迁移标记:旧版默认值是 medium,新默认改为 auto(按问题难度自动选强度)。
+    /// 没有该标记的旧配置把 medium 当作旧默认改为 auto,其它显式档位保留;落盘一次后不再迁移。
+    /// </summary>
+    public bool ThinkingLevelAutoMigrated { get; set; }
+
     // ---- 出网代理 ----
 
     /// <summary>
@@ -327,6 +333,17 @@ public sealed class Settings
             settings.ThinkingAutoMigrated = true;
         }
 
+        // 思考强度默认档迁移:旧版默认 medium,新默认 auto(按问题难度自适配);显式低/高/极致保留。
+        if (!settings.ThinkingLevelAutoMigrated)
+        {
+            foreach (var p in settings.Providers.Values)
+            {
+                var level = ThinkingWire.NormalizeLevel(p.ThinkingLevel);
+                p.ThinkingLevel = level == "medium" ? "auto" : level;
+            }
+            settings.ThinkingLevelAutoMigrated = true;
+        }
+
         return settings;
     }
 
@@ -357,7 +374,7 @@ public sealed class Settings
                 Model = model,
                 Format = ChatFormats.Id(ChatFormats.Parse(root["format"]?.GetValue<string>() ?? "openai")),
                 ThinkingEnabled = LegacyThinking(root),
-                ThinkingLevel = root["thinkingLevel"]?.GetValue<string>() ?? "medium",
+                ThinkingLevel = root["thinkingLevel"]?.GetValue<string>() ?? "auto",
                 ApiKey = plaintext,
             };
             _plaintextKeyFound = true;
@@ -371,7 +388,7 @@ public sealed class Settings
                 Model = model,
                 Format = ChatFormats.Id(ChatFormats.Parse(root["format"]?.GetValue<string>() ?? "openai")),
                 ThinkingEnabled = LegacyThinking(root),
-                ThinkingLevel = root["thinkingLevel"]?.GetValue<string>() ?? "medium",
+                ThinkingLevel = root["thinkingLevel"]?.GetValue<string>() ?? "auto",
                 ApiKey = Open(cipher),
             };
         }
@@ -386,8 +403,9 @@ public sealed class Settings
     /// <summary>序列化成落盘用的 JSON:密钥只以密文出现,加密失败就宁可不存。</summary>
     internal string ToJson()
     {
-        // 写过盘就记上迁移标记:此后的显式关闭(false)不再被当作旧默认。
+        // 写过盘就记上迁移标记:此后的显式选择不再被当作旧默认。
         ThinkingAutoMigrated = true;
+        ThinkingLevelAutoMigrated = true;
         foreach (var p in Providers.Values)
             p.ApiKeyCipher = string.IsNullOrEmpty(p.ApiKey) ? null : SecretProtector.Protect(p.ApiKey);
 
@@ -444,8 +462,8 @@ public sealed class ProviderSettings
     /// </summary>
     public bool? ThinkingEnabled { get; set; }
 
-    /// <summary>思考强度:low / medium / high。</summary>
-    public string ThinkingLevel { get; set; } = "medium";
+    /// <summary>思考强度:auto(自动匹配问题难度) / low / medium / high / extreme。</summary>
+    public string ThinkingLevel { get; set; } = "auto";
 
     /// <summary>
     /// 这一家单独走哪条代理设置。空 = 跟随全局;"direct" = 就算全局配了代理也直连。

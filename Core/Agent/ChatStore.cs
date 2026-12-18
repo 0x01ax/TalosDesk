@@ -13,6 +13,9 @@ public sealed class ChatSession
     public DateTime CreatedUtc { get; set; }
     public DateTime UpdatedUtc { get; set; }
     public List<ChatMessage> Messages { get; set; } = new();
+
+    /// <summary>会话当前的任务待办清单:跟着对话一起存档,恢复会话时底部待办条能接着看。</summary>
+    public List<TodoItem>? Todos { get; set; }
 }
 
 /// <summary>存档列表里的一项(不加载全部消息,列表页只要轻的)。</summary>

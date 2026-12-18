@@ -329,7 +329,6 @@ internal sealed partial class AgentPanel
         UpdateActionButton();
 
         _cts = new CancellationTokenSource();
-        var client = ChatClients.Create(_settings.ActiveEndpoint());
         var tools = BuildTools();
         var context = BuildToolContext();
         var mode = ApprovalPolicy.ParseMode(_settings.ApprovalMode);
@@ -344,6 +343,11 @@ internal sealed partial class AgentPanel
                 // 停止键按下后不再开下一条:RunOneTurnAsync 被取消时返回 false,
                 // 这里再补一道,兜住工具层把取消吞成普通结果的那条路。
                 _cts.Token.ThrowIfCancellationRequested();
+
+                // 新一轮:上一轮的时间线与工具组都已收口,清掉引用,本轮操作另起一条时间线。
+                _timeline = null;
+                _toolGroup = null;
+                _lastDrawnTimeline = null;
 
                 // 重新生成时历史里已经有这条提问,不再重叠上屏与入历史。
                 if (echo)
@@ -360,6 +364,14 @@ internal sealed partial class AgentPanel
                 }
                 echo = true;
                 currentDisplay = null;
+
+                // 每轮按本轮问题解析思考强度:auto 档按问题难度落到具体档位后再建客户端。
+                var endpoint = _settings.ActiveEndpoint();
+                endpoint = endpoint with
+                {
+                    ThinkingLevel = ThinkingWire.ResolveLevel(endpoint.ThinkingLevel, current),
+                };
+                var client = ChatClients.Create(endpoint);
 
                 // 自动压缩上下文:超过阈值时把旧消息摘要,保留近期上下文。
                 await TryCompactAsync(client, _cts.Token);
@@ -448,7 +460,8 @@ internal sealed partial class AgentPanel
         // 历史已被替换:不重画的话 _drawnStart 还是旧值,点「加载更早」会白屏。
         RedrawDialog();
         SaveChat();
-        AddNotice(Loc.T("上下文已压缩。"));
+        // 运行中的压缩提示收进当前轮时间线,不打断折叠外的最终答复。
+        AddTurnNotice(Loc.T("上下文已压缩。"));
     }
 
     /// <summary>
@@ -543,6 +556,8 @@ internal sealed partial class AgentPanel
                     && reply.ToolCalls.All(c => ApprovalPolicy.IsParallelSafeTool(c.Function.Name)))
                 {
                     await RunParallelToolsAsync(reply.ToolCalls, context, ct);
+                    // 这一步并行跑完就收口,下一步的思考与工具另起一组。
+                    EndToolGroup();
                     SaveChatSoon();
                     continue;
                 }
@@ -680,7 +695,16 @@ internal sealed partial class AgentPanel
                     }
 
                     AgentToolEntry? entry = null;
-                    if (!plan.NeedsHuman || plan.PreDenied)
+                    // 待办更新不走普通工具行:参数解析成功时在时间线里画成一张「已更新待办」卡。
+                    var todoItems = new List<TodoItem>();
+                    var todoCard = false;
+                    if (call.Function.Name == TodoTools.Name
+                        && TodoTools.TryParse(call.Function.Arguments, out var parsedTodos, out _))
+                    {
+                        todoItems = parsedTodos;
+                        todoCard = true;
+                    }
+                    if (!todoCard && (!plan.NeedsHuman || plan.PreDenied))
                         entry = AddToolEntry(call, plan.JudgeNote);
 
                     UiWatchdog.SetActivity($"工具 {call.Function.Name}");
@@ -689,6 +713,8 @@ internal sealed partial class AgentPanel
                         : plan.NeedsHuman && !plan.Approved ? Loc.T("用户拒绝了这次操作")
                         : await RouteAsync(call, context, ct);
 
+                    if (todoCard)
+                        AddTodoUpdateCard(todoItems);
                     // 结果回填到这一条下面(默认收在组里),不另开一块。
                     entry?.Done(result, toolSw.Elapsed);
                     if (toolSw.ElapsedMilliseconds >= 2000)
@@ -705,6 +731,8 @@ internal sealed partial class AgentPanel
                     });
                 }
 
+                // 一步跑完:这一步的工具组收口,下一步的思考与工具另起一组。
+                EndToolGroup();
                 SaveChatSoon();
             }
 
@@ -731,8 +759,8 @@ internal sealed partial class AgentPanel
         }
         finally
         {
-            // 无论跑完还是中止,本轮工具组都收起成一行。
-            EndToolGroup();
+            // 无论跑完还是中止,本轮工具组与操作时间线都收起成一行。
+            EndTurnTimeline();
         }
     }
 

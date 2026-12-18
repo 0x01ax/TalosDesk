@@ -28,6 +28,8 @@ internal sealed partial class AgentPanel
         // 自我升级的写入端始终可用:哪怕库还是空的,也能存下第一条经验。
         tools.Add(KnowledgeWriter.SaveKnowledgeSpec);
         tools.Add(KnowledgeWriter.SaveLessonSpec);
+        // 任务待办:多步任务列步骤、随做随勾,面板展示为底部待办条与时间线卡片。
+        tools.Add(TodoTools.Spec);
         return tools;
     }
 
@@ -61,6 +63,7 @@ internal sealed partial class AgentPanel
             ["connect_session"] = ConnectTools.ExecuteAsync,
             ["focus_session"] = ConnectTools.ExecuteAsync,
             ["disconnect_session"] = (c, x, _) => Task.FromResult(ConnectTools.DisconnectSession(c, x)),
+            [TodoTools.Name] = (c, x, _) => Task.FromResult(TodoTools.Execute(c, x)),
         };
 
     /// <summary>
@@ -154,5 +157,6 @@ internal sealed partial class AgentPanel
         Connect = ConnectProvider,
         Disconnect = DisconnectProvider,
         Focus = FocusProvider,
+        UpdateTodos = OnTodosUpdated,
     };
 }

@@ -31,9 +31,40 @@ internal sealed partial class AgentPanel
             Title = ChatStore.TitleFrom(_history),
             CreatedUtc = _createdUtc,
             Messages = _history.ToList(),
+            // 空列表也要落盘:表示用户/模型把待办清空了,恢复时不能再从旧消息里找回旧的。
+            Todos = _todos.ToList(),
         };
         _saveChain = _saveChain.ContinueWith(_ => ChatStore.Save(session), TaskScheduler.Default);
         RefreshUsageLabel();
+    }
+
+    /// <summary>待办更新回调(update_todos 工具):整表覆盖界面清单并防抖落盘。</summary>
+    private void OnTodosUpdated(IReadOnlyList<TodoItem> items)
+    {
+        _todos.Clear();
+        foreach (var item in items)
+            _todos.Add(new TodoItem { Content = item.Content, Status = item.Status });
+        _todoPanel?.Update(_todos);
+        SaveChatSoon();
+    }
+
+    /// <summary>旧存档没存待办时,从最后一条 update_todos 调用参数里恢复。</summary>
+    private static List<TodoItem> TodosFromHistory(IReadOnlyList<ChatMessage> messages)
+    {
+        for (var i = messages.Count - 1; i >= 0; i--)
+        {
+            var message = messages[i];
+            if (message.Role != "assistant" || message.ToolCalls is not { Count: > 0 })
+                continue;
+            for (var j = message.ToolCalls.Count - 1; j >= 0; j--)
+            {
+                var call = message.ToolCalls[j];
+                if (call.Function.Name == TodoTools.Name
+                    && TodoTools.TryParse(call.Function.Arguments, out var items, out _))
+                    return items;
+            }
+        }
+        return new List<TodoItem>();
     }
 
     /// <summary>工具步之间的存档防抖:500ms 内的连续步只写一次盘;回合结束/切换/新建走 SaveChat 强制落。</summary>
@@ -69,6 +100,8 @@ internal sealed partial class AgentPanel
         // 附件属于上一条对话,换会话就丢掉,不再跟着新对话发出去。
         _attachments.Clear();
         RefreshAttachUi();
+        _todos.Clear();
+        _todoPanel.Update(_todos);
         RefreshUsageLabel();
     }
 
@@ -485,6 +518,9 @@ internal sealed partial class AgentPanel
         _history.AddRange(session.Messages);
         _sessionId = session.Id;
         _createdUtc = session.CreatedUtc;
+        _todos.Clear();
+        _todos.AddRange(session.Todos is not null ? session.Todos : TodosFromHistory(session.Messages));
+        _todoPanel.Update(_todos);
         RedrawDialog();
         _historyDrawer.IsVisible = false;
 
