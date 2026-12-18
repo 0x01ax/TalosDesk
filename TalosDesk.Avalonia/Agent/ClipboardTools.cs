@@ -29,22 +29,22 @@ internal static class ClipboardTools
         }
         """;
 
-    private const string SetSchema = """
+    private static readonly string SetSchema = $$"""
         {
           "type": "object",
           "properties": {
-            "text": { "type": "string", "description": Loc.T("要放进本机剪贴板的文本") }
+            "text": { "type": "string", "description": {{ToolSpec.Quote("要放进本机剪贴板的文本")}} }
           },
           "required": ["text"]
         }
         """;
 
-    private const string RemoteSetSchema = """
+    private static readonly string RemoteSetSchema = $$"""
         {
           "type": "object",
           "properties": {
-            "session": { "type": "string", "description": Loc.T("RDP/VNC 会话的 id 或标题") },
-            "text": { "type": "string", "description": Loc.T("要交给该远程会话剪贴板的文本(远端粘贴时用它)") }
+            "session": { "type": "string", "description": {{ToolSpec.Quote("RDP/VNC 会话的 id 或标题")}} },
+            "text": { "type": "string", "description": {{ToolSpec.Quote("要交给该远程会话剪贴板的文本(远端粘贴时用它)")}} }
           },
           "required": ["session", "text"]
         }

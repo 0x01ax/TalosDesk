@@ -1,6 +1,7 @@
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -65,6 +66,19 @@ public sealed record ToolSpec(string Name, string Description, string Schema)
             return schema;
         }
     }
+
+    private static readonly JsonSerializerOptions QuoteOptions = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    /// <summary>
+    /// 把界面文案翻成当前语言并编码成 JSON 字符串字面量(含两侧引号)。
+    /// 工具参数 schema 里的 description 要跟语言走时用它插值 ——
+    /// 不能把 Loc.T(...) 直接写进普通 """ 字符串,那只会得到一段文本,
+    /// 整个 schema 随之变成非法 JSON,发请求时就会在 BuildPayload 炸掉。
+    /// </summary>
+    public static string Quote(string text) => JsonSerializer.Serialize(Loc.T(text), QuoteOptions);
 }
 
 /// <summary>

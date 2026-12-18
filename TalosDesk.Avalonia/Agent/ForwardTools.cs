@@ -24,28 +24,28 @@ internal static class ForwardTools
         }
         """;
 
-    private const string AddSchema = """
+    private static readonly string AddSchema = $$"""
         {
           "type": "object",
           "properties": {
-            "device": { "type": "string", "description": Loc.T("隧道绑在哪台 SSH 主机:id/名字/地址(list_hosts 可查)") },
-            "direction": { "type": "string", "description": Loc.T("local(-L 把远端服务拉到本机监听) / remote(-R 让服务端监听后回连本机),默认 local") },
-            "listen_port": { "type": "integer", "description": Loc.T("监听端口;0 或省略表示让系统/服务端分配") },
-            "bind_host": { "type": "string", "description": Loc.T("监听地址,默认 127.0.0.1") },
-            "target_host": { "type": "string", "description": Loc.T("目标地址(-L 是服务端视角,-R 是本机视角),默认 127.0.0.1") },
-            "target_port": { "type": "integer", "description": Loc.T("目标端口") },
-            "name": { "type": "string", "description": Loc.T("规则名,省略用路由文本") },
-            "note": { "type": "string", "description": Loc.T("备注") }
+            "device": { "type": "string", "description": {{ToolSpec.Quote("隧道绑在哪台 SSH 主机:id/名字/地址(list_hosts 可查)")}} },
+            "direction": { "type": "string", "description": {{ToolSpec.Quote("local(-L 把远端服务拉到本机监听) / remote(-R 让服务端监听后回连本机),默认 local")}} },
+            "listen_port": { "type": "integer", "description": {{ToolSpec.Quote("监听端口;0 或省略表示让系统/服务端分配")}} },
+            "bind_host": { "type": "string", "description": {{ToolSpec.Quote("监听地址,默认 127.0.0.1")}} },
+            "target_host": { "type": "string", "description": {{ToolSpec.Quote("目标地址(-L 是服务端视角,-R 是本机视角),默认 127.0.0.1")}} },
+            "target_port": { "type": "integer", "description": {{ToolSpec.Quote("目标端口")}} },
+            "name": { "type": "string", "description": {{ToolSpec.Quote("规则名,省略用路由文本")}} },
+            "note": { "type": "string", "description": {{ToolSpec.Quote("备注")}} }
           },
           "required": ["device", "target_port"]
         }
         """;
 
-    private const string RuleSchema = """
+    private static readonly string RuleSchema = $$"""
         {
           "type": "object",
           "properties": {
-            "rule": { "type": "string", "description": Loc.T("转发规则的 id 或名字(list_forwards 可查)") }
+            "rule": { "type": "string", "description": {{ToolSpec.Quote("转发规则的 id 或名字(list_forwards 可查)")}} }
           },
           "required": ["rule"]
         }
