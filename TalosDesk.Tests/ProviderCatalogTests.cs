@@ -62,6 +62,17 @@ public class ProviderCatalogTests
         Assert.True(ModelCapabilities.SupportsThinking("deepseek", ChatFormat.OpenAi, "deepseek-chat"));
         Assert.True(ModelCapabilities.SupportsThinking("qwen", ChatFormat.OpenAi, "qwen-plus"));
         Assert.True(ModelCapabilities.SupportsThinking("openai", ChatFormat.OpenAi, "o4-mini"));
+        // 商汤是预制厂商里显式声明了思考接线(EFFORT)的一家:其下模型全按供应商字段给思考强度,
+        // 包括网关上的 deepseek-flash 和 flash-lite,不依赖模型名。
+        Assert.True(ModelCapabilities.SupportsThinking("sensenova", ChatFormat.OpenAi, "sensenova-6.9-flash"));
+        Assert.True(ModelCapabilities.SupportsThinking("sensenova", ChatFormat.OpenAi, "sensenova-6.8-flash"));
+        Assert.True(ModelCapabilities.SupportsThinking("sensenova", ChatFormat.OpenAi, "sensenova-6.8-flash-lite"));
+        Assert.True(ModelCapabilities.SupportsThinking("sensenova", ChatFormat.OpenAi, "deepseek-flash"));
+        // 自定义网关不逐家适配:乐观当作能发思考字段(显示思考行),被网关全拒后学习成不支持;
+        // 模型名命中的推理系当然也开。
+        Assert.True(ModelCapabilities.SupportsThinking("custom", ChatFormat.OpenAi, "deepseek-v4.1-flash"));
+        Assert.True(ModelCapabilities.SupportsThinking("custom", ChatFormat.OpenAi, "gpt-4.1"));
+        Assert.True(ModelCapabilities.SupportsThinking("custom", ChatFormat.OpenAi, "deepseek-reasoner"));
         Assert.False(ModelCapabilities.SupportsThinking("openai", ChatFormat.OpenAi, "gpt-4.1"));
         Assert.False(ModelCapabilities.SupportsThinking("zhipu", ChatFormat.OpenAi, "glm-4-flash"));
     }

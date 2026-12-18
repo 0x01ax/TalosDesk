@@ -348,6 +348,7 @@ internal sealed partial class AgentPanel
                 _timeline = null;
                 _toolGroup = null;
                 _lastDrawnTimeline = null;
+                _todoCard = null;
 
                 // 重新生成时历史里已经有这条提问,不再重叠上屏与入历史。
                 if (echo)
@@ -483,6 +484,8 @@ internal sealed partial class AgentPanel
     {
         AgentLiveReply? live = null;
         ChatUsage? lastUsage = null;
+        // 待办收尾兜底每轮只催一次,模型不改也不纠缠。
+        var todoNudged = false;
         // 工具结果限长跟着当前模型的窗口走,循环外取一次就够。
         var epWindow = ContextWindowOfActive;
         // 本轮授权只在一条用户消息内复用:模型同一回合重复发同一条命令不该连点两次允许,
@@ -520,10 +523,27 @@ internal sealed partial class AgentPanel
 
                 lastUsage = client.LastUsage;
                 _history.Add(reply);
-                live.RenderFinal(reply);
 
                 if (reply.ToolCalls is not { Count: > 0 })
+                {
+                    // 待办收尾兜底:最终答复前清单里还有未完成项 → 提醒模型补一次 update_todos,
+                    // 这条答复先当中间说明收进时间线;留够步数才催,别把补救轮吃在步数上限外。
+                    if (!todoNudged && TodoTools.NeedsFinishNudge(_todos) && step < _settings.MaxSteps - 1)
+                    {
+                        todoNudged = true;
+                        live.RenderFinal(reply, allowFinal: false);
+                        _history.Add(new ChatMessage
+                        {
+                            Role = "user",
+                            Content = Loc.T(TodoTools.FinishNudgePrompt),
+                        });
+                        continue;
+                    }
+                    live.RenderFinal(reply);
                     break;
+                }
+
+                live.RenderFinal(reply);
 
                 // 步数耗尽模型还想调工具:不执行了,让它拿已有结果收尾 ——
                 // 用户看到的是结论与下一步建议,不是戛然而止。
@@ -709,9 +729,19 @@ internal sealed partial class AgentPanel
 
                     UiWatchdog.SetActivity($"工具 {call.Function.Name}");
                     var toolSw = System.Diagnostics.Stopwatch.StartNew();
+                    var rejected = plan.PreDenied || (plan.NeedsHuman && !plan.Approved);
                     var result = plan.PreDenied ? Loc.T("本轮已拒绝过相同操作,未执行")
                         : plan.NeedsHuman && !plan.Approved ? Loc.T("用户拒绝了这次操作")
                         : await RouteAsync(call, context, ct);
+
+                    // 写类 SFTP 调用被拒:文件虽未改也落一条变更记录(已拒绝);
+                    // 批准后的成功/失败记录由 SftpTools 经 FileChanged 回调带真实行数上报。
+                    if (rejected)
+                    {
+                        var denied = FileChanges.FromToolCall(call, FileChangeStatus.Denied);
+                        if (denied is not null)
+                            OnFileChanged(denied);
+                    }
 
                     if (todoCard)
                         AddTodoUpdateCard(todoItems);

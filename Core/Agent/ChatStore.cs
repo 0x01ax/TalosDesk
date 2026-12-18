@@ -16,6 +16,9 @@ public sealed class ChatSession
 
     /// <summary>会话当前的任务待办清单:跟着对话一起存档,恢复会话时底部待办条能接着看。</summary>
     public List<TodoItem>? Todos { get; set; }
+
+    /// <summary>会话累计的变更文件(助手经 SFTP 等工具改动过的文件):随对话存档,重开能接着看审批结果。</summary>
+    public List<FileChange>? Changes { get; set; }
 }
 
 /// <summary>存档列表里的一项(不加载全部消息,列表页只要轻的)。</summary>

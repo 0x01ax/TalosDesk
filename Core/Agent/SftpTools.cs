@@ -258,29 +258,56 @@ public static class SftpTools
         {
             var session = HostSessions.Resolve(context.Sessions(), intent.Session);
             if (session is null)
-                return $"没有这个会话: {intent.Session}";
+                return Fail(intent, context, $"没有这个会话: {intent.Session}");
             if (session.Ssh is null)
-                return "该会话不是 SSH 连接,没有文件服务";
+                return Fail(intent, context, "该会话不是 SSH 连接,没有文件服务");
             if (!session.Alive)
-                return "该会话已断开";
+                return Fail(intent, context, "该会话已断开");
 
             // Agent 的文件操作不提供交互式指纹确认;未知或变化指纹一律失败关闭。
             var options = session.Ssh.ToConnectOptions(interactive: false);
 
             // SftpClient 是同步阻塞的,放到线程池,别卡住 UI。
-            return await Task.Run(() => Run(intent, options, ct), ct);
+            return await Task.Run(() => Run(intent, options, ct, context), ct);
         }
         catch (OperationCanceledException)
         {
-            return "已取消";
+            return Fail(intent, context, "已取消");
         }
         catch (Exception ex)
         {
-            return $"文件操作失败: {ex.Message}";
+            return Fail(intent, context, $"文件操作失败: {ex.Message}");
         }
     }
 
-    private static string Run(SftpToolIntent intent, SshConnectOptions options, CancellationToken ct)
+    /// <summary>写类工具失败时也落一条变更记录(状态失败、文件实际未改),再回错误文本。</summary>
+    private static string Fail(SftpToolIntent intent, ToolContext? context, string message)
+    {
+        var change = FileChanges.FromIntent(intent, FileChangeStatus.Failed);
+        if (change is not null)
+            context?.FileChanged?.Invoke(change);
+        return message;
+    }
+
+    /// <summary>写操作前尽量读旧文本给变更清单算增删行数;读不到/被截断/取消之外的错误都当无旧内容。</summary>
+    private static string? TryReadText(SftpClient client, string path, CancellationToken ct)
+    {
+        try
+        {
+            var read = client.ReadText(path, ct);
+            return read.Truncated ? null : read.Text;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string Run(SftpToolIntent intent, SshConnectOptions options, CancellationToken ct, ToolContext context)
     {
         using var client = SftpClient.Open(options, null, ct);
 
@@ -306,11 +333,24 @@ public static class SftpTools
 
             case "sftp_write":
             {
+                // 覆盖前尽量读旧内容,给变更清单算出真实增删行数;读不到(新文件/超限)就当新建。
+                var oldText = TryReadText(client, intent.Path!, ct);
                 var temp = Path.GetTempFileName();
                 try
                 {
                     File.WriteAllText(temp, intent.Content ?? "", new UTF8Encoding(false));
                     client.Upload(temp, intent.Path!, null, ct, resume: false, overwrite: intent.Overwrite);
+                    var (added, removed) = oldText is null
+                        ? (FileChanges.CountLines(intent.Content), 0)
+                        : FileChanges.DiffLines(oldText, intent.Content);
+                    Notify(context, new FileChange
+                    {
+                        Path = intent.Path!,
+                        Session = intent.Session,
+                        Kind = oldText is null ? FileChangeKind.Added : FileChangeKind.Modified,
+                        Added = added,
+                        Removed = removed,
+                    });
                     return $"已写入 {intent.Path}({intent.ContentByteLength} 字节)";
                 }
                 finally
@@ -322,16 +362,36 @@ public static class SftpTools
             case "sftp_upload":
             {
                 if (!File.Exists(intent.LocalPath))
-                    return $"本机文件不存在: {intent.LocalPath}";
+                    return Fail(intent, context, $"本机文件不存在: {intent.LocalPath}");
                 client.Upload(intent.LocalPath!, intent.RemotePath!, null, ct,
                     resume: false, overwrite: intent.Overwrite);
+                Notify(context, new FileChange
+                {
+                    Path = intent.RemotePath!,
+                    Session = intent.Session,
+                    Kind = intent.Overwrite ? FileChangeKind.Modified : FileChangeKind.Added,
+                    Added = FileChanges.CountLines(FileChanges.ReadLocalText(intent.LocalPath)),
+                });
                 return $"已上传 {intent.LocalPath} → {intent.RemotePath}";
             }
 
             case "sftp_download":
             {
+                var oldLocal = FileChanges.ReadLocalText(intent.LocalPath);
                 client.Download(intent.RemotePath!, intent.LocalPath!, null, ct,
                     resume: false, overwrite: intent.Overwrite);
+                var newLocal = FileChanges.ReadLocalText(intent.LocalPath);
+                var (added, removed) = oldLocal is null
+                    ? (FileChanges.CountLines(newLocal), 0)
+                    : FileChanges.DiffLines(oldLocal, newLocal);
+                Notify(context, new FileChange
+                {
+                    Path = intent.LocalPath!,
+                    Session = intent.Session,
+                    Kind = oldLocal is null ? FileChangeKind.Added : FileChangeKind.Modified,
+                    Added = added,
+                    Removed = removed,
+                });
                 return $"已下载 {intent.RemotePath} → {intent.LocalPath}";
             }
 
@@ -340,18 +400,41 @@ public static class SftpTools
                 return $"已新建目录 {intent.Path}";
 
             case "sftp_delete":
+            {
+                var oldText = intent.Directory ? null : TryReadText(client, intent.Path!, ct);
                 if (intent.Directory)
                     client.DeleteDirectory(intent.Path!, ct);
                 else
                     client.DeleteFile(intent.Path!, ct);
+                Notify(context, new FileChange
+                {
+                    Path = intent.Path!,
+                    Session = intent.Session,
+                    Kind = FileChangeKind.Deleted,
+                    Removed = FileChanges.CountLines(oldText),
+                });
                 return $"已删除 {(intent.Directory ? "目录" : "文件")} {intent.Path}";
+            }
 
             case "sftp_rename":
+            {
                 client.Rename(intent.OldPath!, intent.NewPath!, ct, overwrite: intent.Overwrite);
+                Notify(context, new FileChange
+                {
+                    Path = intent.NewPath!,
+                    OldPath = intent.OldPath,
+                    Session = intent.Session,
+                    Kind = FileChangeKind.Renamed,
+                });
                 return $"已重命名 {intent.OldPath} → {intent.NewPath}";
+            }
 
             default:
                 return $"没有这个工具: {intent.ToolName}";
         }
     }
+
+    /// <summary>写操作成功后通知面板(在后台线程回调,面板自己切 UI 线程)。</summary>
+    private static void Notify(ToolContext? context, FileChange change) =>
+        context?.FileChanged?.Invoke(change);
 }

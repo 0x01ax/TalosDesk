@@ -24,6 +24,7 @@ public class ThinkingDefaultTests
     [Theory]
     [InlineData("deepseek", "deepseek-chat", "openai")]
     [InlineData("custom", "qwq-plus", "openai")]
+    [InlineData("custom", "gpt-4.1", "openai")]
     [InlineData("anthropic", "claude-sonnet-4-5", "anthropic")]
     [InlineData("openai", "o4-mini", "openai")]
     public void AutoThinkingDefaultsOnForSupportedModels(string providerId, string model, string format)
@@ -34,7 +35,7 @@ public class ThinkingDefaultTests
     }
 
     [Theory]
-    [InlineData("custom", "gpt-4.1", "openai")]
+    [InlineData("openai", "gpt-4.1", "openai")]
     [InlineData("zhipu", "glm-4-flash", "openai")]
     public void AutoThinkingDefaultsOffForPlainModels(string providerId, string model, string format)
     {

@@ -166,6 +166,38 @@ public class TodoToolsTests
         Assert.Contains("3. [ ] 待开始项", text);
     }
 
+    // ---- 收尾兜底 ----
+
+    [Fact]
+    public void NeedsFinishNudgeOnlyWhenOpenItemsRemain()
+    {
+        Assert.False(TodoTools.NeedsFinishNudge(Array.Empty<TodoItem>()));
+        Assert.False(TodoTools.NeedsFinishNudge(new[]
+        {
+            new TodoItem { Content = "a", Status = TodoStatus.Completed },
+            new TodoItem { Content = "b", Status = TodoStatus.Completed },
+        }));
+        Assert.True(TodoTools.NeedsFinishNudge(new[]
+        {
+            new TodoItem { Content = "a", Status = TodoStatus.Completed },
+            new TodoItem { Content = "b", Status = TodoStatus.InProgress },
+        }));
+        Assert.True(TodoTools.NeedsFinishNudge(new[]
+        {
+            new TodoItem { Content = "a", Status = TodoStatus.Pending },
+        }));
+    }
+
+    [Fact]
+    public void FinishNudgePromptIsPseudoUserAndTranslated()
+    {
+        var nudge = new ChatMessage { Role = "user", Content = TodoTools.FinishNudgePrompt };
+        Assert.True(TimelineRules.IsPseudoUser(nudge));
+        var english = Loc.Translate(TodoTools.FinishNudgePrompt, true);
+        Assert.StartsWith("[System] ", english);
+        Assert.True(TimelineRules.IsPseudoUser(new ChatMessage { Role = "user", Content = english }));
+    }
+
     // ---- 审批口径 ----
 
     [Fact]
@@ -252,6 +284,7 @@ public class TodoToolsTests
 
     [Theory]
     [InlineData("user", "[系统] 已达单轮步数上限", true)]
+    [InlineData("user", "[System] Per-turn step limit reached", true)]
     [InlineData("user", "普通提问", false)]
     [InlineData("user", "[系统]但不带空格", false)]
     [InlineData("assistant", "[系统] 不是用户消息", false)]

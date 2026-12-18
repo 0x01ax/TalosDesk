@@ -47,7 +47,7 @@ internal sealed partial class AgentPanel : UserControl
         - get_clipboard / set_clipboard / remote_set_clipboard:本机剪贴板读写、向指定远程会话推剪贴板
         - read_app_log / app_info:读应用日志尾部、报应用自身状态;排查异常先看日志
         - probe_connection:诊断 IP/域名的 DNS 解析、TCP 端口可达性或 UDP 响应,返回地址、耗时与失败原因;UDP 无回复表示不确定
-        - update_todos:维护任务待办清单(items:[{content,status}],status 取 pending/in_progress/completed,整表覆盖);多步任务先列步骤,每完成一步立即更新
+        - update_todos:维护任务待办清单(items:[{content,status}],status 取 pending/in_progress/completed,整表覆盖);多步任务开始前先列步骤,每开始一项标 in_progress,做完立刻标 completed
 
         终端与 SFTP 工具的 session 参数填 list_sessions 给出的会话 id;不填则用当前活动终端。
 
@@ -57,7 +57,8 @@ internal sealed partial class AgentPanel : UserControl
           不要在终端里跑系统远程桌面、ssh、telnet 这类客户端代替。
         - 排查「连不上」时先用 probe_connection 区分 DNS 与端口问题;它是本机直连诊断,失败不阻止继续 connect_session。
         - 先说要做什么,再调用工具;看到输出后再决定下一步。
-        - 需要三步以上操作的任务,先用 update_todos 列出待办清单并按进度更新状态;简单问答不要建待办。
+        - 需要三步以上操作的任务,动手前先用 update_todos 列出待办清单;每开始一项就标 in_progress,做完立刻标 completed —— 更新清单是每一步的收尾动作,不要攒到最后,也不要等用户提醒。
+        - 给出最终答复前必须最后一次调用 update_todos,把清单里所有已完成的项都置为 completed;确实没做完的保留原状态并在答复里说明。简单问答不要建待办。
         - 一次只推进一步,不要凭猜测连续下命令。
         - 命令必须能在目标 shell 里直接执行,保持单行,不要用需要交互确认的参数;
           交互式菜单/TUI/分页这类无法用单行命令完成的,改用 send_terminal_keys 逐键操作。
@@ -153,6 +154,8 @@ internal sealed partial class AgentPanel : UserControl
     private WrapPanel _attachPanel = null!;
     private AgentTodoPanel _todoPanel = null!;
     private readonly List<TodoItem> _todos = new();
+    private AgentChangesPanel _changesPanel = null!;
+    private readonly List<FileChange> _changes = new();
     private ComboBox _approvalCombo = null!;
     private TextBlock _modelPickLabel = null!;
     private Button _modelPickButton = null!;
@@ -185,6 +188,9 @@ internal sealed partial class AgentPanel : UserControl
     {
         BuildUi();
         SyncApprovalCombo();
+
+        // 自适应学到的思考能力可能来自后台请求线程:切回 UI 线程落盘并刷新思考行。
+        ThinkingCapabilities.Changed += OnThinkingCapabilitiesChanged;
 
         // 剪贴板与密码框要宿主窗口,面板自己不持有窗口引用,取 TopLevel 现算。
         ClipboardTools.TopLevelProvider = () => TopLevel.GetTopLevel(this);
@@ -243,6 +249,7 @@ internal sealed partial class AgentPanel : UserControl
         RefreshQueueUi();
         RefreshAttachUi();
         _todoPanel.Update(_todos, autoExpand: false);
+        _changesPanel.Update(_changes, autoExpand: false);
         UpdateActionButton();
         SyncApprovalCombo();
         RefreshModelPickLabel();
@@ -544,12 +551,14 @@ internal sealed partial class AgentPanel : UserControl
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        // 顶部:任务待办条(可折叠) + 排队清单 + 附件条。
+        // 顶部:任务待办条 + 变更文件条(均可折叠) + 排队清单 + 附件条。
         var top = new StackPanel();
         _todoPanel = new AgentTodoPanel();
+        _changesPanel = new AgentChangesPanel();
         _queuePanel = new StackPanel { IsVisible = false, Margin = new Thickness(0, 0, 0, 6) };
         _attachPanel = new WrapPanel { IsVisible = false, Margin = new Thickness(0, 0, 0, 6) };
         top.Children.Add(_todoPanel.Root);
+        top.Children.Add(_changesPanel.Root);
         top.Children.Add(_queuePanel);
         top.Children.Add(_attachPanel);
         grid.Children.Add(top);
@@ -925,6 +934,16 @@ internal sealed partial class AgentPanel : UserControl
             button.Foreground = ThemeLookup.Brush(active ? "AccentBrush" : "TextFaintBrush");
             button.Background = active ? ThemeLookup.Brush("AccentFillBrush") : Brushes.Transparent;
         }
+    }
+
+    /// <summary>学到新的思考字段能力:落盘并把思考行可见性对齐(字段全被拒时整行收起)。</summary>
+    private void OnThinkingCapabilitiesChanged()
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            _settings.Save();
+            SyncThinkingBar();
+        });
     }
 
     /// <summary>点思考强度档位:写到当前厂商配置并落盘,auto 在发请求时按问题难度解析成具体档位。</summary>

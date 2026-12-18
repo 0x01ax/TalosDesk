@@ -63,8 +63,22 @@ public static class TodoTools
 
     public static readonly ToolSpec Spec = new(
         Name,
-        "维护当前任务的任务待办清单:多步任务开始前先列出步骤,执行过程中每完成一步就更新状态(整表覆盖)。简单问答不要用它。",
+        "维护当前任务的任务待办清单:多步任务开始前先列出步骤;每完成一步立刻更新状态(整表覆盖),不要攒到最后;给出最终答复前必须把已完成的项全部标 completed。简单问答不要用它。",
         Schema);
+
+    /// <summary>
+    /// 最终答复前清单里还有未完成项(进行中/待开始)就该催模型补一次 update_todos;
+    /// 空清单与全部完成都不催。
+    /// </summary>
+    public static bool NeedsFinishNudge(IReadOnlyList<TodoItem> items) =>
+        items.Count > 0 && items.Any(i => !i.IsCompleted);
+
+    /// <summary>
+    /// 待办收尾兜底提示:作为伪用户消息注入对话。
+    /// 以 [系统] 开头,历史重画按伪用户识别,画成时间线里的一行提示而不起新轮。
+    /// </summary>
+    public const string FinishNudgePrompt =
+        "[系统] 待办清单还有未收尾的项(进行中或待开始)。给出最终答复前先调用 update_todos 更新清单:已做完的标 completed,确实没做完的保留原状态并在答复里说明。";
 
     public static string Execute(ToolCall call, ToolContext context)
     {

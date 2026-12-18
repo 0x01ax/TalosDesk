@@ -33,6 +33,8 @@ internal sealed partial class AgentPanel
             Messages = _history.ToList(),
             // 空列表也要落盘:表示用户/模型把待办清空了,恢复时不能再从旧消息里找回旧的。
             Todos = _todos.ToList(),
+            // 空列表同样落盘:表示本次会话没有改动过文件(不靠旧历史猜)。
+            Changes = _changes.ToList(),
         };
         _saveChain = _saveChain.ContinueWith(_ => ChatStore.Save(session), TaskScheduler.Default);
         RefreshUsageLabel();
@@ -45,6 +47,22 @@ internal sealed partial class AgentPanel
         foreach (var item in items)
             _todos.Add(new TodoItem { Content = item.Content, Status = item.Status });
         _todoPanel?.Update(_todos);
+        SaveChatSoon();
+    }
+
+    /// <summary>
+    /// 文件改动记录回调(SFTP 写类工具):合并进会话变更清单、刷新顶部变更条并防抖落盘。
+    /// SFTP 在线程池执行,回调可能不在 UI 线程,统一切回来再碰控件。
+    /// </summary>
+    private void OnFileChanged(FileChange change)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() => OnFileChanged(change));
+            return;
+        }
+        FileChanges.Merge(_changes, change);
+        _changesPanel?.Update(_changes);
         SaveChatSoon();
     }
 
@@ -102,6 +120,8 @@ internal sealed partial class AgentPanel
         RefreshAttachUi();
         _todos.Clear();
         _todoPanel.Update(_todos);
+        _changes.Clear();
+        _changesPanel.Update(_changes);
         RefreshUsageLabel();
     }
 
@@ -521,6 +541,9 @@ internal sealed partial class AgentPanel
         _todos.Clear();
         _todos.AddRange(session.Todos is not null ? session.Todos : TodosFromHistory(session.Messages));
         _todoPanel.Update(_todos);
+        _changes.Clear();
+        _changes.AddRange(session.Changes is not null ? session.Changes : FileChanges.FromHistory(session.Messages));
+        _changesPanel.Update(_changes);
         RedrawDialog();
         _historyDrawer.IsVisible = false;
 

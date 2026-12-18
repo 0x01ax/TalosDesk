@@ -158,5 +158,6 @@ internal sealed partial class AgentPanel
         Disconnect = DisconnectProvider,
         Focus = FocusProvider,
         UpdateTodos = OnTodosUpdated,
+        FileChanged = OnFileChanged,
     };
 }

@@ -37,7 +37,32 @@ public static class ChatFormats
 }
 
 /// <summary>
+/// 供应商的思考接线方式。由预制厂商目录显式声明(这是供应商给的字段),
+/// 决定面板显不显示思考强度、请求里发哪种思考参数 —— 不按模型名猜。
+/// 只有没有声明的自定义网关才回落按模型名认推理系。
+/// </summary>
+public enum ThinkingChannel
+{
+    /// <summary>不发任何思考参数。</summary>
+    None,
+
+    /// <summary>OpenAI 兼容 reasoning_effort(商汤 token 端点原生支持,平台级字段)。</summary>
+    Effort,
+
+    /// <summary>DeepSeek:开思考切 deepseek-reasoner,关思考换回 chat。</summary>
+    DeepSeekReasoner,
+
+    /// <summary>千问:enable_thinking + thinking_budget。</summary>
+    QwenBudget,
+
+    /// <summary>Anthropic Messages:thinking.budget_tokens。</summary>
+    ClaudeBudget,
+}
+
+/// <summary>
 /// 预制厂商的一项。选厂商 → 地址和模型清单自动带出,用户只填自己的 API Key。
+/// Thinking 是供应商声明的思考接线方式,面板据此决定显不显示思考强度;
+/// ThinkingFields 是该厂商认的通用思考字段(仅 Effort 通道用),不填则只发 reasoning_effort。
 /// </summary>
 public sealed record ProviderPreset(
     string Id,
@@ -45,7 +70,9 @@ public sealed record ProviderPreset(
     string BaseUrl,
     ChatFormat Format,
     IReadOnlyList<string> Models,
-    string Note = "");
+    string Note = "",
+    ThinkingChannel Thinking = ThinkingChannel.None,
+    ThinkingFields ThinkingFields = ThinkingFields.None);
 
 /// <summary>
 /// 设置页与对话框模型选择器共用的厂商视图:预制厂商 + 用户加的自定义(可多个)。
@@ -77,17 +104,20 @@ public static class ProviderCatalog
             "deepseek", "DeepSeek",
             "https://api.deepseek.com/v1", ChatFormat.OpenAi,
             new[] { "deepseek-chat", "deepseek-reasoner" },
-            "开启思考时自动切换 deepseek-reasoner。"),
+            "开启思考时自动切换 deepseek-reasoner。",
+            ThinkingChannel.DeepSeekReasoner),
         new ProviderPreset(
             "qwen", "阿里云百炼 · 千问",
             "https://dashscope.aliyuncs.com/compatible-mode/v1", ChatFormat.OpenAi,
             new[] { "qwen-plus", "qwen-max", "qwen-turbo", "qwq-plus" },
-            "思考开关走 enable_thinking + thinking_budget。"),
+            "思考开关走 enable_thinking + thinking_budget。",
+            ThinkingChannel.QwenBudget),
         new ProviderPreset(
             "sensenova", "商汤日日新",
             "https://token.sensenova.cn/v1", ChatFormat.OpenAi,
-            new[] { "sensenova-6.8-flash-lite", "sensenova-6.7-flash-lite" },
-            "OpenAI 兼容端点;清单里带小眼睛的模型才支持图片输入,可作视觉模型。"),
+            new[] { "sensenova-6.9-flash", "sensenova-6.8-flash-lite", "deepseek-flash" },
+            "OpenAI 兼容端点;思考强度走 reasoning_effort + thinking.type,清单里带小眼睛的模型才支持图片输入。",
+            ThinkingChannel.Effort, ThinkingFields.Effort | ThinkingFields.ThinkingType),
         new ProviderPreset(
             "kimi", "月之暗面 Kimi",
             "https://api.moonshot.cn/v1", ChatFormat.OpenAi,
@@ -150,13 +180,13 @@ public static class ModelCapabilities
     }
 
     /// <summary>
-    /// 思考参数能不能发:Anthropic 协议全系支持;DeepSeek/千问靠开关切 reasoner 或 budget;
-    /// OpenAI 系只有推理系模型收 reasoning_effort。
+    /// 思考参数能不能发(面板是否显思考强度):看供应商声明的接线方式;
+    /// 自定义网关乐观显示(字段被 400/422 全拒后学习为关);
+    /// 预制但未声明思考接线的厂商只对模型名明确的推理系开。
     /// </summary>
     public static bool SupportsThinking(string providerId, ChatFormat format, string model) =>
-        format == ChatFormat.Anthropic
-        || providerId is "deepseek" or "qwen"
-        || ThinkingWire.LooksLikeReasoningModel(model);
+        ThinkingCapabilities.Get(providerId, model) is not { AllRejected: true }
+        && ThinkingWire.ChannelOf(providerId, format, model) != ThinkingChannel.None;
 }
 
 /// <summary>
@@ -188,32 +218,54 @@ public static class ThinkingWire
         bool DropTemperature,
         int? ClaudeBudget);
 
+    /// <summary>
+    /// 解析供应商的思考接线方式:Anthropic 协议走 budget;预制厂商看目录里声明的字段
+    /// (DeepSeek 切 reasoner / 千问 budget / 商汤 reasoning_effort);
+    /// 自定义网关一律走通用字段通道(先乐观全发,被拒后自适应剪枝);
+    /// 预制但未声明的厂商只对模型名明确的推理系开,普通模型不发避免 400。
+    /// </summary>
+    public static ThinkingChannel ChannelOf(string providerId, ChatFormat format, string model)
+    {
+        if (format == ChatFormat.Anthropic)
+            return ThinkingChannel.ClaudeBudget;
+
+        if (ProviderCatalog.IsCustomId(providerId))
+            return ThinkingChannel.Effort;
+
+        var declared = ProviderCatalog.ById(providerId).Thinking;
+        if (declared != ThinkingChannel.None)
+            return declared;
+
+        return LooksLikeReasoningModel(model) ? ThinkingChannel.Effort : ThinkingChannel.None;
+    }
+
     public static Plan Build(ModelEndpoint ep)
     {
         // auto 在这里没有提问文本可算,先落到中档;面板发请求前会按本轮问题解析成具体档位。
         var level = ResolveLevel(ep.ThinkingLevel, null);
+        var channel = ChannelOf(ep.ProviderId, ep.Format, ep.Model);
 
-        if (ep.Format == ChatFormat.Anthropic)
+        switch (channel)
         {
-            return ep.ThinkingEnabled
-                ? new Plan(null, null, true, ClaudeBudgetOf(level))
-                : new Plan(null, null, false, null);
-        }
+            case ThinkingChannel.ClaudeBudget:
+                return ep.ThinkingEnabled
+                    ? new Plan(null, null, true, ClaudeBudgetOf(level))
+                    : new Plan(null, null, false, null);
 
-        if (!ep.ThinkingEnabled)
-        {
-            // DeepSeek 关着思考却选了 reasoner:换回 chat,不然白烧思考 token。
-            return ep.ProviderId == "deepseek" && ep.Model == "deepseek-reasoner"
-                ? new Plan("deepseek-chat", null, false, null)
-                : new Plan(null, null, false, null);
-        }
-
-        switch (ep.ProviderId)
-        {
-            case "deepseek":
+            case ThinkingChannel.DeepSeekReasoner:
+                if (!ep.ThinkingEnabled)
+                {
+                    // DeepSeek 关着思考却选了 reasoner:换回 chat,不然白烧思考 token。
+                    return ep.Model == "deepseek-reasoner"
+                        ? new Plan("deepseek-chat", null, false, null)
+                        : new Plan(null, null, false, null);
+                }
                 return new Plan("deepseek-reasoner", null, true, null);
 
-            case "qwen":
+            case ThinkingChannel.QwenBudget:
+                if (!ep.ThinkingEnabled)
+                    // 千问部分模型默认开思考:显式关掉必须发 enable_thinking:false。
+                    return new Plan(null, new JsonObject { ["enable_thinking"] = false }, false, null);
                 var qwen = new JsonObject
                 {
                     ["enable_thinking"] = true,
@@ -227,14 +279,155 @@ public static class ThinkingWire
                 };
                 return new Plan(null, qwen, false, null);
 
+            case ThinkingChannel.Effort:
+                return BuildGeneric(ep, level);
+
             default:
-                // OpenAI 系:只有推理系模型收 reasoning_effort,发给普通模型会 400。
-                // 接口只认 low/medium/high,极致档在线上回落为 high,避免未知枚举被拒。
-                var effort = level == "extreme" ? "high" : level;
-                return LooksLikeReasoningModel(ep.Model)
-                    ? new Plan(null, new JsonObject { ["reasoning_effort"] = effort }, true, null)
-                    : new Plan(null, null, false, null);
+                return new Plan(null, null, false, null);
         }
+    }
+
+    /// <summary>reasoning_effort 的规范档位(从关到最强),学习到的允许枚举按这个顺序映射。</summary>
+    internal static readonly string[] CanonicalEfforts =
+        { "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra" };
+
+    /// <summary>
+    /// 该端点认哪些通用思考字段:自定义网关乐观全发(靠 400/422 学习剪枝);
+    /// 预制厂商按目录声明;未声明字段的预制厂商只发最通用的 reasoning_effort。
+    /// </summary>
+    internal static ThinkingFields DeclaredFields(ModelEndpoint ep)
+    {
+        if (ProviderCatalog.IsCustomId(ep.ProviderId))
+            return ThinkingFields.All;
+        var fields = ProviderCatalog.ById(ep.ProviderId).ThinkingFields;
+        return fields != ThinkingFields.None ? fields : ThinkingFields.Effort;
+    }
+
+    /// <summary>极致档能不能原生发 max:自定义网关与商汤系原生档位含 max,其余回落 high。</summary>
+    internal static bool NativeMaxAllowed(ModelEndpoint ep) =>
+        ProviderCatalog.IsCustomId(ep.ProviderId)
+        || ep.ProviderId == "sensenova"
+        || LooksLikeSenseNovaThinkingModel(ep.Model);
+
+    /// <summary>
+    /// 把面板的四档强度映射到接口接受的值:认识允许枚举就挑最接近的规范档;
+    /// 枚举未知时用默认回落(极致档在支持 max 的网关发 max,否则 high)。
+    /// </summary>
+    internal static string? MapEffort(string level, IReadOnlyList<string>? allowed, bool allowNativeMax)
+    {
+        var desired = level switch
+        {
+            "low" => 2,
+            "medium" => 3,
+            "high" => 4,
+            "extreme" => allowNativeMax ? 6 : 4,
+            _ => 3,
+        };
+
+        if (allowed is null || allowed.Count == 0)
+            return level == "extreme" ? (allowNativeMax ? "max" : "high") : level;
+
+        string? best = null;
+        var bestDist = int.MaxValue;
+        foreach (var raw in allowed)
+        {
+            var value = raw.Trim().ToLowerInvariant();
+            if (value.Length == 0)
+                continue;
+            var tier = Array.IndexOf(CanonicalEfforts, value);
+            if (tier < 0)
+                tier = 4;
+            var dist = Math.Abs(tier - desired);
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                best = value;
+            }
+        }
+        return best;
+    }
+
+    /// <summary>从允许枚举里挑 thinking.type:开思考优先 enabled,关思考只认 disabled。</summary>
+    internal static string? PickThinkingType(IReadOnlyList<string>? allowed, bool enabled)
+    {
+        if (allowed is null || allowed.Count == 0)
+            return enabled ? "enabled" : "disabled";
+        var prefs = enabled ? new[] { "enabled", "auto", "adaptive" } : new[] { "disabled" };
+        foreach (var pref in prefs)
+            if (allowed.Contains(pref))
+                return pref;
+        return null;
+    }
+
+    /// <summary>装配结果里实际发出去的是哪些思考字段(自适应学习据此判断还能剪谁)。</summary>
+    internal static ThinkingFields SentFields(JsonObject? extra)
+    {
+        var fields = ThinkingFields.None;
+        if (extra is null)
+            return fields;
+        if (extra.ContainsKey("reasoning_effort"))
+            fields |= ThinkingFields.Effort;
+        if (extra["thinking"] is JsonObject)
+            fields |= ThinkingFields.ThinkingType;
+        if (extra.ContainsKey("enable_thinking"))
+            fields |= ThinkingFields.EnableThinking;
+        if (extra.ContainsKey("chat_template_kwargs"))
+            fields |= ThinkingFields.ChatTemplate;
+        return fields;
+    }
+
+    /// <summary>
+    /// 通用字段装配:按声明字段 × 学到的能力发思考开关。
+    /// 开:reasoning_effort(按允许枚举映射) + thinking:{type:enabled|auto|adaptive} +
+    ///     enable_thinking:true + chat_template_kwargs:{thinking:true};
+    /// 关:reasoning_effort:none(允许时) + thinking:{type:disabled} + enable_thinking:false +
+    ///     chat_template_kwargs:{thinking:false}。字段全被拒就什么都不发。
+    /// </summary>
+    private static Plan BuildGeneric(ModelEndpoint ep, string level)
+    {
+        var fields = DeclaredFields(ep);
+        var cap = ThinkingCapabilities.Get(ep.ProviderId, ep.Model) ?? new ThinkingCapability();
+        var extra = new JsonObject();
+
+        if (ep.ThinkingEnabled)
+        {
+            if (fields.HasFlag(ThinkingFields.Effort) && cap.Effort != false)
+            {
+                var effort = MapEffort(level, cap.Efforts, NativeMaxAllowed(ep));
+                if (effort is not null && effort != "none")
+                    extra["reasoning_effort"] = effort;
+            }
+            if (fields.HasFlag(ThinkingFields.ThinkingType) && cap.ThinkingType != false)
+            {
+                var type = PickThinkingType(cap.ThinkingTypes, enabled: true);
+                if (type is not null)
+                    extra["thinking"] = new JsonObject { ["type"] = type };
+            }
+            if (fields.HasFlag(ThinkingFields.EnableThinking) && cap.EnableThinking != false)
+                extra["enable_thinking"] = true;
+            if (fields.HasFlag(ThinkingFields.ChatTemplate) && cap.ChatTemplate != false)
+                extra["chat_template_kwargs"] = new JsonObject { ["thinking"] = true };
+        }
+        else
+        {
+            if (fields.HasFlag(ThinkingFields.Effort) && cap.Effort != false
+                && (cap.Efforts is null || cap.Efforts.Contains("none")))
+                extra["reasoning_effort"] = "none";
+            if (fields.HasFlag(ThinkingFields.ThinkingType) && cap.ThinkingType != false)
+            {
+                var type = PickThinkingType(cap.ThinkingTypes, enabled: false);
+                if (type is not null)
+                    extra["thinking"] = new JsonObject { ["type"] = type };
+            }
+            if (fields.HasFlag(ThinkingFields.EnableThinking) && cap.EnableThinking != false)
+                extra["enable_thinking"] = false;
+            if (fields.HasFlag(ThinkingFields.ChatTemplate) && cap.ChatTemplate != false)
+                extra["chat_template_kwargs"] = new JsonObject { ["thinking"] = false };
+        }
+
+        if (extra.Count == 0)
+            return new Plan(null, null, false, null);
+        return new Plan(null, extra, ep.ThinkingEnabled, null);
     }
 
     public static string NormalizeLevel(string? level) =>
@@ -324,11 +517,24 @@ public static class ThinkingWire
         _ => 10240,
     };
 
-    /// <summary>模型名看起来是不是推理系(o 系 / gpt-5 / 带 thinking、reasoner、qwq 字样)。</summary>
+    /// <summary>模型名看起来是不是推理系(o 系 / gpt-5 / 带 thinking、reasoner、qwq 字样 / 商汤 6.8、6.9 flash 非 lite)。</summary>
     public static bool LooksLikeReasoningModel(string model)
     {
         var m = model.ToLowerInvariant();
         return m.StartsWith("o1") || m.StartsWith("o3") || m.StartsWith("o4")
-            || m.Contains("gpt-5") || m.Contains("thinking") || m.Contains("reasoner") || m.Contains("qwq");
+            || m.Contains("gpt-5") || m.Contains("thinking") || m.Contains("reasoner") || m.Contains("qwq")
+            || LooksLikeSenseNovaThinkingModel(model);
+    }
+
+    /// <summary>
+    /// 商汤日日新 6.8 / 6.9 flash(非 lite)是思考模型:思考默认开启,
+    /// reasoning_effort 原生档位含 max(实测 6.9 接受 none~max,极致档发 max 不回落);
+    /// flash-lite 系靠供应商声明的平台级字段给强度,不依赖模型名启发式。
+    /// </summary>
+    public static bool LooksLikeSenseNovaThinkingModel(string model)
+    {
+        var m = model.ToLowerInvariant();
+        return !m.Contains("lite")
+            && (m.Contains("sensenova-6.8-flash") || m.Contains("sensenova-6.9-flash"));
     }
 }

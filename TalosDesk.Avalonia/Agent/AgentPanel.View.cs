@@ -230,6 +230,7 @@ internal sealed partial class AgentPanel
             _toolResultIndex = null;
             _timeline = null;
             _lastDrawnTimeline = null;
+            _todoCard = null;
 
             if (start > 0)
                 _dialog.Children.Add(MakeEarlierButton(start));
@@ -292,6 +293,7 @@ internal sealed partial class AgentPanel
         _suppressScroll = true;
         _timeline = null;
         _lastDrawnTimeline = null;
+        _todoCard = null;
         try
         {
             for (var i = newStart; i < _drawnStart; i++)
@@ -305,6 +307,7 @@ internal sealed partial class AgentPanel
             _toolGroup = null;
             _timeline = null;
             _lastDrawnTimeline = null;
+            _todoCard = null;
         }
         _drawnStart = newStart;
         RenumberTurns();
@@ -369,6 +372,7 @@ internal sealed partial class AgentPanel
                 _toolGroup = null;
                 _timeline = null;
                 _lastDrawnTimeline = null;
+                _todoCard = null;
                 AddBubble(message.Display ?? message.Content!, mine: true).Tag = index;
                 AddMessageActions(message, allowRegenerate: false);
                 break;
@@ -722,6 +726,9 @@ internal sealed partial class AgentPanel
     private AgentTurnTimeline? _timeline;
     private AgentTurnTimeline? _lastDrawnTimeline;
 
+    /// <summary>当前轮时间线里的待办卡:同轮多次更新原地换新,只保留最新一张。</summary>
+    private Control? _todoCard;
+
     /// <summary>取当前轮时间线:没有就建一条(实时运行用,默认展开)。</summary>
     private AgentTurnTimeline EnsureTimeline()
     {
@@ -770,9 +777,30 @@ internal sealed partial class AgentPanel
         ScrollToEnd();
     }
 
-    /// <summary>时间线里的「已更新待办」卡。</summary>
-    internal void AddTodoUpdateCard(IReadOnlyList<TodoItem> items) =>
-        AddTimelineChild(BuildTodoUpdateCard(items), 1);
+    /// <summary>时间线里的「已更新待办」卡:同轮多次更新原地换新,只保留最新一张。</summary>
+    internal void AddTodoUpdateCard(IReadOnlyList<TodoItem> items)
+    {
+        var card = BuildTodoUpdateCard(items);
+        if (TryReplaceTodoCard(card))
+            return;
+        _todoCard = card;
+        AddTimelineChild(card, 1);
+    }
+
+    /// <summary>同轮时间线里已有待办卡就原地换新(位置与操作计数不变),不堆流水账。</summary>
+    private bool TryReplaceTodoCard(Control card)
+    {
+        if (_todoCard is null || _timeline is null || !ReferenceEquals(_todoCard.Parent, _timeline.Body))
+            return false;
+        var index = _timeline.Body.Children.IndexOf(_todoCard);
+        if (index < 0)
+            return false;
+        _timeline.Body.Children.RemoveAt(index);
+        _timeline.Body.Children.Insert(index, card);
+        _todoCard = card;
+        ScrollToEnd();
+        return true;
+    }
 
     private static Border BuildTodoUpdateCard(IReadOnlyList<TodoItem> items)
     {
@@ -815,8 +843,8 @@ internal sealed partial class AgentPanel
         };
     }
 
-    /// <summary>重画时把 update_todos 调用画成时间线卡片;参数无效则返回 false 走普通工具行。</summary>
-    private static bool DrawTodoCall(ToolCall call, AgentTurnTimeline timeline, int index)
+    /// <summary>重画时把 update_todos 调用画成时间线卡片;同轮多次更新原地换新。参数无效则返回 false 走普通工具行。</summary>
+    private bool DrawTodoCall(ToolCall call, AgentTurnTimeline timeline, int index)
     {
         if (call.Function.Name != TodoTools.Name)
             return false;
@@ -824,7 +852,11 @@ internal sealed partial class AgentPanel
             return false;
         var card = BuildTodoUpdateCard(items);
         card.Tag = index;
-        timeline.Add(card, 1);
+        if (!TryReplaceTodoCard(card))
+        {
+            _todoCard = card;
+            timeline.Add(card, 1);
+        }
         return true;
     }
 
@@ -888,6 +920,7 @@ internal sealed partial class AgentPanel
         _timeline?.Finish();
         _timeline = null;
         _lastDrawnTimeline = null;
+        _todoCard = null;
     }
 
     /// <summary>tool_call_id → 结果正文的重画索引;RedrawFrom / 新对话时失效重建。</summary>

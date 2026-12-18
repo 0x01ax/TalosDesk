@@ -18,17 +18,24 @@ public sealed class ChatHttpException : Exception
 {
     public int StatusCode { get; }
 
+    /// <summary>服务端返回的完整错误报文(不被提示用的截断影响,自适应学习要读枚举与字段名)。</summary>
+    public string ResponseBody { get; }
+
     /// <summary>服务端 Retry-After 头(秒),给了就优先听它的。</summary>
     public int? RetryAfterSeconds { get; }
 
     public ChatHttpException(int statusCode, string body, int? retryAfterSeconds = null)
-        : base($"模型返回 {statusCode}: {body}")
+        : base($"模型返回 {statusCode}: {Shorten(body)}")
     {
         StatusCode = statusCode;
+        ResponseBody = body;
         RetryAfterSeconds = retryAfterSeconds;
     }
 
     public bool IsTransient => StatusCode == 429 || StatusCode >= 500;
+
+    private static string Shorten(string body) =>
+        body.Length <= 400 ? body : body[..400] + "…";
 }
 
 /// <summary>

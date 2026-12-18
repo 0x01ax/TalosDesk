@@ -47,6 +47,12 @@ public sealed class ToolContext
     /// update_todos 工具整表覆盖当前清单,空列表表示清空。
     /// </summary>
     public Action<IReadOnlyList<TodoItem>>? UpdateTodos { get; init; }
+
+    /// <summary>
+    /// 文件改动记录(SFTP 写类工具批准并执行成功后回调,带增删行数;失败也回调一条失败记录)。
+    /// 面板据此刷新变更文件清单并落盘。
+    /// </summary>
+    public Action<FileChange>? FileChanged { get; init; }
 }
 
 public static class HostSessions

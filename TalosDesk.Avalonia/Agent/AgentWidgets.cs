@@ -512,6 +512,204 @@ internal sealed class AgentTodoPanel
 }
 
 /// <summary>
+/// 顶部变更文件条(Qoder 式):折叠时一行「变更文件 ... x/y 已接受」,点开看每个文件的
+/// 操作类型(A/M/D/R)、增删行数与审批结果;同文件多次操作合并为一条,无变更整条隐藏。
+/// </summary>
+internal sealed class AgentChangesPanel
+{
+    private readonly AgentIcon _chevron;
+    private readonly TextBlock _title;
+    private readonly TextBlock _count;
+    private readonly Border _header;
+    private readonly StackPanel _list;
+    private readonly Border _body;
+    private bool _expanded;
+
+    public StackPanel Root { get; }
+
+    public AgentChangesPanel()
+    {
+        _chevron = new AgentIcon("IconChevronRight", AgentUi.IconSmall).WithBrush("TextFaintBrush");
+        _title = new TextBlock
+        {
+            Text = Loc.T("变更文件"),
+            FontSize = AgentUi.MetaFont,
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(3, 0, 0, 0),
+        };
+        _count = new TextBlock
+        {
+            FontSize = AgentUi.MetaFont,
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+
+        var headGrid = new Grid();
+        headGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headGrid.Children.Add(_chevron);
+        Grid.SetColumn(_title, 1);
+        headGrid.Children.Add(_title);
+        Grid.SetColumn(_count, 2);
+        headGrid.Children.Add(_count);
+
+        _header = new Border
+        {
+            Child = headGrid,
+            Background = Brushes.Transparent,
+            Cursor = new Cursor(StandardCursorType.Hand),
+            Padding = new Thickness(0, 1, 0, 1),
+        };
+        _header.PointerReleased += (_, e) =>
+        {
+            if (e.InitialPressMouseButton == MouseButton.Left)
+                Toggle();
+        };
+        _header.PointerEntered += (_, _) =>
+        {
+            _title.Foreground = ThemeLookup.Brush("TextDimBrush");
+            _chevron.WithBrush("TextDimBrush");
+        };
+        _header.PointerExited += (_, _) =>
+        {
+            _title.Foreground = ThemeLookup.Brush("TextFaintBrush");
+            _chevron.WithBrush("TextFaintBrush");
+        };
+
+        _list = new StackPanel();
+        _body = new Border
+        {
+            Child = _list,
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            BorderThickness = new Thickness(2, 0, 0, 0),
+            Padding = new Thickness(12, 2, 0, 2),
+            Margin = new Thickness(0, 3, 0, 0),
+        };
+
+        Root = new StackPanel { IsVisible = false, Margin = new Thickness(0, 0, 0, 6) };
+        Root.Children.Add(_header);
+        Root.Children.Add(_body);
+        Apply();
+    }
+
+    /// <summary>整表刷新;首次出现自动展开,用户收起后刷新不再强展开(autoExpand=false 用于主题/会话恢复)。</summary>
+    public void Update(IReadOnlyList<FileChange> changes, bool autoExpand = true)
+    {
+        _list.Children.Clear();
+        if (changes.Count == 0)
+        {
+            Root.IsVisible = false;
+            _count.Text = "";
+            return;
+        }
+
+        var accepted = 0;
+        foreach (var change in changes)
+        {
+            if (change.IsAccepted)
+                accepted++;
+            _list.Children.Add(BuildRow(change));
+        }
+
+        _count.Text = Loc.T($"{accepted}/{changes.Count} 已接受");
+        var wasVisible = Root.IsVisible;
+        if (autoExpand && !wasVisible)
+            _expanded = true;
+        Apply();
+        Root.IsVisible = true;
+    }
+
+    /// <summary>每行:文件图标与文件名(悬停看完整路径) · +增 -删 · A/M/D/R · 审批结果。</summary>
+    private static Control BuildRow(FileChange change)
+    {
+        var icon = new AgentIcon("IconFile", AgentUi.IconInline)
+            .WithBrush(change.IsAccepted ? "TextDimBrush" : change.IsDenied ? "DangerBrush" : "WarnBrush");
+        icon.VerticalAlignment = VerticalAlignment.Center;
+        ToolTip.SetTip(icon, change.Path);
+
+        var name = new TextBlock
+        {
+            Text = FileChanges.FileNameOf(change.Path),
+            FontSize = AgentUi.SecondaryFont,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush(change.IsDenied ? "TextFaintBrush" : "TextBrush"),
+            TextDecorations = change.IsDenied ? TextDecorations.Strikethrough : null,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(4, 0, 8, 0),
+        };
+        ToolTip.SetTip(name, change.Path);
+
+        var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.Children.Add(icon);
+        Grid.SetColumn(name, 1);
+        row.Children.Add(name);
+
+        var stats = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Spacing = 4,
+        };
+        if (change.Added > 0)
+            stats.Children.Add(new TextBlock
+            {
+                Text = "+" + change.Added,
+                FontSize = AgentUi.SmallFont,
+                Foreground = ThemeLookup.Brush("OkBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        if (change.Removed > 0)
+            stats.Children.Add(new TextBlock
+            {
+                Text = "-" + change.Removed,
+                FontSize = AgentUi.SmallFont,
+                Foreground = ThemeLookup.Brush("DangerBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        stats.Children.Add(new TextBlock
+        {
+            Text = change.Kind,
+            FontSize = AgentUi.SmallFont,
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        Grid.SetColumn(stats, 2);
+        row.Children.Add(stats);
+
+        var status = new TextBlock
+        {
+            Text = change.IsAccepted ? Loc.T("已接受") : change.IsDenied ? Loc.T("已拒绝") : Loc.T("失败"),
+            FontSize = AgentUi.SmallFont,
+            Foreground = ThemeLookup.Brush(change.IsAccepted ? "TextFaintBrush" : change.IsDenied ? "DangerBrush" : "WarnBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0),
+        };
+        Grid.SetColumn(status, 3);
+        row.Children.Add(status);
+        return row;
+    }
+
+    private void Toggle()
+    {
+        _expanded = !_expanded;
+        Apply();
+    }
+
+    private void Apply()
+    {
+        _body.IsVisible = _expanded;
+        _chevron.SetIcon(_expanded ? "IconChevronDown" : "IconChevronRight");
+    }
+}
+
+/// <summary>
 /// 一轮任务的操作时间线(Qoder 式):思考、工具调用、待办更新与压缩提示按发生顺序收进
 /// 「已处理 N 个操作」,运行中展开、结束后收起;最终答复单独挂在折叠外下方。
 /// </summary>
@@ -617,7 +815,9 @@ internal sealed class AgentTurnTimeline
 internal static class TimelineRules
 {
     public static bool IsPseudoUser(ChatMessage message) =>
-        message.Role == "user" && message.Content?.StartsWith("[系统] ", StringComparison.Ordinal) == true;
+        message.Role == "user"
+        && (message.Content?.StartsWith("[系统] ", StringComparison.Ordinal) == true
+            || message.Content?.StartsWith("[System] ", StringComparison.Ordinal) == true);
 
     /// <summary>本轮最后一条带正文且不带工具调用的助手消息才是最终答复;后面同轮还有正文就不算。</summary>
     public static bool IsFinalAnswer(IReadOnlyList<ChatMessage> history, int index)
@@ -772,13 +972,15 @@ internal sealed class AgentLiveReply
     /// <summary>
     /// 整轮拿到后:正文换成轻量 Markdown 渲染(代码块/标题/列表)。
     /// 最终答复留在折叠外下方;带工具调用的中间回答收进操作时间线,也不挂动作行。
+    /// allowFinal=false: 这条虽然不带工具调用但还会继续后续步骤(如待办收尾补催),
+    /// 也按中间回答收进时间线,不占最终答复的位置。
     /// </summary>
-    public void RenderFinal(ChatMessage reply)
+    public void RenderFinal(ChatMessage reply, bool allowFinal = true)
     {
         if (string.IsNullOrWhiteSpace(reply.Content))
             return;
 
-        var final = reply.ToolCalls is not { Count: > 0 };
+        var final = allowFinal && reply.ToolCalls is not { Count: > 0 };
         var content = AgentMarkdown.Render(reply.Content!);
         if (_bubble is not null)
         {

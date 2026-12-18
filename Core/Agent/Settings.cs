@@ -35,6 +35,12 @@ public sealed class Settings
     public Dictionary<string, double> TokenFactors { get; set; } = new();
 
     /// <summary>
+    /// 按「厂商::模型」记账的思考字段能力:自定义网关靠 400/422 自适应学到的
+    /// 字段开关与允许枚举,落盘后重启不必重新撞一遍。
+    /// </summary>
+    public Dictionary<string, ThinkingCapability> ThinkingCaps { get; set; } = new();
+
+    /// <summary>
     /// 思考默认值迁移标记:旧配置的 thinkingEnabled=false 是两态时代的默认关,
     /// 读入时改成 null(自动),让支持思考的模型默认开。落盘一次后置 true,
     /// 之后用户显式关掉的 false 原样保留,不再被迁移。
@@ -272,6 +278,10 @@ public sealed class Settings
             if (settings.TokenFactors is { } factors)
                 TokenCalibration.Seed(factors);
 
+            // 思考字段能力同样落盘:重启后不用重新撞 400 学一遍。
+            if (settings.ThinkingCaps is { } caps)
+                ThinkingCapabilities.Seed(caps);
+
             // 老版本的明文密钥:已经用上了,顺手重存一次换成密文,免得明文一直留在盘上。
             if (settings._plaintextKeyFound)
                 settings.Save();
@@ -298,6 +308,7 @@ public sealed class Settings
                 System.IO.Directory.CreateDirectory(dir);
             // 先写临时文件再原子替换:写一半崩溃/断电不会损坏已有配置与密钥密文。
             TokenFactors = TokenCalibration.Snapshot();
+            ThinkingCaps = ThinkingCapabilities.Snapshot();
             File.WriteAllText(tmp, ToJson());
             File.Move(tmp, path, overwrite: true);
         }

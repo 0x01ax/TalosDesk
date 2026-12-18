@@ -58,11 +58,13 @@ public class ThinkingWireTests
     }
 
     [Fact]
-    public void QwenDisabledSendsNothing()
+    public void QwenDisabledTurnsOffEnableThinking()
     {
+        // 千问部分模型默认开思考:关思考要显式发 enable_thinking:false。
         var plan = ThinkingWire.Build(Make("qwen", "qwen-plus", thinking: false));
 
-        Assert.Null(plan.Extra);
+        Assert.NotNull(plan.Extra);
+        Assert.False((bool)plan.Extra!["enable_thinking"]!);
         Assert.Null(plan.ModelOverride);
     }
 
@@ -141,6 +143,170 @@ public class ThinkingWireTests
         Assert.Equal("high", (string?)plan.Extra!["reasoning_effort"]);
     }
 
+    [Theory]
+    [InlineData("low", "low")]
+    [InlineData("medium", "medium")]
+    [InlineData("high", "high")]
+    [InlineData("extreme", "max")]
+    public void SenseNovaThinkingModelGetsReasoningEffort(string level, string expected)
+    {
+        // 商汤 6.9 flash 原生档位含 max,极致档直接发 max,不回落 high。
+        var plan = ThinkingWire.Build(Make("sensenova", "sensenova-6.9-flash", thinking: true, level));
+
+        Assert.Equal(expected, (string?)plan.Extra!["reasoning_effort"]);
+        Assert.True(plan.DropTemperature);
+    }
+
+    [Theory]
+    [InlineData("sensenova-6.9-flash")]
+    [InlineData("sensenova-6.8-flash-lite")]
+    [InlineData("deepseek-flash")]
+    public void SenseNovaProviderAlwaysSendsReasoningEffort(string model)
+    {
+        // 商汤带 token 端点平台级支持 reasoning_effort:供应商字段声明了就发,不管模型名是什么。
+        var plan = ThinkingWire.Build(Make("sensenova", model, thinking: true, "high"));
+
+        Assert.Equal("high", (string?)plan.Extra!["reasoning_effort"]);
+        Assert.True(plan.DropTemperature);
+    }
+
+    [Fact]
+    public void SenseNovaDisabledSendsDisableFields()
+    {
+        // 商汤默认开思考:关思考要发 reasoning_effort:none + thinking.type:disabled。
+        var plan = ThinkingWire.Build(Make("sensenova", "sensenova-6.9-flash", thinking: false));
+
+        Assert.NotNull(plan.Extra);
+        Assert.Equal("none", (string?)plan.Extra!["reasoning_effort"]);
+        Assert.Equal("disabled", (string?)plan.Extra["thinking"]!["type"]);
+        Assert.False(plan.DropTemperature);
+    }
+
+    [Fact]
+    public void CustomGatewayOptimisticBundleCoversAllThinkingFields()
+    {
+        // 自定义网关不逐家适配:先乐观把通用字段全发上,被 400/422 拒了再靠自适应剪枝。
+        var plan = ThinkingWire.Build(Make(ProviderCatalog.CustomId, "deepseek-v4.1-flash", thinking: true, "high"));
+
+        Assert.NotNull(plan.Extra);
+        Assert.Equal("high", (string?)plan.Extra!["reasoning_effort"]);
+        Assert.Equal("enabled", (string?)plan.Extra["thinking"]!["type"]);
+        Assert.True((bool)plan.Extra["enable_thinking"]!);
+        Assert.True((bool)plan.Extra["chat_template_kwargs"]!["thinking"]!);
+        Assert.True(plan.DropTemperature);
+    }
+
+    [Fact]
+    public void CustomGatewayDisabledBundleTurnsAllFieldsOff()
+    {
+        var plan = ThinkingWire.Build(Make(ProviderCatalog.CustomId, "deepseek-v4.1-flash", thinking: false));
+
+        Assert.NotNull(plan.Extra);
+        Assert.Equal("none", (string?)plan.Extra!["reasoning_effort"]);
+        Assert.Equal("disabled", (string?)plan.Extra["thinking"]!["type"]);
+        Assert.False((bool)plan.Extra["enable_thinking"]!);
+        Assert.False((bool)plan.Extra["chat_template_kwargs"]!["thinking"]!);
+        Assert.False(plan.DropTemperature);
+    }
+
+    [Fact]
+    public void LearnedCapabilityPrunesRejectedFields()
+    {
+        const string provider = "custom-learn-prune";
+        try
+        {
+            ThinkingCapabilities.Set(provider, "m", new ThinkingCapability
+            {
+                ChatTemplate = false,
+                EnableThinking = false,
+            });
+
+            var plan = ThinkingWire.Build(Make(provider, "m", thinking: true, "high"));
+
+            Assert.NotNull(plan.Extra);
+            Assert.Equal("high", (string?)plan.Extra!["reasoning_effort"]);
+            Assert.Equal("enabled", (string?)plan.Extra["thinking"]!["type"]);
+            Assert.False(plan.Extra.ContainsKey("enable_thinking"));
+            Assert.False(plan.Extra.ContainsKey("chat_template_kwargs"));
+        }
+        finally
+        {
+            ThinkingCapabilities.Forget(provider, "m");
+        }
+    }
+
+    [Fact]
+    public void LearnedEffortEnumMapsToNearestAllowedValue()
+    {
+        const string provider = "custom-learn-enum";
+        try
+        {
+            ThinkingCapabilities.Set(provider, "m", new ThinkingCapability
+            {
+                Efforts = new List<string> { "low", "medium", "high", "max" },
+            });
+
+            var extreme = ThinkingWire.Build(Make(provider, "m", thinking: true, "extreme"));
+            var medium = ThinkingWire.Build(Make(provider, "m", thinking: true, "medium"));
+
+            Assert.Equal("max", (string?)extreme.Extra!["reasoning_effort"]);
+            Assert.Equal("medium", (string?)medium.Extra!["reasoning_effort"]);
+        }
+        finally
+        {
+            ThinkingCapabilities.Forget(provider, "m");
+        }
+    }
+
+    [Fact]
+    public void LearnedThinkingTypesPickAllowedValue()
+    {
+        const string provider = "custom-learn-types";
+        try
+        {
+            ThinkingCapabilities.Set(provider, "m", new ThinkingCapability
+            {
+                ThinkingTypes = new List<string> { "auto", "disabled" },
+            });
+
+            var on = ThinkingWire.Build(Make(provider, "m", thinking: true));
+            var off = ThinkingWire.Build(Make(provider, "m", thinking: false));
+
+            Assert.Equal("auto", (string?)on.Extra!["thinking"]!["type"]);
+            Assert.Equal("disabled", (string?)off.Extra!["thinking"]!["type"]);
+        }
+        finally
+        {
+            ThinkingCapabilities.Forget(provider, "m");
+        }
+    }
+
+    [Fact]
+    public void AllFieldsRejectedMeansNoThinkingAndNoSupport()
+    {
+        const string provider = "custom-learn-none";
+        try
+        {
+            ThinkingCapabilities.Set(provider, "m", new ThinkingCapability
+            {
+                Effort = false,
+                ThinkingType = false,
+                EnableThinking = false,
+                ChatTemplate = false,
+            });
+
+            var plan = ThinkingWire.Build(Make(provider, "m", thinking: true));
+
+            Assert.Null(plan.Extra);
+            Assert.False(plan.DropTemperature);
+            Assert.False(ModelCapabilities.SupportsThinking(provider, ChatFormat.OpenAi, "m"));
+        }
+        finally
+        {
+            ThinkingCapabilities.Forget(provider, "m");
+        }
+    }
+
     [Fact]
     public void AutoFallsBackToMediumInWireBuild()
     {
@@ -177,6 +343,10 @@ public class ThinkingWireTests
     [InlineData("gpt-4.1", false)]
     [InlineData("qwen-plus", false)]
     [InlineData("glm-4.6", false)]
+    [InlineData("sensenova-6.9-flash", true)]
+    [InlineData("sensenova-6.8-flash", true)]
+    [InlineData("sensenova-6.8-flash-lite", false)]
+    [InlineData("sensenova-6.7-flash-lite", false)]
     public void ReasoningModelDetection(string model, bool expected) =>
         Assert.Equal(expected, ThinkingWire.LooksLikeReasoningModel(model));
 }

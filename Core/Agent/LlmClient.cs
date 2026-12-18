@@ -112,22 +112,41 @@ public sealed class LlmClient : IChatClient
     {
         // 先把上一轮用量抹掉:重试后这次没带回 usage 时,不能拿旧数字充数。
         LastUsage = null;
-        var payload = BuildPayload(messages, tools, stream: onDelta is not null);
+        var stream = onDelta is not null;
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint())
+        // 400/422 且报文指向思考字段时:学习后重建请求重发,最多几轮把不认的字段剪干净。
+        // 失败发生在收到响应头之前(流式还没吐过增量),重发不会接出两份。
+        for (var attempt = 0; ; attempt++)
         {
-            Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json"),
-        };
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _ep.ApiKey);
+            var payload = BuildPayload(messages, tools, stream);
+            using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint())
+            {
+                Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json"),
+            };
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _ep.ApiKey);
 
-        if (onDelta is null)
-        {
-            var body = await SendWholeAsync(request, ct);
-            return Parse(body);
+            try
+            {
+                if (!stream)
+                {
+                    var body = await SendWholeAsync(request, ct);
+                    return Parse(body);
+                }
+
+                return await SendStreamingAsync(request, onDelta!, ct);
+            }
+            catch (ChatHttpException ex) when (IsThinkingRejection(ex) && attempt < MaxThinkingAdaptAttempts)
+            {
+                if (!ThinkingAdapt.TryAdapt(_ep, ex.ResponseBody))
+                    throw;
+            }
         }
-
-        return await SendStreamingAsync(request, onDelta, ct);
     }
+
+    private const int MaxThinkingAdaptAttempts = 5;
+
+    private static bool IsThinkingRejection(ChatHttpException ex) =>
+        ex.StatusCode is 400 or 422;
 
     public async Task<string> VisionAsync(byte[] png, string prompt, CancellationToken ct)
     {
@@ -254,7 +273,7 @@ public sealed class LlmClient : IChatClient
         {
             var body = await response.Content.ReadAsStringAsync(ct);
             if (!response.IsSuccessStatusCode)
-                throw new ChatHttpException((int)response.StatusCode, Shorten(body), RetryAfter(response));
+                throw new ChatHttpException((int)response.StatusCode, body, RetryAfter(response));
             return body;
         }
     }
@@ -289,7 +308,7 @@ public sealed class LlmClient : IChatClient
             if (!response.IsSuccessStatusCode)
             {
                 var body = await response.Content.ReadAsStringAsync(deadline.Token);
-                throw new ChatHttpException((int)response.StatusCode, Shorten(body), RetryAfter(response));
+                throw new ChatHttpException((int)response.StatusCode, body, RetryAfter(response));
             }
 
             var result = new ChatMessage { Role = "assistant" };
@@ -478,7 +497,4 @@ public sealed class LlmClient : IChatClient
 
         return node;
     }
-
-    private static string Shorten(string text) =>
-        text.Length <= 400 ? text : text[..400] + "…";
 }
