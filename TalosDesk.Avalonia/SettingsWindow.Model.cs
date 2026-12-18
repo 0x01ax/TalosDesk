@@ -29,6 +29,9 @@ public partial class SettingsWindow
     /// <summary>可编辑模型下拉与两个勾选框的事件只挂一次。</summary>
     private bool _pageHandlersHooked;
 
+    /// <summary>程序回写思考勾选框时置位,防止 IsCheckedChanged 把「自动」误写成显式开关。</summary>
+    private bool _syncingThinking;
+
     // ---- 载入 ----
 
     /// <summary>把已存配置刷到模型页控件上。只在进窗口时调一次。</summary>
@@ -65,7 +68,7 @@ public partial class SettingsWindow
             ModelCombo.PropertyChanged += (_, e) =>
             {
                 if (e.Property == ComboBox.TextProperty)
-                    UpdateThinkingState();
+                    SyncThinkingToModel();
             };
             EnableCheck.IsCheckedChanged += OnEnableToggled;
             ThinkingCheck.IsCheckedChanged += OnThinkingToggled;
@@ -124,7 +127,10 @@ public partial class SettingsWindow
         ModelCombo.SelectedItem = models.FirstOrDefault(m => m.Name == entry.Model) ?? models.FirstOrDefault();
         SelectByTag(FormatBox, custom ? entry.Format : ChatFormats.Id(view.Format));
 
-        ThinkingCheck.IsChecked = entry.ThinkingEnabled;
+        // 自动(null)的厂商按模型能力展示默认值:支持思考就勾上,不支持置灰不勾。
+        _syncingThinking = true;
+        ThinkingCheck.IsChecked = entry.ThinkingEnabled ?? SupportsThinking();
+        _syncingThinking = false;
         SelectByTag(ThinkingLevelBox, ThinkingWire.NormalizeLevel(entry.ThinkingLevel));
         UpdateThinkingState();
 
@@ -157,7 +163,7 @@ public partial class SettingsWindow
         entry.BaseUrl = custom ? (BaseUrlBox.Text ?? "").Trim() : preset.BaseUrl;
         entry.Model = CurrentModel();
         entry.Format = custom ? CurrentFormat() : ChatFormats.Id(preset.Format);
-        entry.ThinkingEnabled = ThinkingCheck.IsEnabled && ThinkingCheck.IsChecked == true;
+        entry.ThinkingEnabled = ThinkingCheck.IsEnabled ? ThinkingCheck.IsChecked == true : null;
         entry.ThinkingLevel = ThinkingWire.NormalizeLevel(TagOf(ThinkingLevelBox));
         entry.ProxyId = SelectedId(ProviderProxyBox);
     }
@@ -331,25 +337,26 @@ public partial class SettingsWindow
 
     private void OnFormatChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (_loading)
+        if (_loading || _syncingThinking)
             return;
 
-        UpdateThinkingState();
+        SyncThinkingToModel();
     }
 
     private void OnModelChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (_loading)
+        if (_loading || _syncingThinking)
             return;
 
-        UpdateThinkingState();
+        SyncThinkingToModel();
     }
 
     private void OnThinkingToggled(object? sender, RoutedEventArgs e)
     {
-        if (_loading)
+        if (_loading || _syncingThinking)
             return;
 
+        EditEntry(_editingProviderId).ThinkingEnabled = ThinkingCheck.IsChecked == true;
         UpdateThinkingState();
     }
 
@@ -423,8 +430,17 @@ public partial class SettingsWindow
         if (!string.IsNullOrEmpty(current) && models.All(m => m.Name != current))
             models.Insert(0, new ModelChoice(current, ModelCapabilities.SupportsVision(view.Id, current)));
 
-        ModelCombo.ItemsSource = models;
-        ModelCombo.SelectedItem = models.FirstOrDefault(m => m.Name == current) ?? models.FirstOrDefault();
+        // 回填清单时选项对象换了但当前模型没变:不能当成「换了模型」把思考开关重置。
+        _syncingThinking = true;
+        try
+        {
+            ModelCombo.ItemsSource = models;
+            ModelCombo.SelectedItem = models.FirstOrDefault(m => m.Name == current) ?? models.FirstOrDefault();
+        }
+        finally
+        {
+            _syncingThinking = false;
+        }
         UpdateFetchState();
     }
 
@@ -444,6 +460,19 @@ public partial class SettingsWindow
         var supported = SupportsThinking();
         ThinkingCheck.IsEnabled = supported;
         ThinkingLevelBox.IsEnabled = supported && ThinkingCheck.IsChecked == true;
+    }
+
+    /// <summary>
+    /// 换了模型或协议:思考开关回到新模型的默认档(支持就勾上、不支持就置灰不勾)。
+    /// 自动策略下「支持思考的模型默认开启」,这里展示的就是实际的默认。
+    /// </summary>
+    private void SyncThinkingToModel()
+    {
+        var supported = SupportsThinking();
+        _syncingThinking = true;
+        ThinkingCheck.IsChecked = supported;
+        _syncingThinking = false;
+        UpdateThinkingState();
     }
 
     private void OnApprovalModeChanged(object? sender, SelectionChangedEventArgs e)

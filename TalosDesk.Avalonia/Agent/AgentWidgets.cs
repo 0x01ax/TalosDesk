@@ -14,8 +14,81 @@ using TalosDesk.Views;
 namespace TalosDesk.Agent;
 
 /// <summary>
+/// Qoder 式轻量折叠头:小箭头图标 + 淡字标签,整行可点。
+/// 工具组与思考块共用,保证面板里所有折叠块长一个样。
+/// </summary>
+internal sealed class AgentFoldHeader : Border
+{
+    private readonly AgentIcon _chevron;
+    private readonly TextBlock _label;
+    private bool _expanded;
+
+    public event Action? Toggled;
+
+    public AgentFoldHeader(bool expanded)
+    {
+        _expanded = expanded;
+        Background = Brushes.Transparent;
+        Cursor = new Cursor(StandardCursorType.Hand);
+        HorizontalAlignment = HorizontalAlignment.Left;
+
+        _chevron = new AgentIcon("IconChevronDown", AgentUi.IconSmall).WithBrush("TextFaintBrush");
+        _label = new TextBlock
+        {
+            FontSize = AgentUi.MetaFont,
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(3, 0, 0, 0),
+        };
+
+        Child = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { _chevron, _label },
+        };
+
+        PointerReleased += (_, e) =>
+        {
+            if (e.InitialPressMouseButton == MouseButton.Left)
+                Toggled?.Invoke();
+        };
+        PointerEntered += (_, _) => SetHover(true);
+        PointerExited += (_, _) => SetHover(false);
+        Apply();
+    }
+
+    public bool Expanded
+    {
+        get => _expanded;
+        set
+        {
+            if (_expanded == value)
+                return;
+            _expanded = value;
+            Apply();
+        }
+    }
+
+    public string Text
+    {
+        get => _label.Text ?? "";
+        set => _label.Text = value;
+    }
+
+    private void Apply() => _chevron.SetIcon(_expanded ? "IconChevronDown" : "IconChevronRight");
+
+    private void SetHover(bool hover)
+    {
+        var key = hover ? "TextDimBrush" : "TextFaintBrush";
+        _label.Foreground = ThemeLookup.Brush(key);
+        _chevron.WithBrush(key);
+    }
+}
+
+/// <summary>
 /// 一轮里的工具调用合成一组 —— 一个问题跑过哪些命令、结果是什么,
-/// 收起时只占一行(「▸ 4 条命令 · 0.6s」),点标题才展开按执行顺序列出。
+/// 收起时只占一行(「4 条命令 · 0.6s」),点标题才展开按执行顺序列出。
 /// 对齐 WPF 壳 AgentPanel.Stream 的 ToolGroupRow。
 /// </summary>
 internal sealed class AgentToolGroup
@@ -23,7 +96,7 @@ internal sealed class AgentToolGroup
     /// <summary>界面展示上限:结果入历史时已限长,这里再收一道,免得一次展开重排几万字符。</summary>
     private const int MaxShownChars = 4000;
 
-    private readonly TextBlock _header;
+    private readonly AgentFoldHeader _header;
     private readonly StackPanel _list;
     private readonly Border _body;
     private int _count;
@@ -35,27 +108,16 @@ internal sealed class AgentToolGroup
 
     public AgentToolGroup(bool expanded)
     {
-        _header = new TextBlock
-        {
-            FontSize = 11,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 4),
-            Cursor = new Cursor(StandardCursorType.Hand),
-            Foreground = ThemeLookup.Brush("TextFaintBrush"),
-            FontFamily = ThemeLookup.Font("MonoFont"),
-        };
-        _header.PointerReleased += (_, e) =>
-        {
-            if (e.InitialPressMouseButton == MouseButton.Left)
-                Toggle();
-        };
+        _header = new AgentFoldHeader(expanded);
+        _header.Margin = new Thickness(0, 0, 0, 2);
+        _header.Toggled += Toggle;
 
         _list = new StackPanel();
         _body = new Border
         {
             Child = _list,
             BorderThickness = new Thickness(2, 0, 0, 0),
-            Padding = new Thickness(8, 2, 0, 0),
+            Padding = new Thickness(12, 3, 0, 0),
             Margin = new Thickness(0, 0, 0, 4),
             BorderBrush = ThemeLookup.Brush("LineBrush"),
         };
@@ -108,8 +170,9 @@ internal sealed class AgentToolGroup
     {
         // 全是命令就叫「命令」,掺了界面/文件操作就叫「操作」—— 话术跟着实际内容。
         var noun = _onlyCommands ? Loc.T("命令") : Loc.T("操作");
-        _header.Text = (_expanded ? "▾ " : "▸ ") + _count + Loc.T(" 条") + noun
+        _header.Text = _count + Loc.T(" 条") + noun
             + (_total > TimeSpan.Zero ? Loc.T(" · ") + Elapsed.Describe(_total) : "");
+        _header.Expanded = _expanded;
     }
 }
 
@@ -130,7 +193,7 @@ internal sealed class AgentToolEntry
     {
         _group = group;
         _label = label;
-        _line = ViewText.Plain(label, 10.5, "TextFaintBrush", mono: true);
+        _line = ViewText.Plain(label, AgentUi.ToolFont, "TextFaintBrush", mono: true);
         _line.Margin = new Thickness(0, 0, 0, 2);
 
         Root = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
@@ -157,7 +220,7 @@ internal sealed class AgentToolEntry
                 text.Length <= MaxShownChars
                     ? text.TrimEnd()
                     : text[..MaxShownChars] + Loc.T($"\n…(共 {text.Length} 字符,界面只显示前 {MaxShownChars} 字符)…"),
-                10.5, "TextDimBrush", mono: true));
+                AgentUi.ToolFont, "TextDimBrush", mono: true));
         }
 
         if (shot is not null && BuildShot(shot) is { } preview)
@@ -228,52 +291,34 @@ internal sealed class AgentToolEntry
 }
 
 /// <summary>
-/// 思考内容折叠块:流式时展开跟着长,结束后收起并报耗时(「思考了 8.3s」);
-/// 历史重画没有计时数据,话术退化为「思考过程」。
+/// 思考内容折叠块(Qoder 式轻量文本,不套边框卡片):
+/// 流式时展开,灰字跟着长;结束后收起并报耗时(「思考了 8.3s」);
+/// 历史重画没有计时数据,话术退化为「思考过程」。点标题随时展开复盘。
 /// </summary>
 internal sealed class AgentThinkingCard
 {
-    private readonly TextBlock _header;
+    private readonly AgentFoldHeader _header;
     private readonly TextBox _body;
     private readonly Stopwatch _sw = Stopwatch.StartNew();
     private readonly StringBuilder _text = new();
     private bool _expanded = true;
     private string _label = Loc.T("思考中…");
 
-    public Border Root { get; }
+    public StackPanel Root { get; }
 
     public AgentThinkingCard(string text)
     {
-        _header = new TextBlock
-        {
-            FontSize = 11,
-            Cursor = new Cursor(StandardCursorType.Hand),
-            Foreground = ThemeLookup.Brush("TextFaintBrush"),
-        };
-        _header.PointerReleased += (_, e) =>
-        {
-            if (e.InitialPressMouseButton == MouseButton.Left)
-                Toggle();
-        };
+        _header = new AgentFoldHeader(expanded: true);
+        _header.Margin = new Thickness(0, 0, 0, 1);
+        _header.Toggled += Toggle;
 
-        _body = ViewText.Plain(text, 11.5, "TextDimBrush");
-        _body.Margin = new Thickness(0, 4, 0, 0);
+        _body = ViewText.Plain(text, AgentUi.SecondaryFont, "TextDimBrush");
+        _body.Margin = new Thickness(16, 2, 0, 0);
         _text.Append(text);
 
-        var stack = new StackPanel();
-        stack.Children.Add(_header);
-        stack.Children.Add(_body);
-
-        Root = new Border
-        {
-            Child = stack,
-            CornerRadius = new CornerRadius(8),
-            BorderThickness = new Thickness(1),
-            BorderBrush = ThemeLookup.Brush("LineBrush"),
-            Background = ThemeLookup.Brush("BgInsetBrush"),
-            Padding = new Thickness(10, 6, 10, 6),
-            Margin = new Thickness(0, 0, 8, 8),
-        };
+        Root = new StackPanel { Margin = new Thickness(0, 0, 6, 8) };
+        Root.Children.Add(_header);
+        Root.Children.Add(_body);
 
         if (text.Length > 0)
         {
@@ -283,7 +328,7 @@ internal sealed class AgentThinkingCard
         }
         else
         {
-            _header.Text = RenderHeader();
+            RenderHeader();
         }
     }
 
@@ -301,17 +346,21 @@ internal sealed class AgentThinkingCard
         _body.IsVisible = false;
         if (_label == Loc.T("思考中…"))
             _label = Loc.T($"思考了 {Elapsed.Describe(_sw.Elapsed)}");
-        _header.Text = RenderHeader();
+        RenderHeader();
     }
 
     private void Toggle()
     {
         _expanded = !_expanded;
         _body.IsVisible = _expanded;
-        _header.Text = RenderHeader();
+        RenderHeader();
     }
 
-    private string RenderHeader() => (_expanded ? "▾ " : "▸ ") + _label;
+    private void RenderHeader()
+    {
+        _header.Text = _label;
+        _header.Expanded = _expanded;
+    }
 }
 
 /// <summary>
@@ -382,8 +431,8 @@ internal sealed class AgentLiveReply
                     _block = new TextBlock
                     {
                         TextWrapping = TextWrapping.Wrap,
-                        FontSize = 10.5,
-                        LineHeight = 19,
+                        FontSize = AgentUi.BodyFont,
+                        LineHeight = AgentUi.BodyLineHeight,
                         Foreground = ThemeLookup.Brush("TextBrush"),
                         Text = _text.ToString(),
                     };
@@ -438,7 +487,7 @@ internal sealed class AgentLiveReply
 
         // 取消或出错时正文就停在临时 TextBlock 上:换成可选中的文本框,半截回答也能复制。
         if (_bubble is not null && ReferenceEquals(_bubble.Child, _block) && _text.Length > 0)
-            _bubble.Child = ViewText.Plain(_text.ToString());
+            _bubble.Child = ViewText.Plain(_text.ToString(), AgentUi.BodyFont);
     }
 
     /// <summary>整轮拿到后:正文换成轻量 Markdown 渲染(代码块/标题/列表)。</summary>

@@ -92,7 +92,7 @@ internal sealed partial class AgentPanel
 
     private void AddNotice(string text)
     {
-        var line = ViewText.Plain(text, 11.5, "TextFaintBrush");
+        var line = ViewText.Plain(text, AgentUi.SecondaryFont, "TextFaintBrush");
         line.Margin = new Thickness(0, 0, 0, 8);
 
         Dialog.Children.Add(line);
@@ -142,13 +142,13 @@ internal sealed partial class AgentPanel
         var titleText = new TextBlock
         {
             Text = title,
-            FontSize = 11,
+            FontSize = AgentUi.BodyFont,
             FontWeight = Avalonia.Media.FontWeight.SemiBold,
             Margin = new Thickness(0, 0, 0, 6),
             Foreground = ThemeLookup.Brush("TextBrush"),
         };
 
-        var detailText = ViewText.Plain(detail, 12, mono: true);
+        var detailText = ViewText.Plain(detail, AgentUi.MonoFont, mono: true);
 
         // 长命令/长参数要能全看完再决定:限高交给滚动视口,不把文字直接裁掉。
         var detailViewport = new ScrollViewer
@@ -176,7 +176,7 @@ internal sealed partial class AgentPanel
         stack.Children.Add(detailViewport);
         if (!string.IsNullOrWhiteSpace(reason))
         {
-            var reasonText = ViewText.Plain(Loc.T("助手判定: ") + reason, 11, "TextDimBrush");
+            var reasonText = ViewText.Plain(Loc.T("助手判定: ") + reason, AgentUi.SecondaryFont, "TextDimBrush");
             reasonText.Margin = new Thickness(0, 6, 0, 0);
             stack.Children.Add(reasonText);
         }
@@ -200,7 +200,7 @@ internal sealed partial class AgentPanel
 
             buttons.IsVisible = false;
 
-            var verdict = ViewText.Plain(ok ? Loc.T("已允许") : Loc.T("已拒绝"), 11, "TextFaintBrush", wrap: false);
+            var verdict = ViewText.Plain(ok ? Loc.T("已允许") : Loc.T("已拒绝"), AgentUi.MetaFont, "TextFaintBrush", wrap: false);
             verdict.HorizontalAlignment = HorizontalAlignment.Right;
             verdict.Margin = new Thickness(0, 6, 0, 0);
             stack.Children.Add(verdict);
@@ -225,7 +225,7 @@ internal sealed partial class AgentPanel
         {
             Classes = { "flat" },
             Content = text,
-            FontSize = 11,
+            FontSize = AgentUi.MetaFont,
             Padding = new Thickness(12, 4),
             Margin = new Thickness(6, 0, 0, 0),
             Foreground = ThemeLookup.Brush("TextBrush"),

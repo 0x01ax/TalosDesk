@@ -56,7 +56,7 @@ internal static class AgentMarkdown
         CornerRadius = new CornerRadius(4),
         Padding = new Thickness(8, 6),
         Margin = new Thickness(0, 2, 0, 8),
-        Child = ViewText.Plain(code, 11.5, "TextBrush", mono: true),
+        Child = ViewText.Plain(code, AgentUi.MonoFont, "TextBrush", mono: true),
     };
 
     private static SelectableTextBlock TextLine(string line)
@@ -64,8 +64,8 @@ internal static class AgentMarkdown
         var trimmed = line.TrimStart();
         var block = new SelectableTextBlock
         {
-            FontSize = 10.5,
-            LineHeight = 19,
+            FontSize = AgentUi.BodyFont,
+            LineHeight = AgentUi.BodyLineHeight,
             Foreground = ThemeLookup.Brush("TextBrush"),
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 3),
@@ -80,7 +80,7 @@ internal static class AgentMarkdown
         else if (trimmed.StartsWith("## ") || trimmed.StartsWith("# "))
         {
             content = trimmed[(trimmed.IndexOf(' ') + 1)..];
-            block.FontSize = 13.5;
+            block.FontSize = AgentUi.HeadingFont;
             block.FontWeight = FontWeight.SemiBold;
         }
         else if (trimmed.StartsWith("- ") || trimmed.StartsWith("* "))

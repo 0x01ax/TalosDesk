@@ -34,6 +34,13 @@ public sealed class Settings
     /// </summary>
     public Dictionary<string, double> TokenFactors { get; set; } = new();
 
+    /// <summary>
+    /// 思考默认值迁移标记:旧配置的 thinkingEnabled=false 是两态时代的默认关,
+    /// 读入时改成 null(自动),让支持思考的模型默认开。落盘一次后置 true,
+    /// 之后用户显式关掉的 false 原样保留,不再被迁移。
+    /// </summary>
+    public bool ThinkingAutoMigrated { get; set; }
+
     // ---- 出网代理 ----
 
     /// <summary>
@@ -307,8 +314,18 @@ public sealed class Settings
         settings.EmbeddingApiKey = Open(settings.EmbeddingApiKeyCipher);
 
         // 老版本是「全局一份厂商配置」,读进来归到对应厂商名下,下次保存就成新结构。
-        if (settings.Providers.Count == 0 && JsonNode.Parse(json) is JsonObject root)
+        var root = JsonNode.Parse(json) as JsonObject;
+        if (settings.Providers.Count == 0 && root is not null)
             settings.MigrateLegacy(root);
+
+        // 三态思考开关迁移:旧版的 false 是默认关,视作自动;新文件带着迁移标记,不会再跑。
+        if (!settings.ThinkingAutoMigrated)
+        {
+            foreach (var p in settings.Providers.Values)
+                if (p.ThinkingEnabled == false)
+                    p.ThinkingEnabled = null;
+            settings.ThinkingAutoMigrated = true;
+        }
 
         return settings;
     }
@@ -339,7 +356,7 @@ public sealed class Settings
                 BaseUrl = baseUrl,
                 Model = model,
                 Format = ChatFormats.Id(ChatFormats.Parse(root["format"]?.GetValue<string>() ?? "openai")),
-                ThinkingEnabled = root["thinkingEnabled"]?.GetValue<bool>() ?? false,
+                ThinkingEnabled = LegacyThinking(root),
                 ThinkingLevel = root["thinkingLevel"]?.GetValue<string>() ?? "medium",
                 ApiKey = plaintext,
             };
@@ -353,7 +370,7 @@ public sealed class Settings
                 BaseUrl = baseUrl,
                 Model = model,
                 Format = ChatFormats.Id(ChatFormats.Parse(root["format"]?.GetValue<string>() ?? "openai")),
-                ThinkingEnabled = root["thinkingEnabled"]?.GetValue<bool>() ?? false,
+                ThinkingEnabled = LegacyThinking(root),
                 ThinkingLevel = root["thinkingLevel"]?.GetValue<string>() ?? "medium",
                 ApiKey = Open(cipher),
             };
@@ -362,9 +379,15 @@ public sealed class Settings
         ActiveProviderId = id;
     }
 
+    /// <summary>老版本顶层的思考开关:只有明确开过才保留 true,其余归自动。</summary>
+    private static bool? LegacyThinking(JsonObject root) =>
+        root["thinkingEnabled"] is JsonValue value && value.TryGetValue<bool>(out var on) && on ? true : null;
+
     /// <summary>序列化成落盘用的 JSON:密钥只以密文出现,加密失败就宁可不存。</summary>
     internal string ToJson()
     {
+        // 写过盘就记上迁移标记:此后的显式关闭(false)不再被当作旧默认。
+        ThinkingAutoMigrated = true;
         foreach (var p in Providers.Values)
             p.ApiKeyCipher = string.IsNullOrEmpty(p.ApiKey) ? null : SecretProtector.Protect(p.ApiKey);
 
@@ -415,8 +438,11 @@ public sealed class ProviderSettings
     /// <summary>接口协议 id:openai / anthropic。预制厂商自动定,自定义时用户选。</summary>
     public string Format { get; set; } = "openai";
 
-    /// <summary>对话思考开关。不支持的模型由 ThinkingWire 自动忽略。</summary>
-    public bool ThinkingEnabled { get; set; }
+    /// <summary>
+    /// 对话思考开关:null = 自动(支持思考的模型默认开),true/false = 用户显式开关。
+    /// 不支持的模型由 ThinkingWire 自动忽略。
+    /// </summary>
+    public bool? ThinkingEnabled { get; set; }
 
     /// <summary>思考强度:low / medium / high。</summary>
     public string ThinkingLevel { get; set; } = "medium";
@@ -432,8 +458,9 @@ public sealed class ProviderSettings
 
     public ModelEndpoint ToEndpoint(string providerId, int? contextWindow = null, int? maxOutputTokens = null,
         string proxyId = "") => new(
-        providerId, BaseUrl, ApiKey, Model, FormatEnum, ThinkingEnabled, ThinkingLevel,
-        contextWindow, maxOutputTokens, proxyId);
+        providerId, BaseUrl, ApiKey, Model, FormatEnum,
+        ThinkingEnabled ?? ModelCapabilities.SupportsThinking(providerId, FormatEnum, Model),
+        ThinkingLevel, contextWindow, maxOutputTokens, proxyId);
 
     public ProviderSettings Clone() => new()
     {

@@ -61,7 +61,7 @@ internal sealed partial class AgentPanel
         bool fill = false, bool enabled = true)
     {
         _actionButton.IsEnabled = enabled;
-        _actionButton.Content = BoundGlyph(_actionButton, iconKey, 14, 1.6, fill);
+        _actionButton.Content = BoundGlyph(_actionButton, iconKey, AgentUi.IconHeader, fill);
         ToolTip.SetTip(_actionButton, tip);
         AutomationProperties.SetName(_actionButton, tip);
         _actionButton.Background = ThemeLookup.Brush(backgroundKey);
@@ -90,7 +90,7 @@ internal sealed partial class AgentPanel
         var summary = new TextBlock
         {
             Text = $"{index + 1}. {OneLine(_queue[index])}",
-            FontSize = 10.5,
+            FontSize = AgentUi.SecondaryFont,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
@@ -139,15 +139,15 @@ internal sealed partial class AgentPanel
         var button = new Button
         {
             Classes = { "flat" },
-            Width = 24,
-            Height = 22,
+            Width = 26,
+            Height = 26,
             Padding = new Thickness(0),
             Margin = new Thickness(2, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = new Cursor(StandardCursorType.Hand),
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
-        button.Content = BoundGlyph(button, iconKey, 12, 1.25);
+        button.Content = BoundGlyph(button, iconKey, AgentUi.IconAction);
         BrightenOnHover(button);
         ToolTip.SetTip(button, tooltip);
         AutomationProperties.SetName(button, tooltip);
@@ -250,7 +250,7 @@ internal sealed partial class AgentPanel
         {
             Classes = { "flat" },
             Content = Loc.T($"加载更早({count} 条)"),
-            FontSize = 11,
+            FontSize = AgentUi.SecondaryFont,
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 0, 0, 6),
             Foreground = ThemeLookup.Brush("TextDimBrush"),
@@ -332,7 +332,7 @@ internal sealed partial class AgentPanel
             case "system" when !string.IsNullOrWhiteSpace(message.Display):
             {
                 _toolGroup = null;
-                var note = ViewText.Plain(message.Display, 11.5, "TextFaintBrush");
+                var note = ViewText.Plain(message.Display, AgentUi.SecondaryFont, "TextFaintBrush");
                 note.Margin = new Thickness(0, 0, 0, 8);
                 note.Tag = index;
                 AddDialogChild(note);
@@ -380,7 +380,7 @@ internal sealed partial class AgentPanel
     /// <summary>用户气泡:正文走可选中的只读文本框,想复制哪段拖哪段。</summary>
     private Border AddBubble(string text, bool mine)
     {
-        var bubble = AddBubbleCore(ViewText.Plain(text), mine);
+        var bubble = AddBubbleCore(ViewText.Plain(text, AgentUi.BodyFont), mine);
         if (mine)
             AddTurnDot(bubble, text);
         return bubble;
@@ -395,7 +395,7 @@ internal sealed partial class AgentPanel
         {
             Child = child,
             CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(8, 6),
+            Padding = new Thickness(10, 7),
             // 底边只留 4:紧跟其后的动作行算这条消息的尾巴,轮与轮之间的间距交给动作行去撑。
             Margin = mine ? new Thickness(24, 0, 0, 4) : new Thickness(0, 0, 6, 4),
             HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left,
@@ -452,13 +452,13 @@ internal sealed partial class AgentPanel
         var button = new Button
         {
             Classes = { "flat" },
-            Width = 24,
-            Height = 22,
+            Width = 26,
+            Height = 26,
             Padding = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
-        button.Content = BoundGlyph(button, iconKey, 12, 1.25);
+        button.Content = BoundGlyph(button, iconKey, AgentUi.IconAction);
         ToolTip.SetTip(button, name);
         AutomationProperties.SetName(button, name);
         // 悬停提亮到正文色:平时安静,指上去才浮现。
@@ -496,13 +496,13 @@ internal sealed partial class AgentPanel
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
         button.Tag = timer;
-        button.Content = BoundGlyph(button, "IconCheck", 12, 1.6);
+        button.Content = BoundGlyph(button, "IconCheck", AgentUi.IconAction);
         button.Foreground = ThemeLookup.Brush("OkBrush");
         timer.Tick += (_, _) =>
         {
             timer.Stop();
             button.Tag = null;
-            button.Content = BoundGlyph(button, "IconCopy", 12, 1.25);
+            button.Content = BoundGlyph(button, "IconCopy", AgentUi.IconAction);
             button.Foreground = ThemeLookup.Brush(button.IsPointerOver ? "TextBrush" : "TextDimBrush");
         };
         timer.Start();
@@ -666,7 +666,7 @@ internal sealed partial class AgentPanel
     }
 
     /// <summary>思考内容的灰色折叠块:默认收起,点标题展开。</summary>
-    private Border AddThinkingCard(string thinking)
+    private StackPanel AddThinkingCard(string thinking)
     {
         var card = new AgentThinkingCard(thinking);
         AddDialogChild(card.Root);

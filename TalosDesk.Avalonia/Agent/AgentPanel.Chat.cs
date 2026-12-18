@@ -213,7 +213,7 @@ internal sealed partial class AgentPanel
             var label = new TextBlock
             {
                 Text = (attachment.IsImage ? "▧ " : "▤ ") + attachment.Name,
-                FontSize = 11,
+                FontSize = AgentUi.SecondaryFont,
                 VerticalAlignment = VerticalAlignment.Center,
                 MaxWidth = 180,
                 TextTrimming = TextTrimming.CharacterEllipsis,
@@ -231,7 +231,7 @@ internal sealed partial class AgentPanel
                 Cursor = new Cursor(StandardCursorType.Hand),
                 Foreground = ThemeLookup.Brush("TextFaintBrush"),
             };
-            close.Content = BoundGlyph(close, "IconX", 9, 1.3);
+            close.Content = BoundGlyph(close, "IconX", AgentUi.IconInline);
             BrightenOnHover(close);
             ToolTip.SetTip(close, Loc.T("移除附件"));
             Avalonia.Automation.AutomationProperties.SetName(close, Loc.T("移除附件"));
@@ -742,13 +742,13 @@ internal sealed partial class AgentPanel
     /// </summary>
     private void KeepInterruptedReply(AgentLiveReply? live)
     {
-        if (live is null || !live.HasText)
+        if (live is null || (!live.HasText && !live.HasThinking))
             return;
 
         _history.Add(new ChatMessage
         {
             Role = "assistant",
-            Content = live.Text,
+            Content = live.HasText ? live.Text : null,
             Reasoning = live.Thinking,
         });
         _toolResultIndex = null;

@@ -310,7 +310,7 @@ internal sealed partial class AgentPanel
         {
             var empty = ViewText.Plain(
                 ((_historySearch.Text ?? "").Trim().Length > 0) ? Loc.T("没有匹配的对话。") : Loc.T("还没有历史对话。"),
-                11.5, "TextFaintBrush");
+                AgentUi.SecondaryFont, "TextFaintBrush");
             empty.Margin = new Thickness(0, 4, 0, 0);
             _historyList.Children.Add(empty);
             return;
@@ -325,7 +325,7 @@ internal sealed partial class AgentPanel
         var title = new TextBlock
         {
             Text = summary.Title,
-            FontSize = 11,
+            FontSize = AgentUi.BodyFont,
             TextWrapping = TextWrapping.Wrap,
             Foreground = Theming.ThemeLookup.Brush("TextBrush"),
         };
@@ -333,7 +333,7 @@ internal sealed partial class AgentPanel
         var meta = new TextBlock
         {
             Text = Loc.T($"{summary.UpdatedUtc.ToLocalTime():yyyy-MM-dd HH:mm} · {summary.MessageCount} 条消息"),
-            FontSize = 10.5,
+            FontSize = AgentUi.SmallFont,
             Margin = new Thickness(0, 2, 0, 0),
             Foreground = Theming.ThemeLookup.Brush("TextFaintBrush"),
         };
@@ -346,13 +346,13 @@ internal sealed partial class AgentPanel
         {
             Classes = { "flat" },
             Width = 26,
-            Height = 24,
+            Height = 26,
             Padding = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = new Cursor(StandardCursorType.Hand),
             Foreground = Theming.ThemeLookup.Brush("TextDimBrush"),
         };
-        remove.Content = BoundGlyph(remove, "IconX", 11, 1.25);
+        remove.Content = BoundGlyph(remove, "IconX", AgentUi.IconAction);
         BrightenOnHover(remove);
         ToolTip.SetTip(remove, Loc.T("删除"));
         Avalonia.Automation.AutomationProperties.SetName(remove, Loc.T("删除对话"));
@@ -396,14 +396,14 @@ internal sealed partial class AgentPanel
     /// <summary>删除后的撤销条:淡字一行,点「撤销」原样写回。</summary>
     private Border BuildUndoRow(ChatSession session)
     {
-        var text = ViewText.Plain(Loc.T($"已删除「{session.Title}」"), 11, "TextFaintBrush", wrap: false);
+        var text = ViewText.Plain(Loc.T($"已删除「{session.Title}」"), AgentUi.MetaFont, "TextFaintBrush", wrap: false);
         text.VerticalAlignment = VerticalAlignment.Center;
 
         var undo = new Button
         {
             Classes = { "flat" },
             Content = Loc.T("撤销"),
-            FontSize = 11,
+            FontSize = AgentUi.MetaFont,
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = new Cursor(StandardCursorType.Hand),
             Foreground = Theming.ThemeLookup.Brush("TextDimBrush"),

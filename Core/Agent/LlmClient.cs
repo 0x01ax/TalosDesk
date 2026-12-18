@@ -324,14 +324,10 @@ public sealed class LlmClient : IChatClient
                     }
                 }
 
-                if (delta.TryGetProperty("reasoning_content", out var think) && think.ValueKind == JsonValueKind.String)
+                if (ReadReasoning(delta) is { Length: > 0 } thought)
                 {
-                    var piece = think.GetString();
-                    if (!string.IsNullOrEmpty(piece))
-                    {
-                        reasoning.Append(piece);
-                        onDelta(new ChatDelta(null, piece));
-                    }
+                    reasoning.Append(thought);
+                    onDelta(new ChatDelta(null, thought));
                 }
 
                 if (delta.TryGetProperty("tool_calls", out var calls) && calls.ValueKind == JsonValueKind.Array)
@@ -382,9 +378,29 @@ public sealed class LlmClient : IChatClient
         return prompt == 0 && completion == 0 ? null : new ChatUsage(prompt, completion);
     }
 
+    /// <summary>
+    /// 思考字段的别名表。OpenAI 系中转常见 reasoning_content(DeepSeek/千问),
+    /// 部分服务用 reasoning(OpenRouter 系)或 thinking;按序取第一个非空字符串。
+    /// </summary>
+    private static readonly string[] ReasoningFields = { "reasoning_content", "reasoning", "thinking" };
+
+    /// <summary>从 message / delta 节点读思考文本。非字符串与空串都跳过,继续看下一个别名。</summary>
+    internal static string? ReadReasoning(JsonElement node)
+    {
+        foreach (var field in ReasoningFields)
+        {
+            if (!node.TryGetProperty(field, out var value) || value.ValueKind != JsonValueKind.String)
+                continue;
+            var text = value.GetString();
+            if (!string.IsNullOrEmpty(text))
+                return text;
+        }
+        return null;
+    }
+
     // ---- 整包解析 ----
 
-    private static ChatMessage Parse(string body)
+    internal static ChatMessage Parse(string body)
     {
         using var doc = JsonDocument.Parse(body);
         var root = doc.RootElement;
@@ -399,8 +415,8 @@ public sealed class LlmClient : IChatClient
         if (message.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String)
             result.Content = content.GetString();
 
-        if (message.TryGetProperty("reasoning_content", out var reasoning) && reasoning.ValueKind == JsonValueKind.String)
-            result.Reasoning = reasoning.GetString();
+        if (ReadReasoning(message) is { Length: > 0 } thought)
+            result.Reasoning = thought;
 
         if (message.TryGetProperty("tool_calls", out var calls) && calls.ValueKind == JsonValueKind.Array)
         {

@@ -3,8 +3,6 @@ using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
-using Avalonia.Controls.Shapes;
-using Avalonia.Data;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
@@ -13,7 +11,6 @@ using Avalonia.Threading;
 using TalosDesk.Agent.Knowledge;
 using TalosDesk.Theming;
 using TalosDesk.Views;
-using Path = Avalonia.Controls.Shapes.Path;
 
 namespace TalosDesk.Agent;
 
@@ -307,23 +304,13 @@ internal sealed partial class AgentPanel : UserControl
             Padding = new Thickness(12, 8),
         };
 
-        var mark = new Path
-        {
-            Classes = { "glyph", "glyphFit" },
-            Width = 13,
-            Height = 13,
-            Fill = Brushes.Transparent,
-            Stroke = ThemeLookup.Brush("AccentBrush"),
-            StrokeThickness = 1.25,
-            Data = ThemeLookup.IconGeometry("IconAgent"),
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 5, 0),
-        };
+        var mark = new AgentIcon("IconAgent", AgentUi.IconHeader).WithBrush("AccentBrush");
+        mark.Margin = new Thickness(0, 0, 6, 0);
 
         var title = new TextBlock
         {
             Text = Loc.T("小塔"),
-            FontSize = 11,
+            FontSize = AgentUi.BodyFont,
             FontWeight = FontWeight.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextBrush"),
@@ -373,33 +360,23 @@ internal sealed partial class AgentPanel : UserControl
         {
             Classes = { "flat" },
             Width = 28,
-            Height = 26,
+            Height = 28,
             Padding = new Thickness(0),
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
         ToolTip.SetTip(button, tip);
         AutomationProperties.SetName(button, tip);
-        button.Content = BoundGlyph(button, iconKey, 15, 1.35);
+        button.Content = BoundGlyph(button, iconKey, AgentUi.IconHeader);
         BrightenOnHover(button);
         return button;
     }
 
     /// <summary>图标描边(与填充)跟随按钮前景:状态变了图标自动换色。</summary>
-    private static Path BoundGlyph(Button owner, string iconKey, double size, double thickness, bool fill = false)
+    private static AgentIcon BoundGlyph(Button owner, string iconKey, double size = AgentUi.IconAction, bool fill = false)
     {
-        var path = new Path
-        {
-            Classes = { "glyph", "glyphFit" },
-            Width = size,
-            Height = size,
-            Fill = Brushes.Transparent,
-            StrokeThickness = thickness,
-            Data = ThemeLookup.IconGeometry(iconKey),
-        };
-        path.Bind(Shape.StrokeProperty, new Binding(nameof(Foreground)) { Source = owner });
-        if (fill)
-            path.Bind(Shape.FillProperty, new Binding(nameof(Foreground)) { Source = owner });
-        return path;
+        var icon = new AgentIcon(iconKey, size, fill);
+        icon.BindBrush(owner);
+        return icon;
     }
 
     /// <summary>图标按钮悬停提亮,移开回到原来的淡色。</summary>
@@ -468,7 +445,7 @@ internal sealed partial class AgentPanel : UserControl
         var title = new TextBlock
         {
             Text = Loc.T("对话历史"),
-            FontSize = 10.5,
+            FontSize = AgentUi.BodyFont,
             FontWeight = FontWeight.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextBrush"),
@@ -484,7 +461,7 @@ internal sealed partial class AgentPanel : UserControl
         _historySearch = new TextBox
         {
             Classes = { "field" },
-            FontSize = 11,
+            FontSize = AgentUi.SecondaryFont,
             Margin = new Thickness(0, 8, 0, 8),
             PlaceholderText = Loc.T("搜索对话…"),
         };
@@ -516,23 +493,10 @@ internal sealed partial class AgentPanel : UserControl
             CornerRadius = new CornerRadius(13),
             Background = ThemeLookup.Brush("BrandTileBrush"),
             HorizontalAlignment = HorizontalAlignment.Center,
-            Child = new Path
-            {
-                Data = ThemeLookup.IconGeometry("IconAgent"),
-                Width = 23,
-                Height = 23,
-                Stretch = Stretch.Uniform,
-                Fill = ThemeLookup.Brush("OnAccentBrush"),
-                Stroke = ThemeLookup.Brush("OnAccentBrush"),
-                StrokeThickness = 1.2,
-                StrokeLineCap = PenLineCap.Round,
-                StrokeJoin = PenLineJoin.Round,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
+            Child = new AgentIcon("IconAgent", AgentUi.IconEmpty, fill: true).WithBrush("OnAccentBrush"),
         };
 
-        var label = ViewText.Plain(Loc.T("小塔"), 10.5, "TextDimBrush", wrap: false);
+        var label = ViewText.Plain(Loc.T("小塔"), AgentUi.BodyFont, "TextDimBrush", wrap: false);
         label.FontWeight = FontWeight.SemiBold;
         label.HorizontalAlignment = HorizontalAlignment.Center;
         label.Margin = new Thickness(0, 10, 0, 0);
@@ -581,6 +545,7 @@ internal sealed partial class AgentPanel : UserControl
         _input = new TextBox
         {
             Classes = { "ghost" },
+            FontSize = AgentUi.BodyFont,
             MinHeight = 34,
             MaxHeight = 140,
             AcceptsReturn = true,
@@ -606,7 +571,7 @@ internal sealed partial class AgentPanel : UserControl
             Classes = { "fieldCombo" },
             Width = 88,
             Height = 26,
-            FontSize = 10.5,
+            FontSize = AgentUi.MetaFont,
             Padding = new Thickness(5, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Background = ThemeLookup.Brush("Surface2Brush"),
@@ -625,17 +590,8 @@ internal sealed partial class AgentPanel : UserControl
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
-        var pickChevron = new Path
-        {
-            Classes = { "glyph", "glyphFit" },
-            Width = 8,
-            Height = 8,
-            Margin = new Thickness(4, 0, 0, 0),
-            Fill = Brushes.Transparent,
-            Stroke = ThemeLookup.Brush("TextFaintBrush"),
-            Data = ThemeLookup.IconGeometry("IconChevronDown"),
-            VerticalAlignment = VerticalAlignment.Center,
-        };
+        var pickChevron = new AgentIcon("IconChevronDown", AgentUi.IconSmall).WithBrush("TextFaintBrush");
+        pickChevron.Margin = new Thickness(4, 0, 0, 0);
         var pickContent = new Grid();
         pickContent.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         pickContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -646,7 +602,7 @@ internal sealed partial class AgentPanel : UserControl
         {
             Classes = { "flat" },
             Margin = new Thickness(4, 0, 4, 0),
-            FontSize = 10.5,
+            FontSize = AgentUi.MetaFont,
             Padding = new Thickness(6, 4),
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -670,7 +626,7 @@ internal sealed partial class AgentPanel : UserControl
         _usageButton = new Button
         {
             Classes = { "flat" },
-            FontSize = 11,
+            FontSize = AgentUi.MetaFont,
             Padding = new Thickness(3, 2),
             Margin = new Thickness(0, 0, 4, 0),
             VerticalAlignment = VerticalAlignment.Center,
@@ -693,13 +649,13 @@ internal sealed partial class AgentPanel : UserControl
         {
             Classes = { "flat" },
             Width = 28,
-            Height = 26,
+            Height = 28,
             Padding = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
             Background = ThemeLookup.Brush("AccentBrush"),
             Foreground = ThemeLookup.Brush("OnAccentBrush"),
         };
-        _actionButton.Content = BoundGlyph(_actionButton, "IconSend", 14, 1.6);
+        _actionButton.Content = BoundGlyph(_actionButton, "IconSend", AgentUi.IconHeader);
         ToolTip.SetTip(_actionButton, Loc.T("发送"));
         AutomationProperties.SetName(_actionButton, Loc.T("发送"));
         _actionButton.Click += (_, _) => OnAction();
@@ -718,14 +674,14 @@ internal sealed partial class AgentPanel : UserControl
         var button = new Button
         {
             Classes = { "flat" },
-            Width = 24,
-            Height = 24,
+            Width = 26,
+            Height = 26,
             Padding = new Thickness(0),
             Margin = new Thickness(0, 0, 2, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
-        button.Content = BoundGlyph(button, iconKey, 13, 1.3);
+        button.Content = BoundGlyph(button, iconKey, AgentUi.IconAction);
         BrightenOnHover(button);
         ToolTip.SetTip(button, tip);
         AutomationProperties.SetName(button, tip);
@@ -741,7 +697,7 @@ internal sealed partial class AgentPanel : UserControl
         _usageDetail = new TextBox
         {
             Classes = { "selectable" },
-            FontSize = 11,
+            FontSize = AgentUi.MetaFont,
             FontWeight = FontWeight.SemiBold,
             Foreground = ThemeLookup.Brush("TextBrush"),
             TextWrapping = TextWrapping.Wrap,
@@ -751,7 +707,7 @@ internal sealed partial class AgentPanel : UserControl
         {
             Classes = { "flat" },
             Content = Loc.T("压缩当前会话"),
-            FontSize = 10.5,
+            FontSize = AgentUi.MetaFont,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
         compact.Click += (_, _) => _ = CompactNowAsync();
@@ -760,7 +716,7 @@ internal sealed partial class AgentPanel : UserControl
         {
             Classes = { "flat" },
             Content = Loc.T("新建会话"),
-            FontSize = 10.5,
+            FontSize = AgentUi.MetaFont,
             Margin = new Thickness(6, 0, 0, 0),
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
@@ -932,7 +888,7 @@ internal sealed partial class AgentPanel : UserControl
             _modelPickList.Children.Add(new TextBlock
             {
                 Text = view.Name,
-                FontSize = 11,
+                FontSize = AgentUi.MetaFont,
                 FontWeight = FontWeight.SemiBold,
                 Foreground = ThemeLookup.Brush("TextDimBrush"),
                 Margin = new Thickness(6, 6, 6, 2),
@@ -953,7 +909,7 @@ internal sealed partial class AgentPanel : UserControl
             var empty = new TextBlock
             {
                 Text = Loc.T("还没有启用的厂商。"),
-                FontSize = 11,
+                FontSize = AgentUi.MetaFont,
                 Foreground = ThemeLookup.Brush("TextDimBrush"),
                 Margin = new Thickness(8, 6, 8, 4),
             };
@@ -963,7 +919,7 @@ internal sealed partial class AgentPanel : UserControl
         var settingsRow = new TextBlock
         {
             Text = Loc.T("配置模型与启用厂商…"),
-            FontSize = 10.5,
+            FontSize = AgentUi.MetaFont,
             Margin = new Thickness(10, 8, 6, 6),
             Foreground = ThemeLookup.Brush("TextDimBrush"),
             Cursor = new Cursor(StandardCursorType.Hand),
@@ -987,28 +943,19 @@ internal sealed partial class AgentPanel : UserControl
         var active = view.Id == _settings.ActiveProviderId && model == currentModel;
         var namePanel = new StackPanel { Orientation = Orientation.Horizontal };
         // 当前在用的那行打勾;勾位固定占宽,没勾的行文字也不左右跳。
+        var check = new AgentIcon("IconCheck", AgentUi.IconInline).WithBrush("AccentBrush");
+        check.IsVisible = active;
+        check.HorizontalAlignment = HorizontalAlignment.Left;
         namePanel.Children.Add(new Border
         {
-            Width = 14,
+            Width = AgentUi.IconInline,
             VerticalAlignment = VerticalAlignment.Center,
-            Child = new Path
-            {
-                Classes = { "glyph", "glyphFit" },
-                Width = 10,
-                Height = 10,
-                Fill = Brushes.Transparent,
-                Stroke = ThemeLookup.Brush("AccentBrush"),
-                StrokeThickness = 1.5,
-                Data = ThemeLookup.IconGeometry("IconCheck"),
-                IsVisible = active,
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
+            Child = check,
         });
         namePanel.Children.Add(new TextBlock
         {
             Text = model,
-            FontSize = 11,
+            FontSize = AgentUi.SecondaryFont,
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextBrush"),
         });
@@ -1016,18 +963,9 @@ internal sealed partial class AgentPanel : UserControl
         // 只展关键标记:支持视觉的给小眼睛,不支持就什么都不加。
         if (ModelCapabilities.SupportsVision(view.Id, model))
         {
-            var eye = new Path
-            {
-                Classes = { "glyph", "glyphFit" },
-                Width = 12,
-                Height = 12,
-                Margin = new Thickness(6, 0, 0, 0),
-                Fill = Brushes.Transparent,
-                Stroke = ThemeLookup.Brush("TextDimBrush"),
-                StrokeThickness = 1.2,
-                Data = ThemeLookup.IconGeometry("IconEye"),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
+            var eye = new AgentIcon("IconEye", AgentUi.IconInline).WithBrush("TextDimBrush");
+            eye.Margin = new Thickness(6, 0, 0, 0);
+            eye.IsHitTestVisible = true;
             ToolTip.SetTip(eye, Loc.T("视觉"));
             namePanel.Children.Add(eye);
         }
@@ -1038,14 +976,14 @@ internal sealed partial class AgentPanel : UserControl
         var edit = new Button
         {
             Classes = { "flat" },
-            Width = 24,
-            Height = 22,
+            Width = 26,
+            Height = 26,
             Padding = new Thickness(0),
             Margin = new Thickness(6, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
         };
-        edit.Content = BoundGlyph(edit, "IconEdit", 12, 1.25);
+        edit.Content = BoundGlyph(edit, "IconEdit", AgentUi.IconAction);
         BrightenOnHover(edit);
         ToolTip.SetTip(edit, Loc.T("模型参数"));
         AutomationProperties.SetName(edit, Loc.T("模型参数"));
