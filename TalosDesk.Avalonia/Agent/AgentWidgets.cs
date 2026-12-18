@@ -315,6 +315,16 @@ internal sealed class AgentThinkingCard
 }
 
 /// <summary>
+/// 流式增量的控件创建口径:累计内容里有非空白字符才建气泡/思考卡。
+/// 模型纯调工具前常发 "\n\n" 之类的空白增量,建了屏上就是空白圆角框/空壳。
+/// 纯函数,单独钉测试。
+/// </summary>
+internal static class LiveReplyGate
+{
+    public static bool ShouldCreate(string? accumulated) => !string.IsNullOrWhiteSpace(accumulated);
+}
+
+/// <summary>
 /// 一轮流式回答的界面状态:思考进灰色折叠块,正文进左侧气泡,边收边追加。
 /// 增量先入缓冲,50ms 批刷上屏 —— 长回答几千个碎片,逐片重排是 O(n²)。
 /// </summary>
@@ -344,11 +354,20 @@ internal sealed class AgentLiveReply
             _thinking.Append(delta.Thinking);
             if (_thinkCard is null)
             {
-                _thinkCard = new AgentThinkingCard("");
-                _panel.Dialog.Children.Add(_thinkCard.Root);
+                // 纯空白增量不建卡:模型只调工具前常发 "\n\n",建了屏上就多一个空壳。
+                if (LiveReplyGate.ShouldCreate(_thinking.ToString()))
+                {
+                    _thinkCard = new AgentThinkingCard("");
+                    _panel.Dialog.Children.Add(_thinkCard.Root);
+                    _pendingThink.Append(_thinking.ToString());
+                    EnsureFlush();
+                }
             }
-            _pendingThink.Append(delta.Thinking);
-            EnsureFlush();
+            else
+            {
+                _pendingThink.Append(delta.Thinking);
+                EnsureFlush();
+            }
         }
 
         if (!string.IsNullOrEmpty(delta.Text))
@@ -356,17 +375,26 @@ internal sealed class AgentLiveReply
             _text.Append(delta.Text);
             if (_bubble is null)
             {
-                _block = new TextBlock
+                // 纯空白正文(工具调用前的换行)不建气泡,等真有字再建;
+                // 否则流式阶段会在屏上留下空白圆角框(历史重画时本来就不画空白消息)。
+                if (LiveReplyGate.ShouldCreate(_text.ToString()))
                 {
-                    TextWrapping = TextWrapping.Wrap,
-                    FontSize = 10.5,
-                    LineHeight = 19,
-                    Foreground = ThemeLookup.Brush("TextBrush"),
-                };
-                _bubble = _panel.AddBubbleCore(_block, mine: false);
+                    _block = new TextBlock
+                    {
+                        TextWrapping = TextWrapping.Wrap,
+                        FontSize = 10.5,
+                        LineHeight = 19,
+                        Foreground = ThemeLookup.Brush("TextBrush"),
+                        Text = _text.ToString(),
+                    };
+                    _bubble = _panel.AddBubbleCore(_block, mine: false);
+                }
             }
-            _pendingText.Append(delta.Text);
-            EnsureFlush();
+            if (_bubble is not null)
+            {
+                _pendingText.Append(delta.Text);
+                EnsureFlush();
+            }
         }
     }
 
@@ -385,13 +413,16 @@ internal sealed class AgentLiveReply
             return;
         if (_pendingThink.Length > 0)
         {
-            _thinkCard!.Append(_pendingThink.ToString());
+            _thinkCard?.Append(_pendingThink.ToString());
             _pendingThink.Clear();
         }
         if (_pendingText.Length > 0)
         {
-            // 整段重赋要重排,但 50ms 一次远低于人眼可辨;换来的是不必碰 Inlines。
-            _block!.Text = _text.ToString();
+            if (_block is not null)
+            {
+                // 整段重赋要重排,但 50ms 一次远低于人眼可辨;换来的是不必碰 Inlines。
+                _block.Text = _text.ToString();
+            }
             _pendingText.Clear();
         }
         _panel.ScrollToEnd();

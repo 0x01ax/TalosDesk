@@ -1,4 +1,5 @@
 using System.Text.Json;
+using TalosDesk.Hosts;
 
 namespace TalosDesk.Agent;
 
@@ -16,7 +17,7 @@ public static class TerminalTools
           "properties": {
             "command": {
               "type": "string",
-              "description": "要在终端里执行的完整命令,单行"
+              "description": "要在终端里执行的完整命令,单行;需要 root 权限时直接写 sudo 命令,出现 sudo 密码提示会自动用该 SSH 会话保存的登录密码应答"
             },
             "session": {
               "type": "string",
@@ -84,7 +85,7 @@ public static class TerminalTools
     {
         new ToolSpec(
             "run_command",
-            "在指定终端会话(SSH/Telnet/串口/本机)里执行一条命令,返回命令发出后新增的输出(含回显);提示符重现或输出沉默即收尾。",
+            "在指定终端会话(SSH/Telnet/串口/本机)里执行一条命令,返回命令发出后新增的输出(含回显);提示符重现或输出沉默即收尾。需要 root 权限时直接写 sudo 命令,该 SSH 会话保存了登录密码时会在 sudo 密码提示处自动应答(密码不回显、不进上下文);不要自己猜密码或拼管道喂密码。",
             RunCommandSchema),
         new ToolSpec(
             "read_terminal",
@@ -106,13 +107,14 @@ public static class TerminalTools
         {
             using var doc = ParseArgs(call.Function.Arguments);
             var args = doc.RootElement;
+            var (pane, ssh) = ResolveTarget(args, context);
 
             return call.Function.Name switch
             {
-                "run_command" => await RunCommandAsync(args, ResolvePane(args, context), ct),
-                "read_terminal" => ReadTerminal(args, ResolvePane(args, context)),
+                "run_command" => await RunCommandAsync(args, pane, ssh, ct),
+                "read_terminal" => ReadTerminal(args, pane),
                 "list_sessions" => ListSessions(context),
-                "send_terminal_keys" => await SendKeysAsync(args, ResolvePane(args, context), ct),
+                "send_terminal_keys" => await SendKeysAsync(args, pane, ct),
                 _ => $"没有这个工具: {call.Function.Name}",
             };
         }
@@ -127,12 +129,20 @@ public static class TerminalTools
         }
     }
 
-    /// <summary>带 session 参数就按它找;没带或找不到时退回活动窗格。</summary>
-    private static IAgentTerminal? ResolvePane(JsonElement args, ToolContext context)
+    /// <summary>
+    /// 带 session 参数就按它找;没带或找不到时退回活动窗格。
+    /// 同时带出该窗格的 SSH 连接参数(含登录密码):run_command 遇 sudo 提示时用它应答,
+    /// 密码只在工具层内部用,不交给模型。
+    /// </summary>
+    private static (IAgentTerminal? Pane, SshOptions? Ssh) ResolveTarget(JsonElement args, ToolContext context)
     {
         var selector = args.TryGetProperty("session", out var s) ? s.GetString() : null;
-        var session = HostSessions.Resolve(context.Sessions(), selector);
-        return session?.Terminal ?? context.ActivePane();
+        var sessions = context.Sessions();
+        var session = HostSessions.Resolve(sessions, selector);
+        var pane = session?.Terminal ?? context.ActivePane();
+        var ssh = session?.Ssh
+            ?? (pane is null ? null : sessions.FirstOrDefault(x => ReferenceEquals(x.Terminal, pane))?.Ssh);
+        return (pane, ssh);
     }
 
     private static string ListSessions(ToolContext context)
@@ -151,7 +161,7 @@ public static class TerminalTools
         return string.Join("\r\n", lines);
     }
 
-    private static async Task<string> RunCommandAsync(JsonElement args, IAgentTerminal? pane, CancellationToken ct)
+    private static async Task<string> RunCommandAsync(JsonElement args, IAgentTerminal? pane, SshOptions? ssh, CancellationToken ct)
     {
         if (pane is null)
             return "当前没有可用的终端会话";
@@ -163,6 +173,9 @@ public static class TerminalTools
         var timeout = 20;
         if (args.TryGetProperty("timeout_seconds", out var t) && t.TryGetInt32(out var seconds))
             timeout = Math.Clamp(seconds, 3, 120);
+
+        var sudoPassword = ssh?.Password ?? "";
+        var sudoAnswered = false;
 
         // 增量采集:只收命令发出后新增的明文输出,长输出不丢头部;
         // 收尾靠提示符重现(TUI 等无提示符场景用沉默兜底),不再死等固定起步时长。
@@ -180,6 +193,16 @@ public static class TerminalTools
             while (DateTime.UtcNow < deadline)
             {
                 await Task.Delay(80, ct);
+
+                // sudo 在终端等密码:用该 SSH 会话保存的登录密码应答一次。
+                // 密码只写进终端、不进返回值;只答一次,密码不对时不反复试错。
+                if (!sudoAnswered && sudoPassword.Length > 0 && LooksLikeSudoPrompt(output.Snapshot()))
+                {
+                    pane.Send(sudoPassword + "\r");
+                    sudoAnswered = true;
+                    continue;
+                }
+
                 var quiet = DateTime.UtcNow - pane.LastOutputUtc > TimeSpan.FromMilliseconds(800);
                 if (output.HasText && (output.PromptReturned(promptLine, sigil) || quiet))
                     break;
@@ -197,7 +220,51 @@ public static class TerminalTools
         // 钩子没收到东西(备用屏 TUI 等)退回屏幕快照。
         if (text.Length == 0)
             text = pane.ScreenText(30);
+
+        var waitingSudo = LooksLikeSudoPrompt(text);
+
+        // 终端若把输入回显到输出里,替换掉再返回:密码不能进模型上下文与聊天存档。
+        if (sudoAnswered && sudoPassword.Length > 0)
+            text = text.Replace(sudoPassword, "***");
+
+        if (waitingSudo)
+        {
+            // 停在密码提示上:说清楚为什么,别让模型去猜密码或拼管道喂密码。
+            var why = sudoAnswered
+                ? "已用该会话保存的登录密码应答过 sudo 但仍停在提示,登录密码可能不是 sudo 密码"
+                : "该会话没有保存登录密码,无法自动应答";
+            text += $"\r\n(sudo 在等密码:{why})";
+        }
+
         return string.IsNullOrWhiteSpace(text) ? "(没有输出)" : text;
+    }
+
+    /// <summary>
+    /// 屏幕末尾是不是停在 sudo 的密码提示上(«[sudo] password for test:» / «[sudo] test 的密码：»)。
+    /// 只看最后一行,且要求明确带 sudo 字样或中文「的密码」,避免把 ssh 等其他 Password 提示误当成 sudo。
+    /// 纯函数,单独钉测试。
+    /// </summary>
+    internal static bool LooksLikeSudoPrompt(string? screen)
+    {
+        if (string.IsNullOrEmpty(screen))
+            return false;
+
+        var end = screen!.TrimEnd();
+        var start = end.LastIndexOfAny(new[] { '\n', '\r' });
+        var line = (start >= 0 ? end[(start + 1)..] : end).Trim();
+        if (line.Length == 0 || line.Length > 200)
+            return false;
+        if (line[^1] is not (':' or '：'))
+            return false;
+
+        var body = line[..^1].TrimEnd();
+        if (body.Length == 0)
+            return false;
+
+        return body.StartsWith("[sudo]", StringComparison.OrdinalIgnoreCase)
+            || body.StartsWith("password for ", StringComparison.OrdinalIgnoreCase)
+            || body.EndsWith("的密码", StringComparison.Ordinal)
+            || body.EndsWith("的密碼", StringComparison.Ordinal);
     }
 
     private static string ReadTerminal(JsonElement args, IAgentTerminal? pane)
