@@ -1,0 +1,242 @@
+﻿# 经 GitHub REST API 把本地 HEAD 同步到 github main,并建 vX.Y.Z 发行版、上传两件套。
+#
+# 用法: .\tools\gh-sync.ps1 -Version 1.1.76 [-NotesFile artifacts\release-1.1.76.md] [-BaseCommit <sha>] [-Parallel 6]
+# 前置: 本地已提交、Gitee 已推送、artifacts\TalosDesk-<v>-{setup.exe,win-x64.zip} 与 release-<v>.md 已就绪。
+#
+# 为什么走 REST API: github.com:443 被重置时 git push 不可达,而 api.github.com / uploads.github.com 可用。
+# GitHub 上早先的提交是 API 生成的孪生提交(同 tree 不同 hash),所以基线校验比对 tree 而不是 commit sha,
+# 新 commit 的父取远端 main 当前 sha。将来能直连时 git fetch github 对齐即可。
+#
+# 提速点: 建 blob 与上传两件套都并发跑(默认 6 路),不再一个文件等一个 RTT;
+# 临时 body/工作文件集中在 artifacts\_gh-sync-<v>,结束即清。
+param(
+    [Parameter(Mandatory)][string]$Version,
+    [string]$Owner = '0x01ax',
+    [string]$Repo = 'TalosDesk',
+    [string]$NotesFile = '',
+    [string]$BaseCommit = '',
+    [int]$Parallel = 6
+)
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+if ($Version -notmatch '^\d{1,2}\.\d{1,2}\.\d{1,2}$') { throw "版本号格式不对: '$Version'" }
+
+$root = Split-Path -Parent $PSScriptRoot
+$artifacts = Join-Path $root 'artifacts'
+if (-not $NotesFile) { $NotesFile = Join-Path $artifacts "release-$Version.md" }
+
+$assets = @(
+    (Join-Path $artifacts "TalosDesk-$Version-setup.exe"),
+    (Join-Path $artifacts "TalosDesk-$Version-win-x64.zip")
+)
+foreach ($path in $assets) {
+    if (-not (Test-Path $path)) { throw "缺少发布产物: $path(先跑 tools\build.ps1 -Setup -Version $Version)" }
+}
+if (-not (Test-Path $NotesFile)) { throw "缺少发行说明: $NotesFile" }
+
+$LocalCommit = (git -C $root rev-parse HEAD).Trim()
+if (-not $BaseCommit) { $BaseCommit = (git -C $root rev-parse HEAD~1).Trim() }
+$LocalTree = (git -C $root rev-parse 'HEAD^{tree}').Trim()
+Write-Host "version=$Version local=$LocalCommit base=$BaseCommit tree=$LocalTree"
+
+$env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
+$gh = "protocol=https`nhost=github.com`n`n" | git credential fill 2>$null
+$token = ((($gh | Where-Object { $_ -like 'password=*' }) -replace '^password=','') + '').Trim()
+if ($token.Length -lt 20) { throw 'GitHub 凭据缺失' }
+$headers = @{
+    Authorization          = "Bearer $token"
+    Accept                 = 'application/vnd.github+json'
+    'User-Agent'           = 'talosdesk-release-script'
+    'X-GitHub-Api-Version' = '2022-11-28'
+}
+$api = "https://api.github.com/repos/$Owner/$Repo"
+
+$work = Join-Path $artifacts "_gh-sync-$Version"
+if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+New-Item -ItemType Directory -Path $work | Out-Null
+
+# NOTE: PowerShell 5.1 Invoke-RestMethod 以 byte[] 发大 Body 会被 GitHub 拒 400(如 ~90KB base64 的 blob),
+# 所有带 Body 的请求统一写无 BOM UTF-8 文件后走 curl.exe --data-binary;GET 仍用 Invoke-RestMethod。
+function Invoke-Gh([string]$Method, [string]$Url, $BodyObj) {
+    if ($null -eq $BodyObj) {
+        return Invoke-RestMethod -Method $Method -Uri $Url -Headers $headers
+    }
+    $json = $BodyObj | ConvertTo-Json -Depth 10 -Compress
+    $tmp = Join-Path $work '_body.json'
+    [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+    $cargs = @('-sS', '--max-time', '300', '-X', $Method, $Url,
+        '-H', "Authorization: Bearer $token",
+        '-H', 'Accept: application/vnd.github+json',
+        '-H', 'User-Agent: talosdesk-release-script',
+        '-H', 'X-GitHub-Api-Version: 2022-11-28',
+        '-H', 'Content-Type: application/json',
+        '--data-binary', "@$tmp")
+    $resp = & curl.exe @cargs 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "curl failed $Method $Url : $($resp.Substring(0, [Math]::Min(300, $resp.Length)))" }
+    try { return $resp | ConvertFrom-Json } catch { throw "bad json from $Method $Url : $($resp.Substring(0, [Math]::Min(300, $resp.Length)))" }
+}
+
+# 并发 curl 的公共脚本块:在 runspace 池里执行,主线程只负责收集结果。
+$curlScript = {
+    param($token, $url, $bodyFile, $contentType)
+    $cargs = @('-sS', '--max-time', '1800', '-X', 'POST', $url,
+        '-H', "Authorization: Bearer $token",
+        '-H', 'Accept: application/vnd.github+json',
+        '-H', 'User-Agent: talosdesk-release-script',
+        '-H', 'X-GitHub-Api-Version: 2022-11-28',
+        '-H', "Content-Type: $contentType",
+        '--data-binary', "@$bodyFile")
+    $resp = & curl.exe @cargs 2>&1 | Out-String
+    return @{ Code = $LASTEXITCODE; Body = $resp }
+}
+
+# core.autocrlf=true: 必须取 git 对象库原字节,工作区 CRLF 内容会让 blob/tree sha 对不上。
+function Get-GitBlobBytes([string]$blobSha) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = 'git'
+    $psi.Arguments = "-C `"$root`" cat-file blob $blobSha"
+    $psi.RedirectStandardOutput = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $proc = [Diagnostics.Process]::Start($psi)
+    $ms = New-Object IO.MemoryStream
+    $proc.StandardOutput.BaseStream.CopyTo($ms)
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) { throw "git cat-file 失败: $blobSha" }
+    return $ms.ToArray()
+}
+
+$pool = [runspacefactory]::CreateRunspacePool(1, [Math]::Max(1, $Parallel))
+$pool.Open()
+try {
+    # 1) 远端 main 现状:基线校验比 tree(远端可能已是孪生提交)
+    $ref = Invoke-Gh 'GET' "$api/git/ref/heads/main"
+    $remoteSha = $ref.object.sha
+    $baseTreeLocal = (git -C $root rev-parse "$BaseCommit^{tree}").Trim()
+    if ($remoteSha -ne $BaseCommit) {
+        $rc = Invoke-Gh 'GET' "$api/git/commits/$remoteSha"
+        if ($rc.tree.sha -ne $baseTreeLocal) {
+            throw "远端 main($remoteSha) 的 tree($($rc.tree.sha)) 与本地基线 tree($baseTreeLocal) 不一致"
+        }
+        Write-Host "gh main=$remoteSha 是本地基线 $BaseCommit 的孪生提交(tree 一致)"
+    } else {
+        Write-Host "gh main=$remoteSha 与本地基线一致"
+    }
+
+    # 2) 并发建 blob
+    $files = @((git -C $root diff --name-only $BaseCommit $LocalCommit) -split "`r?`n" | Where-Object { $_ })
+    if ($files.Count -eq 0) { throw "本地提交相对基线没有改动文件" }
+
+    $blobJobs = @()
+    for ($i = 0; $i -lt $files.Count; $i++) {
+        $f = $files[$i]
+        $localBlobSha = (git -C $root rev-parse "${LocalCommit}:$f").Trim()
+        $mode = (((git -C $root ls-tree $LocalCommit -- $f) -split '\s+')[0]).Trim()
+        $bytes = Get-GitBlobBytes $localBlobSha
+        $json = @{ content = [Convert]::ToBase64String($bytes); encoding = 'base64' } | ConvertTo-Json -Compress
+        $bodyFile = Join-Path $work "blob-$i.json"
+        [IO.File]::WriteAllText($bodyFile, $json, (New-Object Text.UTF8Encoding($false)))
+        $ps = [powershell]::Create()
+        $ps.RunspacePool = $pool
+        [void]$ps.AddScript($curlScript.ToString()).
+            AddArgument($token).
+            AddArgument("$api/git/blobs").
+            AddArgument($bodyFile).
+            AddArgument('application/json')
+        $blobJobs += @{ File = $f; Sha = $localBlobSha; Mode = $mode; PS = $ps; Handle = $ps.BeginInvoke() }
+    }
+
+    $treeEntries = @()
+    foreach ($job in $blobJobs) {
+        try {
+            $res = $job.PS.EndInvoke($job.Handle)[0]
+        } finally {
+            $job.PS.Dispose()
+        }
+        if ($res.Code -ne 0) { throw "建 blob 失败($($job.File)): $($res.Body.Substring(0, [Math]::Min(300, $res.Body.Length)))" }
+        $blob = $res.Body | ConvertFrom-Json
+        if ($blob.sha -ne $job.Sha) { throw "blob $($job.File) 不一致: api=$($blob.sha) local=$($job.Sha)" }
+        $treeEntries += @{ path = $job.File; mode = $job.Mode; type = 'blob'; sha = $blob.sha }
+        Write-Host "blob $($job.File) -> $($blob.sha)"
+    }
+
+    # 3) 建 tree(以基线 tree 为底),sha 必须与本地 HEAD tree 一致
+    $newTree = Invoke-Gh 'POST' "$api/git/trees" @{ base_tree = $baseTreeLocal; tree = $treeEntries }
+    Write-Host "newTree=$($newTree.sha) (local=$LocalTree)"
+    if ($newTree.sha -ne $LocalTree) { throw "新 tree($($newTree.sha)) 与本地 tree($LocalTree) 不一致" }
+
+    # 4) 建 commit(父为远端 main 当前提交,message 取本地提交全文)
+    # git log 多行输出须用 Out-String 收成一个字符串,否则 ConvertTo-Json 会把 message 变成数组,API 报 422。
+    $msg = ((git -C $root log -1 --format=%B $LocalCommit | Out-String) -replace "`r`n", "`n")
+    $msg = $msg.TrimEnd() + "`n"
+    $newCommit = Invoke-Gh 'POST' "$api/git/commits" @{ message = $msg; tree = $newTree.sha; parents = @($remoteSha) }
+    Write-Host "newCommit=$($newCommit.sha)"
+
+    # 5) 更新 main
+    $upd = Invoke-Gh 'PATCH' "$api/git/refs/heads/main" @{ sha = $newCommit.sha; force = $false }
+    Write-Host "main -> $($upd.object.sha)"
+    if ($upd.object.sha -ne $newCommit.sha) { throw 'main 更新后 sha 不符' }
+
+    # 6) 建发行版(幂等:已存在就复用)
+    $rel = $null
+    try { $rel = Invoke-Gh 'GET' "$api/releases/tags/v$Version" } catch { }
+    if ($null -eq $rel) {
+        $body = [IO.File]::ReadAllText($NotesFile, [Text.Encoding]::UTF8)
+        $body = $body -replace "`r`n", "`n"
+        $rel = Invoke-Gh 'POST' "$api/releases" @{
+            tag_name         = "v$Version"
+            target_commitish = $newCommit.sha
+            name             = "v$Version"
+            body             = $body
+            draft            = $false
+            prerelease       = $false
+        }
+    }
+    Write-Host "release id=$($rel.id) url=$($rel.html_url)"
+
+    # 7) 并发上传两件套(已有同名跳过;--data-binary 对 50MB 级文件有效)
+    $uploadBase = "https://uploads.github.com/repos/$Owner/$Repo/releases/$($rel.id)/assets"
+    $existing = @()
+    try { $existing = @((Invoke-Gh 'GET' "$api/releases/$($rel.id)/assets") | ForEach-Object { $_.name }) } catch { }
+    $uploadJobs = @()
+    foreach ($path in $assets) {
+        $assetName = [IO.Path]::GetFileName($path)
+        if ($existing -contains $assetName) { Write-Host "skip existing $assetName"; continue }
+        $size = (Get-Item $path).Length
+        $ps = [powershell]::Create()
+        $ps.RunspacePool = $pool
+        [void]$ps.AddScript($curlScript.ToString()).
+            AddArgument($token).
+            AddArgument("$uploadBase`?name=$assetName").
+            AddArgument($path).
+            AddArgument('application/octet-stream')
+        $uploadJobs += @{ Name = $assetName; Size = $size; PS = $ps; Handle = $ps.BeginInvoke() }
+    }
+    foreach ($job in $uploadJobs) {
+        try {
+            $res = $job.PS.EndInvoke($job.Handle)[0]
+        } finally {
+            $job.PS.Dispose()
+        }
+        if ($res.Code -ne 0) { throw "上传 $($job.Name) 失败: $($res.Body.Substring(0, [Math]::Min(300, $res.Body.Length)))" }
+        if ($res.Body -notmatch '"state"\s*:\s*"uploaded"') {
+            throw "上传 $($job.Name) 失败: $($res.Body.Substring(0, [Math]::Min(300, $res.Body.Length)))"
+        }
+        Write-Host "uploaded $($job.Name) ($([Math]::Round($job.Size / 1MB, 1)) MB)"
+    }
+
+    # 8) 复核:资产大小与本地一致、main 指向新提交
+    $rel2 = Invoke-Gh 'GET' "$api/releases/tags/v$Version"
+    foreach ($a in $rel2.assets) {
+        $localPath = Join-Path $artifacts $a.name
+        $localSize = if (Test-Path $localPath) { (Get-Item $localPath).Length } else { -1 }
+        Write-Host "asset $($a.name) state=$($a.state) size=$($a.size) local=$localSize match=$($a.size -eq $localSize)"
+    }
+    $ref2 = Invoke-Gh 'GET' "$api/git/ref/heads/main"
+    Write-Host "DONE main=$($ref2.object.sha) release=$($rel2.html_url)"
+} finally {
+    $pool.Close()
+    $pool.Dispose()
+    if (Test-Path $work) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
+}

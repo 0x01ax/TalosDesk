@@ -41,7 +41,6 @@ if ($Setup -and $parsedVersion -le $parsedLast) {
     throw "版本号 $Version 不大于上次打包的 $lastVersion(tools/VERSION.txt 记录)。递增后重打: .\tools\build.ps1 -Setup -Version <新版本>"
 }
 $artifacts = Join-Path $desk 'artifacts'
-$publish = Join-Path $artifacts 'publish'
 $name = "TalosDesk-$Version-win-x64"
 $out = Join-Path $artifacts $name
 $zip = Join-Path $artifacts "$name.zip"
@@ -62,7 +61,8 @@ Write-Host "== 测试门禁" -ForegroundColor Cyan
 if ($LASTEXITCODE -ne 0) { throw "dotnet test 失败(见上方输出),打包中止" }
 
 Write-Host "== 发布 $Version" -ForegroundColor Cyan
-if (Test-Path $publish) { Remove-Item $publish -Recurse -Force }
+# 直接发布到最终目录,不再经 artifacts\publish 中转再整目录拷一份(省一遍 50MB+ 复制)。
+if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 
 # -p:Version 把版本号烙进程序集:状态栏显示、exe 属性、安装包写的 version.txt 才对得上。
 # IncludeSourceRevisionInInformationalVersion=false 去掉 informational version 的 +commit 后缀。
@@ -83,16 +83,13 @@ $verArgs = @(
 if ($SingleFile) {
     & dotnet publish $appProject -c Release -r win-x64 --self-contained true `
         -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true `
-        -p:IncludeNativeLibrariesForSelfExtract=true @verArgs -o $publish --nologo
+        -p:IncludeNativeLibrariesForSelfExtract=true @verArgs -o $out --nologo
 } else {
-    & dotnet publish $appProject -c Release -r win-x64 --self-contained true @verArgs -o $publish --nologo
+    & dotnet publish $appProject -c Release -r win-x64 --self-contained true @verArgs -o $out --nologo
 }
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败,退出码 $LASTEXITCODE" }
 
 Write-Host "== 组装 $name" -ForegroundColor Cyan
-if (Test-Path $out) { Remove-Item $out -Recurse -Force }
-New-Item -ItemType Directory -Path $out | Out-Null
-Copy-Item (Join-Path $publish '*') $out -Force
 # 安装包/免安装目录都不需要调试符号:SkiaSharp / HarfBuzzSharp 原生库自带的 pdb 单个就几十 MB。
 Get-ChildItem $out -Filter '*.pdb' -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
 
@@ -105,14 +102,19 @@ if ($NoZip) {
 } else {
     Write-Host "== 压缩 $name.zip" -ForegroundColor Cyan
     if (Test-Path $zip) { Remove-Item $zip -Force }
-    Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip -CompressionLevel Optimal
+    # 用 .NET 原生 ZipFile 直接压目录:比 Compress-Archive 逐项过管道的 cmdlet 快一截。
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($out, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
 
     $size = (Get-ChildItem $zip).Length / 1MB
     Write-Host ("完成: {0} ({1:N1} MB)" -f $zip, $size) -ForegroundColor Green
 }
 
 if ($Setup) {
-    & (Join-Path $PSScriptRoot 'make-setup.ps1') -Version $Version -SourceDir $out -ExeName $exeName
+    # 有 zip 就交给安装器复用,不再把整份载荷重压第二遍。
+    $setupArgs = @{ Version = $Version; SourceDir = $out; ExeName = $exeName }
+    if (-not $NoZip) { $setupArgs['ZipPath'] = $zip }
+    & (Join-Path $PSScriptRoot 'make-setup.ps1') @setupArgs
     Set-Content -Path $versionFile -Value $Version -Encoding ascii
     Write-Host "== tools/VERSION.txt 已记为 $Version(随本次发布一起提交)" -ForegroundColor DarkGray
 }

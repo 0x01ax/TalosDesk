@@ -159,8 +159,9 @@ internal sealed partial class AgentPanel : UserControl
     private ComboBox _approvalCombo = null!;
     private TextBlock _modelPickLabel = null!;
     private Button _modelPickButton = null!;
-    private StackPanel _thinkingBar = null!;
-    private readonly Dictionary<string, Button> _thinkingButtons = new(StringComparer.Ordinal);
+    private Grid _modelPickBar = null!;
+    private Border _modelPickParamsHost = null!;
+    private StackPanel _modelPickParams = null!;
     private TextBlock _usageLabel = null!;
     private Button _usageButton = null!;
     private Button _actionButton = null!;
@@ -549,7 +550,6 @@ internal sealed partial class AgentPanel : UserControl
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         // 顶部:任务待办条 + 变更文件条(均可折叠) + 排队清单 + 附件条。
         var top = new StackPanel();
@@ -581,50 +581,6 @@ internal sealed partial class AgentPanel : UserControl
         Grid.SetRow(_input, 1);
         grid.Children.Add(_input);
 
-        // 思考强度行:夹在输入区与底栏之间,不挤底栏;模型不支持思考或没配齐时整行隐藏。
-        _thinkingBar = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Margin = new Thickness(0, 5, 0, 0),
-            Spacing = 2,
-            IsVisible = false,
-        };
-        _thinkingButtons.Clear();
-        _thinkingBar.Children.Add(new TextBlock
-        {
-            Text = Loc.T("思考"),
-            FontSize = AgentUi.SmallFont,
-            VerticalAlignment = VerticalAlignment.Center,
-            Foreground = ThemeLookup.Brush("TextFaintBrush"),
-            Margin = new Thickness(2, 0, 4, 0),
-        });
-        foreach (var (tag, text) in new[]
-        {
-            ("auto", Loc.T("自动")),
-            ("low", Loc.T("低")),
-            ("medium", Loc.T("中")),
-            ("high", Loc.T("高")),
-            ("extreme", Loc.T("极致")),
-        })
-        {
-            var level = tag;
-            var item = new Button
-            {
-                Classes = { "flat" },
-                Content = text,
-                Tag = tag,
-                FontSize = AgentUi.SmallFont,
-                Padding = new Thickness(6, 2),
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = ThemeLookup.Brush("TextFaintBrush"),
-            };
-            item.Click += (_, _) => OnPickThinkingLevel(level);
-            _thinkingButtons[tag] = item;
-            _thinkingBar.Children.Add(item);
-        }
-        Grid.SetRow(_thinkingBar, 2);
-        grid.Children.Add(_thinkingBar);
-
         var bar = new Grid { Margin = new Thickness(0, 4, 0, 0) };
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -648,7 +604,8 @@ internal sealed partial class AgentPanel : UserControl
         _approvalCombo.SelectionChanged += OnApprovalChanged;
         bar.Children.Add(_approvalCombo);
 
-        // 底栏中:模型选择器占满剩余宽度,名字过长时省略,窄面板不挤出底栏。
+        // 底栏中:模型选择器宽度随模型名自适应(对齐 Qoder),箭头紧跟名字之后;
+        // 名字过长时按剩余列宽截断,窄面板不挤出底栏。
         _modelPickLabel = new TextBlock
         {
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -657,11 +614,13 @@ internal sealed partial class AgentPanel : UserControl
         };
         var pickChevron = new AgentIcon("IconChevronDown", AgentUi.IconSmall).WithBrush("TextFaintBrush");
         pickChevron.Margin = new Thickness(4, 0, 0, 0);
-        var pickContent = new Grid();
-        pickContent.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        pickContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        pickChevron.VerticalAlignment = VerticalAlignment.Center;
+        var pickContent = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         pickContent.Children.Add(_modelPickLabel);
-        Grid.SetColumn(pickChevron, 1);
         pickContent.Children.Add(pickChevron);
         _modelPickButton = new Button
         {
@@ -670,14 +629,15 @@ internal sealed partial class AgentPanel : UserControl
             FontSize = AgentUi.MetaFont,
             Padding = new Thickness(6, 4),
             VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            HorizontalAlignment = HorizontalAlignment.Left,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
             Content = pickContent,
         };
         _modelPickButton.Click += (_, _) => OnOpenModelPick();
         Grid.SetColumn(_modelPickButton, 1);
         bar.Children.Add(_modelPickButton);
+        _modelPickBar = bar;
+        bar.SizeChanged += (_, _) => UpdateModelPickLabelWidth();
 
         // 底栏右:用量芯片 + 附件 + 优化提示词 + 形态随状态变的动作键。
         _barRightHost = new StackPanel
@@ -727,7 +687,7 @@ internal sealed partial class AgentPanel : UserControl
         _barRightHost.Children.Add(_actionButton);
         bar.Children.Add(_barRightHost);
 
-        Grid.SetRow(bar, 3);
+        Grid.SetRow(bar, 2);
         grid.Children.Add(bar);
 
         _inputBox.Child = grid;
@@ -838,10 +798,33 @@ internal sealed partial class AgentPanel : UserControl
         };
 
         // 搜索框钉在弹层顶部,列表在下面滚动;厂商多时靠搜索和折叠找。
-        var pickHost = new DockPanel();
+        var pickHost = new DockPanel { MinWidth = 320 };
         DockPanel.SetDock(_modelPickSearch, Dock.Top);
         pickHost.Children.Add(_modelPickSearch);
         pickHost.Children.Add(pickScroll);
+
+        // 左栏:对齐 Qoder,选模型时顺手调上下文窗口与思考模式;当前模型没配齐就收起。
+        _modelPickParams = new StackPanel { Margin = new Thickness(12, 8, 10, 8) };
+        _modelPickParamsHost = new Border
+        {
+            Width = 184,
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            BorderThickness = new Thickness(0, 0, 1, 0),
+            IsVisible = false,
+            Child = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                MaxHeight = 396,
+                Content = _modelPickParams,
+            },
+        };
+        var popupGrid = new Grid();
+        popupGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        popupGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        popupGrid.Children.Add(_modelPickParamsHost);
+        Grid.SetColumn(pickHost, 1);
+        popupGrid.Children.Add(pickHost);
 
         _modelPickPopup = new Popup
         {
@@ -853,7 +836,7 @@ internal sealed partial class AgentPanel : UserControl
                 CornerRadius = new CornerRadius(10),
                 MinWidth = 320,
                 MaxHeight = 420,
-                Child = pickHost,
+                Child = popupGrid,
             },
             PlacementTarget = _inputBox,
             Placement = PlacementMode.Top,
@@ -896,6 +879,18 @@ internal sealed partial class AgentPanel : UserControl
 
     // ---- 模型选择器 ----
 
+    /// <summary>
+    /// 模型芯片按剩余列宽给模型名封顶:名字短就紧凑(箭头紧跟),名字长就省略号,不压右侧按钮。
+    /// </summary>
+    private void UpdateModelPickLabelWidth()
+    {
+        if (_modelPickLabel is null || _modelPickBar is null)
+            return;
+        var col = _modelPickBar.ColumnDefinitions[1].ActualWidth;
+        // 扣除按钮左右 margin(8)、左右 padding(12)、箭头(10) 与箭头左间距(4)。
+        _modelPickLabel.MaxWidth = Math.Max(0, col - 8 - 12 - AgentUi.IconSmall - 4);
+    }
+
     /// <summary>左下芯片标签:只显当前模型名(厂商在弹层里分段看);没启用/没配齐就提示去选。</summary>
     private void RefreshModelPickLabel()
     {
@@ -904,45 +899,216 @@ internal sealed partial class AgentPanel : UserControl
         var label = configured ? ep.Model : Loc.T("选择模型");
         _modelPickLabel.Text = label;
         ToolTip.SetTip(_modelPickButton, label);
+        UpdateModelPickLabelWidth();
         RefreshUsageLabel();
-        SyncThinkingBar();
+        RefreshModelPickParams();
     }
 
     /// <summary>
-    /// 刷新思考强度行:当前模型支持思考且配齐时才显示;显式关掉思考时整行禁用但保留选择。
+    /// 刷新模型弹层左侧参数栏:上下文窗口快捷档与思考模式(开关 + 档位),对齐 Qoder 的
+    /// 「选模型时顺手调参数」。当前模型没配齐时整栏收起,弹层只剩右侧模型列表。
     /// </summary>
-    private void SyncThinkingBar()
+    private void RefreshModelPickParams()
     {
-        if (_thinkingBar is null || _thinkingButtons.Count == 0)
+        if (_modelPickParams is null || _modelPickParamsHost is null)
             return;
-
+        _modelPickParams.Children.Clear();
         var providerId = _settings.ActiveProviderId;
         var p = _settings.ProviderOf(providerId);
         var ep = _settings.ActiveEndpoint();
-        var supported = p.Enabled && ep.IsConfigured
-            && ModelCapabilities.SupportsThinking(providerId, p.FormatEnum, p.Model);
-        _thinkingBar.IsVisible = supported;
-        if (!supported)
+        var configured = p.Enabled && ep.IsConfigured;
+        _modelPickParamsHost.IsVisible = configured;
+        if (!configured)
             return;
 
-        var current = ThinkingWire.NormalizeLevel(p.ThinkingLevel);
-        foreach (var (tag, button) in _thinkingButtons)
+        // 上下文窗口:内置默认带「默认」角标,另给 200K / 400K / 1M 快捷档;用户自定的值也保留。
+        _modelPickParams.Children.Add(ParamSectionTitle(Loc.T("上下文窗口")));
+        var key = Settings.ModelKey(providerId, p.Model);
+        _settings.ModelParams.TryGetValue(key, out var saved);
+        var defaultCtx = ModelInfo.KnownContextWindow(providerId, p.Model) ?? Settings.DefaultContextWindow;
+        var effectiveCtx = saved?.ContextWindow ?? defaultCtx;
+        var presetValues = new SortedSet<int> { defaultCtx, 200_000, 400_000, 1_000_000 };
+        if (saved?.ContextWindow is int customCtx && customCtx > 0)
+            presetValues.Add(customCtx);
+        foreach (var value in presetValues)
         {
-            var active = tag == current;
-            button.IsEnabled = ep.ThinkingEnabled;
-            button.FontWeight = active ? FontWeight.SemiBold : FontWeight.Normal;
-            button.Foreground = ThemeLookup.Brush(active ? "AccentBrush" : "TextFaintBrush");
-            button.Background = active ? ThemeLookup.Brush("AccentFillBrush") : Brushes.Transparent;
+            var isDefault = value == defaultCtx;
+            _modelPickParams.Children.Add(ParamOption(
+                FormatContextWindow(value),
+                isDefault ? Loc.T("默认") : null,
+                active: value == effectiveCtx,
+                enabled: true,
+                () => OnPickContextWindow(isDefault ? null : value)));
+        }
+
+        if (!ModelCapabilities.SupportsThinking(providerId, p.FormatEnum, p.Model))
+            return;
+
+        // 思考模式:总开关 + 五档强度;关掉时档位置灰但保留选择。
+        var thinkingHeader = new Grid { Margin = new Thickness(0, 14, 0, 4) };
+        thinkingHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        thinkingHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        thinkingHeader.Children.Add(new TextBlock
+        {
+            Text = Loc.T("思考模式"),
+            FontSize = AgentUi.SmallFont,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+            Margin = new Thickness(2, 0, 0, 0),
+        });
+        var toggle = BuildThinkingToggle(ep.ThinkingEnabled);
+        Grid.SetColumn(toggle, 1);
+        thinkingHeader.Children.Add(toggle);
+        _modelPickParams.Children.Add(thinkingHeader);
+
+        var level = ThinkingWire.NormalizeLevel(p.ThinkingLevel);
+        foreach (var (tag, text) in new[]
+        {
+            ("auto", Loc.T("自动")),
+            ("low", Loc.T("低")),
+            ("medium", Loc.T("中")),
+            ("high", Loc.T("高")),
+            ("extreme", Loc.T("极致")),
+        })
+        {
+            var choice = tag;
+            _modelPickParams.Children.Add(ParamOption(
+                text,
+                tag == "auto" ? Loc.T("默认") : null,
+                active: tag == level,
+                enabled: ep.ThinkingEnabled,
+                () => OnPickThinkingLevel(choice)));
         }
     }
 
-    /// <summary>学到新的思考字段能力:落盘并把思考行可见性对齐(字段全被拒时整行收起)。</summary>
+    private static TextBlock ParamSectionTitle(string text) => new()
+    {
+        Text = text,
+        FontSize = AgentUi.SmallFont,
+        Foreground = ThemeLookup.Brush("TextFaintBrush"),
+        Margin = new Thickness(2, 0, 0, 4),
+    };
+
+    private static Button ParamOption(string text, string? suffix, bool active, bool enabled, Action onClick)
+    {
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.Children.Add(new TextBlock
+        {
+            Text = text,
+            FontSize = AgentUi.MetaFont,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeLookup.Brush(active ? "AccentBrush" : "TextDimBrush"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        if (!string.IsNullOrEmpty(suffix))
+        {
+            var hint = new TextBlock
+            {
+                Text = suffix,
+                FontSize = AgentUi.SmallFont,
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = ThemeLookup.Brush("TextFaintBrush"),
+                Margin = new Thickness(6, 0, 0, 0),
+            };
+            Grid.SetColumn(hint, 1);
+            row.Children.Add(hint);
+        }
+
+        var button = new Button
+        {
+            Classes = { "flat" },
+            Content = row,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(7, 3),
+            Margin = new Thickness(0, 1),
+            IsEnabled = enabled,
+            Opacity = enabled ? 1 : 0.45,
+            Background = active ? ThemeLookup.Brush("AccentFillBrush") : Brushes.Transparent,
+        };
+        button.Click += (_, _) => onClick();
+        return button;
+    }
+
+    private Control BuildThinkingToggle(bool on)
+    {
+        var track = new Border
+        {
+            Width = 26,
+            Height = 15,
+            CornerRadius = new CornerRadius(7.5),
+            Background = ThemeLookup.Brush(on ? "AccentBrush" : "Surface2Brush"),
+            BorderBrush = ThemeLookup.Brush(on ? "AccentBrush" : "LineStrongBrush"),
+            BorderThickness = new Thickness(1),
+            Child = new Border
+            {
+                Width = 11,
+                Height = 11,
+                CornerRadius = new CornerRadius(5.5),
+                Background = ThemeLookup.Brush(on ? "OnAccentBrush" : "TextFaintBrush"),
+                HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(1),
+            },
+        };
+        var hit = new Border
+        {
+            Background = Brushes.Transparent,
+            Padding = new Thickness(4, 2),
+            Cursor = new Cursor(StandardCursorType.Hand),
+            Child = track,
+        };
+        ToolTip.SetTip(hit, Loc.T("启用思考"));
+        hit.PointerReleased += (_, e) =>
+        {
+            if (e.InitialPressMouseButton == MouseButton.Left)
+                OnToggleThinking();
+        };
+        return hit;
+    }
+
+    private static string FormatContextWindow(int tokens)
+    {
+        if (tokens >= 1_000_000 && tokens % 1_000_000 == 0)
+            return $"{tokens / 1_000_000}M";
+        if (tokens >= 1000 && tokens % 1000 == 0)
+            return $"{tokens / 1000}K";
+        return tokens.ToString("N0");
+    }
+
+    private void OnPickContextWindow(int? overrideValue)
+    {
+        var providerId = _settings.ActiveProviderId;
+        var p = _settings.ProviderOf(providerId);
+        if (!p.Enabled || !_settings.ActiveEndpoint().IsConfigured)
+            return;
+        var key = Settings.ModelKey(providerId, p.Model);
+        _settings.ModelParams.TryGetValue(key, out var saved);
+        _settings.SetModelParams(providerId, p.Model, overrideValue, saved?.MaxOutputTokens);
+        _settings.Save();
+        RefreshModelPickLabel();
+    }
+
+    private void OnToggleThinking()
+    {
+        var providerId = _settings.ActiveProviderId;
+        if (!_settings.Providers.TryGetValue(providerId, out var entry))
+            return;
+        var ep = _settings.ActiveEndpoint();
+        entry.ThinkingEnabled = !ep.ThinkingEnabled;
+        _settings.Save();
+        RefreshModelPickParams();
+    }
+
+    /// <summary>学到新的思考字段能力:落盘并把弹层参数栏对齐(字段全被拒时收起思考段)。</summary>
     private void OnThinkingCapabilitiesChanged()
     {
         Dispatcher.UIThread.Post(() =>
         {
             _settings.Save();
-            SyncThinkingBar();
+            RefreshModelPickParams();
         });
     }
 
@@ -954,13 +1120,14 @@ internal sealed partial class AgentPanel : UserControl
 
         entry.ThinkingLevel = ThinkingWire.NormalizeLevel(level);
         _settings.Save();
-        SyncThinkingBar();
+        RefreshModelPickParams();
     }
 
     private void OnOpenModelPick()
     {
         _modelPickSearch.Text = "";
         BuildModelPickList();
+        RefreshModelPickParams();
         _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, true);
         // 弹层开后再聚焦搜索框:弹出前焦点设不上。
         Dispatcher.UIThread.Post(() =>
@@ -1261,6 +1428,7 @@ internal sealed partial class AgentPanel : UserControl
         {
             _settings.SetModelParams(id, model, dialog.ContextWindow, dialog.MaxOutputTokens);
             _settings.Save();
+            RefreshModelPickLabel();
         }
     }
 

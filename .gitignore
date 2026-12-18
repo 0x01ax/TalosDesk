@@ -20,6 +20,7 @@ tools/**/*.cmd
 !tools/build-linux.ps1
 !tools/build-single.ps1
 !tools/make-setup.ps1
+!tools/gh-sync.ps1
 !tools/capture-window.ps1
 # 发行清洁断言被 build.ps1 / build-single.ps1 调用,必须入库,否则别人 clone 后打包就报找不到脚本。
 !tools/check-release-clean.ps1

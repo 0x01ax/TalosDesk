@@ -9,7 +9,9 @@
 param(
     [string]$Version = '1.0.0',
     [string]$SourceDir = '',
-    [string]$ExeName = 'TalosDesk.Avalonia.exe'
+    [string]$ExeName = 'TalosDesk.Avalonia.exe',
+    # build.ps1 刚打好的免安装 zip;传了就复用它当载荷,不再把整份载荷重压第二遍。
+    [string]$ZipPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,23 +51,41 @@ $appIcon = Join-Path $desk 'Assets\TalosDesk.ico'
 if ($LASTEXITCODE -ne 0) { throw "csc 编译失败,退出码 $LASTEXITCODE" }
 
 Write-Host "== 打载荷" -ForegroundColor Cyan
-New-Item -ItemType Directory -Path $stage | Out-Null
-Copy-Item (Join-Path $SourceDir '*') $stage -Force
-# 卸载脚本随安装目录落地,注册表里的 UninstallString 指向它
-Copy-Item (Join-Path $PSScriptRoot 'installer\uninstall.cmd') $stage -Force
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $payload -CompressionLevel Optimal
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$uninstall = Join-Path $PSScriptRoot 'installer\uninstall.cmd'
+if ($ZipPath -and (Test-Path $ZipPath)) {
+    # 复用免安装 zip(同一份源目录),只往里追加卸载脚本:快且内容一致。
+    Copy-Item $ZipPath $payload -Force
+    $archive = [IO.Compression.ZipFile]::Open($payload, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $entry = $archive.CreateEntry('uninstall.cmd', [IO.Compression.CompressionLevel]::Optimal)
+        $outStream = $entry.Open()
+        try {
+            $bytes = [IO.File]::ReadAllBytes($uninstall)
+            $outStream.Write($bytes, 0, $bytes.Length)
+        } finally { $outStream.Dispose() }
+    } finally { $archive.Dispose() }
+} else {
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    Copy-Item (Join-Path $SourceDir '*') $stage -Force
+    # 卸载脚本随安装目录落地,注册表里的 UninstallString 指向它
+    Copy-Item $uninstall $stage -Force
+    [IO.Compression.ZipFile]::CreateFromDirectory($stage, $payload, [IO.Compression.CompressionLevel]::Optimal, $false)
+}
 
 Write-Host "== 拼装 $([IO.Path]::GetFileName($target))" -ForegroundColor Cyan
 $mark = [Text.Encoding]::ASCII.GetBytes('TALOSDESKPAYLOAD')
-$zipBytes = [IO.File]::ReadAllBytes($payload)
 $stubBytes = [IO.File]::ReadAllBytes($stub)
+$payloadLength = (New-Object IO.FileInfo $payload).Length
 
+# 载荷流式拷到 exe 尾部,不把 50MB+ 的 zip 先整个读进内存。
 $out = [IO.File]::Create($target)
 try {
     $out.Write($stubBytes, 0, $stubBytes.Length)
     $out.Write($mark, 0, $mark.Length)
-    $out.Write($zipBytes, 0, $zipBytes.Length)
-    $len = [BitConverter]::GetBytes([int64]$zipBytes.Length)
+    $payloadStream = [IO.File]::OpenRead($payload)
+    try { $payloadStream.CopyTo($out) } finally { $payloadStream.Dispose() }
+    $len = [BitConverter]::GetBytes([int64]$payloadLength)
     $out.Write($len, 0, 8)
 } finally {
     $out.Close()
