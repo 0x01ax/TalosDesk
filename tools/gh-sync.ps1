@@ -128,9 +128,21 @@ try {
     $files = @((git -C $root diff --name-only $BaseCommit $LocalCommit) -split "`r?`n" | Where-Object { $_ })
     if ($files.Count -eq 0) { throw "本地提交相对基线没有改动文件" }
 
+    # 本地已删除的文件不在 HEAD 树里:建树条目用 sha=null,让 GitHub 从 base_tree 里删掉该路径。
+    $headFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($p in @((git -C $root ls-tree -r --name-only $LocalCommit) -split "`r?`n")) { if ($p) { [void]$headFiles.Add($p) } }
+
     $blobJobs = @()
+    $treeEntries = @()
     for ($i = 0; $i -lt $files.Count; $i++) {
         $f = $files[$i]
+        if (-not $headFiles.Contains($f)) {
+            $oldMode = (((git -C $root ls-tree $BaseCommit -- $f) -split '\s+')[0]).Trim()
+            if (-not $oldMode) { $oldMode = '100644' }
+            $treeEntries += @{ path = $f; mode = $oldMode; type = 'blob'; sha = $null }
+            Write-Host "delete $f"
+            continue
+        }
         $localBlobSha = (git -C $root rev-parse "${LocalCommit}:$f").Trim()
         $mode = (((git -C $root ls-tree $LocalCommit -- $f) -split '\s+')[0]).Trim()
         $bytes = Get-GitBlobBytes $localBlobSha
@@ -147,7 +159,6 @@ try {
         $blobJobs += @{ File = $f; Sha = $localBlobSha; Mode = $mode; PS = $ps; Handle = $ps.BeginInvoke() }
     }
 
-    $treeEntries = @()
     foreach ($job in $blobJobs) {
         try {
             $res = $job.PS.EndInvoke($job.Handle)[0]

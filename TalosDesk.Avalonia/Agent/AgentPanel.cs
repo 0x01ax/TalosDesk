@@ -793,7 +793,7 @@ internal sealed partial class AgentPanel : UserControl
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            MaxHeight = 320,
+            MaxHeight = 360,
             Content = _modelPickList,
         };
 
@@ -804,10 +804,10 @@ internal sealed partial class AgentPanel : UserControl
         pickHost.Children.Add(pickScroll);
 
         // 左栏:对齐 Qoder,选模型时顺手调上下文窗口与思考模式;当前模型没配齐就收起。
-        _modelPickParams = new StackPanel { Margin = new Thickness(12, 8, 10, 8) };
+        _modelPickParams = new StackPanel { Margin = new Thickness(12, 10, 10, 10) };
         _modelPickParamsHost = new Border
         {
-            Width = 184,
+            Width = 200,
             BorderBrush = ThemeLookup.Brush("LineBrush"),
             BorderThickness = new Thickness(0, 0, 1, 0),
             IsVisible = false,
@@ -815,7 +815,7 @@ internal sealed partial class AgentPanel : UserControl
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                MaxHeight = 396,
+                MaxHeight = 436,
                 Content = _modelPickParams,
             },
         };
@@ -835,7 +835,7 @@ internal sealed partial class AgentPanel : UserControl
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(10),
                 MinWidth = 320,
-                MaxHeight = 420,
+                MaxHeight = 460,
                 Child = popupGrid,
             },
             PlacementTarget = _inputBox,
@@ -921,6 +921,23 @@ internal sealed partial class AgentPanel : UserControl
         if (!configured)
             return;
 
+        // 顶部亮出正在调参的模型名,下面用细线与参数分段隔开(对齐 Qoder 左栏)。
+        _modelPickParams.Children.Add(new TextBlock
+        {
+            Text = p.Model,
+            FontSize = AgentUi.BodyFont,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = ThemeLookup.Brush("TextBrush"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(2, 0, 2, 8),
+        });
+        _modelPickParams.Children.Add(new Border
+        {
+            Height = 1,
+            Background = ThemeLookup.Brush("LineBrush"),
+            Margin = new Thickness(0, 0, 0, 10),
+        });
+
         // 上下文窗口:内置默认带「默认」角标,另给 200K / 400K / 1M 快捷档;用户自定的值也保留。
         _modelPickParams.Children.Add(ParamSectionTitle(Loc.T("上下文窗口")));
         var key = Settings.ModelKey(providerId, p.Model);
@@ -944,8 +961,15 @@ internal sealed partial class AgentPanel : UserControl
         if (!ModelCapabilities.SupportsThinking(providerId, p.FormatEnum, p.Model))
             return;
 
+        _modelPickParams.Children.Add(new Border
+        {
+            Height = 1,
+            Background = ThemeLookup.Brush("LineBrush"),
+            Margin = new Thickness(0, 10, 0, 10),
+        });
+
         // 思考模式:总开关 + 五档强度;关掉时档位置灰但保留选择。
-        var thinkingHeader = new Grid { Margin = new Thickness(0, 14, 0, 4) };
+        var thinkingHeader = new Grid { Margin = new Thickness(0, 0, 0, 4) };
         thinkingHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         thinkingHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         thinkingHeader.Children.Add(new TextBlock
@@ -992,14 +1016,16 @@ internal sealed partial class AgentPanel : UserControl
     private static Button ParamOption(string text, string? suffix, bool active, bool enabled, Action onClick)
     {
         var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.Children.Add(new TextBlock
         {
             Text = text,
-            FontSize = AgentUi.MetaFont,
+            FontSize = AgentUi.SecondaryFont,
             VerticalAlignment = VerticalAlignment.Center,
-            Foreground = ThemeLookup.Brush(active ? "AccentBrush" : "TextDimBrush"),
+            Foreground = ThemeLookup.Brush(active ? "TextBrush" : "TextDimBrush"),
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
         if (!string.IsNullOrEmpty(suffix))
@@ -1016,17 +1042,22 @@ internal sealed partial class AgentPanel : UserControl
             row.Children.Add(hint);
         }
 
+        // 选中只靠文字提亮 + 行右对勾,不再铺整行底色(对齐 Qoder 左栏)。
+        var check = new AgentIcon("IconCheck", AgentUi.IconInline).WithBrush("TextBrush");
+        check.IsVisible = active;
+        Grid.SetColumn(check, 3);
+        row.Children.Add(check);
+
         var button = new Button
         {
             Classes = { "flat" },
             Content = row,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(7, 3),
+            Padding = new Thickness(8, 5),
             Margin = new Thickness(0, 1),
             IsEnabled = enabled,
             Opacity = enabled ? 1 : 0.45,
-            Background = active ? ThemeLookup.Brush("AccentFillBrush") : Brushes.Transparent,
         };
         button.Click += (_, _) => onClick();
         return button;
@@ -1129,12 +1160,6 @@ internal sealed partial class AgentPanel : UserControl
         BuildModelPickList();
         RefreshModelPickParams();
         _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, true);
-        // 弹层开后再聚焦搜索框:弹出前焦点设不上。
-        Dispatcher.UIThread.Post(() =>
-        {
-            _modelPickSearch.Focus();
-            _modelPickSearch.CaretIndex = _modelPickSearch.Text?.Length ?? 0;
-        });
         RefreshModelListsInBackground();
     }
 
@@ -1298,22 +1323,12 @@ internal sealed partial class AgentPanel : UserControl
 
     private Control BuildModelRow(ProviderView view, string model, string currentModel)
     {
-        var grid = new Grid { Margin = new Thickness(10, 3, 6, 3) };
+        var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var active = view.Id == _settings.ActiveProviderId && model == currentModel;
         var namePanel = new StackPanel { Orientation = Orientation.Horizontal };
-        // 当前在用的那行打勾;勾位固定占宽,没勾的行文字也不左右跳。
-        var check = new AgentIcon("IconCheck", AgentUi.IconInline).WithBrush("AccentBrush");
-        check.IsVisible = active;
-        check.HorizontalAlignment = HorizontalAlignment.Left;
-        namePanel.Children.Add(new Border
-        {
-            Width = AgentUi.IconInline,
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = check,
-        });
         namePanel.Children.Add(new TextBlock
         {
             Text = model,
@@ -1334,7 +1349,7 @@ internal sealed partial class AgentPanel : UserControl
         Grid.SetColumn(namePanel, 0);
         grid.Children.Add(namePanel);
 
-        // 每个模型后面的编辑按钮:改上下文窗口 / 最大输出。
+        // 铅笔只在选中行或悬停行亮出,其余行收起来不吵;点它等于选该模型,左栏随之切到它的参数。
         var edit = new Button
         {
             Classes = { "flat" },
@@ -1344,23 +1359,40 @@ internal sealed partial class AgentPanel : UserControl
             Margin = new Thickness(6, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = ThemeLookup.Brush("TextDimBrush"),
+            IsVisible = active,
         };
         edit.Content = BoundGlyph(edit, "IconEdit", AgentUi.IconAction);
         BrightenOnHover(edit);
-        ToolTip.SetTip(edit, Loc.T("模型参数"));
         AutomationProperties.SetName(edit, Loc.T("模型参数"));
-        edit.Click += (_, _) => OnEditModelParams(view.Id, view.Name, model);
+        edit.Click += (_, _) => OnPickModel(view.Id, model);
         Grid.SetColumn(edit, 1);
         grid.Children.Add(edit);
 
         var hit = new Border
         {
-            Background = Brushes.Transparent,
+            Background = active ? ThemeLookup.Brush("ButtonFaceHoverBrush") : Brushes.Transparent,
+            CornerRadius = new CornerRadius(6),
             Cursor = new Cursor(StandardCursorType.Hand),
-            Padding = new Thickness(0, 2),
+            Padding = new Thickness(8, 5, 6, 5),
+            Margin = new Thickness(4, 1, 4, 1),
             Child = grid,
         };
         ToolTip.SetTip(hit, BuildModelTooltip(view, model));
+        hit.PointerEntered += (_, _) =>
+        {
+            if (!active)
+                hit.Background = ThemeLookup.Brush("HoverFillBrush");
+            edit.IsVisible = true;
+        };
+        hit.PointerExited += (_, _) =>
+        {
+            // 指针只是移进了行内的铅笔按钮时不算离开,不然铅笔会在点中前先消失。
+            if (hit.IsPointerOver)
+                return;
+            if (!active)
+                hit.Background = Brushes.Transparent;
+            edit.IsVisible = active;
+        };
         hit.PointerReleased += (_, e) =>
         {
             if (e.InitialPressMouseButton == MouseButton.Left)
@@ -1369,6 +1401,10 @@ internal sealed partial class AgentPanel : UserControl
         return hit;
     }
 
+    /// <summary>
+    /// 选中模型:设成当前并落盘,弹层保持打开——左栏标题与参数随当前模型切过去,
+    /// 边选边调,点弹层外再收起。
+    /// </summary>
     private void OnPickModel(string id, string model)
     {
         _settings.ActiveProviderId = id;
@@ -1382,8 +1418,8 @@ internal sealed partial class AgentPanel : UserControl
         entry.Model = model;
 
         _settings.Save();
-        _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, false);
         RefreshModelPickLabel();
+        BuildModelPickList();
     }
 
     /// <summary>
@@ -1408,28 +1444,6 @@ internal sealed partial class AgentPanel : UserControl
         sb.Append(Loc.T("最大输出: ")).Append(maxOut is > 0 ? maxOut.Value.ToString("N0") + " tokens" : Loc.T("接口默认")).Append('\n');
         sb.Append(Loc.T("能力: ")).Append(caps.Count > 0 ? string.Join(Loc.T(" · "), caps) : Loc.T("纯文本"));
         return sb.ToString();
-    }
-
-    /// <summary>点模型行的编辑图标:开弹框改这个模型的上下文窗口 / 最大输出,保存即落盘。</summary>
-    private async void OnEditModelParams(string id, string providerName, string model)
-    {
-        // 开模态框前先收弹层,免得弹层盖在框上。
-        _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, false);
-
-        _settings.ModelParams.TryGetValue(Settings.ModelKey(id, model), out var saved);
-        var dialog = new ModelParamsDialog(
-            providerName, model, saved?.ContextWindow, saved?.MaxOutputTokens,
-            ModelInfo.KnownContextWindow(id, model));
-
-        if (TopLevel.GetTopLevel(this) is not Window owner)
-            return;
-
-        if (await dialog.ShowDialog<bool>(owner))
-        {
-            _settings.SetModelParams(id, model, dialog.ContextWindow, dialog.MaxOutputTokens);
-            _settings.Save();
-            RefreshModelPickLabel();
-        }
     }
 
     // ---- 左缘拖拽调整宽度 ----
