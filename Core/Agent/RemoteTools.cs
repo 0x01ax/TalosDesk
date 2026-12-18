@@ -156,7 +156,11 @@ public static class RemoteTools
 
         // 位图在 UI 线程;超宽图等比缩到 1600 省 token,坐标口径随回执告知模型。
         AgentShot? capture = null;
+        var captureSw = System.Diagnostics.Stopwatch.StartNew();
         pane.RunOnUi(() => capture = pane.CaptureShot(1600));
+        captureSw.Stop();
+        if (captureSw.ElapsedMilliseconds >= 500)
+            AppLog.Write($"远程截屏耗时 {captureSw.ElapsedMilliseconds}ms ({capture?.Width ?? 0}×{capture?.Height ?? 0})");
         if (capture is null)
             return "远程画面还没就绪(刚连接或无信号)";
 

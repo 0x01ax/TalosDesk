@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -39,6 +41,24 @@ public sealed class VncClient : IRemoteSession
     private readonly VncWriter _writer;
     private readonly object _sendLock = new();
     private readonly Action<string> _log;
+
+    /// <summary>
+    /// 运行期的出站消息队列 + 独立写线程。
+    ///
+    /// 按键/鼠标/更新请求/改分辨率以前都在调用方线程上直接 lock + Flush ——
+    /// 调用方里有 UI 线程(输入事件、工具点击)和读线程(收到更新后请求下一帧)。
+    /// socket 发送缓冲一满(服务端卡顿、连接半开),同步 Flush 会把 UI 线程整个钉死,
+    /// Windows 直接判「未响应」。现在调用方只入队,慢的只剩后台写线程。
+    /// 写线程没起来(握手阶段/单测只走 Handshake)时仍走原同步直写,行为不变。
+    /// </summary>
+    private readonly ConcurrentQueue<byte[]> _outbox = new();
+    private readonly AutoResetEvent _outWake = new(false);
+    private Thread? _writeLoop;
+    private volatile bool _writerRunning;
+    private int _queuedMessages;
+    private int _droppedMoves;
+    private int _lastPointerButtons;
+    private const int MaxQueuedMessages = 256;
 
     private byte[] _pixels = [];
     private int _width;
@@ -376,8 +396,17 @@ public sealed class VncClient : IRemoteSession
         }
     }
 
-    private void Start()
+    /// <summary>internal 是给测试留的缝:可单独起写/读线程验证发送不阻塞调用方。</summary>
+    internal void Start()
     {
+        _writerRunning = true;
+        _writeLoop = new Thread(WriteLoop)
+        {
+            IsBackground = true,
+            Name = "vnc-write",
+        };
+        _writeLoop.Start();
+
         _loop = new Thread(Pump)
         {
             IsBackground = true,
@@ -385,6 +414,41 @@ public sealed class VncClient : IRemoteSession
         };
         _loop.Start();
         RequestUpdate(incremental: false);
+    }
+
+    private void WriteLoop()
+    {
+        try
+        {
+            while (true)
+            {
+                var wrote = false;
+                while (_outbox.TryDequeue(out var message))
+                {
+                    Interlocked.Decrement(ref _queuedMessages);
+                    _writer.Raw(message);
+                    wrote = true;
+                }
+
+                if (wrote)
+                {
+                    _writer.Flush();
+                    var dropped = Interlocked.Exchange(ref _droppedMoves, 0);
+                    if (dropped > 0)
+                        _log($"VNC 发送队列积压已恢复,期间丢弃 {dropped} 条鼠标移动");
+                }
+
+                if (!_writerRunning && _outbox.IsEmpty)
+                    break;
+
+                _outWake.WaitOne(200);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (_alive)
+                _log($"VNC 发送循环结束: {ex.Message}");
+        }
     }
 
     // ---- 读循环 ----
@@ -760,23 +824,12 @@ public sealed class VncClient : IRemoteSession
         if (!_alive)
             return;
 
-        lock (_sendLock)
-        {
-            try
-            {
-                _writer.U8(3);
-                _writer.U8(incremental ? (byte)1 : (byte)0);
-                _writer.U16(0);
-                _writer.U16(0);
-                _writer.U16(_width);
-                _writer.U16(_height);
-                _writer.Flush();
-            }
-            catch (Exception ex)
-            {
-                _log($"VNC 请求更新失败: {ex.Message}");
-            }
-        }
+        var message = new byte[10];
+        message[0] = 3;
+        message[1] = incremental ? (byte)1 : (byte)0;
+        BinaryPrimitives.WriteUInt16BigEndian(message.AsSpan(6), (ushort)_width);
+        BinaryPrimitives.WriteUInt16BigEndian(message.AsSpan(8), (ushort)_height);
+        Post(message, "VNC 请求更新失败");
     }
 
     public void RequestFullUpdate() => RequestUpdate(incremental: false);
@@ -814,30 +867,16 @@ public sealed class VncClient : IRemoteSession
     /// </summary>
     private void SendSetDesktopSize(int width, int height)
     {
-        lock (_sendLock)
-        {
-            try
-            {
-                _writer.U8(251);
-                _writer.U8(0);          // padding
-                _writer.U16(width);
-                _writer.U16(height);
-                _writer.U8(1);          // number-of-screens
-                _writer.U8(0);          // padding
-                _writer.S32(_screenId); // screen id(回填服务端报的)
-                _writer.U16(0);         // x-position
-                _writer.U16(0);         // y-position
-                _writer.U16(width);     // screen width
-                _writer.U16(height);    // screen height
-                _writer.S32(0);         // flags
-                _writer.Flush();
-                _log($"VNC 请求改分辨率 → {width}x{height}");
-            }
-            catch (Exception ex)
-            {
-                _log($"VNC 请求改分辨率失败: {ex.Message}");
-            }
-        }
+        var message = new byte[24];
+        message[0] = 251;
+        BinaryPrimitives.WriteUInt16BigEndian(message.AsSpan(2), (ushort)width);
+        BinaryPrimitives.WriteUInt16BigEndian(message.AsSpan(4), (ushort)height);
+        message[6] = 1; // number-of-screens
+        BinaryPrimitives.WriteInt32BigEndian(message.AsSpan(8), _screenId);
+        BinaryPrimitives.WriteUInt16BigEndian(message.AsSpan(16), (ushort)width);
+        BinaryPrimitives.WriteUInt16BigEndian(message.AsSpan(18), (ushort)height);
+        if (Post(message, "VNC 请求改分辨率失败"))
+            _log($"VNC 请求改分辨率 → {width}x{height}");
     }
 
     public void SendKey(bool down, int keysym)
@@ -845,22 +884,11 @@ public sealed class VncClient : IRemoteSession
         if (!_alive)
             return;
 
-        lock (_sendLock)
-        {
-            try
-            {
-                _writer.U8(4);
-                _writer.U8(down ? (byte)1 : (byte)0);
-                _writer.U8(0);
-                _writer.U8(0);
-                _writer.S32(keysym);
-                _writer.Flush();
-            }
-            catch (Exception ex)
-            {
-                _log($"VNC 发送按键失败: {ex.Message}");
-            }
-        }
+        var message = new byte[8];
+        message[0] = 4;
+        message[1] = down ? (byte)1 : (byte)0;
+        BinaryPrimitives.WriteInt32BigEndian(message.AsSpan(4), keysym);
+        Post(message, "VNC 发送按键失败");
     }
 
     public void SendPointer(int x, int y, int buttons)
@@ -868,35 +896,79 @@ public sealed class VncClient : IRemoteSession
         if (!_alive)
             return;
 
-        lock (_sendLock)
-        {
-            try
-            {
-                _writer.U8(5);
-                _writer.U8((byte)(buttons & 0xFF));
-                _writer.U16(Math.Max(0, Math.Min(x, _width - 1)));
-                _writer.U16(Math.Max(0, Math.Min(y, _height - 1)));
-                _writer.Flush();
-            }
-            catch (Exception ex)
-            {
-                _log($"VNC 发送鼠标失败: {ex.Message}");
-            }
-        }
+        var prev = Interlocked.Exchange(ref _lastPointerButtons, buttons);
+        // 只有按键状态没变的纯悬停移动才允许在队列积压时丢弃;按下/抬起必须送达。
+        Post(PointerMessage(x, y, buttons), "VNC 发送鼠标失败", droppable: buttons == prev);
     }
 
     public void SendWheel(int x, int y, int buttons, int delta)
     {
+        if (!_alive)
+            return;
+
         // VNC 没有独立的滚轮消息:滚轮就是按键 4(上)/5(下) 的按下再抬起。
         var button = delta > 0 ? 4 : 5;
         var mask = buttons | 1 << (button - 1);
-        SendPointer(x, y, mask);
-        SendPointer(x, y, buttons);
+        Interlocked.Exchange(ref _lastPointerButtons, buttons);
+        Post(PointerMessage(x, y, mask), "VNC 发送鼠标失败");
+        Post(PointerMessage(x, y, buttons), "VNC 发送鼠标失败");
+    }
+
+    private byte[] PointerMessage(int x, int y, int buttons)
+    {
+        var message = new byte[6];
+        message[0] = 5;
+        message[1] = (byte)(buttons & 0xFF);
+        BinaryPrimitives.WriteUInt16BigEndian(message.AsSpan(2), (ushort)Math.Max(0, Math.Min(x, _width - 1)));
+        BinaryPrimitives.WriteUInt16BigEndian(message.AsSpan(4), (ushort)Math.Max(0, Math.Min(y, _height - 1)));
+        return message;
+    }
+
+    /// <summary>
+    /// 把一条消息交给写线程;写线程没起来(握手/单测)时退回原来的同步直写。
+    /// 返回 false 表示没发出去(同步写失败或被当作冗余移动丢弃)。
+    /// </summary>
+    private bool Post(byte[] message, string failure, bool droppable = false)
+    {
+        if (!_writerRunning)
+        {
+            lock (_sendLock)
+            {
+                try
+                {
+                    _writer.Raw(message);
+                    _writer.Flush();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _log($"{failure}: {ex.Message}");
+                    return false;
+                }
+            }
+        }
+
+        if (droppable && Volatile.Read(ref _queuedMessages) >= MaxQueuedMessages)
+        {
+            if (Interlocked.Increment(ref _droppedMoves) == 1)
+                _log("VNC 发送队列积压,开始丢弃鼠标悬停移动");
+            return false;
+        }
+
+        _outbox.Enqueue(message);
+        Interlocked.Increment(ref _queuedMessages);
+        _outWake.Set();
+        return true;
     }
 
     public void Dispose()
     {
         _alive = false;
+        _writerRunning = false;
+        _outWake.Set();
+
+        if (_writeLoop is { IsAlive: true } && _writeLoop != Thread.CurrentThread)
+            _writeLoop.Join(300);
 
         if (_loop is { IsAlive: true } && _loop != Thread.CurrentThread)
             _loop.Join(500);

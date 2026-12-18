@@ -22,15 +22,22 @@ internal sealed partial class AgentPanel
         // 新对话会清空输入与当前会话:读附件与跑轮次期间都会丢状态,统一置灰。
         _newChatButton.IsEnabled = !_busy && !_optimizing && !_composing;
 
+        // 已点停止、正等本轮收尾:置灰并说清在停,免得连点看不出有没有点上。
+        if (_stopping)
+        {
+            SetAction("IconStop", Loc.T("正在停止"), "AccentBrush", "OnAccentBrush", fill: true, enabled: false);
+            return;
+        }
+
         // 读附件期间这颗键就是「取消读附件」:视觉端点卡住时不能让人被锁到超时。
         if (_composing)
         {
-            SetAction("IconStop", Loc.T("取消"), "LineStrongBrush", "TextBrush", fill: true);
+            SetAction("IconStop", Loc.T("取消"), "AccentBrush", "OnAccentBrush", fill: true);
             return;
         }
         if (_optimizing)
         {
-            SetAction("IconStop", Loc.T("取消优化"), "LineStrongBrush", "TextBrush", fill: true);
+            SetAction("IconStop", Loc.T("取消优化"), "AccentBrush", "OnAccentBrush", fill: true);
             return;
         }
         if (!_busy)
@@ -47,12 +54,13 @@ internal sealed partial class AgentPanel
         }
 
         SetAction("IconStop", _queue.Count > 0 ? Loc.T($"停止 · 排队 {_queue.Count}") : Loc.T("停止"),
-            "LineStrongBrush", "TextBrush", fill: true);
+            "AccentBrush", "OnAccentBrush", fill: true);
     }
 
-    private void SetAction(string iconKey, string tip, string backgroundKey, string foregroundKey, bool fill = false)
+    private void SetAction(string iconKey, string tip, string backgroundKey, string foregroundKey,
+        bool fill = false, bool enabled = true)
     {
-        _actionButton.IsEnabled = true;
+        _actionButton.IsEnabled = enabled;
         _actionButton.Content = BoundGlyph(_actionButton, iconKey, 14, 1.6, fill);
         ToolTip.SetTip(_actionButton, tip);
         AutomationProperties.SetName(_actionButton, tip);

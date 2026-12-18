@@ -730,7 +730,14 @@ internal static class KeyboardGrab
 
         // 先把按着的修饰键补发下去,再发本键。
         // 补发前先对齐 Shift:烘进把可打印键的 Shift 扣下了,方向键选择还得靠远端 Shift 按着。
-        s.SyncShift(s);
+        //
+        // 提交类键(回车 / Esc)跳过对齐:远端对 Shift+回车不提交,补发 Shift 只会把「回车提交」
+        // 变成被吞的组合键 —— 输完密码直接回车时 Shift 往往还没松干净。Pending 里没有 Shift
+        // (烘进已消费)时远端就不该有 Shift;物理态查询在钩子吞键后不可靠,不能拿它当依据。
+        // 先按住 Shift 再按回车(Pending 里有)照旧补发,远程编辑器换行不受影响。
+        if (keysym is not (0xFF0D or 0xFF1B))
+            s.SyncShift(s);
+
         foreach (var pending in s.Pending.ToArray())
         {
             s.Send(true, pending);

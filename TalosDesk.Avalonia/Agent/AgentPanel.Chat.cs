@@ -57,11 +57,17 @@ internal sealed partial class AgentPanel
         await SendAsync();
     }
 
+    /// <summary>已点停止、正等本轮收尾:期间按钮置灰,免得连点看不出有没有点上。</summary>
+    private bool _stopping;
+
     /// <summary>停止:取消当前轮并清空排队,不自动续发。</summary>
     private void StopAll()
     {
         _queue.Clear();
         RefreshQueueUi();
+        // 先落状态再取消:取消到本轮收尾之间有空窗,按钮不置灰会被当成没点上而连点。
+        _stopping = _cts is not null;
+        UpdateActionButton();
         _cts?.Cancel();
     }
 
@@ -69,7 +75,8 @@ internal sealed partial class AgentPanel
     {
         // 读附件期间不接受新一轮:回车不经过 OnAction,少了这道守卫会并发两条
         // ComposeAsync(旧 _composeCts 既没取消也没释放),最后连着发两轮。
-        if (_composing)
+        // 停止收尾期间同理:本轮还在收尾,回车不该再排一条进去。
+        if (_composing || _stopping)
             return;
 
         var text = (_input.Text ?? "").Trim();
@@ -334,6 +341,10 @@ internal sealed partial class AgentPanel
             var echo = echoFirst;
             while (current is not null)
             {
+                // 停止键按下后不再开下一条:RunOneTurnAsync 被取消时返回 false,
+                // 这里再补一道,兜住工具层把取消吞成普通结果的那条路。
+                _cts.Token.ThrowIfCancellationRequested();
+
                 // 重新生成时历史里已经有这条提问,不再重叠上屏与入历史。
                 if (echo)
                 {
@@ -373,10 +384,15 @@ internal sealed partial class AgentPanel
                 }
             }
         }
+        catch (OperationCanceledException)
+        {
+            // 停止:RunOneTurnAsync 内部已提示过「已停止。」,这里只管收尾。
+        }
         finally
         {
             SaveChat();
             _busy = false;
+            _stopping = false;
             // 正常跑完队列会抽干、主动停止会清空,剩下的就是异常中止没人会发的那几条。
             RestoreQueueToInput();
             UpdateActionButton();
@@ -468,11 +484,16 @@ internal sealed partial class AgentPanel
         {
             for (var step = 0; step < _settings.MaxSteps; step++)
             {
+                // 每步开头先看停止:工具层把取消吞成普通结果时,这道检查是唯一的刹车,
+                // 少了它「点了没反应」就变成「点了还多跑一步」。
+                ct.ThrowIfCancellationRequested();
+
                 // 回合内也要管上下文:一次排查走十几步工具,只靠头部裁剪会把
                 // 最初的任务描述默默丢光。步进间同样按阈值摘要。
                 if (step > 0)
                     await TryCompactAsync(client, ct);
 
+                UiWatchdog.SetActivity("等待模型回复");
                 live = new AgentLiveReply(this);
                 ChatMessage reply;
                 try
@@ -641,6 +662,10 @@ internal sealed partial class AgentPanel
                 // ---- 按原序执行 ----
                 foreach (var plan in plans)
                 {
+                    // 停止后不再往下执行剩下的:一条消息里排了三四条命令,
+                    // 点停止只该停掉还没开始的,已经跑完的结果照样留在历史里。
+                    ct.ThrowIfCancellationRequested();
+
                     var call = plan.Call;
                     if (plan.Invalid is not null)
                     {
@@ -658,6 +683,7 @@ internal sealed partial class AgentPanel
                     if (!plan.NeedsHuman || plan.PreDenied)
                         entry = AddToolEntry(call, plan.JudgeNote);
 
+                    UiWatchdog.SetActivity($"工具 {call.Function.Name}");
                     var toolSw = System.Diagnostics.Stopwatch.StartNew();
                     var result = plan.PreDenied ? Loc.T("本轮已拒绝过相同操作,未执行")
                         : plan.NeedsHuman && !plan.Approved ? Loc.T("用户拒绝了这次操作")
@@ -665,6 +691,9 @@ internal sealed partial class AgentPanel
 
                     // 结果回填到这一条下面(默认收在组里),不另开一块。
                     entry?.Done(result, toolSw.Elapsed);
+                    if (toolSw.ElapsedMilliseconds >= 2000)
+                        AppLog.Write($"工具 {call.Function.Name} 耗时 {toolSw.Elapsed.TotalSeconds:0.0}s");
+                    UiWatchdog.SetActivity("界面空闲");
 
                     _history.Add(new ChatMessage
                     {
@@ -738,10 +767,17 @@ internal sealed partial class AgentPanel
         await Task.WhenAll(Enumerable.Range(0, calls.Count).Select(async i =>
         {
             await _toolGate.WaitAsync(ct);
+            UiWatchdog.SetActivity($"工具 {calls[i].Function.Name}");
             var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 results[i] = await RouteAsync(calls[i], context, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // 用户点了停止:取消必须传回主流程 —— 吞成普通结果会让步进循环接着跑下一步,
+                // 界面上就是「点了停止还在动」。
+                throw;
             }
             catch (OperationCanceledException)
             {
@@ -754,6 +790,8 @@ internal sealed partial class AgentPanel
             finally
             {
                 elapsed[i] = sw.Elapsed;
+                if (sw.ElapsedMilliseconds >= 2000)
+                    AppLog.Write($"工具 {calls[i].Function.Name} 耗时 {sw.Elapsed.TotalSeconds:0.0}s");
                 _toolGate.Release();
             }
         }));

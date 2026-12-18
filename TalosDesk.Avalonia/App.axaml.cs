@@ -58,6 +58,10 @@ public partial class App : Application
         AppLog.Write($"启动 版本={typeof(App).Assembly.GetName().Version} 进程={Environment.ProcessId} "
             + $"日志={AppLog.FilePath}");
 
+        // UI 线程卡死时进程没有异常也没有退出,只有 Windows 弹「未响应」;
+        // 看门狗在后台记录卡顿时长与当时的活动,下次能直接知道卡在哪。
+        UiWatchdog.Start();
+
         ThemeController.Apply(ThemePalette.ById(AppPreferences.Instance.Theme));
 
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)

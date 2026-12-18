@@ -425,6 +425,20 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         });
         _session.ClipboardFromRemote += text => Dispatcher.UIThread.Post(() => ClipboardFromRemote?.Invoke(this, text));
         _session.ClipboardFilesFromRemote += files => Dispatcher.UIThread.Post(() => ClipboardFilesFromRemote?.Invoke(this, files));
+
+        // 【首帧早到被丢,画面就永远停在「正在连接…」】VNC 的读线程在 Connect 返回前
+        // 就起来了,首个 FramebufferUpdate 可能在本方法挂上 Frame 订阅之前到达(那时
+        // Frame 还是 null,直接被扔掉)。之后服务端只在画面变化时推增量,登录屏这种
+        // 静止画面再也不会回帧,_sawFrame 永远为假,遮罩永远不收。事件挂好后主动要
+        // 一次全量刷新,把这个竞态兜住。
+        if (!session.IsAlive)
+        {
+            // 会话在挂事件之前就已经断了:Closed 事件同样错过,直接走断开流程。
+            OnSessionClosed(-1);
+            return;
+        }
+
+        session.RequestFullUpdate();
     }
 
     /// <summary>
@@ -822,7 +836,13 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             due = now;
 
         var delay = due - now;
-        if (delay <= 0)
+
+        // 【亚毫秒的等待必须直接上屏,不能交给 DispatcherTimer】
+        // Avalonia 的 DispatcherTimer 用 (long)interval.TotalMilliseconds 截断算到期时刻:
+        // 间隔落在 (0,1)ms 时截成 0,DueTime = Now 永远到期;FireTick 之后 Restart 又立刻
+        // AddTimer,于是在 ExecuteJobsCore→PromoteTimers→Present 里原地自激,UI 线程
+        // 100% 满转卡死(1.1.69 的 VNC「点一下画面就卡死」实测 _presentTimer 塞了 0.7704ms)。
+        if (PresentImmediately(delay, Stopwatch.Frequency))
         {
             Present();
             return;
@@ -831,6 +851,13 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _presentTimer.Interval = TimeSpan.FromMilliseconds(delay * 1000.0 / Stopwatch.Frequency);
         _presentTimer.Start();
     }
+
+    /// <summary>
+    /// 这一拍该不该立刻上屏。已是(或不足 1 毫秒)就立刻做:
+    /// 剩下交给计时器的间隔必须凑够整 1ms,不然会踩上面说的截断自激。
+    /// </summary>
+    internal static bool PresentImmediately(long delayTicks, long frequency) =>
+        delayTicks <= 0 || delayTicks * 1000.0 / frequency < 1.0;
 
     /// <summary>
     /// 把后备缓冲的脏区上屏。外壳只干一件事:PresentCore 无论抛什么,
