@@ -178,6 +178,7 @@ internal sealed partial class AgentPanel : UserControl
     private Panel _popupHost = null!;
     private Popup? _usagePopup;
     private Popup? _modelPickPopup;
+    private bool _modelPickParamsOpen;
     private StackPanel _modelPickList = null!;
     private TextBox _modelPickSearch = null!;
     private readonly HashSet<string> _collapsedProviders = new(StringComparer.Ordinal);
@@ -803,7 +804,7 @@ internal sealed partial class AgentPanel : UserControl
         pickHost.Children.Add(_modelPickSearch);
         pickHost.Children.Add(pickScroll);
 
-        // 左栏:对齐 Qoder,选模型时顺手调上下文窗口与思考模式;当前模型没配齐就收起。
+        // 左栏:上下文窗口与思考模式参数,默认收起;只有点模型行的铅笔(编辑模型参数)才展开。
         _modelPickParams = new StackPanel { Margin = new Thickness(12, 10, 10, 10) };
         _modelPickParamsHost = new Border
         {
@@ -905,8 +906,8 @@ internal sealed partial class AgentPanel : UserControl
     }
 
     /// <summary>
-    /// 刷新模型弹层左侧参数栏:上下文窗口快捷档与思考模式(开关 + 档位),对齐 Qoder 的
-    /// 「选模型时顺手调参数」。当前模型没配齐时整栏收起,弹层只剩右侧模型列表。
+    /// 刷新模型弹层左侧参数栏:上下文窗口快捷档与思考模式(开关 + 档位)。
+    /// 整栏默认收起,只有点模型行的铅笔(编辑模型参数)才展开;当前模型没配齐时也收起。
     /// </summary>
     private void RefreshModelPickParams()
     {
@@ -917,8 +918,9 @@ internal sealed partial class AgentPanel : UserControl
         var p = _settings.ProviderOf(providerId);
         var ep = _settings.ActiveEndpoint();
         var configured = p.Enabled && ep.IsConfigured;
-        _modelPickParamsHost.IsVisible = configured;
-        if (!configured)
+        var show = configured && _modelPickParamsOpen;
+        _modelPickParamsHost.IsVisible = show;
+        if (!show)
             return;
 
         // 顶部亮出正在调参的模型名,下面用细线与参数分段隔开(对齐 Qoder 左栏)。
@@ -1157,6 +1159,7 @@ internal sealed partial class AgentPanel : UserControl
     private void OnOpenModelPick()
     {
         _modelPickSearch.Text = "";
+        _modelPickParamsOpen = false;
         BuildModelPickList();
         RefreshModelPickParams();
         _modelPickPopup?.SetCurrentValue(Popup.IsOpenProperty, true);
@@ -1349,7 +1352,7 @@ internal sealed partial class AgentPanel : UserControl
         Grid.SetColumn(namePanel, 0);
         grid.Children.Add(namePanel);
 
-        // 铅笔只在选中行或悬停行亮出,其余行收起来不吵;点它等于选该模型,左栏随之切到它的参数。
+        // 铅笔只在选中行或悬停行亮出,其余行收起来不吵;点它是「编辑模型参数」:选中该模型并展开左栏参数。
         var edit = new Button
         {
             Classes = { "flat" },
@@ -1364,7 +1367,7 @@ internal sealed partial class AgentPanel : UserControl
         edit.Content = BoundGlyph(edit, "IconEdit", AgentUi.IconAction);
         BrightenOnHover(edit);
         AutomationProperties.SetName(edit, Loc.T("模型参数"));
-        edit.Click += (_, _) => OnPickModel(view.Id, model);
+        edit.Click += (_, _) => OnPickModel(view.Id, model, editParams: true);
         Grid.SetColumn(edit, 1);
         grid.Children.Add(edit);
 
@@ -1395,6 +1398,8 @@ internal sealed partial class AgentPanel : UserControl
         };
         hit.PointerReleased += (_, e) =>
         {
+            if (e.Handled)
+                return;
             if (e.InitialPressMouseButton == MouseButton.Left)
                 OnPickModel(view.Id, model);
         };
@@ -1402,11 +1407,12 @@ internal sealed partial class AgentPanel : UserControl
     }
 
     /// <summary>
-    /// 选中模型:设成当前并落盘,弹层保持打开——左栏标题与参数随当前模型切过去,
-    /// 边选边调,点弹层外再收起。
+    /// 选中模型:设成当前并落盘,弹层保持打开。左栏参数只在点铅笔(编辑模型参数)时展开,
+    /// 普通点行选择则收起,弹层只剩模型列表,点弹层外再收起。
     /// </summary>
-    private void OnPickModel(string id, string model)
+    private void OnPickModel(string id, string model, bool editParams = false)
     {
+        _modelPickParamsOpen = editParams;
         _settings.ActiveProviderId = id;
 
         // 没建过配置的厂商(理论上选择器只列已启用的,防一手):选中即建,保证落盘。
