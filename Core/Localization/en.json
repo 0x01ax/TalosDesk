@@ -532,8 +532,6 @@
   "每跳超时": "Per-hop timeout",
   "每跳超时(ms)": "Per-hop timeout (ms)",
   "密码": "Password",
-  "密码(RDP 登录)": "Password (RDP login)",
-  "密码(设备登录)": "Password (device login)",
   "密码框被取消,隧道没起。": "Password prompt cancelled, tunnel not started.",
   "密钥库": "Key store",
   "密钥库还是空的。先到工作区的「密钥」页登记一把私钥。": "Key store is empty. Register a private key under \"Keys\" in Workspace first.",

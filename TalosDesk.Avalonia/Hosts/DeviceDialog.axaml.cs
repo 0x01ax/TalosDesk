@@ -107,7 +107,6 @@ public partial class DeviceDialog : Window
         var serial = _protocol == HostProtocol.Serial;
         var ssh = _protocol == HostProtocol.Ssh;
         var vnc = _protocol == HostProtocol.Vnc;
-        var rdp = _protocol == HostProtocol.Rdp;
 
         HostLabel.Text = serial ? Loc.T("串口") : Loc.T("主机");
         PortPanel.IsVisible = !serial;
@@ -121,7 +120,7 @@ public partial class DeviceDialog : Window
         if (serial)
             RefreshSerialPorts();
 
-        SecretLabel.Text = vnc ? Loc.T("VNC 密码") : rdp ? Loc.T("密码(RDP 登录)") : ssh ? Loc.T("密码") : Loc.T("密码(设备登录)");
+        SecretLabel.Text = Loc.T("密码");
 
         var text = (PortBox.Text ?? "").Trim();
         if (text.Length == 0 || text is "22" or "23" or "5900" or "3389")

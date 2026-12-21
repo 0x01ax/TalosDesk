@@ -102,7 +102,6 @@ public partial class ManualConnectDialog : Window
         var serial = _protocol == HostProtocol.Serial;
         // VNC 只有密码,RDP 要「账号 + 密码」。
         var vnc = _protocol == HostProtocol.Vnc;
-        var rdp = _protocol == HostProtocol.Rdp;
 
         HostLabel.Text = serial ? "串口" : "主机 / IP";
         PortPanel.Visibility = serial ? Visibility.Collapsed : Visibility.Visible;
@@ -117,9 +116,7 @@ public partial class ManualConnectDialog : Window
         if (serial)
             RefreshSerialPorts();
 
-        SecretLabel.Text = vnc ? "VNC 密码"
-            : rdp ? "密码(RDP 登录)"
-            : _protocol == HostProtocol.Ssh ? "密码" : "密码(设备登录)";
+        SecretLabel.Text = "密码";
 
         // 只在原来那个值还是旧协议的默认值时换,用户手填过的端口不动。
         var text = PortBox.Text.Trim();
