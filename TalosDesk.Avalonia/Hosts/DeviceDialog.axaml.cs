@@ -52,6 +52,16 @@ public partial class DeviceDialog : Window
         RememberBox.IsChecked = Record.RememberPassword;
         RememberKeyPassphraseBox.IsChecked = Record.RememberKeyPassphrase;
 
+        RdpClipboardBox.IsChecked = Record.RdpClipboard;
+        RdpDriveBox.IsChecked = Record.RdpDriveRedirect;
+        RdpDriveWriteBox.IsChecked = Record.RdpDriveWritable;
+        RdpDriveWriteBox.IsEnabled = Record.RdpDriveRedirect;
+        RdpAudioBox.IsChecked = Record.RdpAudio;
+        RdpSkipNlaBox.IsChecked = Record.RdpSkipNla;
+        RdpTimeoutBox.Text = Record.RdpTimeoutSeconds.ToString();
+        RdpDriveBox.IsCheckedChanged += (_, _) =>
+            RdpDriveWriteBox.IsEnabled = RdpDriveBox.IsChecked == true;
+
         var password = DeviceStore.ReadPassword(Record);
         if (!string.IsNullOrEmpty(password))
             PasswordBox.Text = password;
@@ -107,6 +117,7 @@ public partial class DeviceDialog : Window
         var serial = _protocol == HostProtocol.Serial;
         var ssh = _protocol == HostProtocol.Ssh;
         var vnc = _protocol == HostProtocol.Vnc;
+        var rdp = _protocol == HostProtocol.Rdp;
 
         HostLabel.Text = serial ? Loc.T("串口") : Loc.T("主机");
         PortPanel.IsVisible = !serial;
@@ -116,6 +127,7 @@ public partial class DeviceDialog : Window
         UserPanel.IsVisible = !(serial || vnc);
         SecretPanel.IsVisible = !serial;
         VerifyPanel.IsVisible = ssh;
+        RdpPanel.IsVisible = rdp;
 
         if (serial)
             RefreshSerialPorts();
@@ -281,6 +293,15 @@ public partial class DeviceDialog : Window
             return false;
         }
 
+        var rdpTimeout = 15;
+        if (_protocol == HostProtocol.Rdp
+            && (!int.TryParse((RdpTimeoutBox.Text ?? "").Trim(), out rdpTimeout) || rdpTimeout is < 1 or > 300))
+        {
+            await WarnAsync(Loc.T("连接超时需要是 1-300 之间的数字"));
+            RdpTimeoutBox.Focus();
+            return false;
+        }
+
         Record.Name = (NameBox.Text ?? "").Trim();
         // 换了地址或协议,等于换了一台机器:旧的识别结论(类型/线索)不再作数。
         if (Record.Host != host || Record.Protocol != _protocol)
@@ -297,6 +318,15 @@ public partial class DeviceDialog : Window
         Record.VerifyHostKey = _protocol == HostProtocol.Ssh;
         // 代理目前只接在 SSH 的建连路径上;换成别的协议就把这条引用清掉。
         Record.ProxyId = _protocol == HostProtocol.Ssh ? _proxy?.Id ?? "" : "";
+
+        // RDP 会话选项:非 RDP 协议归回默认,免得以后换回 RDP 时带着上一次的勾。
+        var isRdp = _protocol == HostProtocol.Rdp;
+        Record.RdpClipboard = !isRdp || RdpClipboardBox.IsChecked == true;
+        Record.RdpDriveRedirect = isRdp && RdpDriveBox.IsChecked == true;
+        Record.RdpDriveWritable = isRdp && RdpDriveBox.IsChecked == true && RdpDriveWriteBox.IsChecked == true;
+        Record.RdpAudio = isRdp && RdpAudioBox.IsChecked == true;
+        Record.RdpSkipNla = isRdp && RdpSkipNlaBox.IsChecked == true;
+        Record.RdpTimeoutSeconds = isRdp ? rdpTimeout : 15;
 
         // 编辑时密码框永远不回填明文。空着保存等于"密码没改",不能把已存的那份抹掉。
         var password = PasswordBox.Text ?? "";

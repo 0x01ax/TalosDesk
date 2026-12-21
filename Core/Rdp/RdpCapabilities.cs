@@ -111,9 +111,10 @@ public static class RdpCapabilities
         ushort width,
         ushort height,
         uint sessionId,
-        string sourceDescriptor = "TalosDesk")
+        string sourceDescriptor = "TalosDesk",
+        bool soundEnabled = false)
     {
-        var caps = BuildCapabilitySets(width, height);
+        var caps = BuildCapabilitySets(width, height, soundEnabled);
         var descriptor = Encoding.ASCII.GetBytes(sourceDescriptor + "\0");
 
         var body = new RdpWriter()
@@ -273,7 +274,7 @@ public static class RdpCapabilities
         return (writer.ToArray(), count);
     }
 
-    public static byte[] BuildCapabilitySets(ushort width, ushort height) =>
+    public static byte[] BuildCapabilitySets(ushort width, ushort height, bool soundEnabled = false) =>
         new RdpWriter()
             .Raw(BuildGeneral())
             .Raw(BuildBitmap(width, height))
@@ -284,7 +285,7 @@ public static class RdpCapabilities
             .Raw(BuildFont())
             .Raw(BuildControl())
             .Raw(BuildActivation())
-            .Raw(BuildSound())
+            .Raw(BuildSound(soundEnabled))
             .ToArray();
 
     /// <summary>General(24 字节):协议版本、平台类型、压缩能力。</summary>
@@ -300,7 +301,7 @@ public static class RdpCapabilities
             .UInt16(0)              // updateCapabilityFlag
             .UInt16(0)              // remoteUnshareFlag
             .UInt16(0)              // compressionLevel
-            .Byte(0)                // refreshRectSupport
+            .Byte(1)                // refreshRectSupport = TRUE(本端会发 Refresh Rect 补绘,置 0 服务端可不理)
             .Byte(0)                // suppressOutputSupport
             .ToArray();
 
@@ -357,10 +358,11 @@ public static class RdpCapabilities
             .ToArray();
 
     /// <summary>
-    /// 本端广告的 inputFlags。含 SCANCODES/MOUSEX/UNICODE/FASTPATH_INPUT2/UNUSED1/MOUSE_HWHEEL/QOE_TIMESTAMPS,
-    /// 唯独**没有** FASTPATH_INPUT(0x0008) —— 这一位正是「我接受 FastPath 输入事件」的声明。
+    /// 本端广告的 inputFlags:含 SCANCODES/MOUSEX/FASTPATH_INPUT/UNICODE/FASTPATH_INPUT2/UNUSED1/
+    /// MOUSE_HWHEEL/QOE_TIMESTAMPS。FASTPATH_INPUT(0x0008) 是「我接受 FastPath 输入事件」的声明,
+    /// 缺了它本端发的键盘/鼠标 FastPath 输入服务端可以整包忽略。
     /// </summary>
-    private const ushort DefaultInputFlags = 0x0375;
+    private const ushort DefaultInputFlags = 0x037D;
     
     // 探针覆盖开关 TALOS_INPUT_FLAGS 已收进 RdpDiagnostics.InputFlagsOverride。
     
@@ -383,12 +385,16 @@ public static class RdpCapabilities
             .ToArray();
     }
 
-    /// <summary>Pointer(10 字节):单色指针,cache 不能同时为 0(否则服务端报 NOCURSORCACHE)。</summary>
+    /// <summary>
+    /// Pointer(10 字节):彩色指针 + 单色指针都收,两边缓存都开 32 格。
+    /// 只报单色(colorPointerFlag=0)时服务端会把彩色光标压成单色 AND/XOR 掩码,阴影与半透明全丢;
+    /// 缓存大小不能全为 0,否则服务端报 NOCURSORCACHE。
+    /// </summary>
     private static byte[] BuildPointer() =>
         new RdpWriter()
             .UInt16(CapPointer).UInt16(10)
-            .UInt16(0)              // colorPointerFlag = FALSE
-            .UInt16(0)              // colorPointerCacheSize
+            .UInt16(1)              // colorPointerFlag = TRUE
+            .UInt16(32)             // colorPointerCacheSize
             .UInt16(32)             // pointerCacheSize(单色指针缓存)
             .ToArray();
 
@@ -428,12 +434,12 @@ public static class RdpCapabilities
             .UInt16(0)              // windowManagerKeyFlag
             .ToArray();
 
-    /// <summary>Sound(8 字节):不开声音。</summary>
-    private static byte[] BuildSound() =>
+    /// <summary>Sound(8 字节):声音重定向启用时报 SOUND_BEEPS_FLAG,否则全 0。</summary>
+    private static byte[] BuildSound(bool enabled) =>
         new RdpWriter()
             .UInt16(CapSound).UInt16(8)
-            .UInt16(0)              // soundFlags
-            .UInt16(0)              // pad2octetsA
+            .UInt16(enabled ? 1 : 0) // soundFlags = SOUND_BEEPS_FLAG
+            .UInt16(0)               // pad2octetsA
             .ToArray();
 
     /// <summary>剥掉可能存在的 4 字节 TS_SECURITY_HEADER(TLS 下服务端实测不带)。</summary>

@@ -82,6 +82,25 @@
                   Margin="0,14,0,0" />
       </StackPanel>
 
+      <!-- RDP 会话选项:剪贴板、磁盘/声音重定向、纯 TLS、超时。 -->
+      <StackPanel x:Name="RdpPanel" IsVisible="False">
+        <CheckBox x:Name="RdpClipboardBox" Content="{loc:T '剪贴板重定向'}" Classes="checkItem"
+                  Margin="0,14,0,0" />
+        <CheckBox x:Name="RdpDriveBox" Content="{loc:T '磁盘重定向'}" Classes="checkItem"
+                  Margin="0,10,0,0" />
+        <CheckBox x:Name="RdpDriveWriteBox" Content="{loc:T '允许远端写入磁盘'}" Classes="checkItem"
+                  IsEnabled="False" Margin="0,8,0,0" />
+        <CheckBox x:Name="RdpAudioBox" Content="{loc:T '声音重定向'}" Classes="checkItem"
+                  Margin="0,10,0,0" />
+        <CheckBox x:Name="RdpSkipNlaBox" Content="{loc:T '跳过 NLA(纯 TLS)'}" Classes="checkItem"
+                  Margin="0,10,0,0" />
+
+        <TextBlock Text="{loc:T '连接超时(秒)'}" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,14,0,6" />
+        <TextBox x:Name="RdpTimeoutBox" Classes="field" Text="15" Width="96"
+                 HorizontalAlignment="Left" />
+      </StackPanel>
+
       <StackPanel x:Name="VerifyPanel">
         <TextBlock Text="{loc:T '私钥'}" Foreground="{DynamicResource TextDimBrush}"
                    FontSize="10.5" Margin="0,14,0,6" />

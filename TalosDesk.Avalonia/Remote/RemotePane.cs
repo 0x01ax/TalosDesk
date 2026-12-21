@@ -99,7 +99,13 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private readonly StackPanel _overlayContent;
     private Button? _reconnectButton;
 
-    private readonly Func<int, int, IRemoteSession> _open;
+    private readonly Func<int, int, CancellationToken, IRemoteSession> _open;
+
+    /// <summary>当前在建连任务的取消源:重新连接/销毁窗格时取消。</summary>
+    private CancellationTokenSource? _connectCts;
+
+    /// <summary>建连世代号:旧的建连线程回来后发现世代对不上就丢弃结果。</summary>
+    private int _connectGen;
 
     // ---- 会话与帧缓冲 ----
 
@@ -121,6 +127,14 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private bool _started;
     private bool _closed;
     private bool _disposed;
+
+    /// <summary>非正常断开后自动重连的最大尝试次数(退避 1s/2s/4s)。</summary>
+    private const int MaxAutoReconnect = 3;
+
+    private int _autoReconnectAttempts;
+
+    /// <summary>自动重连的世代号:手动重连、连上、销毁都把它加一,旧定时器回调自行失效。</summary>
+    private int _autoReconnectGen;
 
     private int _width;
     private int _height;
@@ -203,6 +217,15 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// <summary>远端复制了文件,内容已取回到本机临时目录;上层据此写成本机剪贴板的文件列表。</summary>
     public event Action<RemotePane, IReadOnlyList<string>>? ClipboardFilesFromRemote;
 
+    /// <summary>远端复制了位图(CF_DIB 原始字节);上层据此写进本机剪贴板。</summary>
+    public event Action<RemotePane, byte[]>? ClipboardImageFromRemote;
+
+    /// <summary>远端复制了 HTML 片段;上层据此写进本机剪贴板。</summary>
+    public event Action<RemotePane, string>? ClipboardHtmlFromRemote;
+
+    /// <summary>远端文件取回进度:(已完成条数, 总条数, 当前条目名)。</summary>
+    public event Action<RemotePane, int, int, string>? ClipboardFetchProgress;
+
     /// <summary>
     /// 断开的会话重新连上了。上层据此把「已断开」的标记撤掉 ——
     /// 不然画面回来了,状态栏还挂着「已断开」,自己打自己的脸。
@@ -211,6 +234,12 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
     /// <param name="open">建会话,参数是想要的桌面尺寸。失败自己抛,窗格把错误画在中间。</param>
     public RemotePane(string title, string subtitle, Func<int, int, IRemoteSession> open)
+        : this(title, subtitle, (width, height, _) => open(width, height))
+    {
+    }
+
+    /// <param name="open">建会话,参数是想要的桌面尺寸与取消令牌(窗格销毁/重连时取消)。失败自己抛,窗格把错误画在中间。</param>
+    public RemotePane(string title, string subtitle, Func<int, int, CancellationToken, IRemoteSession> open)
     {
         Title = title;
         Subtitle = subtitle;
@@ -362,6 +391,14 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// </summary>
     private void Start(int width, int height)
     {
+        // 上一次还在连的任务先取消(重连/重试用新令牌),旧线程尽快退出。
+        _connectCts?.Cancel();
+        _connectCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _connectCts = cts;
+        var token = cts.Token;
+        var gen = ++_connectGen;
+
         ThreadPool.QueueUserWorkItem(_ =>
         {
             IRemoteSession? session = null;
@@ -369,17 +406,25 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
             for (var attempt = 1; ; attempt++)
             {
+                if (token.IsCancellationRequested)
+                    break;
+
                 try
                 {
-                    session = _open(width, height);
+                    session = _open(width, height, token);
                     break;
                 }
-                catch (Exception ex) when (attempt <= 2 && IsTransient(ex))
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex) when (attempt <= 2 && IsTransient(ex) && !token.IsCancellationRequested)
                 {
                     // 服务端「没顾上」的偶发毛病,断开重连基本就好。
                     AppLog.Write($"打开远程会话 {Title} 偶发失败(第 {attempt} 次,自动重试):{ex.Message}");
                     Dispatcher.UIThread.Post(() => _status.Text = Loc.T($"连接被服务端打断,正在重试(第 {attempt + 1} 次)…"));
-                    Thread.Sleep(700);
+                    if (token.WaitHandle.WaitOne(700))
+                        break;
                 }
                 catch (Exception ex)
                 {
@@ -389,14 +434,14 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             }
 
             // 会话对象是后台线程建的,后面所有操作都得回 UI 线程做。
-            Dispatcher.UIThread.Post(() => AttachSession(session, failure));
+            Dispatcher.UIThread.Post(() => AttachSession(session, failure, gen));
         });
     }
 
     /// <summary>把建好的会话接到窗格上,或者把失败原因显示出来。</summary>
-    private void AttachSession(IRemoteSession? session, Exception? failure)
+    private void AttachSession(IRemoteSession? session, Exception? failure, int gen)
     {
-        if (_disposed || _closed)
+        if (gen != _connectGen || _disposed || _closed)
         {
             session?.Dispose();
             return;
@@ -404,11 +449,16 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         if (session is null)
         {
-            var ex = failure!;
+            // 被取消(窗格销毁或又发起了新连接):不画错误、不排重连。
+            if (failure is null)
+                return;
+
+            var ex = failure;
             AppLog.Write($"打开远程会话 {Title} 失败: {ex}");
             // 连不上也得让人看见,还得给人一个再试一次的机会。
             ShowDisconnectOverlay(-1);
             _status.Text = Loc.T("连接失败: ") + ex.Message;
+            ScheduleAutoReconnect(-1);
             return;
         }
 
@@ -425,6 +475,14 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         });
         _session.ClipboardFromRemote += text => Dispatcher.UIThread.Post(() => ClipboardFromRemote?.Invoke(this, text));
         _session.ClipboardFilesFromRemote += files => Dispatcher.UIThread.Post(() => ClipboardFilesFromRemote?.Invoke(this, files));
+        _session.ClipboardImageFromRemote += dib => Dispatcher.UIThread.Post(() => ClipboardImageFromRemote?.Invoke(this, dib));
+        _session.ClipboardHtmlFromRemote += html => Dispatcher.UIThread.Post(() => ClipboardHtmlFromRemote?.Invoke(this, html));
+        _session.ClipboardFetchProgress += (done, total, name) =>
+            Dispatcher.UIThread.Post(() => ClipboardFetchProgress?.Invoke(this, done, total, name));
+
+        // 连上了:取消 pending 的自动重连,次数归零。
+        _autoReconnectAttempts = 0;
+        _autoReconnectGen++;
 
         // 【首帧早到被丢,画面就永远停在「正在连接…」】VNC 的读线程在 Connect 返回前
         // 就起来了,首个 FramebufferUpdate 可能在本方法挂上 Frame 订阅之前到达(那时
@@ -472,6 +530,29 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         ShowDisconnectOverlay(code);
         Closed?.Invoke(this, code);
+        ScheduleAutoReconnect(code);
+    }
+
+    /// <summary>
+    /// 非正常断开(退出码非 0)后按 1s/2s/4s 退避自动重连;手动重连、重连成功、销毁
+    /// 都会取消它。正常退出(退出码 0)不自动连，免得用户主动注销又被弹回来。
+    /// </summary>
+    private void ScheduleAutoReconnect(int code)
+    {
+        if (_disposed || code == 0 || _autoReconnectAttempts >= MaxAutoReconnect)
+            return;
+
+        var gen = ++_autoReconnectGen;
+        var delay = TimeSpan.FromSeconds(1 << _autoReconnectAttempts);
+        DispatcherTimer.RunOnce(() =>
+        {
+            if (_disposed || gen != _autoReconnectGen || _session is not null)
+                return;
+
+            _autoReconnectAttempts++;
+            _status.Text = Loc.T($"连接中断,正在自动重连({_autoReconnectAttempts}/{MaxAutoReconnect})…");
+            ReconnectCore();
+        }, delay);
     }
 
     /// <summary>盖上遮罩层,写明断开原因,并给一个重连入口。</summary>
@@ -534,6 +615,15 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     {
         if (_disposed)
             return;
+
+        // 手动重连:取消 pending 的自动重连,次数重新计。
+        _autoReconnectAttempts = 0;
+        _autoReconnectGen++;
+        ReconnectCore();
+    }
+
+    private void ReconnectCore()
+    {
 
         // 正在重连的时候别让人连点。
         if (_reconnectButton is not null)
@@ -2087,7 +2177,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// 会话不支持剪贴板(VNC)时接口给的是空实现,调了也没副作用。
     /// </summary>
     public void SendLocalClipboard(HostClipboard.Snapshot snapshot) =>
-        _session?.OfferClipboard(snapshot.Text, snapshot.Files);
+        _session?.OfferClipboard(snapshot.Text, snapshot.Files, snapshot.Dib, snapshot.Html);
 
     /// <summary>本机剪贴板的文本变了,交给这个窗格的远端(老路子,不带文件)。</summary>
     public void SendLocalClipboardText(string text) => _session?.OfferClipboardText(text);
@@ -2126,6 +2216,12 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             return;
 
         _disposed = true;
+        _autoReconnectGen++;
+        // 取消还在路上的建连,后台线程不必等到超时才退。
+        _connectGen++;
+        _connectCts?.Cancel();
+        _connectCts?.Dispose();
+        _connectCts = null;
         KeyboardGrab.Detach(this);
         _resizeTimer.Stop();
         _sizeLockTimer.Stop();

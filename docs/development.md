@@ -53,3 +53,10 @@ dotnet test TalosDesk.Tests\TalosDesk.Tests.csproj --filter FullyQualifiedName~L
 - 色值只写在 `Themes/Dark.xaml`,XAML 里不写十六进制。
 - 纯判定逻辑(重连节奏、心跳判死、列号映射)抽成纯函数,单测直接钉住。
 - 界面上的入口与真实能力一致:有入口而暂未实现的,页面里如实写「未实现」,不拿假数据充数。
+
+## RDP 诊断开关
+
+RDP 协议层的探针开关统一收在 `RdpDiagnostics`,默认全关(`RdpDiagnosticsTests` 钉住默认值,改默认值会红);
+环境变量形式的 `TALOS_GFX_OFF` / `TALOS_RDP_NO_HEAL` / `TALOS_GFX_TRACE` / `TALOS_GFX_NOACK` /
+`TALOS_INPUT_FLAGS` / `TALOS_CS_EARLY_FLAGS` / `TALOS_FP_LEN` / `RDP_TAP` / `TALOSDESK_RDP_DUMP`
+只用于 A/B 对照与排障,产品路径不设;清单与用途见 `docs/status.md`。

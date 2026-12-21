@@ -26,6 +26,14 @@ internal static class RdpKeymap
             return true;
         }
 
+        // 大写字母:有些入口(自定义键序列、直接给字符 keysym 的调用方)给的是 'A'~'Z',
+        // 物理键位和小写是同一颗键,不能因为大小写丢键。
+        if (keysym is >= 0x41 and <= 0x5A)
+        {
+            scanCode = LetterScanCodes[keysym - 0x41];
+            return true;
+        }
+
         // 主键盘数字:0 在右端(0x0B),1~9 从 0x02 起。
         if (keysym is >= 0x30 and <= 0x39)
         {
@@ -62,6 +70,18 @@ internal static class RdpKeymap
             case 0xFF63: return ExtKey(0x52, ref scanCode, ref extended);       // Insert
             case 0xFF9F: return ExtKey(0x53, ref scanCode, ref extended);       // KP_Delete
             case 0xFFFF: return ExtKey(0x53, ref scanCode, ref extended);       // Delete(主键盘)
+            // 小键盘导航键(NumLock 关时的方向/Home 族):全是扩展键,不带 Extended 会被当成小键盘数字。
+            case 0xFF95: return ExtKey(0x47, ref scanCode, ref extended);       // KP_Home
+            case 0xFF96: return ExtKey(0x4B, ref scanCode, ref extended);       // KP_Left
+            case 0xFF97: return ExtKey(0x48, ref scanCode, ref extended);       // KP_Up
+            case 0xFF98: return ExtKey(0x4D, ref scanCode, ref extended);       // KP_Right
+            case 0xFF99: return ExtKey(0x50, ref scanCode, ref extended);       // KP_Down
+            case 0xFF9A: return ExtKey(0x49, ref scanCode, ref extended);       // KP_Page_Up
+            case 0xFF9B: return ExtKey(0x51, ref scanCode, ref extended);       // KP_Page_Down
+            case 0xFF9C: return ExtKey(0x4F, ref scanCode, ref extended);       // KP_End
+            case 0xFF9D: return ExtKey(0x4C, ref scanCode, ref extended);       // KP_Begin
+            case 0xFF9E: return ExtKey(0x52, ref scanCode, ref extended);       // KP_Insert
+            case 0xFF8D: return ExtKey(0x1C, ref scanCode, ref extended);       // KP_Enter
             case 0xFF51: return ExtKey(0x4B, ref scanCode, ref extended);       // Left
             case 0xFF52: return ExtKey(0x48, ref scanCode, ref extended);       // Up
             case 0xFF53: return ExtKey(0x4D, ref scanCode, ref extended);       // Right

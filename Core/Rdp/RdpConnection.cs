@@ -35,6 +35,13 @@ public sealed class RdpConnectOptions
     /// </summary>
     public ProxyRecord? Proxy { get; init; }
 
+    /// <summary>
+    /// 取消令牌:连接阶段(含 DNS/TCP 建连、代理握手、X.224 协商、TLS 握手)被取消时立刻
+    /// dispose 连路并抛 <see cref="OperationCanceledException"/>。
+    /// 建连完成后的会话读写不再受它影响。
+    /// </summary>
+    public CancellationToken CancellationToken { get; init; }
+
     public Action<string>? Log { get; init; }
 }
 
@@ -76,14 +83,32 @@ public sealed class RdpConnection : IDisposable
     public static RdpConnection Connect(RdpConnectOptions options)
     {
         var log = options.Log ?? (_ => { });
+        var token = options.CancellationToken;
         HostLink? link = null;
+        CancellationTokenRegistration interrupt = default;
         try
         {
+            token.ThrowIfCancellationRequested();
             link = ProxyConnector.Connect(options.Host, options.Port,
-                TimeSpan.FromSeconds(options.TimeoutSeconds), options.Proxy, log);
+                TimeSpan.FromSeconds(options.TimeoutSeconds), options.Proxy, log, token);
+            token.ThrowIfCancellationRequested();
             log($"连路 {link.Route} → {options.Host}:{options.Port}");
 
             var stream = link.Stream;
+
+            // 取消时直接关掉底层连路:后面 X.224 确认与 TLS 握手都是同步 Read,
+            // 没法传令牌,只能靠关流把它们从阻塞中叫醒。
+            interrupt = token.Register(() =>
+            {
+                try
+                {
+                    link.Dispose();
+                }
+                catch
+                {
+                    // 关流只是为了让阻塞读提前返回
+                }
+            });
 
             // 裸 TCP 才有时限可设。跳板机交回来的是自定义隧道流,超时跟着那条 SSH 连接走,
             // 在这里硬设反而会抛 NotSupportedException。
@@ -95,6 +120,7 @@ public sealed class RdpConnection : IDisposable
 
             var request = RdpNegotiation.BuildConnectionRequest(options.RequestedProtocols);
             stream.Write(request, 0, request.Length);
+            token.ThrowIfCancellationRequested();
             log($"发出 X.224 连接请求({request.Length} 字节),请求协议 0x{(int)options.RequestedProtocols:X}");
 
             byte[] confirm;
@@ -107,6 +133,7 @@ public sealed class RdpConnection : IDisposable
                 // 包格式不对、或者对面根本不是 RDP,服务端会直接关连接而不回确认包。
                 throw new RdpException("服务端在协商阶段直接断开了连接,没有回 X.224 确认包。", ex);
             }
+            token.ThrowIfCancellationRequested();
 
             var result = RdpNegotiation.ParseConnectionConfirm(confirm);
             if (result.Failure is { } failure)
@@ -120,6 +147,7 @@ public sealed class RdpConnection : IDisposable
                     "请在服务端开启「要求使用网络级别身份验证」或用 TLS/Hybrid 的策略。");
 
             var (tls, certificate, fingerprint) = StartTls(stream, options.Host, log);
+            token.ThrowIfCancellationRequested();
 
             // 和 SSH 的主机密钥一样:记了指纹就要求一致,没记就只报不拦。
             if (!string.IsNullOrEmpty(options.ExpectedFingerprint) &&
@@ -131,6 +159,7 @@ public sealed class RdpConnection : IDisposable
                     "如果确实换过证书,把记录里的指纹改掉再连。");
             }
 
+            interrupt.Dispose();
             return new RdpConnection(link, tls, tls, result)
             {
                 Host = options.Host,
@@ -138,8 +167,15 @@ public sealed class RdpConnection : IDisposable
                 ServerCertificate = certificate,
             };
         }
+        catch (Exception ex) when (token.IsCancellationRequested)
+        {
+            interrupt.Dispose();
+            link?.Dispose();
+            throw new OperationCanceledException("RDP 连接已取消", ex, token);
+        }
         catch
         {
+            interrupt.Dispose();
             link?.Dispose();
             throw;
         }

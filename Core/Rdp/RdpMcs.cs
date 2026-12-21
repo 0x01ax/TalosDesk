@@ -29,6 +29,9 @@ public static class RdpMcs
     /// <summary>设备重定向通道名。驱动器/打印机/串口映射走它(MS-RDPEFS)。</summary>
     public const string RdpdrChannelName = "rdpdr";
 
+    /// <summary>声音重定向通道名。服务端把系统声音的 PCM 推过来(MS-RDPEA)。</summary>
+    public const string RdpSndChannelName = "rdpsnd";
+
     /// <summary>
     /// CS_NET 里按顺序声明的静态通道。
     /// 服务端 Connect Response 只回一串通道号,顺序与这里的声明顺序一致 ——
@@ -42,7 +45,7 @@ public static class RdpMcs
     [
         ("rdpdr", 0x80800000),
         (CliprdrChannelName, 0xC0A00000),
-        ("rdpsnd", 0xC0000000),
+        (RdpSndChannelName, 0xC0000000),
         (DrdynvcChannelName, 0xC0800000),
     ];
 

@@ -25,4 +25,7 @@ public static class PlatformServices
 
     /// <summary>拉订阅是否借道系统代理;未注册时按默认开启处理。</summary>
     public static Func<bool>? UseSystemProxy { get; set; }
+
+    /// <summary>本机声音输出(RDP rdpsnd 声音重定向;Windows = winmm waveOut,Linux = paplay/aplay)。</summary>
+    public static IAudioBackend? Audio { get; set; }
 }

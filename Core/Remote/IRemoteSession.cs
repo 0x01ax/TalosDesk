@@ -88,6 +88,22 @@ public interface IRemoteSession : IDisposable
     /// 本机剪贴板的文本与文件清单一起交给远端;files 为空表示此刻只有文本。缺省为空。
     /// </summary>
     void OfferClipboard(string text, IReadOnlyList<string>? files) { }
+
+    /// <summary>
+    /// 本机剪贴板的文本、文件、位图(CF_DIB 原始字节)与 HTML 一起交给远端。
+    /// 缺省退回到只有文本与文件;不支持图片/HTML 的会话(VNC)实现方不用管。
+    /// </summary>
+    void OfferClipboard(string text, IReadOnlyList<string>? files, byte[]? dib, string? html) =>
+        OfferClipboard(text, files);
+
+    /// <summary>远端复制了位图(CF_DIB 原始字节)。可能在任意线程触发。</summary>
+    event Action<byte[]>? ClipboardImageFromRemote { add { } remove { } }
+
+    /// <summary>远端复制了 HTML 片段。可能在任意线程触发。</summary>
+    event Action<string>? ClipboardHtmlFromRemote { add { } remove { } }
+
+    /// <summary>远端文件取回进度:(已完成条数, 总条数, 当前条目名)。可能在任意线程触发。</summary>
+    event Action<int, int, string>? ClipboardFetchProgress { add { } remove { } }
 }
 
 /// <summary>远端光标的一块形状:BGRA32、行主序、自上而下,带热点。</summary>

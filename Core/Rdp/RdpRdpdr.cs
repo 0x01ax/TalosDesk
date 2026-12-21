@@ -80,6 +80,15 @@ public static class RdpRdpdr
     public const uint StatusNotSupported = 0xC00000BB;
     public const uint StatusObjectNameNotFound = 0xC0000034;
     public const uint StatusAccessDenied = 0xC0000022;
+    public const uint StatusDirectoryNotEmpty = 0xC0000101;
+    public const uint StatusMediaWriteProtected = 0xC00000A2;
+    public const uint StatusFileIsADirectory = 0xC00000BA;
+    public const uint StatusNotADirectory = 0xC00000A3;
+    public const uint StatusObjectNameCollision = 0xC0000035;
+    public const uint StatusSharingViolation = 0xC0000043;
+    public const uint StatusDiskFull = 0xC000007F;
+    public const uint StatusInvalidParameter = 0xC000000D;
+    public const uint StatusObjectPathNotFound = 0xC000003A;
 
     // ---- MajorFunction(IRP 干什么,MS-RDPEFS 2.2.2.1;取值以 FreeRDP 能互操作的枚举为准)----
     public const uint MjCreate = 0x00000000;
@@ -103,6 +112,32 @@ public static class RdpRdpdr
     public const uint FileInfoBasic = 0x04;
     public const uint FileInfoStandard = 0x05;
     public const uint FileInfoAttributeTag = 0x07;
+
+    // ---- FileInformationClass(IRP_MJ_SET_INFORMATION,MS-FSCC)----
+    public const uint FileInfoRename = 10;
+    public const uint FileInfoDisposition = 13;
+    public const uint FileInfoAllocation = 19;
+    public const uint FileInfoEndOfFile = 20;
+
+    // ---- FILE_CREATE_OPTIONS(CREATE 请求里的 CreateOptions)----
+    public const uint CreateOptionDirectoryFile = 0x00000001;
+    public const uint CreateOptionNonDirectoryFile = 0x00000040;
+    public const uint CreateOptionDeleteOnClose = 0x00001000;
+
+    // ---- CreateDisposition 取值 ----
+    public const uint DispositionSupersede = 0;
+    public const uint DispositionOpen = 1;
+    public const uint DispositionCreate = 2;
+    public const uint DispositionOpenIf = 3;
+    public const uint DispositionOverwrite = 4;
+    public const uint DispositionOverwriteIf = 5;
+
+    // ---- DesiredAccess 里跟写有关的位 ----
+    public const uint AccessFileWriteData = 0x00000002;
+    public const uint AccessFileAppendData = 0x00000004;
+    public const uint AccessGenericWrite = 0x40000000;
+    public const uint AccessGenericAll = 0x10000000;
+    public const uint AccessDelete = 0x00010000;
 
     // ---- FsInformationClass(IRP_MJ_QUERY_VOLUME_INFORMATION)----
     public const uint FsVolumeInformation = 1;
@@ -439,8 +474,18 @@ public static class RdpRdpdr
 
     // ======================= I/O 请求 ExtraInfo 解析 =======================
 
-    /// <summary>CREATE 请求我们关心的两项:相对路径(相对设备根)与打开方式。</summary>
-    public readonly record struct CreateRequest(uint DesiredAccess, uint Disposition, string Path);
+    /// <summary>CREATE 请求里我们关心的项:相对路径(相对设备根)、打开方式与创建选项。</summary>
+    public readonly record struct CreateRequest(uint DesiredAccess, uint Disposition, string Path)
+    {
+        /// <summary>CreateOptions 位掩码(FILE_DIRECTORY_FILE=1 等)。老调用方不填时为 0。</summary>
+        public uint CreateOptions { get; init; }
+
+        public uint FileAttributes { get; init; }
+
+        public uint SharedAccess { get; init; }
+
+        public long AllocationSize { get; init; }
+    }
 
     /// <summary>
     /// 解析 CREATE(0x00)的 ExtraInfo:DesiredAccess(4)+AllocationSize(8)+FileAttributes(4)+
@@ -454,14 +499,24 @@ public static class RdpRdpdr
             return false;
 
         var desired = ReadUInt32(extra, 0);
-        var disposition = ReadUInt32(extra, 20);   // DesiredAccess4+Alloc8+Attrs4+Shared4
+        var alloc = (long)ReadUInt64(extra, 4);
+        var attributes = ReadUInt32(extra, 12);
+        var shared = ReadUInt32(extra, 16);
+        var disposition = ReadUInt32(extra, 20);
+        var options = ReadUInt32(extra, 24);
         var pathLength = (int)ReadUInt32(extra, 28);
         if (pathLength < 0 || 32 + pathLength > extra.Length)
             return false;
 
         // 路径是 UTF-16LE、无结尾 NUL(有也不影响:下面去掉)。
         var path = System.Text.Encoding.Unicode.GetString(extra, 32, pathLength).TrimEnd('\0');
-        req = new CreateRequest(desired, disposition, path);
+        req = new CreateRequest(desired, disposition, path)
+        {
+            CreateOptions = options,
+            FileAttributes = attributes,
+            SharedAccess = shared,
+            AllocationSize = alloc,
+        };
         return true;
     }
 
@@ -506,6 +561,54 @@ public static class RdpRdpdr
         req = new ReadRequest(ReadUInt32(extra, 0), ReadUInt64(extra, 4));
         return true;
     }
+
+    /// <summary>WRITE 的 ExtraInfo:定长 32 字节(Length 4 + Offset 8 + Padding 20),随后是数据。</summary>
+    public readonly record struct WriteRequest(uint Length, ulong Offset, byte[] Data);
+
+    public static bool TryReadWrite(byte[] extra, out WriteRequest req)
+    {
+        req = default;
+        if (extra.Length < 32)
+            return false;
+        var length = ReadUInt32(extra, 0);
+        var offset = ReadUInt64(extra, 4);
+        if (length > (uint)(extra.Length - 32))
+            return false;
+
+        var data = new byte[length];
+        if (length > 0)
+            Buffer.BlockCopy(extra, 32, data, 0, (int)length);
+        req = new WriteRequest(length, offset, data);
+        return true;
+    }
+
+    /// <summary>SET_INFORMATION 的 ExtraInfo:定长 32 字节(FsInformationClass 4 + Length 4 + Padding 24)+数据。</summary>
+    public readonly record struct SetInformationRequest(uint InformationClass, byte[] Data);
+
+    public static bool TryReadSetInformation(byte[] extra, out SetInformationRequest req)
+    {
+        req = default;
+        if (extra.Length < 32)
+            return false;
+        var cls = ReadUInt32(extra, 0);
+        var length = ReadUInt32(extra, 4);
+        if (length > (uint)(extra.Length - 32))
+            return false;
+
+        var data = new byte[length];
+        if (length > 0)
+            Buffer.BlockCopy(extra, 32, data, 0, (int)length);
+        req = new SetInformationRequest(cls, data);
+        return true;
+    }
+
+    /// <summary>WRITE 应答:Length(4,已写字节数)+ 1 字节补齐(照 FreeRDP rdpdr_process_irp_write 的 5 字节).</summary>
+    public static byte[] BuildWriteResponse(uint written) =>
+        new RdpWriter().UInt32(written).Byte(0).ToArray();
+
+    /// <summary>SET_INFORMATION 应答:Length(4)=0。</summary>
+    public static byte[] BuildSetInformationResponse() =>
+        new RdpWriter().UInt32(0).ToArray();
 
     // ======================= 应答 OutputBuffer 构建(纯字节,可单测) =======================
     // 约定:每种应答的 OutputBuffer 由本端拼好后,整块塞进 BuildIoCompletion 的 output。

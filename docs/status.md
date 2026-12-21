@@ -10,20 +10,26 @@
 
 - 代理:串口以外都走同一条连路,RDP / VNC / Telnet 已接入;串口是一根物理线,
   没有「连路」这回事
-- RDP 静态虚拟通道:通道地基(分块/重组 + CS_NET 声明)已立起来,drdynvc 上的自适应分辨率通了。
-  cliprdr(剪贴板)的文本与文件双向已通,拖拽传输、目录递归复制还没做 ——
-  协议清单里只报一层,目录条目取回时也只建那一层。
-  rdpdr(设备重定向)走通了门票握手(服务端宣告→本端回 id 确认+计算机名→服务端要能力→本端答能力),
-  并在此之上补了设备清单宣告:真机上本端报上本地磁盘 C、D,服务端逐台回了接收(status 0)并随即主动
-  下发 I/O 请求 —— 这条与 cliprdr 同用一套 SendChannelData,由此把出站送达坐实为铁证,也反过来排除了
-  cliprdr「发了没人收」的通道层嫌疑。I/O 请求(IRP)也已接上:本端解析请求头并按 CompletionID 逐条回完成
-  响应;真机(Windows 10 17763)上服务端一连开 C、D 根目录发来十余条 IRP_MJ_CREATE,本端全部回应答、会话 25 秒稳定
-  存活 —— 不再出现「收了 IRP 不回、远端点开映射盘卡死」。内容服务现已实现为**只读**文件系统后端
-  (RdpRdpdrDrive):CREATE 开根/子路径、QUERY_VOLUME 报真实盘量、QUERY_INFORMATION 回文件基本信息、
-  QUERY_DIRECTORY 逐条枚举(先 `.``..` 再真实条目,取完回 STATUS_NO_MORE_FILES)、READ 按偏移读字节;
-  路径解析把设备根钉死为前缀挡 `..` 越界,任何 WRITE/SET 一律回 STATUS_MEDIA_WRITE_PROTECTED。
-  279/279 单测绿(含逐字节应答校验与喂 IRP 序列的目录/读集成测试)。设备宣告默认仍关闭(Connect 的
-  driveRedirection 参数,只在探针里开),以免默认把本地盘暴露给远端。
+- RDP 静态虚拟通道:通道地基(分块/重组 + CS_NET 声明)已立起来,drdynvc 上的自适应分辨率与
+  MS-RDPEGFX(AVC420 / AVC444)已通。对外能力现状:
+  · cliprdr(剪贴板):文本、位图(CF_DIB)、HTML 片段双向已通;剪贴板文件双向已通,支持
+    目录递归取回、取回进度上报,以及断线/退出后的临时目录清理。拖拽传输还没做。
+  · rdpdr(设备重定向):走完门票握手后宣告本地固定盘,IRP 落地由 RdpRdpdrDrive 转发到本机磁盘;
+    默认只读(任何 WRITE/SET 一律回 STATUS_MEDIA_WRITE_PROTECTED),设备对话框里开了可写才允许写;
+    设备宣告默认关闭,以免默认把本地盘暴露给远端。
+  · rdpsnd(声音重定向,MS-RDPEA):按服务端格式表筛出本端能播的 16bit PCM(1-2 声道,8k~96kHz)
+    回给服务端;支持 TRAINING 回显、WAVE_INFO+续片(前 4 字节替换占位)、WAVE2,播完回两条
+    WAVECONFIRM(第二条带耗时与延迟推进的时间戳,按 65535 取模),积压超限只丢不播但照常确认。
+    Windows 走 winmm waveOut,Linux 走 paplay(优先)或 aplay。默认关闭,在设备对话框里开。
+  · 连接取消:建连阶段(DNS/TCP、代理握手、X.224、TLS、CredSSP、MCS)支持 CancellationToken,
+    窗格销毁/重连会取消在建任务;诊断落盘(TALOSDESK_RDP_DUMP)失败只记日志,不影响会话。
+  · FastPath 更新支持分片(FIRST/NEXT/LAST)重组与压缩更新丢弃保护;键盘补齐大写字母 keysym、
+    小键盘数字/导航键与 KP_Enter;SendText 覆盖控制字符。
+  测试:RdpClient 已按职责拆成 partial(core / Graphics / Channels / Clipboard / Rdpdr),
+  新增 RdpRdpsndTests、RdpFastPathTests、RdpKeymapTests、RdpConnectionCancelTests(rdpsnd 应答逐字节校验、
+  FastPath 分片重组与压缩丢弃、键盘扫描码与扩展位、建连取消)。全量单测 2179 通过 / 17 跳过 / 0 失败(共 2196 项),
+  跳过的 17 项是实机与外网用例,需要真机环境才跑。
+  设备对话框的 RDP 会话选项:剪贴板、盘符映射、盘符可写、声音重定向、跳过 NLA、连接超时(秒)。
 - SFTP:改权限、远端文本编辑还没做
 - 监控:只能采 SSH 设备且需要已存口令;RDP / VNC / 串口没有采集项,如实写「采不到」
 - 密钥:只登记路径与指纹,不能「先试一下这把钥匙能不能登录这台」
@@ -36,6 +42,23 @@
 
 - RDP 的 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响)
 - RDP 位图的色度二次采样(AYCoCg + CS)与部分 FastPath 更新类型(调色板)
+- RDP 巨型协议项未做:打印机、智能卡、USB、串口、摄像头重定向;RC4 标准安全层;
+  RD Gateway;UDP 传输(RDP-UDP);RemoteApp(RAIL);多显示器扩展
+- rdpsnd 只播未压缩 16bit PCM(1-2 声道),ADPCM/GSM/AAC 等编码协商阶段即筛掉;
+  不做远端音量/音质控制(SETVOLUME/SETPITCH 读掉忽略),不加密、不走 UDP
+
+## RDP 诊断与逃生开关(探针遗留,产品默认全关)
+
+以下开关只用于 A/B 对照与排障,产品路径不设;`RdpDiagnostics` 里的布尔探针默认全为 false
+(由 `RdpDiagnosticsTests` 钉住;`ClipOfferDropEffect` 是既定行为,默认 true):
+
+- `TALOS_GFX_OFF=1`:不声明/不接受 MS-RDPEGFX,退回 RDPEGDI 位图慢路径
+- `TALOS_RDP_NO_HEAL=1`:关闭「一波密集帧后画面静止补发全屏重绘」的自愈刷新(`RdpIdleHealPolicy`)
+- `TALOS_GFX_TRACE=1` / `TALOS_GFX_NOACK=1`:打印 GFX 入站命令与回执 / 不回 FRAME_ACKNOWLEDGE
+- `TALOS_INPUT_FLAGS` / `TALOS_CS_EARLY_FLAGS`(十六进制)/ `TALOS_FP_LEN=excl`:能力位与
+  FastPath 长度口径的单变量覆盖
+- `RDP_TAP=1`:裸流 TLS 记录旁路打印;`TALOSDESK_RDP_DUMP=<路径>`:原始位图码流落盘
+  (初始化与写入均 try/catch,失败只记日志,不影响会话)
 
 ## Linux 桌面版
 
@@ -66,6 +89,9 @@ Linux 平台能力与边界(与 Windows 实现路径不同,限制如实列明):
   Windows 做,Linux 走 keysym 路径由远端按修饰键算字符
 - 系统级提权助手与 PowerShell 启动脚本注入:Linux 不向 shell 注入任何脚本,
   不提供 `ssh` / `telnet` 等内建 shell 函数;提权助手只用于上述网络写操作的一次性提权
+- RDP 声音重定向:后端把 PCM 喂给 `paplay`(PulseAudio/PipeWire)或回退 `aplay`(ALSA)子进程播放;
+  两者都没装时后端不可用,能力协商照常但不宣告声音、入站声音报文静默丢弃。
+  该后端与其余 RDP 会话一样未在 Linux 真机上逐个复验
 - 托盘图标依赖桌面环境的 StatusNotifier 宿主,没有时仅记日志降级,不影响主窗口启动
 - Linux 下不跑 xUnit(测试工程仍为 Windows 目标);未做 deb / rpm / AppImage 与签名
 - 发布包的 runtimeconfig 关闭了 .NET 10 的 W^X(`System.Runtime.EnableWriteXorExecute=false`):

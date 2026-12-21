@@ -63,36 +63,63 @@ public partial class MainWindow
     /// 之后窗口拖动/最大化会通过显示器布局通道(MS-RDPEDISP)让服务端改分辨率。
     /// </summary>
     private static RemotePane MakeRdpPane(string title, string subtitle, string host, int port, string user,
-        string password, ProxyRecord? proxy = null) =>
-        new(title, subtitle, (width, height) =>
+        string password, ProxyRecord? proxy = null, DeviceRecord? device = null) =>
+        new(title, subtitle, (width, height, ct) =>
         {
             var client = RdpClient.Connect(host, port, user, password, AppLog.Write, width: width, height: height,
-                proxy: proxy);
+                proxy: proxy,
+                driveRedirection: device?.RdpDriveRedirect ?? false,
+                driveWritable: device?.RdpDriveWritable ?? false,
+                clipboard: device?.RdpClipboard ?? true,
+                audio: device?.RdpAudio ?? false,
+                skipNla: device?.RdpSkipNla ?? false,
+                timeoutSeconds: device?.RdpTimeoutSeconds ?? 15,
+                cancellationToken: ct);
 
-            // 诊断开关:把服务端发的原始位图码流落盘。
-            // 离线重放这份码流得到的画面就是「解码层」的真相,
-            // 拿它和窗口截图一比,就能分清是解码坏了还是渲染坏了。
-            var dumpPath = Environment.GetEnvironmentVariable("TALOSDESK_RDP_DUMP");
-            if (!string.IsNullOrEmpty(dumpPath))
-            {
-                var stream = File.Create(dumpPath);
-                var writer = new BinaryWriter(stream);
-                client.RawBitmapData = raw =>
-                {
-                    lock (writer)
-                    {
-                        writer.Write(raw.Length);
-                        writer.Write(raw);
-                        writer.Flush();
-                    }
-                };
-            }
-
+            AttachBitmapDump(client);
             return client;
         })
         {
             Protocol = "rdp",
         };
+
+    /// <summary>
+    /// 诊断开关:环境变量 TALOSDESK_RDP_DUMP 指定路径时,把服务端发的原始位图码流落盘。
+    /// 离线重放这份码流得到的画面就是「解码层」的真相,拿它和窗口截图一比,
+    /// 就能分清是解码坏了还是渲染坏了。落盘失败只记日志,不能因此把会话连死。
+    /// </summary>
+    private static void AttachBitmapDump(RdpClient client)
+    {
+        var dumpPath = Environment.GetEnvironmentVariable("TALOSDESK_RDP_DUMP");
+        if (string.IsNullOrEmpty(dumpPath))
+            return;
+
+        try
+        {
+            var stream = File.Create(dumpPath);
+            var writer = new BinaryWriter(stream);
+            client.RawBitmapData = raw =>
+            {
+                lock (writer)
+                {
+                    try
+                    {
+                        writer.Write(raw.Length);
+                        writer.Write(raw);
+                        writer.Flush();
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Write($"RDP 位图落盘失败: {ex.Message}");
+                    }
+                }
+            };
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"RDP 位图落盘初始化失败({dumpPath}): {ex.Message}");
+        }
+    }
 
     /// <summary>
     /// 把远程标签的事件接到主窗口:剪贴板、状态栏、标签条、工具栏按钮。
@@ -106,6 +133,17 @@ public partial class MainWindow
         // 远端复制的文本/文件落到本机剪贴板。回环由 HostClipboard 挡(它认得刚写进去的那一份)。
         remote.ClipboardFromRemote += (_, text) => _clipboard?.WriteFromRemote(text);
         remote.ClipboardFilesFromRemote += (_, files) => _clipboard?.WriteFromRemoteFiles(files);
+        remote.ClipboardImageFromRemote += (_, dib) => _clipboard?.WriteFromRemoteImage(dib);
+        remote.ClipboardHtmlFromRemote += (_, html) => _clipboard?.WriteFromRemoteHtml(html);
+        remote.ClipboardFetchProgress += (_, done, total, name) =>
+        {
+            if (total <= 0)
+                return;
+            if (done >= total)
+                AppLog.Write($"远端文件取回完成({total} 项)");
+            else if (done <= 1 || done % 10 == 0)
+                AppLog.Write($"远端文件取回进度 {done}/{total}:{name}");
+        };
 
         // 点进这个远程窗格:它就是本机剪贴板的目标(分离到独立窗口的也算),
         // 顺手把本机现成的内容报给它一次 —— 用户先复制、再点进来的那一趟不会漏。

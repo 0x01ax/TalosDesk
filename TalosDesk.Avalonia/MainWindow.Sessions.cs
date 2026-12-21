@@ -806,7 +806,7 @@ public partial class MainWindow
             }
 
             AddTab(new SessionTab(title, MakeRdpPane(title, $"{device.Host}:{device.Port}", device.Host,
-                device.Port, device.User, rdpPassword, ProxyStore.Instance.Find(device.ProxyId))));
+                device.Port, device.User, rdpPassword, ProxyStore.Instance.Find(device.ProxyId), device)));
             DeviceStore.Instance.Touch(device);
             return true;
         }

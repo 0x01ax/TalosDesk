@@ -177,6 +177,26 @@ public sealed class DeviceRecord
     [JsonIgnore]
     public bool MonitorOn => Monitorable && (MonitorEnabled ?? true);
 
+    // ---- RDP 会话选项(只对 Rdp 协议有意义,其余协议保存时归回默认) ----
+
+    /// <summary>双向剪贴板(文本/文件/位图/HTML)。</summary>
+    public bool RdpClipboard { get; set; } = true;
+
+    /// <summary>磁盘重定向:把本机一个目录挂进远端 \\tsclient\ 下。</summary>
+    public bool RdpDriveRedirect { get; set; }
+
+    /// <summary>允许远端往重定向目录里写/删/改名。关掉就是只读挂载。</summary>
+    public bool RdpDriveWritable { get; set; }
+
+    /// <summary>声音重定向(rdpsnd):把远端声音拉到本机播放。</summary>
+    public bool RdpAudio { get; set; }
+
+    /// <summary>跳过 NLA,强制走纯 TLS 协商(老服务端/没有 CredSSP 的场景)。</summary>
+    public bool RdpSkipNla { get; set; }
+
+    /// <summary>建连超时(秒),1-300。</summary>
+    public int RdpTimeoutSeconds { get; set; } = 15;
+
     /// <summary>
     /// 头像上的字:有名字取名字首字;没名字的 IPv4 主机取地址末段(所有 192.168.x.x 都取首字
     /// 会清一色「1」,看不出谁是谁);域名等其他主机取首字。

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Text;
 
 namespace TalosDesk.Rdp;
@@ -295,6 +296,53 @@ public static class RdpClipFiles
         // 尾点/尾空格会被 Windows 悄悄吃掉,文件名留太长也顶不住,截一下。
         s = s.TrimEnd('.', ' ');
         return s.Length == 0 ? "file" : (s.Length > 180 ? s[..180] : s);
+    }
+
+    /// <summary>
+    /// 把远端文件清单里的相对名字(整目录复制时会带子目录,如 <c>dir\sub\a.txt</c>)
+    /// 装成安全的相对路径:逐段消毒、丢掉空段与 <c>.</c>/<c>..</c>,最多保留 16 层。
+    /// 落盘时用 <see cref="Path.Combine(string,string)"/> 拼到临时目录下,天然挡掉越界。
+    /// </summary>
+    public static string SafeRelativePath(string? name)
+    {
+        var raw = (name ?? "").Trim();
+        if (raw.Length == 0)
+            return "file";
+
+        var parts = new List<string>();
+        foreach (var piece in raw.Split('\\', '/'))
+        {
+            var seg = piece.Trim();
+            if (seg.Length == 0 || seg == ".")
+                continue;
+            if (seg == "..")
+                continue;
+            var safe = SafeSegment(seg);
+            if (safe.Length == 0)
+                continue;
+            parts.Add(safe);
+            if (parts.Count >= 16)
+                break;
+        }
+
+        return parts.Count == 0 ? "file" : string.Join('\\', parts);
+    }
+
+    private static string SafeSegment(string raw)
+    {
+        var sb = new StringBuilder(raw.Length);
+        foreach (var c in raw)
+        {
+            if (c is '\\' or '/' or ':' or '*' or '?' or '"' or '<' or '>' or '|' or '\0')
+                sb.Append('_');
+            else if (c < 0x20)
+                sb.Append('_');
+            else
+                sb.Append(c);
+        }
+
+        var s = sb.ToString().TrimEnd('.', ' ');
+        return s.Length > 120 ? s[..120] : s;
     }
 
     /// <summary>当前时间 → FILETIME(100ns 自 1601-01-01)。</summary>
