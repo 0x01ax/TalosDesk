@@ -126,10 +126,16 @@ public static class RdpGfxProbe
     /// </summary>
     public static string? DumpDirectory { get; set; }
 
-    /// <summary>落盘上限,防止长时间会话把磁盘写满。</summary>
-    private const int MaxDumpedMessages = 500;
+    /// <summary>落盘上限,防止长时间会话把磁盘写满。可用 TALOS_GFX_DUMP_MAX 覆盖(取证长录)。</summary>
+    private static readonly int MaxDumpedMessages = ReadDumpLimit();
 
     private static int _dumped;
+
+    private static int ReadDumpLimit()
+    {
+        var raw = Environment.GetEnvironmentVariable("TALOS_GFX_DUMP_MAX");
+        return int.TryParse(raw, out var value) && value > 0 ? value : 500;
+    }
 
     /// <summary>
     /// GFX 通道专用的拆包器。必须全通道共用一个实例 —— 压缩历史跟报文连续,

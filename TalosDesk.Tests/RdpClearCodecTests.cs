@@ -154,6 +154,34 @@ public class RdpClearCodecTests
         Assert.Equal(new byte[] { 11, 22, 33 }, Pixel(second, 0));
     }
 
+    /// <summary>
+    /// 命中块的目标矩形比字形块小时也要命中(FreeRDP 判据:nWidth*nHeight &lt;= count)。
+    /// 真机日志里 2x1 / 1x10 / 1x20 的命中块就是这种形状:flags=0x03 后面直接没有字节,
+    /// 旧判据要求 glyph.Width == width,于是掉去解组合负载头,报「组合负载头被截断(还剩 0 字节)」把块丢掉。
+    /// </summary>
+    [Fact]
+    public void GlyphHitAllowsSmallerTargetRect()
+    {
+        var codec = new RdpClearCodec();
+
+        // 4×2 字形,8 个像素颜色依次递增,各占一个游程。
+        var residual = new List<byte>();
+        for (var i = 0; i < 8; i++)
+            residual.AddRange([(byte)(i * 3 + 1), (byte)(i * 3 + 2), (byte)(i * 3 + 3), 1]);
+
+        var stored = Build(0x01, 0, 9, residual.ToArray(), bands: [], subcodec: []);
+        Assert.True(codec.TryDecompress(stored, 4, 2, out _, out var note), note);
+
+        // 真实命中块:flags(0x03) + seq + glyphIndex,后面一个字节都没有。
+        var hit = new byte[] { 0x03, 1, 9, 0 };
+        Assert.True(codec.TryDecompress(hit, 2, 1, out var bgra, out note), note);
+
+        Assert.Equal(1, codec.GlyphHits);
+        Assert.Equal(8, bgra.Length);
+        Assert.Equal(new byte[] { 1, 2, 3 }, Pixel(bgra, 0));
+        Assert.Equal(new byte[] { 4, 5, 6 }, Pixel(bgra, 1));
+    }
+
     [Fact]
     public void CacheResetOnlyRewindsVBars()
     {
@@ -310,6 +338,122 @@ public class RdpClearCodecTests
         // r = 64 + (-1) - (-1) = 64、g = 64 - 1 = 63、b = 64 + 1 + 1 = 66
         Assert.Equal(new byte[] { 66, 63, 64, 0xFF }, bgra[..4]);
         Assert.Equal(new byte[] { 66, 63, 64, 0xFF }, bgra[^4..]);
+    }
+
+    [Fact]
+    public void SurfaceDecodeKeepsUncoveredPixels()
+    {
+        // 4×4 表面预先铺成哨兵色;ClearCodec 只覆盖 (1,1) 起 2×2 里的一个 1×1 子块。
+        var surface = new byte[4 * 4 * 4];
+        for (var i = 0; i < surface.Length; i += 4)
+        {
+            surface[i] = 7;
+            surface[i + 1] = 7;
+            surface[i + 2] = 7;
+            surface[i + 3] = 0xFF;
+        }
+
+        var subcodec = new List<byte>();
+        AddUInt16(subcodec, 0);          // xStart(相对 ClearCodec 矩形)
+        AddUInt16(subcodec, 0);
+        AddUInt16(subcodec, 1);
+        AddUInt16(subcodec, 1);
+        AddUInt32(subcodec, 3);
+        subcodec.Add(0x00);
+        subcodec.AddRange([1, 2, 3]);
+
+        var blob = Build(0x00, 0, null, residual: [], bands: [], subcodec: subcodec.ToArray());
+
+        Assert.True(new RdpClearCodec().TryDecompress(
+            blob, surface, 4, 4, 1, 1, 2, 2, out var note), note);
+
+        Assert.Equal(new byte[] { 1, 2, 3 }, PixelAt(surface, 4, 1, 1));
+        Assert.Equal(new byte[] { 7, 7, 7 }, PixelAt(surface, 4, 2, 2)); // 块内未覆盖:保持原样
+        Assert.Equal(new byte[] { 7, 7, 7 }, PixelAt(surface, 4, 3, 3)); // 矩形外:保持原样
+    }
+
+    [Fact]
+    public void GlyphStoresWholeTargetRectFromSurface()
+    {
+        // 表面先铺哨兵 9;2×2 字形块只解一个 1×1 子块,回存进字形槽的应是整个 2×2
+        // (覆盖到的位置是 {1,2,3},没覆盖的位置是表面原样 {9,9,9})。
+        var surface = new byte[8 * 8 * 4];
+        for (var i = 0; i < surface.Length; i += 4)
+        {
+            surface[i] = 9;
+            surface[i + 1] = 9;
+            surface[i + 2] = 9;
+            surface[i + 3] = 0xFF;
+        }
+
+        var subcodec = new List<byte>();
+        AddUInt16(subcodec, 0);
+        AddUInt16(subcodec, 0);
+        AddUInt16(subcodec, 1);
+        AddUInt16(subcodec, 1);
+        AddUInt32(subcodec, 3);
+        subcodec.Add(0x00);
+        subcodec.AddRange([1, 2, 3]);
+
+        var codec = new RdpClearCodec();
+        var stored = Build(0x01, 0, 5, residual: [], bands: [], subcodec: subcodec.ToArray());
+        Assert.True(codec.TryDecompress(stored, surface, 8, 8, 2, 2, 2, 2, out var note), note);
+
+        // 命中块:把字形贴到 (5,5),目标 2×2。第一个像素是解出来的 {1,2,3},第二个是保存时的 {9,9,9}。
+        var hit = Build(0x03, 1, 5, residual: [], bands: [], subcodec: []);
+        Assert.True(codec.TryDecompress(hit, surface, 8, 8, 5, 5, 2, 2, out note), note);
+
+        Assert.Equal(1, codec.GlyphHits);
+        Assert.Equal(new byte[] { 1, 2, 3 }, PixelAt(surface, 8, 5, 5));
+        Assert.Equal(new byte[] { 9, 9, 9 }, PixelAt(surface, 8, 6, 5));
+        Assert.Equal(new byte[] { 9, 9, 9 }, PixelAt(surface, 8, 5, 6));
+    }
+
+    [Fact]
+    public void GlyphHitWithoutIndexFails()
+    {
+        // flags=0x02(HIT 不带 INDEX)按 FreeRDP 判非法字形标志,不能当普通负载去解。
+        var blob = Build(0x02, 0, null, residual: [1, 2, 3, 1], bands: [], subcodec: []);
+
+        Assert.False(new RdpClearCodec().TryDecompress(blob, 1, 1, out _, out var note));
+        Assert.Contains("非法字形标志", note);
+    }
+
+    [Fact]
+    public void GlyphIndexOutOfRangeFails()
+    {
+        var blob = Build(0x01, 0, 4000, residual: [1, 2, 3, 1], bands: [], subcodec: []);
+
+        Assert.False(new RdpClearCodec().TryDecompress(blob, 1, 1, out _, out var note));
+        Assert.Contains("glyphIndex 4000", note);
+    }
+
+    [Fact]
+    public void SequenceGapFailsBlockWithoutAdvancing()
+    {
+        var codec = new RdpClearCodec();
+        Assert.True(codec.TryDecompress(
+            Build(0x00, 0, null, residual: [1, 2, 3, 1], bands: [], subcodec: []),
+            1, 1, out _, out var note), note);
+
+        // 预期 seq=1,来了 5 → 整块失败,且预期值不前进。
+        Assert.False(codec.TryDecompress(
+            Build(0x00, 5, null, residual: [1, 2, 3, 1], bands: [], subcodec: []),
+            1, 1, out _, out note));
+        Assert.Contains("seq 不连续", note);
+        Assert.Equal(1, codec.SequenceGaps);
+
+        // 下一块回到 1 → 正常解出。
+        Assert.True(codec.TryDecompress(
+            Build(0x00, 1, null, residual: [4, 5, 6, 1], bands: [], subcodec: []),
+            1, 1, out var bgra, out note), note);
+        Assert.Equal(new byte[] { 4, 5, 6 }, Pixel(bgra, 0));
+    }
+
+    private static byte[] PixelAt(byte[] bgra, int stride, int x, int y)
+    {
+        var at = (y * stride + x) * 4;
+        return [bgra[at], bgra[at + 1], bgra[at + 2]];
     }
 
     private static byte[] Build(

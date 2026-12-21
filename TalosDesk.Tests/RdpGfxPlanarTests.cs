@@ -93,6 +93,9 @@ public class RdpGfxPlanarTests
         var message = Concat(
             GfxCommand(RdpGfxWire.CmdCreateSurface,
                 new RdpWriter().UInt16(0).UInt16(canvasWidth).UInt16(canvasHeight).Byte(0x21).ToArray()),
+            // 未映射到输出的 surface 不上屏,这里补上映射(真实服务端 CREATE 之后必发)。
+            GfxCommand(RdpGfxWire.CmdMapSurfaceToOutput,
+                new RdpWriter().UInt16(0).UInt16(0).UInt32(0).UInt32(0).ToArray()),
             GfxCommand(RdpGfxWire.CmdStartFrame, new RdpWriter().UInt32(0).UInt32(1).ToArray()),
             GfxCommand(RdpGfxWire.CmdWireToSurface1, WireToSurface1(
                 surface: 0, codec: CodecPlanar, left: 2, top: 3, right: 6, bottom: 7,

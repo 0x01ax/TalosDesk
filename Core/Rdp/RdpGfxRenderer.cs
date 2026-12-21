@@ -104,8 +104,26 @@ public sealed class RdpGfxRenderer
         _canvasHeight = height;
     }
 
-    /// <summary>渲染目标是哪块画布。窗格换帧缓冲(改分辨率)时靠它判断要不要重建。</summary>
+    /// <summary>渲染目标是哪块画布。窗格外换帧缓冲(改分辨率)时靠它判断要不要挂新画布。</summary>
     public byte[] Canvas => _canvas;
+
+    /// <summary>
+    /// 换一块画布(帧缓冲被 ConfirmActive 换掉时用)。surface 与输出尺寸作废,
+    /// 但 **保留** GFX 缓存槽、ClearCodec 的 vBar/字形缓存和 AVC 会话 ——
+    /// 服务端跨尺寸变化仍可能引用旧缓存槽/字形索引,重建整个渲染器会把它们全丢掉。
+    /// </summary>
+    public void AttachCanvas(byte[] canvas, int width, int height)
+    {
+        if (canvas.Length < width * height * 4)
+            throw new ArgumentException($"画布至少需要 {width * height * 4} 字节,实际 {canvas.Length}", nameof(canvas));
+
+        _canvas = canvas;
+        _canvasWidth = width;
+        _canvasHeight = height;
+        _surfaces.Clear();
+        _outputWidth = 0;
+        _outputHeight = 0;
+    }
 
     public int Width => _canvasWidth;
 
@@ -352,12 +370,19 @@ public sealed class RdpGfxRenderer
                 return;
 
             case RdpGfxWire.CmdResetGraphics:
-                // 服务端重启动画管线:surface 和缓存全作废,输出尺寸也跟着作废 ——
-                // 新的 CREATE_SURFACE + MAP_SURFACE_TO_OUTPUT 会重新把它定下来。
-                // 这里必须把输出尺寸清零,否则老尺寸会被当成「当前尺寸」,新 surface
-                // 来了也不会触发换画布 —— 那正是「画面停在老分辨率」的老毛病。
+                // 服务端重启动画管线(典型场景:改分辨率)。规范(MS-RDPEGFX
+                // Processing an RDPGFX_RESET_GRAPHICS_PDU)只要求客户端调整 Graphics
+                // Output Buffer 尺寸,参考实现 gdi_ResetGraphics 也**保留** GFX 缓存槽 ——
+                // 服务端在 RESET 之后会继续用 CACHE_TO_SURFACE 引用 RESET 之前
+                // SURFACE_TO_CACHE 存下的槽。之前这里把 _cache 一起清零,导致那些
+                // CACHE_TO_SURFACE 整条找不到槽被丢弃,屏幕上留下一片片 64 对齐的
+                // 黑块/灰块(改分辨率后缓存缺槽从 350 一路涨)。缓存槽的生命周期只归
+                // SURFACE_TO_CACHE / EVICT_CACHE_ENTRY 管,这里绝不能清。
+                //
+                // surface 与输出尺寸仍清零:服务端随后会发 DELETE_SURFACE +
+                // CREATE_SURFACE + MAP_SURFACE_TO_OUTPUT 重建;若不清输出尺寸,新尺寸
+                // 对不上时不会触发换画布 —— 那正是「画面停在老分辨率」的老毛病。
                 _surfaces.Clear();
-                _cache.Clear();
                 _outputWidth = 0;
                 _outputHeight = 0;
                 return;
@@ -606,16 +631,20 @@ public sealed class RdpGfxRenderer
             return;
         }
 
-        if (!_clear.TryDecompress(body.Slice(header, dataLength), width, height, out var bgra, out var note))
+        // 直接解进 surface 自己的像素(FreeRDP 口径):块内没被任何一层覆盖到的位置
+        // 保持表面原样,不再先解到全黑临时缓冲再整块贴回 —— 那样会把旧内容刷黑/留残影。
+        if (!_clear.TryDecompress(
+                body.Slice(header, dataLength), surface.Pixels, surface.Width, surface.Height,
+                left, top, width, height, out var note))
         {
-            // 失败就整块不贴 —— 宁可少一块也不能把半成品抄上屏。原因留在统计里,
+            // 失败就整块不贴(不标脏,半成品不会上屏)。原因留在统计里,
             // 和「统计 …」那行日志一起看。
             Stats.ClearFailures++;
             Stats.ClearNote = $"{width}x{height}@{left},{top}: {note}";
             return;
         }
 
-        surface.BlitBgra(bgra, width, height, left, top);
+        surface.MarkDirty(new GfxRect(left, top, width, height));
         Stats.ClearBlocks++;
     }
 
@@ -1197,7 +1226,14 @@ public sealed class RdpGfxRenderer
         // 这里只管把脏区抄进画布,不做跨层提交。
         var result = GfxRect.Empty;
         foreach (var surface in _surfaces.Values)
+        {
+            // 只有映射到输出的 surface 才该出现在画布上;没映射的中间 surface OutputX/Y 都是 0,
+            // 刷出去会把整块中间缓冲盖到桌面左上角。
+            if (!surface.MappedToOutput)
+                continue;
+
             surface.FlushTo(_canvas, _canvasWidth, _canvasHeight, ref result);
+        }
 
         return result;
     }

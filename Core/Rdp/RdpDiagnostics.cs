@@ -132,6 +132,13 @@ public static class RdpDiagnostics
     /// </summary>
     public static bool GfxNoAck { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_GFX_NOACK"));
 
+    /// <summary>
+    /// 逃生开关:环境变量 TALOS_RDP_NO_HEAL=1 时,一波密集帧后画面静止也不补发
+    /// 全屏重绘请求(见 <see cref="RdpIdleHealPolicy"/>)。
+    /// 只用于 A/B 对照「不补刷新会不会留下半透明窗口残影」,产品路径不会设它。
+    /// </summary>
+    public static bool IdleHealDisabled { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_RDP_NO_HEAL"));
+
     // ---- 环境变量口径 ----
 
     /// <summary>

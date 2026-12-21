@@ -100,7 +100,7 @@ public sealed class RdpClient : IRemoteSession
     /// 「未知命令」和「其它编码」也在这个快照里:它们丢的是**整条命令**,
     /// 屏幕上是那块区域永远停在旧帧上(残影),同样是静默的。
     /// </summary>
-    private (int CacheMisses, int StoreFailures, int SurfaceMisses, int OutOfRange, int Broken, int Unknown, int OtherCodecs) _gfxAnomaly;
+    private (int CacheMisses, int StoreFailures, int SurfaceMisses, int OutOfRange, int Broken, int Unknown, int OtherCodecs, int ClearFailures, int AlphaFailures, int PlanarFailures, int RawFailures, int AvcFailures, int TileFailures) _gfxAnomaly;
 
     /// <summary>
     /// 诊断用的时钟:给每条 GFX 报文打个到达时刻。帧率不对时靠相邻两条的时间差
@@ -232,6 +232,13 @@ public sealed class RdpClient : IRemoteSession
     private bool _disposed;
     private Thread? _loop;
     private int _firstFrame;
+
+    /// <summary>
+    /// 「一波密集帧之后突然静止」的判定器:命中就补一条全屏 Refresh Rect,
+    /// 让服务端重画全屏,盖掉动画收尾时服务端漏发最终重绘留下的陈旧像素。
+    /// 判定逻辑是纯函数,见 <see cref="RdpIdleHealPolicy"/>。
+    /// </summary>
+    private readonly RdpIdleHealPolicy _idleHeal = new();
 
     private int _lastX = -1;
     private int _lastY = -1;
@@ -549,10 +556,20 @@ public sealed class RdpClient : IRemoteSession
                 }
                 catch (Exception ex) when (IsReadTimeout(ex))
                 {
+                    // 读超时是这条线程唯一的「静下来了」节拍:动画收尾后服务端偶尔会漏发
+                    // 最终重绘(半透明窗口轮廓冻在画面上),靠这里补一条全屏 Refresh Rect,
+                    // 让服务端按真实桌面合成重画一遍。
+                    if (!RdpDiagnostics.IdleHealDisabled &&
+                        _idleHeal.TryTakeIdleRefresh(Environment.TickCount64, out var idleFrames))
+                    {
+                        _log($"RDP 连续 {idleFrames} 帧后画面静止,补发全屏重绘请求(防动画收尾残影)");
+                        RequestFullUpdate();
+                    }
                     continue;
                 }
 
                 Interlocked.Increment(ref _framesReceived);
+                _idleHeal.OnFrame(Environment.TickCount64);
                 HandleFrame(frame);
             }
         }
@@ -1100,9 +1117,8 @@ public sealed class RdpClient : IRemoteSession
     /// </summary>
     private void ProcessGfx(byte[] message)
     {
-        if (_gfx is null || !ReferenceEquals(_gfx.Canvas, _frame.Pixels))
+        if (_gfx is null)
         {
-            // 改分辨率会换掉整个帧缓冲;旧 surface 的尺寸也随之作废,服务端会重发 CREATE_SURFACE。
             _gfx = new RdpGfxRenderer(_frame.Pixels, _frame.Width, _frame.Height);
             // 没人订阅诊断事件就别挂委托:RdpGfxRenderer 每碰到一块 H.264
             // 都会 ToArray() 一份码流再回调,整屏刷新时这也是白扔的大对象垃圾。
@@ -1112,6 +1128,12 @@ public sealed class RdpClient : IRemoteSession
             _gfx.CanvasResize = OnGfxCanvasResize;
             _gfxLoggedFrame = 0;
             _gfxCapsLogged = false;
+        }
+        else if (!ReferenceEquals(_gfx.Canvas, _frame.Pixels))
+        {
+            // 帧缓冲被 ConfirmActive 换掉(改分辨率):只挂新画布,不重建渲染器 ——
+            // GFX 缓存槽、ClearCodec 的 vBar/字形缓存都得跨尺寸变化留着。
+            _gfx.AttachCanvas(_frame.Pixels, _frame.Width, _frame.Height);
         }
 
         if (!_gfxWire.TryUnwrap(message, out var plain, out var note))
@@ -1204,10 +1226,12 @@ public sealed class RdpClient : IRemoteSession
             return;
 
         // 异常计数先看:它们不会体现在脏区上,而且往往正是「黑块」的原因。
-        (int CacheMisses, int StoreFailures, int SurfaceMisses, int OutOfRange, int Broken, int Unknown, int OtherCodecs) anomalies =
+        (int CacheMisses, int StoreFailures, int SurfaceMisses, int OutOfRange, int Broken, int Unknown, int OtherCodecs, int ClearFailures, int AlphaFailures, int PlanarFailures, int RawFailures, int AvcFailures, int TileFailures) anomalies =
             (_gfx.Stats.CacheMisses, _gfx.Stats.CacheStoreFailures,
                 _gfx.Stats.SurfaceMisses, _gfx.Stats.TileOutOfRange, _gfx.Stats.BrokenMessages,
-                _gfx.Stats.UnknownCommands, _gfx.Stats.OtherCodecs);
+                _gfx.Stats.UnknownCommands, _gfx.Stats.OtherCodecs,
+                _gfx.Stats.ClearFailures, _gfx.Stats.AlphaFailures, _gfx.Stats.PlanarFailures,
+                _gfx.Stats.RawFailures, _gfx.Stats.AvcFailures, _gfx.Stats.TileFailures);
         if (anomalies != _gfxAnomaly)
         {
             // 越界只在「从 0 变成非 0」时报一次 —— 修好之后它应该永远是 0,
@@ -1218,6 +1242,12 @@ public sealed class RdpClient : IRemoteSession
                 anomalies.Broken > _gfxAnomaly.Broken ||
                 anomalies.Unknown > _gfxAnomaly.Unknown ||
                 anomalies.OtherCodecs > _gfxAnomaly.OtherCodecs ||
+                anomalies.ClearFailures > _gfxAnomaly.ClearFailures ||
+                anomalies.AlphaFailures > _gfxAnomaly.AlphaFailures ||
+                anomalies.PlanarFailures > _gfxAnomaly.PlanarFailures ||
+                anomalies.RawFailures > _gfxAnomaly.RawFailures ||
+                anomalies.AvcFailures > _gfxAnomaly.AvcFailures ||
+                anomalies.TileFailures > _gfxAnomaly.TileFailures ||
                 (anomalies.OutOfRange > 0 && _gfxAnomaly.OutOfRange == 0);
 
             if (worth)
@@ -1258,11 +1288,15 @@ public sealed class RdpClient : IRemoteSession
         }
 
         if (_gfxLoggedFrame == 0)
+        {
             _log($"RDP gfx 首帧 {_frame.Width}x{_frame.Height} 脏区 {dirty} {note} 统计 {_gfx.Stats}");
+            _gfxLoggedFrame = _gfx.Frames;
+        }
         else if (_gfx.Frames - _gfxLoggedFrame >= 300)
+        {
             _log($"RDP gfx 已渲染 {_gfx.Frames} 帧,统计 {_gfx.Stats}");
-
-        _gfxLoggedFrame = _gfx.Frames;
+            _gfxLoggedFrame = _gfx.Frames;
+        }
 
         Emit(dirty.X, dirty.Y, dirty.Width, dirty.Height, resized);
     }

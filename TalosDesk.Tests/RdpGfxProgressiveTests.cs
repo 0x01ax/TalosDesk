@@ -504,6 +504,9 @@ public class RdpGfxProgressiveTests
         var open = Concat(
             GfxCommand(RdpGfxWire.CmdCreateSurface,
                 new RdpWriter().UInt16(0).UInt16(64).UInt16(64).Byte(0x21).ToArray()),
+            // 未映射到输出的 surface 不上屏,这里补上映射(真实服务端 CREATE 之后必发)。
+            GfxCommand(RdpGfxWire.CmdMapSurfaceToOutput,
+                new RdpWriter().UInt16(0).UInt16(0).UInt32(0).UInt32(0).ToArray()),
             GfxCommand(RdpGfxWire.CmdStartFrame, new RdpWriter().UInt32(0).UInt32(9).ToArray()),
             GfxCommand(RdpGfxWire.CmdSolidFill,
                 new RdpWriter().UInt16(0).UInt32(0xFF102030).UInt16(1)

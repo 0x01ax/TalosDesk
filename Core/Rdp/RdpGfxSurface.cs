@@ -248,6 +248,8 @@ public sealed class RdpGfxRenderStats
         (UpgradeNote.Length > 0 ? $" UPGRADE 位流: {UpgradeNote}" : "") +
         (ClearNote.Length > 0 ? $" 最近 Clear 失败: {ClearNote}" : "") +
         (PlanarNote.Length > 0 ? $" 最近 Planar 失败: {PlanarNote}" : "") +
+        (RawNote.Length > 0 ? $" 最近 Raw 失败: {RawNote}" : "") +
+        (AlphaNote.Length > 0 ? $" 最近 Alpha 失败: {AlphaNote}" : "") +
         (UnknownNote.Length > 0 ? $" 未认命令: {UnknownNote}" : "") +
         (OtherNote.Length > 0 ? $" 未解编码: {OtherNote}" : "");
 }
@@ -373,6 +375,14 @@ public sealed class RdpGfxSurface
 
     /// <summary>自上次 flush 之后动过的像素区域(surface 本地坐标)。</summary>
     public GfxRect Dirty { get; set; }
+
+    /// <summary>把一块矩形并入脏区(裁到 surface 内)。ClearCodec 直写像素后靠它标脏。</summary>
+    public void MarkDirty(GfxRect rect)
+    {
+        var area = rect.Clip(Width, Height);
+        if (!area.IsEmpty)
+            Dirty = Dirty.Union(area);
+    }
 
     private int GridWidth => (Width + TileSize - 1) / TileSize;
 
