@@ -48,8 +48,17 @@ $LocalTree = (git -C $root rev-parse 'HEAD^{tree}').Trim()
 Write-Host "version=$Version local=$LocalCommit base=$BaseCommit tree=$LocalTree"
 
 $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
-$gh = "protocol=https`nhost=github.com`n`n" | git credential fill 2>$null
-$token = ((($gh | Where-Object { $_ -like 'password=*' }) -replace '^password=','') + '').Trim()
+$credInput = "protocol=https`nhost=github.com`n`n"
+function Get-CredPassword($lines) {
+    return ((($lines | Where-Object { $_ -like 'password=*' }) -replace '^password=','') + '').Trim()
+}
+$token = ''
+# 优先 git credential fill; 部分 GCM 版本 get 输出不回显 protocol 字段, git 会拒绝,
+# 此时退回直接向 credential-manager 取 password。
+try { $token = Get-CredPassword @($credInput | git credential fill 2>$null) } catch { }
+if ($token.Length -lt 20) {
+    try { $token = Get-CredPassword @($credInput | git credential-manager get 2>$null) } catch { }
+}
 if ($token.Length -lt 20) { throw 'GitHub 凭据缺失' }
 $headers = @{
     Authorization          = "Bearer $token"
@@ -72,15 +81,20 @@ function Invoke-Gh([string]$Method, [string]$Url, $BodyObj) {
     $json = $BodyObj | ConvertTo-Json -Depth 10 -Compress
     $tmp = Join-Path $work '_body.json'
     [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+    # 响应落盘再按 UTF-8 读: PowerShell 5.1 管道捕获 curl 输出会按控制台代码页解码,
+    # 带中文的 JSON(如 commit message)会被弄坏导致 ConvertFrom-Json 失败。
+    $respFile = Join-Path $work '_resp.json'
     $cargs = @('-sS', '--max-time', '300', '-X', $Method, $Url,
         '-H', "Authorization: Bearer $token",
         '-H', 'Accept: application/vnd.github+json',
         '-H', 'User-Agent: talosdesk-release-script',
         '-H', 'X-GitHub-Api-Version: 2022-11-28',
         '-H', 'Content-Type: application/json',
-        '--data-binary', "@$tmp")
-    $resp = & curl.exe @cargs 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) { throw "curl failed $Method $Url : $($resp.Substring(0, [Math]::Min(300, $resp.Length)))" }
+        '--data-binary', "@$tmp",
+        '--output', $respFile)
+    $errOut = & curl.exe @cargs 2>&1 | Out-String
+    $resp = if (Test-Path $respFile) { [IO.File]::ReadAllText($respFile, [Text.Encoding]::UTF8) } else { '' }
+    if ($LASTEXITCODE -ne 0) { throw "curl failed $Method $Url : $($errOut.Substring(0, [Math]::Min(300, $errOut.Length)))" }
     try { return $resp | ConvertFrom-Json } catch { throw "bad json from $Method $Url : $($resp.Substring(0, [Math]::Min(300, $resp.Length)))" }
 }
 
