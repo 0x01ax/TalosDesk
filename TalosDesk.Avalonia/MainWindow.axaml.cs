@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Shapes;
@@ -41,7 +40,7 @@ public partial class MainWindow : Window
         ThemeController.Decorate(this);
 
         // 状态栏右下角放版本号:用户确认装的是哪个包,不用去翻 exe 属性。
-        StatusVersion.Text = "v" + AppVersion();
+        StatusVersion.Text = "v" + AppInfo.Version;
 
         // 隧道事件,比焦点控件先到 —— 窗口级快捷键总能抢在前面。
         AddHandler(KeyDownEvent, OnWindowKeyDown, RoutingStrategies.Tunnel);
@@ -96,30 +95,6 @@ public partial class MainWindow : Window
 
         if (change.Property == WindowStateProperty)
             UpdateWindowStateVisual();
-    }
-
-    /// <summary>
-    /// 版本号取 ProductVersion(打包脚本用 -p:Version 注入)。
-    /// informational version 默认带 +commit 后缀,这里再兜一层剥掉;取不到就显示 dev。
-    /// </summary>
-    private static string AppVersion()
-    {
-        try
-        {
-            var path = Environment.ProcessPath;
-            if (path is not null)
-            {
-                var v = FileVersionInfo.GetVersionInfo(path).ProductVersion;
-                if (!string.IsNullOrEmpty(v))
-                    return v.Split('+')[0];
-            }
-        }
-        catch
-        {
-            // 取不到版本不该影响开窗口。
-        }
-
-        return "dev";
     }
 
     // ---- 顶栏拖动与窗口按钮 ----
@@ -375,7 +350,10 @@ public partial class MainWindow : Window
     /// <summary>关于对话框。</summary>
     private void ShowAboutDialog()
     {
-        var text = $"TalosDesk {AppVersion()}\n\n"
+        var text = "TalosDesk\n\n"
+            + Loc.T("版本") + ": " + AppInfo.Version + "\n"
+            + Loc.T("运行时") + ": " + AppInfo.Runtime + "\n"
+            + Loc.T("系统") + ": " + AppInfo.Platform + "\n\n"
             + Loc.T("SSH / Telnet / 串口 / RDP / VNC 多协议运维终端。")
             + "\n\nGitHub: https://github.com/0x01ax/TalosDesk\nGitee: https://gitee.com/zhq0201/talos-desk\n"
             + Loc.T("合作邮箱: ") + "zhqaqaqq@163.com";
