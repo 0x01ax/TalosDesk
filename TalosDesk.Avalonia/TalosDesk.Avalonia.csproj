@@ -64,6 +64,21 @@
   </ItemGroup>
   <PropertyGroup Condition="'$(_TalosIsLinux)' == 'true'">
     <DefineConstants>$(DefineConstants);TALOS_LINUX</DefineConstants>
+    <!-- Linux 发布精简(只影响 publish,开发 build 不受影响):
+         裁剪自包含运行时里没用到的 BCL 成员/程序集(TrimMode=partial 只裁标注了 IsTrimmable 的,
+         Avalonia / Semi / BouncyCastle / PdfPig 等三方库保持原样),以减掉上百个无用的 System.*.dll;
+         托管程序集与 native 库全部打进单文件可执行体,首次运行把 native 库解压到 ~/.net。 -->
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- 代码里还有 5 处 new Binding("...") 反射绑定,裁剪分析报 IL2026;PdfPig 内部反射报 IL2104。
+         partial 不裁应用与三方程序集,它们不会因裁剪而失效;这里只抑制这两类警告(警告即错误门禁下不抑制会构建失败)。 -->
+    <NoWarn>$(NoWarn);IL2026;IL2104</NoWarn>
+    <!-- 项目大量用 System.Text.Json 默认反射序列化(配置/翻译/设备表等)。PublishTrimmed 默认会把它关掉
+         (runtimeconfig 里 JsonSerializerIsReflectionEnabledByDefault=false),启动就抛 Reflection-based serialization has been disabled。
+         partial 不裁应用类型,把它们开回来即可。 -->
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
   </PropertyGroup>
 
   <ItemGroup>

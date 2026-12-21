@@ -166,10 +166,14 @@ if pgrep -x TalosDesk >/dev/null 2>&1; then
 fi
 
 echo "安装到 $DEST"
-mkdir -p "$DEST" "$APPS" "$BIN"
+mkdir -p "$APPS" "$BIN"
 
 # 从目标目录里重复安装时不要自己拷自己。
+# 覆盖安装时先清空安装目录:1.1.79 及以前是多文件目录(200+ 个 dll/so),
+# 旧文件不清会在单文件版目录里残留;用户数据在 ~/.local/share/TalosDesk,不在这里。
 if [ "$HERE" != "$DEST" ]; then
+    rm -rf "$DEST"
+    mkdir -p "$DEST"
     cp -R "$HERE"/. "$DEST"/
 fi
 chmod +x "$DEST/TalosDesk" "$DEST/install.sh"
@@ -183,22 +187,32 @@ EOF
 chmod +x "$OUT/TalosDesk" "$OUT/install.sh"
 
 # ---- 产物完整性校验 ----
+# Linux 发布在 csproj 里开了 PublishTrimmed(partial) + PublishSingleFile:
+# 目录里应该只有 4 个文件,散件 *.dll / *.so 一个都不应该有。
 MISSING=''
-for f in TalosDesk TalosDesk.Avalonia.dll TalosDesk.Avalonia.runtimeconfig.json \
-         TalosDesk.Avalonia.deps.json TalosDesk.Core.dll TalosDesk.Platform.Linux.dll \
-         libSkiaSharp.so libHarfBuzzSharp.so libcoreclr.so libhostfxr.so \
-         TalosDesk.desktop TalosDesk.png install.sh; do
+for f in TalosDesk TalosDesk.desktop TalosDesk.png install.sh; do
     [ -f "$OUT/$f" ] || MISSING="$MISSING $f"
 done
 if [ -n "$MISSING" ]; then
     echo "发布目录缺文件:$MISSING" >&2
     exit 1
 fi
+SINGLE_SIZE=$(wc -c < "$OUT/TalosDesk" | tr -d ' ')
+if [ "$SINGLE_SIZE" -lt 20971520 ]; then
+    echo "TalosDesk 只有 $SINGLE_SIZE 字节,单文件发布可能没生效" >&2
+    exit 1
+fi
+LOOSE=$(find "$OUT" -type f \( -name '*.dll' -o -name '*.so' -o -name '*.so.*' \) | head -n 5)
+if [ -n "$LOOSE" ]; then
+    echo "单文件发布失效:目录里出现了散件:" >&2
+    echo "$LOOSE" >&2
+    exit 1
+fi
 if [ -f "$OUT/TalosDesk.Platform.Windows.dll" ]; then
     echo "Linux 发布目录里混进了 Windows 平台程序集" >&2
     exit 1
 fi
-echo "校验通过: 13 个清单文件齐全"
+echo "校验通过: 4 个清单文件齐全,单文件 $((SINGLE_SIZE / 1048576)) MB,无散件"
 
 if [ "$NO_ZIP" -eq 1 ]; then
     echo "== 跳过压缩(--no-zip)"

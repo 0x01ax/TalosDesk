@@ -5,11 +5,11 @@
 #   .\tools\build-linux.ps1 -NoZip              只组装目录,不打 tar.gz
 #
 # 产物在 artifacts\TalosDesk-<version>-linux-<arch>\ 与同名 .tar.gz:
-#   TalosDesk             apphost(原 TalosDesk.Avalonia 改名而来)
+#   TalosDesk             单文件可执行体(内含裁剪后的 .NET 10 运行时与全部托管/native 程序集,
+#                         首次运行把 native 库解压到 ~/.net)
 #   TalosDesk.desktop     桌面入口模板(install.sh 会把 @INSTALL_DIR@ 换成真实路径)
 #   TalosDesk.png         应用图标(从 Assets\TalosDesk.ico 里取 256x256 的内嵌 PNG 帧)
 #   install.sh            免 root 安装到 ~/.local/share/talosdesk 并写桌面入口
-#   *.dll / *.so          .NET 10 自包含运行时 + Avalonia / SkiaSharp / HarfBuzzSharp
 #
 # 第一次要能连 NuGet 下 linux runtime pack(下过之后进 ~\.nuget\packages 缓存,
 # 之后离线也能打包)。Linux 机器上直接构建用 tools\build-linux.sh。
@@ -143,10 +143,14 @@ $installText = @(
     'fi'
     ''
     'echo "安装到 $DEST"'
-    'mkdir -p "$DEST" "$APPS" "$BIN"'
+    'mkdir -p "$APPS" "$BIN"'
     ''
     '# 从目标目录里重复安装时不要自己拷自己。'
+    '# 覆盖安装时先清空安装目录:1.1.79 及以前是多文件目录(200+ 个 dll/so),'
+    '# 旧文件不清会在单文件版目录里残留;用户数据在 ~/.local/share/TalosDesk,不在这里。'
     'if [ "$HERE" != "$DEST" ]; then'
+    '    rm -rf "$DEST"'
+    '    mkdir -p "$DEST"'
     '    cp -R "$HERE"/. "$DEST"/'
     'fi'
     'chmod +x "$DEST/TalosDesk" "$DEST/install.sh"'
@@ -159,26 +163,27 @@ $installText = @(
 [IO.File]::WriteAllText((Join-Path $out 'install.sh'), $installText + "`n", $utf8NoBom)
 
 # ---- 产物完整性校验 ----
+# Linux 发布在 csproj 里开了 PublishTrimmed(partial) + PublishSingleFile:
+# 目录里应该只有 4 个文件,散件 *.dll / *.so 一个都不应该有。
 $required = @(
     'TalosDesk',
-    'TalosDesk.Avalonia.dll',
-    'TalosDesk.Avalonia.runtimeconfig.json',
-    'TalosDesk.Avalonia.deps.json',
-    'TalosDesk.Core.dll',
-    'TalosDesk.Platform.Linux.dll',
-    'libSkiaSharp.so',
-    'libHarfBuzzSharp.so',
-    'libcoreclr.so',
-    'libhostfxr.so',
     'TalosDesk.desktop',
     'TalosDesk.png',
     'install.sh'
 )
 $missing = @($required | Where-Object { -not (Test-Path (Join-Path $out $_)) })
 if ($missing.Count -gt 0) { throw "发布目录缺文件: $($missing -join ', ')" }
+$singleMB = (Get-Item (Join-Path $out 'TalosDesk')).Length / 1MB
+if ($singleMB -lt 20) {
+    throw ("TalosDesk 只有 {0:N1} MB,单文件发布可能没生效(csproj 里的 PublishSingleFile/PublishTrimmed 被覆盖?)" -f $singleMB)
+}
+$loose = @(Get-ChildItem $out -File | Where-Object { $_.Extension -in '.dll', '.so' -or $_.Name -match '\.so\.' })
+if ($loose.Count -gt 0) {
+    throw "单文件发布失效:目录里出现了散件: $((($loose | Select-Object -First 10).Name) -join ', ')"
+}
 $windowsLeak = Get-ChildItem $out -Filter 'TalosDesk.Platform.Windows.*' -ErrorAction SilentlyContinue
 if ($windowsLeak) { throw "Linux 发布目录里混进了 Windows 平台程序集: $($windowsLeak.Name -join ', ')" }
-Write-Host "校验通过: $($required.Count) 个清单文件齐全" -ForegroundColor DarkGray
+Write-Host ("校验通过: {0} 个清单文件齐全,单文件 {1:N1} MB,无散件" -f $required.Count, $singleMB) -ForegroundColor DarkGray
 
 if ($NoZip) {
     Write-Host "== 跳过压缩(-NoZip)" -ForegroundColor DarkGray

@@ -79,7 +79,9 @@
 安装包装到 `%LOCALAPPDATA%\Programs\TalosDesk`,建桌面与开始菜单快捷方式,
 卸载跑安装目录里的 `uninstall.cmd`。
 
-Linux 取 `TalosDesk-<版本>-linux-x64.tar.gz`(或 `linux-arm64`),解压后:
+Linux 取 `TalosDesk-<版本>-linux-x64.tar.gz`(或 `linux-arm64`),解压后只有 4 个文件:
+`TalosDesk`(单文件可执行体,内含裁剪后的 .NET 运行时,首次运行把 SkiaSharp 等 native 库解压到 `~/.net`)、
+`install.sh`、桌面入口模板 `TalosDesk.desktop` 与图标 `TalosDesk.png`。解压后:
 
 ```sh
 ./TalosDesk          # 直接运行
