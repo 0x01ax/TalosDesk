@@ -37,7 +37,7 @@
 - RDP 的 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响)
 - RDP 位图的色度二次采样(AYCoCg + CS)与部分 FastPath 更新类型(调色板)
 
-## Linux 桌面版(首版)
+## Linux 桌面版
 
 可用:主窗口与设置窗口、本机终端(POSIX PTY + 登录 shell)、SSH / SFTP / Telnet / 串口 / VNC /
 RDP(含 H.264 的 AVC420 / AVC444)、隧道与代理、主机清单、监控、助手面板。数据目录
@@ -68,9 +68,14 @@ Linux 平台能力与边界(与 Windows 实现路径不同,限制如实列明):
   不提供 `ssh` / `telnet` 等内建 shell 函数;提权助手只用于上述网络写操作的一次性提权
 - 托盘图标依赖桌面环境的 StatusNotifier 宿主,没有时仅记日志降级,不影响主窗口启动
 - Linux 下不跑 xUnit(测试工程仍为 Windows 目标);未做 deb / rpm / AppImage 与签名
+- 发布包的 runtimeconfig 关闭了 .NET 10 的 W^X(`System.Runtime.EnableWriteXorExecute=false`):
+  Ubuntu 24.04 上开着它启动约 1 秒即在 libclrjit 段 SEGV(访问被 mprotect 的保护页),
+  关掉后稳定;Windows 目标不受影响
 
 ## 工程欠账
 
 - CI 只有本地脚本(`tools/test.ps1`),不接云端流水线
 - 安装包未做代码签名;终端行内超链接未识别
-- Linux 版仅在 Windows 端完成交叉发布与产物清单校验,运行时冒烟需在 Linux 机器上按计划清单执行
+- Linux 版在 Windows 端交叉发布(x64 / arm64 均做产物清单校验);1.1.78 已在 Ubuntu 24.04
+  (GNOME X11,1920x1080)上完成运行时冒烟:tar.gz 解压、install.sh 安装与桌面入口、
+  主窗口渲染、本机终端(POSIX PTY)启动。其余协议会话未在 Linux 真机逐个复验

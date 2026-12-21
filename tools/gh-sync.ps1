@@ -1,7 +1,9 @@
-﻿# 经 GitHub REST API 把本地 HEAD 同步到 github main,并建 vX.Y.Z 发行版、上传两件套。
+﻿# 经 GitHub REST API 把本地 HEAD 同步到 github main,并建 vX.Y.Z 发行版、上传发布产物
+# (Windows 两件套 + artifacts 里现有的 Linux tar.gz)。
 #
 # 用法: .\tools\gh-sync.ps1 -Version 1.1.76 [-NotesFile artifacts\release-1.1.76.md] [-BaseCommit <sha>] [-Parallel 6]
 # 前置: 本地已提交、Gitee 已推送、artifacts\TalosDesk-<v>-{setup.exe,win-x64.zip} 与 release-<v>.md 已就绪。
+# Linux 包可选:先跑过 tools\build-linux.ps1 的 TalosDesk-<v>-linux-{x64,arm64}.tar.gz 存在就一并上传。
 #
 # 为什么走 REST API: github.com:443 被重置时 git push 不可达,而 api.github.com / uploads.github.com 可用。
 # GitHub 上早先的提交是 API 生成的孪生提交(同 tree 不同 hash),所以基线校验比对 tree 而不是 commit sha,
@@ -30,6 +32,11 @@ $assets = @(
     (Join-Path $artifacts "TalosDesk-$Version-setup.exe"),
     (Join-Path $artifacts "TalosDesk-$Version-win-x64.zip")
 )
+# Linux 包可选:先跑过 tools\build-linux.ps1 的就把两个架构的 tar.gz 一并传上去。
+foreach ($rid in @('linux-x64', 'linux-arm64')) {
+    $linux = Join-Path $artifacts "TalosDesk-$Version-$rid.tar.gz"
+    if (Test-Path $linux) { $assets += $linux }
+}
 foreach ($path in $assets) {
     if (-not (Test-Path $path)) { throw "缺少发布产物: $path(先跑 tools\build.ps1 -Setup -Version $Version)" }
 }
@@ -189,12 +196,11 @@ try {
     Write-Host "main -> $($upd.object.sha)"
     if ($upd.object.sha -ne $newCommit.sha) { throw 'main 更新后 sha 不符' }
 
-    # 6) 建发行版(幂等:已存在就复用)
+    # 6) 建发行版(幂等:已存在就复用,并用当前 NotesFile 刷新正文)
     $rel = $null
     try { $rel = Invoke-Gh 'GET' "$api/releases/tags/v$Version" } catch { }
+    $body = ([IO.File]::ReadAllText($NotesFile, [Text.Encoding]::UTF8)) -replace "`r`n", "`n"
     if ($null -eq $rel) {
-        $body = [IO.File]::ReadAllText($NotesFile, [Text.Encoding]::UTF8)
-        $body = $body -replace "`r`n", "`n"
         $rel = Invoke-Gh 'POST' "$api/releases" @{
             tag_name         = "v$Version"
             target_commitish = $newCommit.sha
@@ -203,10 +209,13 @@ try {
             draft            = $false
             prerelease       = $false
         }
+    } else {
+        $rel = Invoke-Gh 'PATCH' "$api/releases/$($rel.id)" @{ body = $body }
+        Write-Host "release body 已刷新"
     }
     Write-Host "release id=$($rel.id) url=$($rel.html_url)"
 
-    # 7) 并发上传两件套(已有同名跳过;--data-binary 对 50MB 级文件有效)
+    # 7) 并发上传(已有同名跳过;--data-binary 对 50MB 级文件有效)
     $uploadBase = "https://uploads.github.com/repos/$Owner/$Repo/releases/$($rel.id)/assets"
     $existing = @()
     try { $existing = @((Invoke-Gh 'GET' "$api/releases/$($rel.id)/assets") | ForEach-Object { $_.name }) } catch { }

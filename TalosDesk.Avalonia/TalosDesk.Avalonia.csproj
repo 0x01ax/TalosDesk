@@ -58,6 +58,9 @@
   <!-- Linux 专有实现(PTY / AES-GCM 密钥保护 / 本机探测 / 网络读写与提权 / FFmpeg H264) -->
   <ItemGroup Condition="'$(_TalosIsLinux)' == 'true'">
     <ProjectReference Include="..\Platform.Linux\TalosDesk.Platform.Linux.csproj" />
+    <!-- .NET 10 的 W^X(JIT 代码双映射)在 Ubuntu 24.04 实测启动约 1 秒即在 libclrjit 段
+         SEGV(SEGV_ACCERR 访问被 mprotect 的保护页);关掉后稳定。Windows 不受影响。 -->
+    <RuntimeHostConfigurationOption Include="System.Runtime.EnableWriteXorExecute" Value="false" />
   </ItemGroup>
   <PropertyGroup Condition="'$(_TalosIsLinux)' == 'true'">
     <DefineConstants>$(DefineConstants);TALOS_LINUX</DefineConstants>

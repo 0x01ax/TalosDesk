@@ -159,6 +159,12 @@ DEST="$DATA_HOME/talosdesk"
 APPS="$DATA_HOME/applications"
 BIN="$HOME/.local/bin"
 
+# 旧版本还在跑时覆盖可执行体会 Text file busy,先拦下来。
+if pgrep -x TalosDesk >/dev/null 2>&1; then
+    echo "TalosDesk 正在运行,请先退出后再安装。" >&2
+    exit 1
+fi
+
 echo "安装到 $DEST"
 mkdir -p "$DEST" "$APPS" "$BIN"
 
