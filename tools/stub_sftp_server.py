@@ -212,6 +212,14 @@ class StubSftpInterface(paramiko.SFTPServerInterface):
             return paramiko.SFTPServer.convert_errno(exc.errno)
         return paramiko.SFTP_OK
 
+    def chattr(self, path, attr):
+        try:
+            if attr.st_mode is not None:
+                os.chmod(self._real(path), attr.st_mode & 0o7777)
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+        return paramiko.SFTP_OK
+
 
 class StubSftpServer(paramiko.SFTPServer):
     """在标准 paramiko 行为上注入协议边界与故障用例。"""

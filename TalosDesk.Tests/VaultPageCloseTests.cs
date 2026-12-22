@@ -1,6 +1,6 @@
-using System.Windows;
-using System.Windows.Automation;
-using System.Windows.Controls;
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
 using TalosDesk.Views;
 using Xunit;
 
@@ -16,26 +16,8 @@ namespace TalosDesk.Tests;
 /// 1) 每一页(含运行日志)的工具栏右端都停着一个「关闭」;
 /// 2) 点它只报意图,退到哪一页由主窗口决定。
 /// </summary>
-// 【不能和其他 WPF 类并行跑】共用进程级 Application 与主题资源。同集合串行。
-[Collection("WPF 共享 Application")]
 public class VaultPageCloseTests
 {
-    private static readonly Application App = TestApp.Ensure();
-
-    private static void OnUi(Action action) => App.Dispatcher.Invoke(action);
-
-    private static void EnsureTheme()
-    {
-        if (App.Resources.MergedDictionaries.Any(d =>
-                d.Source?.OriginalString.Contains("Themes/Dark.xaml") == true))
-            return;
-
-        App.Resources.MergedDictionaries.Add(new ResourceDictionary
-        {
-            Source = new Uri("pack://application:,,,/TalosDesk;component/Themes/Dark.xaml", UriKind.Absolute),
-        });
-    }
-
     /// <summary>工具栏右端那一格(左端是页名,右端是动作)。</summary>
     private static Button CloseButton(VaultView view)
     {
@@ -46,9 +28,8 @@ public class VaultPageCloseTests
     }
 
     [Fact]
-    public void LogsPageCloseReportsTheIntent() => OnUi(() =>
+    public void LogsPageCloseReportsTheIntent() => AvaloniaUi.Run(() =>
     {
-        EnsureTheme();
         var view = new VaultView();
         view.ShowSection(VaultSection.Logs);
 
@@ -62,9 +43,8 @@ public class VaultPageCloseTests
     });
 
     [Fact]
-    public void EveryPageKeepsTheCloseButton() => OnUi(() =>
+    public void EveryPageKeepsTheCloseButton() => AvaloniaUi.Run(() =>
     {
-        EnsureTheme();
         var view = new VaultView();
 
         foreach (var section in Enum.GetValues<VaultSection>())

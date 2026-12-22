@@ -6,6 +6,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using TalosDesk.Agent;
+using TalosDesk.Hosts;
 using TalosDesk.Theming;
 using TalosDesk.Terminal;
 
@@ -426,6 +427,9 @@ public partial class SettingsWindow : Window
             FontSizeValue.Text = $"{FontSizeSlider.Value:0}";
             UiFontSizeSlider.Value = Math.Clamp(_prefs.UiFontSize, UiFontSizeSlider.Minimum, UiFontSizeSlider.Maximum);
             UiFontSizeValue.Text = $"{UiFontSizeSlider.Value:0.#}";
+            ForwardAttemptsBox.Text = _prefs.ForwardRetryAttempts.ToString();
+            ForwardCeilingBox.Text = _prefs.ForwardRetryCeilingSeconds.ToString();
+            SshKeepAliveBox.Text = _prefs.SshKeepAliveSeconds.ToString();
             if (LanguageBox.ItemsSource is IEnumerable<LanguageItem> languages)
                 LanguageBox.SelectedItem = languages.FirstOrDefault(i => i.Id == Loc.Normalize(_prefs.Language)) ?? languages.FirstOrDefault();
             SyncColorControlsCore();
@@ -819,6 +823,9 @@ public partial class SettingsWindow : Window
         _prefs.TerminalBackground = "#000000";
         _prefs.Theme = ThemeCatalog.Default;
         _prefs.Language = Loc.Chinese;
+        _prefs.ForwardRetryAttempts = ForwardBackoff.MaxAttempts;
+        _prefs.ForwardRetryCeilingSeconds = ForwardBackoff.DefaultCeilingSeconds;
+        _prefs.SshKeepAliveSeconds = 30;
         _prefs.Shortcuts.Clear();
 
         Loc.SetLanguage(Loc.Chinese);
@@ -835,10 +842,23 @@ public partial class SettingsWindow : Window
         // 模型配置走「保存才生效」;外观与快捷键本来就是即时的,这里只是补一次落盘。
         FlushPendingPaletteApply();
         SaveModelPage();
+        ApplyConnectionPreferences();
         _settings.Save();
         _prefs.Save();
         Close();
     }
+
+    private void ApplyConnectionPreferences()
+    {
+        _prefs.ForwardRetryAttempts = ParseBounded(ForwardAttemptsBox.Text,
+            ForwardBackoff.MinAttempts, ForwardBackoff.MaxAttemptsLimit, ForwardBackoff.MaxAttempts);
+        _prefs.ForwardRetryCeilingSeconds = ParseBounded(ForwardCeilingBox.Text,
+            ForwardBackoff.MinCeilingSeconds, ForwardBackoff.MaxCeilingSeconds, ForwardBackoff.DefaultCeilingSeconds);
+        _prefs.SshKeepAliveSeconds = ParseBounded(SshKeepAliveBox.Text, 0, 600, 30);
+    }
+
+    private static int ParseBounded(string? text, int min, int max, int fallback) =>
+        int.TryParse(text?.Trim(), out var value) && value >= min && value <= max ? value : fallback;
 
     private void OnCancel(object? sender, RoutedEventArgs e)
     {
@@ -858,6 +878,9 @@ public partial class SettingsWindow : Window
         _prefs.TerminalBackground = _snapshot.TerminalBackground;
         _prefs.Theme = _snapshot.Theme;
         _prefs.Language = _snapshot.Language;
+        _prefs.ForwardRetryAttempts = _snapshot.ForwardRetryAttempts;
+        _prefs.ForwardRetryCeilingSeconds = _snapshot.ForwardRetryCeilingSeconds;
+        _prefs.SshKeepAliveSeconds = _snapshot.SshKeepAliveSeconds;
 
         _prefs.Shortcuts.Clear();
         foreach (var (key, value) in _snapshot.Shortcuts)
@@ -881,6 +904,9 @@ public partial class SettingsWindow : Window
         TerminalBackground = source.TerminalBackground,
         Theme = source.Theme,
         Language = source.Language,
+        ForwardRetryAttempts = source.ForwardRetryAttempts,
+        ForwardRetryCeilingSeconds = source.ForwardRetryCeilingSeconds,
+        SshKeepAliveSeconds = source.SshKeepAliveSeconds,
         Shortcuts = new Dictionary<string, string>(source.Shortcuts),
     };
 

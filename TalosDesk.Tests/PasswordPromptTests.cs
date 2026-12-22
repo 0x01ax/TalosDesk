@@ -1,4 +1,3 @@
-using System.Windows;
 using TalosDesk.Hosts;
 using Xunit;
 
@@ -16,34 +15,12 @@ namespace TalosDesk.Tests;
 /// 模态弹窗会阻塞测试线程。这里只构造不显示,直接断言可见性/预填/校验逻辑;
 /// DialogResult 那一下由 OnConfirm 走 Validate,Validate 单独钉。
 /// </summary>
-// 【不能和其他 WPF 类并行跑】共用进程级 Application 与主题资源。同集合串行。
-[Collection("WPF 共享 Application")]
 public class PasswordPromptTests
 {
-    private static readonly Application App = TestApp.Ensure();
-
-    private static void OnUi(Action action) => App.Dispatcher.Invoke(action);
-
-    private static void EnsureTheme()
-    {
-        if (App.Resources.MergedDictionaries.Any(d =>
-                d.Source?.OriginalString.Contains("Themes/Dark.xaml") == true))
-            return;
-
-        App.Resources.MergedDictionaries.Add(new ResourceDictionary
-        {
-            Source = new Uri("pack://application:,,,/TalosDesk;component/Themes/Dark.xaml", UriKind.Absolute),
-        });
-    }
-
-    private static PasswordPrompt MakePrompt(DeviceRecord device)
-    {
-        EnsureTheme();
-        return new PasswordPrompt(device);
-    }
+    private static PasswordPrompt MakePrompt(DeviceRecord device) => new(device);
 
     [Fact]
-    public void SshPromptShowsUserAndPrefillsKnownOne() => OnUi(() =>
+    public void SshPromptShowsUserAndPrefillsKnownOne() => AvaloniaUi.Run(() =>
     {
         var prompt = MakePrompt(new DeviceRecord
         {
@@ -51,14 +28,14 @@ public class PasswordPromptTests
         });
 
         Assert.True(prompt.NeedsUser);
-        Assert.Equal(Visibility.Visible, prompt.UserPanel.Visibility);
+        Assert.True(prompt.UserPanel.IsVisible);
         Assert.Equal("root", prompt.User);
         // 用户名已知:密码空着也先谈校验放行(密码要不要另说,用户名这关已过)。
         Assert.True(prompt.Validate());
     });
 
     [Fact]
-    public void SshWithoutUserBlocksUntilFilled() => OnUi(() =>
+    public void SshWithoutUserBlocksUntilFilled() => AvaloniaUi.Run(() =>
     {
         var prompt = MakePrompt(new DeviceRecord
         {
@@ -66,7 +43,7 @@ public class PasswordPromptTests
         });
 
         Assert.True(prompt.NeedsUser);
-        Assert.Equal(Visibility.Visible, prompt.UserPanel.Visibility);
+        Assert.True(prompt.UserPanel.IsVisible);
         // 空用户名点「连接」不放行。
         Assert.False(prompt.Validate());
 
@@ -76,7 +53,7 @@ public class PasswordPromptTests
     });
 
     [Fact]
-    public void RdpPromptAlsoAsksUser() => OnUi(() =>
+    public void RdpPromptAlsoAsksUser() => AvaloniaUi.Run(() =>
     {
         var prompt = MakePrompt(new DeviceRecord
         {
@@ -88,7 +65,7 @@ public class PasswordPromptTests
     });
 
     [Fact]
-    public void VncPromptHidesUserBox() => OnUi(() =>
+    public void VncPromptHidesUserBox() => AvaloniaUi.Run(() =>
     {
         var prompt = MakePrompt(new DeviceRecord
         {
@@ -97,12 +74,12 @@ public class PasswordPromptTests
 
         // VNC 只有密码,没有用户名这一格。
         Assert.False(prompt.NeedsUser);
-        Assert.Equal(Visibility.Collapsed, prompt.UserPanel.Visibility);
+        Assert.False(prompt.UserPanel.IsVisible);
         Assert.True(prompt.Validate());
     });
 
     [Fact]
-    public void RememberLabelIsPlainAndEnterConfirms() => OnUi(() =>
+    public void RememberLabelIsPlainAndEnterConfirms() => AvaloniaUi.Run(() =>
     {
         var prompt = MakePrompt(new DeviceRecord
         {
@@ -110,8 +87,8 @@ public class PasswordPromptTests
         });
 
         // 「本机加密存储」字样去掉:勾选框只说「记住密码」,所有协议同一个弹窗。
-        Assert.Equal("记住密码", prompt.RememberBox.Content);
-        // 回车等同点「连接」(WPF 默认按钮),Esc 取消 —— 输完不用摸鼠标。
+        Assert.Equal("记住密码", prompt.RememberBox.Content?.ToString());
+        // 回车等同点「连接」(默认按钮),Esc 取消 —— 输完不用摸鼠标。
         Assert.True(prompt.ConfirmButton.IsDefault);
         Assert.True(prompt.CancelButton.IsCancel);
     });

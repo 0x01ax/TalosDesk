@@ -159,6 +159,100 @@ public class StubSshTests
         }
     }
 
+    [ParamikoFact]
+    public void KeyProbeAcceptsKeyWithoutPasswordOrAgent()
+    {
+        using var stub = StubSsh.Start();
+        var keyPath = Path.Combine(Path.GetTempPath(), "talos-probe-ok-" + Guid.NewGuid().ToString("N") + ".pem");
+        using (var rsa = RSA.Create(2048))
+            File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+
+        try
+        {
+            var result = SshConnection.ProbePublicKey(new SshConnectOptions
+            {
+                Host = "127.0.0.1",
+                Port = stub.Port,
+                User = "root",
+                KeyPath = keyPath,
+                KnownFingerprint = TestHostKey.Fingerprint,
+                Timeout = TimeSpan.FromSeconds(15),
+            });
+
+            Assert.Equal(SshKeyProbeOutcome.Accepted, result.Outcome);
+            Assert.Equal(TestHostKey.Fingerprint, result.HostKeyFingerprint);
+            Assert.Contains("publickey", result.Methods);
+            var trace = stub.AuthTrace();
+            Assert.Contains("publickey ok", trace);
+            Assert.DoesNotContain("password", trace);
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
+    }
+
+    [ParamikoFact]
+    public void KeyProbeReportsRejectedKeyWithoutFallingBackToPassword()
+    {
+        using var stub = StubSsh.Start(rejectKey: true);
+        var keyPath = Path.Combine(Path.GetTempPath(), "talos-probe-reject-" + Guid.NewGuid().ToString("N") + ".pem");
+        using (var rsa = RSA.Create(2048))
+            File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+
+        try
+        {
+            var result = SshConnection.ProbePublicKey(new SshConnectOptions
+            {
+                Host = "127.0.0.1",
+                Port = stub.Port,
+                User = "root",
+                KeyPath = keyPath,
+                KnownFingerprint = TestHostKey.Fingerprint,
+                Timeout = TimeSpan.FromSeconds(15),
+            });
+
+            Assert.Equal(SshKeyProbeOutcome.Rejected, result.Outcome);
+            var trace = stub.AuthTrace();
+            Assert.Contains("publickey fail", trace);
+            Assert.DoesNotContain("password", trace);
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
+    }
+
+    [ParamikoFact]
+    public void KeyProbeReportsServerWithoutPublicKeySupport()
+    {
+        using var stub = StubSsh.Start(quirk: true);
+        var keyPath = Path.Combine(Path.GetTempPath(), "talos-probe-quirk-" + Guid.NewGuid().ToString("N") + ".pem");
+        using (var rsa = RSA.Create(2048))
+            File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+
+        try
+        {
+            var result = SshConnection.ProbePublicKey(new SshConnectOptions
+            {
+                Host = "127.0.0.1",
+                Port = stub.Port,
+                User = "root",
+                KeyPath = keyPath,
+                KnownFingerprint = TestHostKey.Fingerprint,
+                Timeout = TimeSpan.FromSeconds(15),
+            });
+
+            Assert.Equal(SshKeyProbeOutcome.PublicKeyNotOffered, result.Outcome);
+            Assert.DoesNotContain("publickey", result.Methods);
+            Assert.DoesNotContain("publickey", stub.AuthTrace());
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
+    }
+
     /// <summary>
     /// 华为 USG(真机踩过):服务端同时广告 password 与 keyboard-interactive。
     /// 密码被拒后不能在同一连接上换 KI 再试一次 —— 同一串密码换个通道几乎不会翻盘,
@@ -299,6 +393,79 @@ public class StubSshTests
         Assert.Equal(1, Volatile.Read(ref disconnectCount));
     }
 
+    [ParamikoFact]
+    public async Task SilentTerminalSessionIsCaughtByHeartbeat()
+    {
+        using var stub = StubSsh.Start();
+        var options = new SshConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = stub.Port,
+            User = "root",
+            Password = Password,
+            KnownFingerprint = TestHostKey.Fingerprint,
+            Timeout = TimeSpan.FromSeconds(15),
+            KeepAlive = TimeSpan.FromSeconds(1),
+        };
+        var output = new StringBuilder();
+        var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var session = new SshSession(options, _ => { });
+        session.Output += chunk =>
+        {
+            lock (output)
+                output.Append(Encoding.UTF8.GetString(chunk));
+        };
+        session.Connected += () => connected.TrySetResult(true);
+        session.Disconnected += () => disconnected.TrySetResult(true);
+        if (session.IsAuthenticated)
+            connected.TrySetResult(true);
+
+        Assert.True(await Within(connected.Task, 10), "终端会话没有连上假 SSH 服务端");
+
+        // 链路还在,字节不再流动 —— 没有探活的终端会话会一直显示连着。
+        stub.Freeze();
+
+        Assert.True(await Within(disconnected.Task, 20), "终端链路静默 20 秒仍未断开,探活没起作用");
+
+        string text;
+        lock (output)
+            text = output.ToString();
+        Assert.Contains("心跳超时", text);
+    }
+
+    /// <summary>对照:链路正常时,探活回包会刷新存活时间,不能把空闲会话误判成死链。</summary>
+    [ParamikoFact]
+    public async Task IdleTerminalSessionSurvivesKeepAlive()
+    {
+        using var stub = StubSsh.Start();
+        var options = new SshConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = stub.Port,
+            User = "root",
+            Password = Password,
+            KnownFingerprint = TestHostKey.Fingerprint,
+            Timeout = TimeSpan.FromSeconds(15),
+            KeepAlive = TimeSpan.FromSeconds(1),
+        };
+        var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var session = new SshSession(options, _ => { });
+        session.Connected += () => connected.TrySetResult(true);
+        if (session.IsAuthenticated)
+            connected.TrySetResult(true);
+
+        Assert.True(await Within(connected.Task, 10), "终端会话没有连上假 SSH 服务端");
+
+        // 空闲超过心跳判定阈值(三倍间隔),链路正常就不该被切断。
+        await Task.Delay(TimeSpan.FromSeconds(5));
+
+        Assert.True(session.IsAuthenticated);
+        Assert.True(session.IsAlive);
+    }
+
     private static SshPortForwarder OpenForwarder(StubSsh stub, TimeSpan heartbeat)
     {
         var options = new SshConnectOptions
@@ -411,7 +578,7 @@ internal sealed class StubSsh : IDisposable
         _authLog is not null && File.Exists(_authLog) ? File.ReadAllText(_authLog) : "";
 
     public static StubSsh Start(bool quirk = false, bool offerKeyboardInteractive = false,
-        [CallerFilePath] string sourceFile = "")
+        bool rejectKey = false, [CallerFilePath] string sourceFile = "")
     {
         ParamikoIntegration.EnsureAvailable();
         var script = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(sourceFile)!, "..", "tools", "stub_ssh.py"));
@@ -453,6 +620,8 @@ internal sealed class StubSsh : IDisposable
                 start.ArgumentList.Add("--quirk");
             if (offerKeyboardInteractive)
                 start.ArgumentList.Add("--offer-ki");
+            if (rejectKey)
+                start.ArgumentList.Add("--reject-key");
             process = Process.Start(start)!;
         }
         catch (Exception ex)

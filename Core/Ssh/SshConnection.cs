@@ -41,7 +41,32 @@ public sealed class SshConnectOptions
     public int Cols { get; init; } = 80;
     public int Rows { get; init; } = 24;
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>终端会话探活间隔;0 或负数关闭探活。</summary>
+    public TimeSpan KeepAlive { get; init; } = TimeSpan.FromSeconds(30);
 }
+
+/// <summary>只用一把指定的私钥试登录的结果。</summary>
+public enum SshKeyProbeOutcome
+{
+    /// <summary>服务端接受了这把密钥。</summary>
+    Accepted,
+
+    /// <summary>服务端提供了公钥认证,但拒绝了这把密钥。</summary>
+    Rejected,
+
+    /// <summary>服务端没有广告公钥认证。</summary>
+    PublicKeyNotOffered,
+
+    /// <summary>服务端允许免认证,无法据此判断这把密钥。</summary>
+    AuthNotRequired,
+}
+
+/// <summary>试登录结果。失败只用枚举区分,展示文案留给界面本地化。</summary>
+public sealed record SshKeyProbeResult(
+    SshKeyProbeOutcome Outcome,
+    string HostKeyFingerprint,
+    string[] Methods);
 
 /// <summary>
 /// 一条已认证的 SSH 连接:一个 session 通道 + 远端 shell。
@@ -63,8 +88,19 @@ public sealed class SshConnection : IDisposable
     private readonly Queue<byte[]> _outQueue = new();
     private readonly Thread _reader;
     private readonly Thread _writer;
+    private readonly TimeSpan _keepAlive;
+    private Thread? _heartbeat;
     private int _started;
     private int _finishStarted;
+
+    /// <summary>最近一次从对端收到消息的时刻(Environment.TickCount64)。</summary>
+    private long _lastReceivedTicks = Environment.TickCount64;
+
+    /// <summary>已经发了一次探活还没回:这期间不重复发。</summary>
+    private int _probePending;
+
+    /// <summary>本地探活判定的死因;非空表示连接是被心跳超时切断的。</summary>
+    private volatile string? _closeReason;
 
     private long _remoteWindow;
     private uint _remoteMaxPacket = 32768;
@@ -95,11 +131,15 @@ public sealed class SshConnection : IDisposable
     /// <summary>远端会话结束,参数为退出码(拿不到时为 -1)。</summary>
     public event Action<int>? Closed;
 
-    private SshConnection(SshTransport transport, Action<byte[]> output, Action<string>? log)
+    /// <summary>被本地探活判定为死链时的原因;普通断开为空。</summary>
+    public string? CloseReason => _closeReason;
+
+    private SshConnection(SshTransport transport, Action<byte[]> output, Action<string>? log, TimeSpan keepAlive)
     {
         _transport = transport;
         _output = output;
         _log = log;
+        _keepAlive = keepAlive;
         _reader = new Thread(ReadLoop) { IsBackground = true, Name = "ssh-reader" };
         _writer = new Thread(WriteLoop) { IsBackground = true, Name = "ssh-writer" };
     }
@@ -129,7 +169,7 @@ public sealed class SshConnection : IDisposable
 
         try
         {
-            connection = new SshConnection(transport, output, log);
+            connection = new SshConnection(transport, output, log, options.KeepAlive);
             var sw = Stopwatch.StartNew();
             connection.OpenShell(options.Cols, options.Rows, token);
             log?.Invoke($"[ssh-timing] channel+pty+shell={sw.ElapsedMilliseconds}ms");
@@ -151,8 +191,19 @@ public sealed class SshConnection : IDisposable
     {
         if (Interlocked.Exchange(ref _started, 1) != 0 || _closed)
             return;
+        Volatile.Write(ref _lastReceivedTicks, Environment.TickCount64);
         _reader.Start();
         _writer.Start();
+
+        if (_keepAlive > TimeSpan.Zero)
+        {
+            _heartbeat = new Thread(() => HeartbeatLoop(_keepAlive))
+            {
+                IsBackground = true,
+                Name = "ssh-heartbeat",
+            };
+            _heartbeat.Start();
+        }
     }
 
     /// <summary>
@@ -209,6 +260,61 @@ public sealed class SshConnection : IDisposable
                     $"[kex] 第 {attempt} 次握手被链路改写(签名校验失败,主机密钥未变),立即重连 " +
                     $"({attempt + 1}/{attempts}) —— 与密码无关");
             }
+        }
+    }
+
+    /// <summary>
+    /// 只用指定的这一把私钥走握手 + 公钥认证,不开 shell、不回退账户密码、
+    /// 也不探测 ssh-agent。网络、主机密钥或私钥解析错误直接抛,密钥被拒返回结果。
+    /// </summary>
+    public static SshKeyProbeResult ProbePublicKey(SshConnectOptions options, Action<string>? log = null,
+        CancellationToken token = default)
+    {
+        if (string.IsNullOrWhiteSpace(options.KeyPath))
+            throw new SshException("没有指定私钥文件");
+
+        var callerToken = token;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var limit = options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(15);
+        budget.CancelAfter(limit);
+        token = budget.Token;
+
+        HostLink? link = null;
+        SshTransport? transport = null;
+        try
+        {
+            link = ProxyConnector.Connect(options, log, token);
+            transport = new SshTransport(link.Stream) { Log = log };
+            transport.Handshake(token);
+            var hostKey = transport.HostKey ?? throw new SshException("服务端没有提供主机密钥");
+            transport.Endpoint = HostKeyVerifier.Verify(options, hostKey);
+            var fingerprint = transport.Endpoint.HostKeyFingerprint;
+
+            transport.WriteMessage(new SshWriter().Byte(5).String("ssh-userauth").ToArray(), token);
+            var reply = transport.ReadMessage(token);
+            if (reply.Length == 0 || reply[0] != 6)
+                throw new SshException($"服务端拒绝用户认证服务(消息 {reply[0]})");
+
+            var methods = AskMethods(transport, options.User, static _ => { }, token);
+            if (methods is null)
+                return new SshKeyProbeResult(SshKeyProbeOutcome.AuthNotRequired, fingerprint, []);
+
+            if (Array.IndexOf(methods, "publickey") < 0)
+                return new SshKeyProbeResult(SshKeyProbeOutcome.PublicKeyNotOffered, fingerprint, methods);
+
+            var key = LoadKey(options, log) ?? throw new SshException("没有指定私钥文件");
+            return TryPublicKey(transport, options.User, key, static _ => { }, log, token)
+                ? new SshKeyProbeResult(SshKeyProbeOutcome.Accepted, fingerprint, methods)
+                : new SshKeyProbeResult(SshKeyProbeOutcome.Rejected, fingerprint, methods);
+        }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested && !callerToken.IsCancellationRequested)
+        {
+            throw new SshException($"连接 {options.Host}:{options.Port} 超时({limit.TotalSeconds:0} 秒)");
+        }
+        finally
+        {
+            transport?.Dispose();
+            link?.Dispose();
         }
     }
 
@@ -525,7 +631,7 @@ public sealed class SshConnection : IDisposable
 
         if (answer[0] != 60)
         {
-            log?.Invoke($"公钥认证没被接受(消息 {answer[0]}),改试密码");
+            log?.Invoke($"公钥认证没被接受(消息 {answer[0]})");
             return false;
         }
 
@@ -557,7 +663,7 @@ public sealed class SshConnection : IDisposable
         if (final[0] == 52)
             return true;
 
-        log?.Invoke($"公钥认证被拒(消息 {final[0]}),改试密码");
+        log?.Invoke($"公钥认证被拒(消息 {final[0]})");
         return false;
     }
 
@@ -883,6 +989,10 @@ public sealed class SshConnection : IDisposable
                 if (message.Length == 0)
                     continue;
 
+                // 任何一条消息都算链路活着,包括探活请求的回包。
+                Volatile.Write(ref _lastReceivedTicks, Environment.TickCount64);
+                Volatile.Write(ref _probePending, 0);
+
                 HandleSessionMessage(message);
                 if (message[0] == 97)
                     break;
@@ -966,12 +1076,14 @@ public sealed class SshConnection : IDisposable
                 break;
             }
 
-            case 80: // GLOBAL_REQUEST:一律回绝,我们不转发端口也不做 keepalive 应答
+            case 80: // GLOBAL_REQUEST:探活回成功,其余未知请求照旧回绝
             {
                 var reader = new SshReader(message, 1);
-                reader.Text();
-                if (reader.Bool())
-                    _transport.WriteMessage(new SshWriter().Byte(82).ToArray());
+                var request = reader.Text();
+                if (!reader.Bool())
+                    break;
+                var reply = request == "keepalive@openssh.com" ? (byte)81 : (byte)82;
+                _transport.WriteMessage(new SshWriter().Byte(reply).ToArray());
                 break;
             }
 
@@ -1010,6 +1122,69 @@ public sealed class SshConnection : IDisposable
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
+        }
+    }
+
+    // ---- 终端探活 ----
+
+    /// <summary>
+    /// 定期发 keepalive@openssh.com 全局请求,靠"服务端必须回一条"证明链路还活着。
+    /// 终端会话靠人在敲字时不需要它,但长时间挂着不动的会话同样会被中间设备悄悄清表,
+    /// 没有探活界面就一直显示连着,直到下一次按键杳无音讯。
+    /// </summary>
+    private void HeartbeatLoop(TimeSpan interval)
+    {
+        var limit = HeartbeatWatch.Limit(interval);
+
+        while (!_closed)
+        {
+            Thread.Sleep(interval);
+            if (_closed)
+                return;
+
+            var idle = TimeSpan.FromMilliseconds(Environment.TickCount64 - Volatile.Read(ref _lastReceivedTicks));
+            if (HeartbeatWatch.ShouldDrop(idle, limit))
+            {
+                _closeReason = $"心跳超时:{idle.TotalSeconds:F0} 秒没有收到任何数据";
+                _log?.Invoke($"[hba] {_closeReason},断开连接");
+                Abort();
+                return;
+            }
+
+            if (HeartbeatWatch.ShouldProbe(idle, interval))
+                SendKeepAlive();
+        }
+    }
+
+    private void SendKeepAlive()
+    {
+        if (_closed)
+            return;
+        if (Interlocked.Exchange(ref _probePending, 1) == 1)
+            return;
+
+        try
+        {
+            // want_reply = true:要的就是那条 81/82 回包。回包到了由读循环刷新"最后收到消息的时刻"。
+            _transport.WriteMessage(new SshWriter().Byte(80).String("keepalive@openssh.com").Bool(true).ToArray());
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or SshException or SocketException)
+        {
+            Volatile.Write(ref _probePending, 0);
+        }
+    }
+
+    /// <summary>外部判定死链后收尾:关掉底层流,让卡在 ReadMessage 的读循环抛出来进 Finish。</summary>
+    private void Abort()
+    {
+        _closed = true;
+        try
+        {
+            _transport.Dispose();
+        }
+        catch
+        {
+            // 已经在拆了
         }
     }
 

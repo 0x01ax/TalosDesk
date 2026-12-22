@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Python (stub SSH/SFTP tests)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install paramiko
+        continue-on-error: true
+        run: python -m pip install --quiet paramiko
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Build
+        run: dotnet build TalosDesk.Avalonia\TalosDesk.Avalonia.csproj -c Release --nologo
+
+      - name: Test
+        run: dotnet test TalosDesk.Tests\TalosDesk.Tests.csproj -c Release --no-build --nologo --blame-hang-timeout 10m
+
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Python (stub SSH/SFTP tests)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install paramiko
+        continue-on-error: true
+        run: python -m pip install --quiet paramiko
+
+      - name: Install headless rendering deps
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Build
+        run: dotnet build TalosDesk.Avalonia/TalosDesk.Avalonia.csproj -c Release --nologo
+
+      - name: Test
+        run: dotnet test TalosDesk.Tests/TalosDesk.Tests.csproj -c Release --no-build --nologo --blame-hang-timeout 10m

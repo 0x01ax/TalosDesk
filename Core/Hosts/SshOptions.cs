@@ -109,5 +109,6 @@ public sealed record SshOptions
         Proxy = Proxy,
         Cols = cols,
         Rows = rows,
+        KeepAlive = TimeSpan.FromSeconds(Math.Clamp(AppPreferences.Instance.SshKeepAliveSeconds, 0, 600)),
     };
 }

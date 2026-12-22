@@ -1,9 +1,23 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
-    <!-- 只为 PlatformTestBootstrap 的 WPF BitmapDecoder JPEG 解码器引入成像库;测试不再引用 WPF 壳工程。 -->
-    <UseWPF>true</UseWPF>
+    <!--
+      目标平台判定与 Avalonia 主线壳一致:RID 优先(Windows 上 `-r linux-x64`
+      交叉构建时按目标平台选 TFM),没给 RID 时回退宿主 OS。
+      测试不再依赖 WPF:界面测试走 Avalonia.Headless + Skia 渲染,Linux 上也能跑。
+    -->
+    <_TalosTargetRid Condition="'$(TalosTargetRid)' != ''">$(TalosTargetRid.ToLowerInvariant())</_TalosTargetRid>
+    <_TalosTargetRid Condition="'$(RuntimeIdentifier)' != '' and '$(_TalosTargetRid)' == ''">$(RuntimeIdentifier.ToLowerInvariant())</_TalosTargetRid>
+    <_TalosIsLinux Condition="'$(_TalosTargetRid)' != ''">$(_TalosTargetRid.StartsWith('linux'))</_TalosIsLinux>
+    <_TalosIsWindows Condition="'$(_TalosTargetRid)' != ''">$(_TalosTargetRid.StartsWith('win'))</_TalosIsWindows>
+    <_TalosIsWindows Condition="'$(_TalosTargetRid)' == '' and $([MSBuild]::IsOSPlatform('Windows'))">true</_TalosIsWindows>
+    <_TalosIsLinux Condition="'$(_TalosTargetRid)' == '' and $([MSBuild]::IsOSPlatform('Linux'))">true</_TalosIsLinux>
+    <_TalosIsLinux Condition="'$(_TalosIsLinux)' == '' and '$(_TalosIsWindows)' != 'true'">true</_TalosIsLinux>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework Condition="'$(_TalosIsWindows)' == 'true'">net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
@@ -12,13 +26,28 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AssemblyName>TalosDesk.Tests</AssemblyName>
     <RootNamespace>TalosDesk.Tests</RootNamespace>
-    <PlatformTarget>x64</PlatformTarget>
+    <PlatformTarget Condition="'$(_TalosIsWindows)' == 'true'">x64</PlatformTarget>
   </PropertyGroup>
+
+  <PropertyGroup Condition="'$(_TalosIsWindows)' == 'true'">
+    <DefineConstants>$(DefineConstants);TALOS_WINDOWS</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(_TalosIsLinux)' == 'true'">
+    <DefineConstants>$(DefineConstants);TALOS_LINUX</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(_TalosIsLinux)' == 'true'">
+    <!-- 与主线壳同一个 Linux 运行时开关:关掉 W^X 双映射,避免 Ubuntu 24.04 上 SEGV。 -->
+    <RuntimeHostConfigurationOption Include="System.Runtime.EnableWriteXorExecute" Value="false" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+    <!-- 无窗口 UI 平台:测试进程里提供 Avalonia Application/Dispatcher,渲染交给 Skia。 -->
+    <PackageReference Include="Avalonia.Headless" Version="12.2.1" />
+    <!-- JPEG 造流/解码用 SkiaSharp(版本与 Avalonia.Desktop 传递的一致)。 -->
+    <PackageReference Include="SkiaSharp" Version="3.119.4" />
   </ItemGroup>
 
   <!--
@@ -38,35 +67,14 @@
     <!--
       WPF 兼容壳已停用(见 docs/architecture.md),测试不再引用它。
       Avalonia 是唯一主线壳:直接引用,不再需要 extern alias。
-    -->
-    <ProjectReference Include="..\TalosDesk.Avalonia\TalosDesk.Avalonia.csproj" />
-  </ItemGroup>
 
-  <ItemGroup>
-    <!--
-      WPF 兼容壳已停用,只测 WPF 壳界面的用例先移出编译(文件保留在目录里,以后真要删再删)。
+      跨平台构建要把 RID 显式带给主工程:SDK 给 ProjectReference 传属性时会
+      剥掉 RuntimeIdentifier,不传的话 `-r linux-x64` 交叉构建时主工程仍按宿主
+      OS 选 net10.0-windows,和测试的 net10.0 对不上而报 TFM 不兼容。
+      改用自定义属性 TalosTargetRid(主工程识别它),不会被 SDK 剥掉。
     -->
-    <Compile Remove="AgentToolGroupTests.cs" />
-    <Compile Remove="DialogConstructionTests.cs" />
-    <Compile Remove="KeyboardGrabTests.cs" />
-    <Compile Remove="LocalPageTests.cs" />
-    <Compile Remove="ManualConnectDialogTests.cs" />
-    <Compile Remove="MarkdownLiteTests.cs" />
-    <Compile Remove="NetworkDiagnosticsViewTests.cs" />
-    <Compile Remove="PasswordPromptTests.cs" />
-    <Compile Remove="ProviderBoxDisplayTests.cs" />
-    <Compile Remove="SessionTreeSearchTests.cs" />
-    <Compile Remove="SubscriptionDialogTests.cs" />
-    <Compile Remove="TerminalColorRenderTests.cs" />
-    <Compile Remove="TerminalColorSchemeTests.cs" />
-    <Compile Remove="TerminalContextMenuTests.cs" />
-    <Compile Remove="TerminalImeTests.cs" />
-    <Compile Remove="TerminalPaneReconnectTests.cs" />
-    <Compile Remove="TerminalScrollGeometryTests.cs" />
-    <Compile Remove="ThemeProbeTests.cs" />
-    <Compile Remove="TransferThreadingTests.cs" />
-    <Compile Remove="VaultPageCloseTests.cs" />
-    <Compile Remove="WorkspaceTests.cs" />
+    <ProjectReference Include="..\TalosDesk.Avalonia\TalosDesk.Avalonia.csproj"
+                      AdditionalProperties="TalosTargetRid=$(_TalosTargetRid)" />
   </ItemGroup>
 
   <!--

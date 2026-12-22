@@ -56,7 +56,7 @@ public class YuvConversionTests
         new Random(width * 31 + height).NextBytes(nv12);
 
         var expected = Reference(nv12, width, height);
-        var actual = MediaFoundationH264.Yuv420ToBgra(nv12, width, height);
+        var actual = H264Bitstream.Yuv420ToBgra(nv12, width, height);
         Assert.Equal(expected, actual);
     }
 
@@ -68,7 +68,7 @@ public class YuvConversionTests
         {
             var nv12 = new byte[64 * 64 * 3 / 2];
             Array.Fill(nv12, fill);
-            Assert.Equal(Reference(nv12, 64, 64), MediaFoundationH264.Yuv420ToBgra(nv12, 64, 64));
+            Assert.Equal(Reference(nv12, 64, 64), H264Bitstream.Yuv420ToBgra(nv12, 64, 64));
         }
     }
 }

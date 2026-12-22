@@ -4,6 +4,12 @@ using System.Text.Json;
 
 namespace TalosDesk.Rdp;
 
+/// <summary>一条已记录的 RDP 服务端证书指纹(SHA-256 大写十六进制)。</summary>
+public sealed record RdpKnownHostEntry(string Host, int Port, string Fingerprint)
+{
+    public string Target => $"{Host}:{Port}";
+}
+
 /// <summary>
 /// 记住见过的 RDP 服务端证书指纹,按 host:port 存(TOFU)。
 ///
@@ -88,6 +94,50 @@ public static class RdpKnownHosts
                     Map[key] = previous!;
                 else
                     Map.Remove(key);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>全部记录,按主机名排序。主机指纹页直接用。</summary>
+    public static IReadOnlyList<RdpKnownHostEntry> List()
+    {
+        lock (Sync)
+        {
+            EnsureLoaded();
+            var list = new List<RdpKnownHostEntry>(Map.Count);
+            foreach (var pair in Map)
+            {
+                // host 本身可能带冒号(IPv6),所以从右边找最后一个分隔符。
+                var split = pair.Key.LastIndexOf(':');
+                if (split <= 0 || !int.TryParse(pair.Key[(split + 1)..], out var port))
+                    continue;
+                list.Add(new RdpKnownHostEntry(pair.Key[..split], port, pair.Value));
+            }
+
+            return list
+                .OrderBy(e => e.Host, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(e => e.Port)
+                .ToList();
+        }
+    }
+
+    /// <summary>移除记录(人工忘记旧指纹后重新 TOFU)。</summary>
+    public static void Remove(string host, int port)
+    {
+        lock (Sync)
+        {
+            EnsureLoaded();
+            var key = Key(host, port);
+            if (!Map.Remove(key, out var previous))
+                return;
+            try
+            {
+                Persist();
+            }
+            catch
+            {
+                Map[key] = previous;
                 throw;
             }
         }

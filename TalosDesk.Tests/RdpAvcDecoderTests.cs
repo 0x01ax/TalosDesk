@@ -94,7 +94,7 @@ public class RdpAvcDecoderTests
             0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,         // PPS(type 8),3 字节起始码
         };
 
-        var nals = MediaFoundationH264.SplitAnnexB(stream);
+        var nals = H264Bitstream.SplitAnnexB(stream);
 
         Assert.Equal(2, nals.Count);
         Assert.Equal(7, nals[0].Type);   // SPS
@@ -114,7 +114,7 @@ public class RdpAvcDecoderTests
     {
         var stream = LoadStream("testpic_idr.264");
 
-        var aus = MediaFoundationH264.SplitAccessUnits(stream);
+        var aus = H264Bitstream.SplitAccessUnits(stream);
 
         // 这段码流是 SPS + PPS + SEI + 一个 IDR → 恰好一个 AU。
         Assert.Single(aus);
@@ -174,7 +174,7 @@ public class RdpAvcDecoderTests
     /// 【为什么这条最重要】之前这个测试自己编码流,是自证循环。
     /// 换成外部码流之后,它才真的在验「我们能解 H.264」。
     /// </summary>
-    [Fact]
+    [H264Fact]
     public void 端到端解码真实码流()
     {
         var stream = LoadStream("testpic_idr.264");
@@ -211,7 +211,7 @@ public class RdpAvcDecoderTests
     /// 是按 alpha 合成的 —— 照抄解码器给的值(通常是 0)会变成全透明,
     /// 屏幕上表现为「一块黑」。这个坑和 SOLID_FILL 的 fillPixel 是同一个。
     /// </summary>
-    [Fact]
+    [H264Fact]
     public void 解码结果的第四字节是0xFF()
     {
         var stream = LoadStream("testpic_idr.264");
@@ -241,7 +241,7 @@ public class RdpAvcDecoderTests
         for (var i = 16 * 16; i < nv12.Length; i++)
             nv12[i] = 128;
 
-        var bgra = MediaFoundationH264.Yuv420ToBgra(nv12, 16, 16);
+        var bgra = H264Bitstream.Yuv420ToBgra(nv12, 16, 16);
 
         Assert.Equal(16 * 16 * 4, bgra.Length);
         for (var i = 0; i < 16 * 16; i++)
@@ -270,7 +270,7 @@ public class RdpAvcDecoderTests
     ///   · 区域之间的空隙被盖住 —— 该保留旧内容的地方被覆盖了。
     /// 参考实现 IronRDP 踩过同样的坑(它的 issue #2042)。
     /// </summary>
-    [Fact]
+    [H264Fact]
     public void 读出区域掩码的矩形()
     {
         var stream = LoadStream("testpic_idr.264");
@@ -295,7 +295,7 @@ public class RdpAvcDecoderTests
     /// 区域掩码为空(服务端没给)时,退回「整块贴」的老路,
     /// 不能变成「什么都不贴」—— 那会让整块画面卡在旧内容上。
     /// </summary>
-    [Fact]
+    [H264Fact]
     public void 区域掩码为空时不报错()
     {
         var stream = LoadStream("testpic_idr.264");
@@ -312,7 +312,7 @@ public class RdpAvcDecoderTests
     /// <summary>
     /// 非法矩形(右边界不大于左边界)必须被丢掉,不能算出负的宽高。
     /// </summary>
-    [Fact]
+    [H264Fact]
     public void 非法矩形被丢弃()
     {
         var stream = LoadStream("testpic_idr.264");
@@ -337,7 +337,7 @@ public class RdpAvcDecoderTests
     /// 如果贴图时从帧原点拷,第二次落点的内容就会是帧的左上角,
     /// 两次结果一样 —— 测出来就是「(300,200) 处等于帧 (0,0) 处」。
     /// </summary>
-    [Fact]
+    [H264Fact]
     public void 贴图按区域取源而非从原点()
     {
         var stream = LoadStream("testpic_idr.264");

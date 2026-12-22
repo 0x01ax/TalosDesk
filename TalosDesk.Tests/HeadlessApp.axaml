@@ -1,0 +1,21 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:semi="https://irihi.tech/semi"
+             x:Class="TalosDesk.Tests.HeadlessApp"
+             RequestedThemeVariant="Dark">
+  <!-- 与 TalosDesk.Avalonia/App.axaml 同一套资源与样式:Semi 控件主题 + 工程令牌/图标/样式表。
+       测试不建主窗口、不起看门狗,只复用视觉主题。 -->
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <ResourceInclude Source="avares://TalosDesk.Avalonia/Styles/Tokens.axaml" />
+        <ResourceInclude Source="avares://TalosDesk.Avalonia/Styles/Icons.axaml" />
+      </ResourceDictionary.MergedDictionaries>
+    </ResourceDictionary>
+  </Application.Resources>
+  <Application.Styles>
+    <semi:SemiTheme Locale="zh-CN" />
+    <semi:SemiPopupAnimations />
+    <StyleInclude Source="avares://TalosDesk.Avalonia/Styles/Theme.axaml" />
+  </Application.Styles>
+</Application>

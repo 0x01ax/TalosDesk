@@ -7,6 +7,8 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using TalosDesk.Hosts;
+using TalosDesk.Notes;
+using TalosDesk.Rdp;
 using TalosDesk.Theming;
 using TalosDesk.Tunnel;
 using Path = Avalonia.Controls.Shapes.Path;
@@ -29,6 +31,13 @@ public enum VaultSection
     Keys,
     ProxySettings,
     PortForwarding,
+
+    /// <summary>代码片段:可复用命令,一键发进当前终端。</summary>
+    Snippets,
+
+    /// <summary>独立笔记:与主机备注无关的随手记录。</summary>
+    Notes,
+
     KnownHosts,
     Logs,
 }
@@ -47,6 +56,9 @@ public partial class VaultView : UserControl
 
     /// <summary>页面右上角的「关闭」被点了。退到哪里不归视图管。</summary>
     public event Action? CloseRequested;
+
+    /// <summary>要把一段文本发进当前终端(片段页的「发送到终端」)。</summary>
+    public event Action<string>? SendToTerminalRequested;
 
     public VaultView()
     {
@@ -71,6 +83,10 @@ public partial class VaultView : UserControl
         CloseMonitorBatchMenu();
         CloseSortMenu();
         HidePageFlash();
+
+        // 换了页就把上一页的筛选词清掉,不带着别人的条件看这一页。
+        if (section != CurrentSection)
+            _notebookFilter = "";
 
         CurrentSection = section;
 
@@ -109,6 +125,12 @@ public partial class VaultView : UserControl
                 break;
             case VaultSection.PortForwarding:
                 RenderForwardsPage();
+                break;
+            case VaultSection.Snippets:
+                RenderSnippetsPage();
+                break;
+            case VaultSection.Notes:
+                RenderNotesPage();
                 break;
             default:
                 RenderNotMigrated();
@@ -205,6 +227,16 @@ public partial class VaultView : UserControl
         {
             AddCountPill(left, ForwardStore.Instance.Rules.Count);
             right.Children.Add(BuildPrimaryButton(Loc.T("新建规则"), "IconPlus", AddForward));
+        }
+        else if (CurrentSection == VaultSection.Snippets)
+        {
+            AddCountPill(left, NotesStore.Instance.Snippets.Count);
+            right.Children.Add(BuildPrimaryButton(Loc.T("新建片段"), "IconPlus", () => AddSnippet()));
+        }
+        else if (CurrentSection == VaultSection.Notes)
+        {
+            AddCountPill(left, NotesStore.Instance.Notes.Count);
+            right.Children.Add(BuildPrimaryButton(Loc.T("新建笔记"), "IconPlus", () => AddNote()));
         }
         else if (CurrentSection == VaultSection.ProxySettings)
         {
@@ -424,7 +456,8 @@ public partial class VaultView : UserControl
     private void RenderKnownHostsPage()
     {
         var entries = KnownHosts.List();
-        if (entries.Count == 0)
+        var rdpEntries = RdpKnownHosts.List();
+        if (entries.Count == 0 && rdpEntries.Count == 0)
         {
             RenderPlaceholder(Loc.T("还没有主机指纹"),
                 Loc.T("第一次连上某台设备时会记下它的主机密钥指纹,记在这里。"));
@@ -440,25 +473,56 @@ public partial class VaultView : UserControl
                 entry.Fingerprint, 11, "TextFaintBrush", mono: true, wrap: false);
             fingerprint.Margin = new Thickness(0, 3, 0, 0);
 
-            var remove = new Button
-            {
-                Classes = { "flat" },
-                Content = new TextBlock
-                {
-                    Text = Loc.T("移除"),
-                    FontSize = 10.5,
-                    Foreground = ThemeLookup.Brush("TextDimBrush"),
-                },
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            remove.Click += (_, _) =>
+            var remove = BuildRemoveButton(() =>
             {
                 KnownHosts.Remove(entry.Host, entry.Port);
                 Select(VaultSection.KnownHosts);
-            };
+            });
 
             PageHost.Children.Add(BuildRow(target, fingerprint, remove));
         }
+
+        foreach (var entry in rdpEntries)
+        {
+            var targetRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var tag = ViewText.Plain("RDP", 10, "TextFaintBrush", mono: true);
+            tag.Margin = new Thickness(0, 0, 6, 0);
+            targetRow.Children.Add(tag);
+            targetRow.Children.Add(ViewText.Plain(entry.Target, 12.5));
+
+            var fingerprint = ViewText.Plain(
+                entry.Fingerprint, 11, "TextFaintBrush", mono: true, wrap: false);
+            fingerprint.Margin = new Thickness(0, 3, 0, 0);
+
+            var remove = BuildRemoveButton(() =>
+            {
+                RdpKnownHosts.Remove(entry.Host, entry.Port);
+                Select(VaultSection.KnownHosts);
+            });
+
+            PageHost.Children.Add(BuildRow(targetRow, fingerprint, remove));
+        }
+    }
+
+    private static Button BuildRemoveButton(Action onClick)
+    {
+        var remove = new Button
+        {
+            Classes = { "flat" },
+            Content = new TextBlock
+            {
+                Text = Loc.T("移除"),
+                FontSize = 10.5,
+                Foreground = ThemeLookup.Brush("TextDimBrush"),
+            },
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        remove.Click += (_, _) => onClick();
+        return remove;
     }
 
     private void RenderLogsPage()

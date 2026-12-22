@@ -77,6 +77,9 @@ public partial class VaultView
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        var test = BuildGhostButton(Loc.T("试登录"), () => TryLoginKey(key));
+        test.Margin = new Thickness(0, 0, 6, 0);
+        actions.Children.Add(test);
         actions.Children.Add(BuildGhostButton(Loc.T("删除"), () => DeleteKey(key)));
 
         Grid.SetColumn(actions, 1);
@@ -174,6 +177,36 @@ public partial class VaultView
             if (TopLevel.GetTopLevel(this) is Window owner)
                 _ = MessageDialog.ShowAsync(owner, Loc.T("这个私钥用不了"), ex.Message);
         }
+    }
+
+    private async void TryLoginKey(KeyRecord key)
+    {
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        if (owner is null)
+            return;
+
+        if (!key.Exists)
+        {
+            _ = MessageDialog.ShowAsync(owner, Loc.T("试登录"), Loc.T("私钥文件已经不在了"));
+            return;
+        }
+
+        var devices = DeviceStore.Instance.Devices
+            .Where(d => d.Protocol == HostProtocol.Ssh
+                        && !string.IsNullOrWhiteSpace(d.Host)
+                        && !string.IsNullOrWhiteSpace(d.User))
+            .OrderByDescending(d => string.Equals(d.KeyPath, key.Path, StringComparison.OrdinalIgnoreCase))
+            .ThenBy(d => string.IsNullOrWhiteSpace(d.Name) ? d.Host : d.Name,
+                StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+        if (devices.Count == 0)
+        {
+            _ = MessageDialog.ShowAsync(owner, Loc.T("试登录"), Loc.T("还没有 SSH 设备,先去工作区加一台"));
+            return;
+        }
+
+        var dialog = new KeyProbeDialog(key, devices);
+        await dialog.ShowDialog(owner);
     }
 
     private async void DeleteKey(KeyRecord key)

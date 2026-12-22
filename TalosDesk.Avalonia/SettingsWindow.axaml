@@ -98,6 +98,30 @@
                    Text="ls -la  /var/log&#10;user@host:~$ tail -f syslog"
                    VerticalAlignment="Center" />
         </Border>
+
+        <!-- 连接与重试:转发重连节奏与终端探活,保存后对新连接生效。 -->
+        <TextBlock Text="{loc:T '连接与重试'}" Classes="sectionLabel" Margin="0,14,0,7" />
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <TextBlock Text="{loc:T '转发重连次数'}" Classes="caption" VerticalAlignment="Center" />
+          <TextBox x:Name="ForwardAttemptsBox" Grid.Column="1" Width="54" Margin="8,0,14,0"
+                   Classes="selectable" FontSize="11" Foreground="{DynamicResource TextBrush}" />
+          <TextBlock Grid.Column="2" Text="{loc:T '退避上限(秒)'}" Classes="caption" VerticalAlignment="Center" />
+          <TextBox x:Name="ForwardCeilingBox" Grid.Column="3" Width="54" Margin="8,0,0,0"
+                   Classes="selectable" FontSize="11" Foreground="{DynamicResource TextBrush}" />
+        </Grid>
+        <StackPanel Orientation="Horizontal" Margin="0,7,0,0">
+          <TextBlock Text="{loc:T '终端探活间隔(秒)'}" Classes="caption" VerticalAlignment="Center" />
+          <TextBox x:Name="SshKeepAliveBox" Width="54" Margin="8,0,0,0"
+                   Classes="selectable" FontSize="11" Foreground="{DynamicResource TextBrush}" />
+          <TextBlock Text="{loc:T '填 0 关闭终端探活'}" Classes="caption" VerticalAlignment="Center"
+                     Margin="10,0,0,0" Foreground="{DynamicResource TextFaintBrush}" />
+        </StackPanel>
       </StackPanel>
     </ScrollViewer>
 

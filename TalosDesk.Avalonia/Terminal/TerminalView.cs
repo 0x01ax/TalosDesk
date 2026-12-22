@@ -54,6 +54,7 @@ public sealed class TerminalView : Control
 
     /// <summary>查找串;null 表示没在查。</summary>
     private string? _query;
+    private TerminalSearchOptions _searchOptions;
     private List<SearchHit> _hits = new();
     private int _hitIndex = -1;
 
@@ -814,9 +815,10 @@ public sealed class TerminalView : Control
     /// <summary>
     /// 换一个查找串,重扫一遍并跳到第一处。返回 (命中序号, 总数),序号从 0 起;没命中时是 (-1, 0)。
     /// </summary>
-    public (int Index, int Total) Search(string? query)
+    public (int Index, int Total) Search(string? query, TerminalSearchOptions options = default)
     {
         _query = string.IsNullOrEmpty(query) ? null : query;
+        _searchOptions = options;
         _searchStale = false;
         RecomputeHits(keepRow: -1);
 
@@ -851,6 +853,7 @@ public sealed class TerminalView : Control
     public void ClearSearch()
     {
         _query = null;
+        _searchOptions = default;
         _searchStale = false;
         _hits = new List<SearchHit>();
         _hitIndex = -1;
@@ -867,7 +870,7 @@ public sealed class TerminalView : Control
             return;
         }
 
-        _hits = TerminalSearch.Find(_screen, _query);
+        _hits = TerminalSearch.Find(_screen, _query, _searchOptions);
         _hitIndex = _hits.Count == 0 ? -1 : 0;
 
         // 屏幕还在往下刷的时候,尽量停在原来那一行附近,别让高亮自己满屏跑。
@@ -901,17 +904,22 @@ public sealed class TerminalView : Control
         for (var i = 0; i < _hits.Count; i++)
         {
             var hit = _hits[i];
-            var y = hit.Row - top;
-            // 命中按行升序排列,越过视口底部后面就都不用看了。
-            if (y >= rows)
+            // 命中按起始行升序排列,越过视口底部后面就都不用看了。
+            if (hit.Row >= top + rows)
                 break;
-            if (y < 0)
+            if (hit.EndRow < top)
                 continue;
 
-            var from = Math.Clamp(hit.StartCol, 0, cols - 1);
-            var to = Math.Clamp(hit.EndCol, from, cols - 1);
-            dc.DrawRectangle(i == _hitIndex ? ActiveSearchHitBrush : SearchHitBrush, null,
-                new Rect(from * _cellWidth, y * _cellHeight, (to - from + 1) * _cellWidth, _cellHeight));
+            var brush = i == _hitIndex ? ActiveSearchHitBrush : SearchHitBrush;
+            var firstRow = Math.Max(hit.Row, top);
+            var lastRow = Math.Min(hit.EndRow, top + rows - 1);
+            for (var row = firstRow; row <= lastRow; row++)
+            {
+                var from = Math.Clamp(row == hit.Row ? hit.StartCol : 0, 0, cols - 1);
+                var to = Math.Clamp(row == hit.EndRow ? hit.EndCol : cols - 1, from, cols - 1);
+                dc.DrawRectangle(brush, null,
+                    new Rect(from * _cellWidth, (row - top) * _cellHeight, (to - from + 1) * _cellWidth, _cellHeight));
+            }
         }
     }
 
@@ -1040,6 +1048,16 @@ public sealed class TerminalView : Control
         e.Pointer.Capture(this);
         _dirty = true;
         e.Handled = true;
+    }
+
+    protected override void OnPointerExited(PointerEventArgs e)
+    {
+        base.OnPointerExited(e);
+        Cursor = new Cursor(StandardCursorType.Ibeam);
+        if (_hoverLinkRow < 0)
+            return;
+        _hoverLinkRow = -1;
+        _dirty = true;
     }
 
     protected override void OnPointerMoved(PointerEventArgs e)

@@ -1,4 +1,3 @@
-using System.Windows;
 using TalosDesk.Views;
 using Xunit;
 
@@ -14,30 +13,11 @@ namespace TalosDesk.Tests;
 /// 这里只构造并切页(不 Show、不跑消息泵),覆盖的是 XAML 初始化与首帧渲染;
 /// 采样表由 <see cref="VaultView"/> 自己在切页时停掉,断言只看它不抛。
 /// </summary>
-// 【不能和其他 WPF 类并行跑】共用进程级 Application 与主题资源。同集合串行。
-[Collection("WPF 共享 Application")]
 public class LocalPageTests
 {
-    private static readonly Application App = TestApp.Ensure();
-
-    private static void OnUi(Action action) => App.Dispatcher.Invoke(action);
-
-    private static void EnsureTheme()
-    {
-        if (App.Resources.MergedDictionaries.Any(d =>
-                d.Source?.OriginalString.Contains("Themes/Dark.xaml") == true))
-            return;
-
-        App.Resources.MergedDictionaries.Add(new ResourceDictionary
-        {
-            Source = new Uri("pack://application:,,,/TalosDesk;component/Themes/Dark.xaml", UriKind.Absolute),
-        });
-    }
-
     [Fact]
-    public void LocalPageBuildsItsCardsAndLeavesCleanly() => OnUi(() =>
+    public void LocalPageBuildsItsCardsAndLeavesCleanly() => AvaloniaUi.Run(() =>
     {
-        EnsureTheme();
         var view = new VaultView();
 
         view.ShowSection(VaultSection.Local);

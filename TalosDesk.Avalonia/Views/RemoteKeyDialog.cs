@@ -36,6 +36,19 @@ internal static class RemoteKeyDialog
 
     private static async Task ShowAsync(Window owner)
     {
+        var (window, _) = BuildDialog();
+        await window.ShowDialog(owner);
+    }
+
+    /// <summary>测试用:造好窗口与行容器,不弹模态。</summary>
+    internal static (Window Window, StackPanel RowHost) CreateForTest()
+    {
+        var (window, state) = BuildDialog();
+        return (window, state.RowHost);
+    }
+
+    private static (Window Window, DialogState State) BuildDialog()
+    {
         var window = new Window
         {
             Title = Loc.T("远程按键"),
@@ -60,7 +73,7 @@ internal static class RemoteKeyDialog
         // 录入按键走窗口的隧道:焦点在按钮上,主键也得先到这儿。
         window.AddHandler(InputElement.KeyDownEvent, state.OnKeyDown, RoutingStrategies.Tunnel);
 
-        await window.ShowDialog(owner);
+        return (window, state);
     }
 
     /// <summary>
@@ -92,6 +105,8 @@ internal static class RemoteKeyDialog
         private bool _capturing;
 
         public DialogState(Window window) => _window = window;
+
+        public StackPanel RowHost => _rowHost;
 
         public Control Build()
         {

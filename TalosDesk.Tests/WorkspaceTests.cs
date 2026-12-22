@@ -1,3 +1,6 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.VisualTree;
 using TalosDesk.Sessions;
 using Xunit;
 
@@ -11,20 +14,17 @@ namespace TalosDesk.Tests;
 /// 关掉一块之后剩下的挤错位置、拖拽之后一个会话出现在两个地方。
 /// 这些在界面上看是「有点怪」,很难一眼定位,所以在模型层直接断言。
 ///
-/// 【为什么每个测试都套 Sta.Run】
-/// 工作区里要建 Grid / Border 这些 WPF 元素,而它们必须在 STA 线程上创建。
-/// xunit 默认给的是 MTA 线程池线程,所以每段都得自己换一条 STA 线程。
+/// 【为什么每个测试都套 AvaloniaUi.Run】
+/// 工作区里要建 Grid / Border 这些 Avalonia 元素,而它们必须在 UI 线程上创建。
+/// xunit 默认给的是线程池线程,所以每段都得派发到 headless UI 线程。
 /// </summary>
-// 【不能和其他 WPF 类并行跑】TabGroup 会从进程级共享 Application 解析主题资源,
-// 别的类并行换主题时这里拿到的颜色/结构状态不可信。同集合串行。
-[Collection("WPF 共享 Application")]
 public class WorkspaceTests
 {
     /// <summary>造一个最小的会话标签 —— 布局测试只关心它是不是同一个对象。</summary>
     private static SessionTab NewTab(string title) => new(title);
 
     [Fact]
-    public void NewWorkspaceHasExactlyOneGroup() => Sta.Run(() =>
+    public void NewWorkspaceHasExactlyOneGroup() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
 
@@ -33,7 +33,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void SplitCreatesSecondGroupAndKeepsFirstOne() => Sta.Run(() =>
+    public void SplitCreatesSecondGroupAndKeepsFirstOne() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
@@ -51,7 +51,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void SplitTwiceProducesThreeGroups() => Sta.Run(() =>
+    public void SplitTwiceProducesThreeGroups() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
@@ -63,7 +63,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void SplitOfSecondGroupStillKeepsAllGroups() => Sta.Run(() =>
+    public void SplitOfSecondGroupStillKeepsAllGroups() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
@@ -78,7 +78,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void MoveToRemovesTabFromSourceGroup() => Sta.Run(() =>
+    public void MoveToRemovesTabFromSourceGroup() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
@@ -96,7 +96,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void MoveToSameGroupIsJustActivate() => Sta.Run(() =>
+    public void MoveToSameGroupIsJustActivate() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var group = ws.Groups[0];
@@ -113,7 +113,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void RemoveEmptyGroupDropsItFromLayout() => Sta.Run(() =>
+    public void RemoveEmptyGroupDropsItFromLayout() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
@@ -126,7 +126,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void GroupOfFindsTheRightGroup() => Sta.Run(() =>
+    public void GroupOfFindsTheRightGroup() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
@@ -140,7 +140,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void TargetForNewTabPrefersEmptyGroup() => Sta.Run(() =>
+    public void TargetForNewTabPrefersEmptyGroup() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
@@ -152,7 +152,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void AllTabsFollowsLayoutOrder() => Sta.Run(() =>
+    public void AllTabsFollowsLayoutOrder() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
@@ -167,23 +167,24 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void LayoutIntoProducesOneVisualPerGroup() => Sta.Run(() =>
+    public void LayoutIntoProducesOneVisualPerGroup() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
         var second = ws.Split(first, GroupDirection.Horizontal);
 
-        var host = new System.Windows.Controls.Grid();
+        var host = new Grid();
         ws.LayoutInto(host);
 
         // 两组的根容器都得真的在视觉树上。
         // 少一块就说明有一组的根容器没被铺上去 —— 那块屏会是空白。
-        Assert.Contains(first.Root, AllDescendants(host));
-        Assert.Contains(second.Root, AllDescendants(host));
+        var all = AllDescendants(host);
+        Assert.Contains(first.Root, all);
+        Assert.Contains(second.Root, all);
     });
 
     [Fact]
-    public void LayoutTwiceDoesNotThrowOnReparent() => Sta.Run(() =>
+    public void LayoutTwiceDoesNotThrowOnReparent() => AvaloniaUi.Run(() =>
     {
         // 【回归:重复铺布局】
         //
@@ -195,36 +196,24 @@ public class WorkspaceTests
         var first = ws.Groups[0];
         var second = ws.Split(first, GroupDirection.Horizontal);
 
-        var host = new System.Windows.Controls.Grid();
+        var host = new Grid();
         ws.LayoutInto(host);
         ws.LayoutInto(host);
 
         // 两组的根容器各只能出现一次 —— 出现两次就说明有一块屏是重影。
         var all = AllDescendants(host);
-        Assert.Equal(1, all.Count(x => x == first.Root));
-        Assert.Equal(1, all.Count(x => x == second.Root));
+        Assert.Equal(1, all.Count(x => ReferenceEquals(x, first.Root)));
+        Assert.Equal(1, all.Count(x => ReferenceEquals(x, second.Root)));
     });
 
     /// <summary>把一棵视觉树上的所有元素摊平(不含根自己)。</summary>
-    private static List<System.Windows.DependencyObject> AllDescendants(System.Windows.DependencyObject root)
-    {
-        var result = new List<System.Windows.DependencyObject>();
-
-        var count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
-        for (var i = 0; i < count; i++)
-        {
-            var child = System.Windows.Media.VisualTreeHelper.GetChild(root, i);
-            result.Add(child);
-            result.AddRange(AllDescendants(child));
-        }
-
-        return result;
-    }
+    private static List<Visual> AllDescendants(Visual root) =>
+        root.GetVisualDescendants().ToList();
 
     // ---- 关闭分屏 ----
 
     [Fact]
-    public void CloseGroupMergesTabsIntoNeighborAndKeepsSessions() => Sta.Run(() =>
+    public void CloseGroupMergesTabsIntoNeighborAndKeepsSessions() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
@@ -246,7 +235,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void CloseFirstGroupFallsForwardToNextOne() => Sta.Run(() =>
+    public void CloseFirstGroupFallsForwardToNextOne() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         var first = ws.Groups[0];
@@ -262,7 +251,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void CloseGroupOnSingleWorkspaceIsNoop() => Sta.Run(() =>
+    public void CloseGroupOnSingleWorkspaceIsNoop() => AvaloniaUi.Run(() =>
     {
         var ws = new Workspace();
         ws.Groups[0].Add(NewTab("a"));
@@ -273,7 +262,7 @@ public class WorkspaceTests
     });
 
     [Fact]
-    public void CloseGroupInsideNestedSplitPromotesSibling() => Sta.Run(() =>
+    public void CloseGroupInsideNestedSplitPromotesSibling() => AvaloniaUi.Run(() =>
     {
         // 左块自己又上下分成两块:关掉其中一块,另一块顶上来,
         // 右边的组不受影响 —— 树的重建不能把兄弟分支一起拆了。

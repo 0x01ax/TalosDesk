@@ -123,6 +123,26 @@ public sealed class RdpCertificateVerifierTests : IDisposable
     }
 
     [Fact]
+    public void ListAndRemoveManagePinnedEntries()
+    {
+        RdpKnownHosts.Pin("b.example.com", 3389, FpA);
+        RdpKnownHosts.Pin("a.example.com", 3390, FpB);
+
+        var list = RdpKnownHosts.List();
+        Assert.Equal(2, list.Count);
+        Assert.Equal("a.example.com:3390", list[0].Target);
+        Assert.Equal("b.example.com:3389", list[1].Target);
+        Assert.Equal(FpB, list[0].Fingerprint);
+
+        RdpKnownHosts.Remove("A.Example.com.", 3390);
+        Assert.Null(RdpKnownHosts.Get("a.example.com", 3390));
+        Assert.Single(RdpKnownHosts.List());
+
+        // 移除不存在的记录是空操作,不抛也不写坏文件。
+        RdpKnownHosts.Remove("missing.example.com", 3389);
+    }
+
+    [Fact]
     public void PinFailureFailsConnectionAndDoesNotKeepFingerprintInMemory()
     {
         var blocked = Path.Combine(_folder, "dir-instead-of-file");

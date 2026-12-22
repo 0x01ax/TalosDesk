@@ -92,5 +92,10 @@ try {
 }
 
 Remove-Item $work -Recurse -Force
+
+# 安装器 exe 同样尊重签名配置(未配置凭据时 sign.ps1 只提示跳过)。
+& (Join-Path $PSScriptRoot 'sign.ps1') -Path $target
+if ($LASTEXITCODE -ne 0) { throw "安装器签名失败,退出码 $LASTEXITCODE" }
+
 $size = (Get-Item $target).Length / 1MB
 Write-Host ("完成: {0} ({1:N1} MB)" -f $target, $size) -ForegroundColor Green

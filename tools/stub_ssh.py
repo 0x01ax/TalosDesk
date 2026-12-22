@@ -102,7 +102,7 @@ def pump(src, dst, gate):
 
 
 class StubServer(paramiko.ServerInterface):
-    def __init__(self, password, quirk=False, authlog=None, offer_ki=False):
+    def __init__(self, password, quirk=False, authlog=None, offer_ki=False, reject_key=False):
         self._password = password
         # direct-tcpip 的目标要从这里带出去:paramiko 只负责把请求交给我们裁决,
         # 真正"连到目标再搬字节"是服务端自己的事。按通道号存,免得两条通道串味。
@@ -115,6 +115,8 @@ class StubServer(paramiko.ServerInterface):
         # offer_ki = 像华为 USG 那样同时广告 password 与 keyboard-interactive,
         # 用来盯着客户端被拒后会不会拿同一串密码换个通道再试一次(那会多耗一次失败计数)。
         self._offer_ki = offer_ki
+        # reject_key = 广告 publickey 但一律拒绝,用于验证试登录能如实报告密钥被拒。
+        self._reject_key = reject_key
 
     def _note(self, method, ok):
         if self._authlog:
@@ -133,7 +135,7 @@ class StubServer(paramiko.ServerInterface):
         # 任何公钥都收:UI 演练时设备记录里只挂一个私钥文件,免掉口令弹窗这一步。
         # quirk 的毒化不在这里:paramiko 对不带签名的探测根本不调这个方法,
         # 而真机是任何 publickey 请求都卡状态机 —— 所以在报文层拦(见 handle)。
-        ok = not self._poisoned
+        ok = not self._poisoned and not self._reject_key
         self._note("publickey", ok)
         return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
 
@@ -171,7 +173,7 @@ class StubServer(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
 
-def serve(sshd_port, password, host_key, stop, quirk, authlog, compress, offer_ki):
+def serve(sshd_port, password, host_key, stop, quirk, authlog, compress, offer_ki, reject_key):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", sshd_port))
@@ -186,7 +188,7 @@ def serve(sshd_port, password, host_key, stop, quirk, authlog, compress, offer_k
         except OSError:
             return
         threading.Thread(target=handle,
-                         args=(client, password, host_key, quirk, authlog, compress, offer_ki),
+                         args=(client, password, host_key, quirk, authlog, compress, offer_ki, reject_key),
                          daemon=True).start()
 
     listener.close()
@@ -218,7 +220,7 @@ def install_quirk_hook():
     paramiko.AuthHandler._parse_userauth_request = poisoned_parse
 
 
-def handle(client, password, host_key, quirk, authlog, compress, offer_ki):
+def handle(client, password, host_key, quirk, authlog, compress, offer_ki, reject_key):
     try:
         transport = paramiko.Transport(client)
         transport.add_server_key(host_key)
@@ -226,7 +228,7 @@ def handle(client, password, host_key, quirk, authlog, compress, offer_ki):
             # paramiko 默认只 offer none;开了才 offer zlib@openssh.com/zlib,
             # 用来验证客户端的延迟压缩(认证成功后才启用)。
             transport.use_compression(True)
-        server = StubServer(password, quirk, authlog, offer_ki)
+        server = StubServer(password, quirk, authlog, offer_ki, reject_key)
         transport.start_server(server=server)
 
         while transport.is_active():
@@ -320,6 +322,8 @@ def main():
                         help="offer zlib@openssh.com/zlib 压缩,验证客户端压缩通道")
     parser.add_argument("--offer-ki", action="store_true",
                         help="同时广告 keyboard-interactive(模拟华为 USG),记录客户端是否换通道重试")
+    parser.add_argument("--reject-key", action="store_true",
+                        help="广告 publickey 但一律拒绝,验证试登录对密钥被拒的判定")
     parser.add_argument("--host-key", default="", help="固定测试主机密钥 PEM 路径")
     args = parser.parse_args()
 
@@ -338,7 +342,7 @@ def main():
     stop = threading.Event()
     threading.Thread(target=serve,
                      args=(sshd_port, args.password, host_key, stop, args.quirk, args.authlog,
-                           args.compress, args.offer_ki),
+                           args.compress, args.offer_ki, args.reject_key),
                      daemon=True).start()
 
     # 等 sshd 真的开始监听再对外开网关,否则第一个连接会撞空。

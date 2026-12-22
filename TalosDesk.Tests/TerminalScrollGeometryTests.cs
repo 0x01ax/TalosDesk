@@ -20,7 +20,7 @@ public class TerminalScrollGeometryTests
     [InlineData(1)]    // 几乎被压没
     public void ShortTrackNeverThrowsAndThumbFits(double trackHeight)
     {
-        var (thumb, y) = TerminalControl.ScrollThumbGeometry(trackHeight, rows: 24, total: 200, top: 100);
+        var (thumb, y) = TerminalView.ScrollThumbGeometry(trackHeight, rows: 24, total: 200, top: 100);
 
         Assert.InRange(thumb, 0, trackHeight);
         Assert.InRange(y, 0, Math.Max(0, trackHeight - thumb));
@@ -30,21 +30,21 @@ public class TerminalScrollGeometryTests
     public void NormalTrackMapsTopToThumbPosition()
     {
         // 轨道 600、24 行视口、240 行总量:滑块 60,可滑 540。
-        var (thumb, atTop) = TerminalControl.ScrollThumbGeometry(600, 24, 240, top: 0);
+        var (thumb, atTop) = TerminalView.ScrollThumbGeometry(600, 24, 240, top: 0);
         Assert.Equal(60, thumb);
         Assert.Equal(0, atTop);
 
-        var (_, atBottom) = TerminalControl.ScrollThumbGeometry(600, 24, 240, top: 216);
+        var (_, atBottom) = TerminalView.ScrollThumbGeometry(600, 24, 240, top: 216);
         Assert.Equal(540, atBottom);
 
-        var (_, middle) = TerminalControl.ScrollThumbGeometry(600, 24, 240, top: 108);
+        var (_, middle) = TerminalView.ScrollThumbGeometry(600, 24, 240, top: 108);
         Assert.Equal(270, middle);
     }
 
     [Fact]
     public void NoHistoryKeepsThumbAtTop()
     {
-        var (_, y) = TerminalControl.ScrollThumbGeometry(600, rows: 24, total: 24, top: 0);
+        var (_, y) = TerminalView.ScrollThumbGeometry(600, rows: 24, total: 24, top: 0);
         Assert.Equal(0, y);
     }
 }

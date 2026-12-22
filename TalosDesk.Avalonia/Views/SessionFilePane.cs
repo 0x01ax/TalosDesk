@@ -470,8 +470,13 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
                 // 列表行按下即被捕获拿去拖拽,行内文字选不中 —— 远端路径从这里取。
                 (Loc.T("复制路径"), CopySelectedRemotePaths, true),
                 (Loc.T("重命名"), () => _ = RenameRemoteAsync(entry), true),
+                (Loc.T("修改权限"), () => _ = ChangePermissionsAsync(entry), true),
                 (Loc.T("删除"), () => _ = DeleteSelectedRemoteAsync(), true),
             };
+
+            // 符号链接与目录不提供文本编辑:前者不跟随,后者不是文本。
+            if (!entry.IsDirectory && !entry.IsSymbolicLink)
+                entries.Insert(4, (Loc.T("编辑文本"), () => _ = EditRemoteTextAsync(entry), true));
 
             if (entry.IsDirectory)
             {

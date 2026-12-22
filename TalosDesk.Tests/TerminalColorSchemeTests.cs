@@ -1,6 +1,7 @@
 using System.Text;
-using System.Windows.Media;
+using Avalonia.Media;
 using TalosDesk.Terminal;
+using TalosDesk.Theming;
 using Xunit;
 
 namespace TalosDesk.Tests;
@@ -149,47 +150,50 @@ public class TerminalAttributesTests
 
 /// <summary>
 /// 偏好 → 控件的映射:选了固定方案,终端的底/字/光标/选区要真的换掉。
+/// Avalonia 控件只能在 UI 线程上创建,所以全部派发到 headless UI 线程。
 /// </summary>
 public class TerminalAppearanceTests
 {
     [Fact]
-    public void FixedSchemeOverridesColours()
+    public void FixedSchemeOverridesColours() => AvaloniaUi.Run(() =>
     {
-        Sta.Run(() =>
-        {
-            var scheme = TerminalColorScheme.ById("dracula");
-            var terminal = new TerminalControl();
+        var scheme = TerminalColorScheme.ById("dracula");
+        var terminal = new TerminalView();
 
-            TerminalAppearance.Apply(terminal, new AppPreferences { TerminalScheme = "dracula" });
+        TerminalAppearance.Apply(terminal, new AppPreferences { TerminalScheme = "dracula" });
 
-            Assert.Equal(scheme.Background, Rgb(terminal.Background));
-            Assert.Equal(scheme.Foreground, Rgb(terminal.Foreground));
-            Assert.Equal(scheme.Cursor, Rgb(terminal.CursorBrush));
-        });
-    }
+        Assert.Equal(scheme.Background, Rgb(terminal.Background));
+        Assert.Equal(scheme.Foreground, Rgb(terminal.Foreground));
+        Assert.Equal(scheme.Cursor, Rgb(terminal.CursorBrush));
+    });
 
     [Fact]
-    public void SwitchingBackToFollowThemeDropsTheFixedBrush()
+    public void SwitchingBackToFollowThemeDropsTheFixedBrush() => AvaloniaUi.Run(() =>
     {
-        Sta.Run(() =>
+        var palette = ThemePalette.ById(ThemeCatalog.Default)!;
+        ThemeController.Apply(palette);
+
+        var terminal = new TerminalView();
+        TerminalAppearance.Apply(terminal, new AppPreferences { TerminalScheme = "nord" });
+        var nord = Rgb(terminal.Background);
+
+        // 切回「跟随主题」得换回当前主题的底色,否则终端会卡在上一套配色里。
+        TerminalAppearance.Apply(terminal, new AppPreferences
         {
-            var terminal = new TerminalControl();
-            TerminalAppearance.Apply(terminal, new AppPreferences { TerminalScheme = "nord" });
-
-            // 切回「跟随主题」得把本地值换成资源引用,否则终端会卡在上一套配色里。
-            TerminalAppearance.Apply(terminal, new AppPreferences
-            {
-                TerminalScheme = TerminalColorScheme.FollowThemeId,
-            });
-
-            Assert.NotEqual("SolidColorBrush", terminal.ReadLocalValue(TerminalControl.BackgroundProperty)
-                .GetType().Name);
+            TerminalScheme = TerminalColorScheme.FollowThemeId,
         });
+
+        var theme = palette.ColorOf("TermBgBrush");
+        Assert.NotNull(theme);
+        Assert.Equal(RgbColor(theme!.Value), Rgb(terminal.Background));
+        Assert.NotEqual(nord, Rgb(terminal.Background));
+    });
+
+    private static uint Rgb(IBrush brush)
+    {
+        var c = ((ISolidColorBrush)brush).Color;
+        return RgbColor(c);
     }
 
-    private static uint Rgb(Brush brush)
-    {
-        var c = ((SolidColorBrush)brush).Color;
-        return ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
-    }
+    private static uint RgbColor(Color c) => ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
 }

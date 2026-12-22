@@ -1,7 +1,7 @@
-using System.Windows;
-using System.Windows.Automation;
-using System.Windows.Controls;
-using System.Windows.Media;
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 using TalosDesk.Chrome;
 using Xunit;
 
@@ -19,155 +19,92 @@ namespace TalosDesk.Tests;
 ///
 /// 所以这里模拟「敲一个字」,断言事件带出来的是这个字,而不是空串。
 /// </summary>
-// 【不能和其他 WPF 类并行跑】整个程序集共用一个 Application 和它的主题资源字典,
-// 并行时一个类装字典/换主题,另一个类的断言就拿到别人的状态 —— 假失败。同集合串行。
-[Collection("WPF 共享 Application")]
 public class SessionTreeSearchTests
 {
-    /// <summary>
-    /// 装上主题资源。
-    ///
-    /// <c>SessionTree.xaml</c> 里有 <c>{StaticResource UiFont}</c> 这类引用,
-    /// 资源字典不在就抛「Cannot find resource named 'UiFont'」。
-    ///
-    /// 【★ 为什么必须挂应用级】
-    /// <c>StaticResource</c> 是在**解析那一刻**就找值的,
-    /// 而解析发生在 <c>new SessionTree()</c> 的 InitializeComponent 里 ——
-    /// 那时候控件还没被挂到窗口树上,窗口级字典够不着。
-    /// 生产环境是靠 <c>App.xaml</c> 把主题字典合进 <c>Application.Resources</c>,
-    /// 控件在任何树里都能查到。测试里的 Application 是代码 new 的,
-    /// 不会走 App.xaml,所以这里手动补上这一份。
-    ///
-    /// 【★ 为什么还得再挂一份窗口级】
-    /// 换主题时 <c>ThemeController</c> 是按窗口逐个换的,
-    /// 窗口级没有字典它就管不到这个窗口。生产环境也是两层都挂。
-    /// </summary>
-    private static void InstallTheme(Window window)
+    private static (Window Window, SessionTree Tree, TextBox Box) Open()
     {
-        var app = TestApp.Ensure();
+        var window = new Window { Width = 400, Height = 300 };
+        var tree = new SessionTree();
+        window.Content = tree;
+        window.Show();
+        Dispatcher.UIThread.RunJobs(null);
 
-        var appDict = app.Resources.MergedDictionaries
-            .FirstOrDefault(d => d.Source?.OriginalString.Contains("Themes/Dark.xaml") == true);
-
-        if (appDict is null)
-        {
-            app.Resources.MergedDictionaries.Add(new ResourceDictionary
-            {
-                Source = new Uri("pack://application:,,,/TalosDesk;component/Themes/Dark.xaml", UriKind.Absolute),
-            });
-        }
-
-        ThemeController.Attach(window);
+        var box = tree.GetVisualDescendants().OfType<TextBox>()
+            .FirstOrDefault(b => AutomationProperties.GetName(b) == "搜索主机");
+        Assert.NotNull(box);
+        return (window, tree, box!);
     }
 
     /// <summary>
     /// 敲字之后,FilterChanged 带出来的必须就是刚敲的那个字。
     /// </summary>
     [Fact]
-    public void FilterChangedCarriesTheTypedKeyword()
+    public void FilterChangedCarriesTheTypedKeyword() => AvaloniaUi.Run(() =>
     {
-        Sta.Run(() =>
+        var (window, tree, box) = Open();
+        try
         {
-            var window = new Window { Width = 400, Height = 300 };
-            InstallTheme(window);
-
-            var tree = new SessionTree();
-            window.Content = tree;
-            window.Show();
-
             string? seen = null;
             tree.FilterChanged += keyword => seen = keyword;
 
-            // 找到搜索框。它带的是 AutomationProperties.Name="搜索主机"。
-            var box = FindDescendant<TextBox>(tree, "搜索主机");
-            Assert.NotNull(box);
-
             // 模拟用户敲了一个字。
-            box!.Text = "12";
+            box.Text = "12";
+            Dispatcher.UIThread.RunJobs(null);
 
             Assert.Equal("12", seen);
-
+        }
+        finally
+        {
             window.Close();
-        });
-    }
+        }
+    });
 
     /// <summary>敲第二个字时,带出去的应该是最新的那个字(不是第一个)。</summary>
     [Fact]
-    public void FilterChangedFollowsSubsequentEdits()
+    public void FilterChangedFollowsSubsequentEdits() => AvaloniaUi.Run(() =>
     {
-        Sta.Run(() =>
+        var (window, tree, box) = Open();
+        try
         {
-            var window = new Window { Width = 400, Height = 300 };
-            InstallTheme(window);
-
-            var tree = new SessionTree();
-            window.Content = tree;
-            window.Show();
-
             var seen = new List<string>();
             tree.FilterChanged += keyword => seen.Add(keyword);
 
-            var box = FindDescendant<TextBox>(tree, "搜索主机");
-            Assert.NotNull(box);
-
-            box!.Text = "1";
+            box.Text = "1";
+            Dispatcher.UIThread.RunJobs(null);
             box.Text = "19";
+            Dispatcher.UIThread.RunJobs(null);
             box.Text = "192";
+            Dispatcher.UIThread.RunJobs(null);
 
             Assert.Equal(new[] { "1", "19", "192" }, seen);
-
+        }
+        finally
+        {
             window.Close();
-        });
-    }
+        }
+    });
 
     /// <summary>清空之后,事件要带空串出去 —— 不然主机页会一直卡在过滤状态。</summary>
     [Fact]
-    public void ClearingTheBoxEmitsEmptyKeyword()
+    public void ClearingTheBoxEmitsEmptyKeyword() => AvaloniaUi.Run(() =>
     {
-        Sta.Run(() =>
+        var (window, tree, box) = Open();
+        try
         {
-            var window = new Window { Width = 400, Height = 300 };
-            InstallTheme(window);
-
-            var tree = new SessionTree();
-            window.Content = tree;
-            window.Show();
-
             var seen = new List<string>();
             tree.FilterChanged += keyword => seen.Add(keyword);
 
-            var box = FindDescendant<TextBox>(tree, "搜索主机");
-            Assert.NotNull(box);
-
-            box!.Text = "192";
+            box.Text = "192";
+            Dispatcher.UIThread.RunJobs(null);
             tree.ClearFilter();
+            Dispatcher.UIThread.RunJobs(null);
 
             Assert.Equal(new[] { "192", "" }, seen);
             Assert.Equal("", box.Text);
-
-            window.Close();
-        });
-    }
-
-    /// <summary>在可视树里按 AutomationProperties.Name 找元素。</summary>
-    private static T? FindDescendant<T>(DependencyObject root, string automationName)
-        where T : DependencyObject
-    {
-        var count = VisualTreeHelper.GetChildrenCount(root);
-
-        for (var i = 0; i < count; i++)
-        {
-            var child = VisualTreeHelper.GetChild(root, i);
-
-            if (child is T typed &&
-                AutomationProperties.GetName(typed) == automationName)
-                return typed;
-
-            var found = FindDescendant<T>(child, automationName);
-            if (found is not null)
-                return found;
         }
-
-        return null;
-    }
+        finally
+        {
+            window.Close();
+        }
+    });
 }

@@ -26,9 +26,6 @@
   现在做了 4 次退避重试。从普通桌面会话直接启动不会触发。
 - **抓图抓错窗口**:`SetForegroundWindow` 会被前台锁定挡掉,必须用
   `PrintWindow(..., PW_RENDERFULLCONTENT)` 抓窗口自身内容。
-- **WPF 按钮默认是浅色系统底色**:样式里不显式 `Background=Transparent`,深色界面里每个按钮都会亮一块。
-- **`FrameworkElement` 不自动抢键盘焦点**:需要 `Focusable`、窗口激活时重新 `Focus()`,
-  以及 `FocusManager.FocusedElement` 兜底。
 - **PowerShell 脚本必须存成 UTF-8 带 BOM**:PS 5.1 会把无 BOM 的 UTF-8 当 ANSI 读,
   中文注释能把多行续行符以后的内容吃掉,编译命令静默失败。
 - **系统自带的安装包打包工具在本机用不了**:`/N` 连只含两个文件的最小包都产不出来,自解压安装器只能自己写。

@@ -273,6 +273,33 @@ public class AppPreferencesTests
     }
 
     [Fact]
+    public void ConnectionRetrySettingsRoundTripAndRejectGarbage()
+    {
+        var defaults = AppPreferences.FromJson("{}");
+        Assert.Equal(10, defaults.ForwardRetryAttempts);
+        Assert.Equal(30, defaults.ForwardRetryCeilingSeconds);
+        Assert.Equal(30, defaults.SshKeepAliveSeconds);
+
+        var custom = new AppPreferences
+        {
+            ForwardRetryAttempts = 25,
+            ForwardRetryCeilingSeconds = 120,
+            SshKeepAliveSeconds = 0,
+        };
+        var loaded = AppPreferences.FromJson(custom.ToJson());
+        Assert.Equal(25, loaded.ForwardRetryAttempts);
+        Assert.Equal(120, loaded.ForwardRetryCeilingSeconds);
+        Assert.Equal(0, loaded.SshKeepAliveSeconds);
+
+        // 手改配置越界要归位,不能把重连次数或探活间隔变成无意义的值。
+        var garbage = AppPreferences.FromJson(
+            """{"forwardRetryAttempts":0,"forwardRetryCeilingSeconds":999,"sshKeepAliveSeconds":-1}""");
+        Assert.Equal(10, garbage.ForwardRetryAttempts);
+        Assert.Equal(30, garbage.ForwardRetryCeilingSeconds);
+        Assert.Equal(30, garbage.SshKeepAliveSeconds);
+    }
+
+    [Fact]
     public void TerminalShortcutParserMatchesTheSameWayAsTheMatcher()
     {
         // 设置页解析出来的键位,和终端比对时用的必须是同一套语义 ——

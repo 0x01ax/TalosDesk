@@ -18,6 +18,7 @@ public partial class PromptDialog : Window
 
         // 空值没有「确定」的意义,直接禁用,省得调用方再判一遍。
         Input.TextChanged += (_, _) => OkButton.IsEnabled = Value.Length > 0;
+        OkButton.IsEnabled = Value.Length > 0;
 
         Opened += (_, _) =>
         {

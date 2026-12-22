@@ -5,8 +5,8 @@
 #   .\tools\test.ps1 -Filter Key     only tests whose full name contains "Key"
 #   .\tools\test.ps1 -NoBuild        reuse the last build (faster when iterating)
 #
-# Notes: the test project references the WPF app, so this needs the same SDK as
-# the app itself (net10.0-windows). Nothing here touches %APPDATA% - the store
+# Notes: the test project references the Avalonia app, so this needs the same SDK as
+# the app itself (net10.0-windows on Windows). Nothing here touches %APPDATA% - the store
 # tests that do need a file work inside %TEMP% and delete it afterwards.
 param(
     [string]$Filter = '',

@@ -195,4 +195,4 @@ single bronze accent dot at its center (#D8A657).
 | 详情面板 | `Themes/Dark.xaml` | `AsidePanel` |
 | 窗口图标 | `Assets/TalosDesk.ico` + `TalosDesk.Avalonia.csproj` 的 `ApplicationIcon` / `AvaloniaResource` | 已接入 |
 
-图标已生成并接在 Avalonia 主线壳上；WPF 兼容壳已停用，仅保留源码，不再维护其主题样式。
+图标已生成并接在 Avalonia 主线壳上；旧 WPF 兼容壳源码已移除，主题样式只在 Avalonia 壳维护。

@@ -116,7 +116,7 @@ public class RdpH264PixelTests
         const int height = 32;
 
         var nv12 = MakeNv12(width, height);
-        var bgra = MediaFoundationH264.Yuv420ToBgra(nv12, width, height);
+        var bgra = H264Bitstream.Yuv420ToBgra(nv12, width, height);
 
         // 相邻像素的 R 通道差不能太大 ——
         // 错读色度的话,颜色会逐像素乱跳。
@@ -204,6 +204,7 @@ public class RdpH264PixelTests
     ///   MF_MT_DEFAULT_STRIDE {644b4e48-1e02-4516-b0eb-c01ca9d49ac6}
     ///   MF_MT_FRAME_SIZE     {1652c33d-d6b2-4012-b834-72030849a37d}
     /// </summary>
+#if TALOS_WINDOWS
     [Fact]
     public void MediaFoundationAttributeGuidsMatchWindowsSdk()
     {
@@ -215,6 +216,7 @@ public class RdpH264PixelTests
             new Guid("1652C33D-D6B2-4012-B834-72030849A37D"),
             Windows.Win32.PInvoke.MF_MT_FRAME_SIZE);
     }
+#endif
 
     /// <summary>
     /// ⑤ <c>MF_MT_FRAME_SIZE</c> 是 **UINT64**,不是 UINT32。

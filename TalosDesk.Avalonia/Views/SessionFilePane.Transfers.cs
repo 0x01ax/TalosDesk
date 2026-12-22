@@ -462,6 +462,88 @@ public sealed partial class SessionFilePane
         }
     }
 
+    private async Task ChangePermissionsAsync(SftpEntry entry)
+    {
+        var context = CurrentContext;
+        if (context is null || Owner is not { } owner)
+            return;
+
+        var initial = entry.ModeText.Length > 0 ? entry.ModeText : "0644";
+        var input = await PromptDialog.AskAsync(owner, Loc.T("修改权限"),
+            Loc.T($"修改「{entry.Name}」的权限(八进制):"), initial, Loc.T("修改"));
+        if (input is null)
+            return;
+        if (!SftpMode.TryParse(input, out var mode))
+        {
+            SetStatus(Loc.T("权限只能是 0000-7777 的八进制数"));
+            return;
+        }
+
+        try
+        {
+            await Task.Run(() => context.Client.SetPermissions(entry.FullPath, mode, context.Token), context.Token);
+            if (!IsCurrent(context))
+                return;
+            SetStatus(Loc.T($"已修改权限 {entry.Name}"));
+            await ReloadRemoteAsync(context);
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus(Loc.T($"修改权限失败: {ex.Message}"));
+        }
+    }
+
+    private async Task EditRemoteTextAsync(SftpEntry entry)
+    {
+        var context = CurrentContext;
+        if (context is null || Owner is not { } owner)
+            return;
+
+        SftpTextContent content;
+        try
+        {
+            SetStatus(Loc.T($"正在读取 {entry.Name}…"));
+            content = await Task.Run(() => context.Client.ReadText(entry.FullPath, context.Token), context.Token);
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus(Loc.T($"读取失败: {ex.Message}"));
+            return;
+        }
+
+        if (!IsCurrent(context))
+            return;
+
+        // 截断的文件只剩前半段,写回去会把后半段抹掉 —— 只给看,不给改。
+        var edited = await MultilineEditorDialog.EditAsync(owner, entry.Name, content.Text,
+            content.Truncated, content.Truncated ? Loc.T("文件超过 64 KiB,只能查看,不能编辑") : "");
+        if (edited is null || edited == content.Text)
+            return;
+
+        try
+        {
+            SetStatus(Loc.T($"正在保存 {entry.Name}…"));
+            await Task.Run(() => context.Client.WriteText(entry.FullPath, edited, context.Token), context.Token);
+            if (!IsCurrent(context))
+                return;
+            SetStatus(Loc.T($"已保存 {entry.Name}"));
+            await ReloadRemoteAsync(context);
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus(Loc.T($"保存失败: {ex.Message}"));
+        }
+    }
+
     // ---- 传输 ----
 
     /// <summary>

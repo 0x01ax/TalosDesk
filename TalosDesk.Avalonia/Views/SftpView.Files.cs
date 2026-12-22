@@ -495,16 +495,24 @@ public sealed partial class SftpView
 
         if (entry is not null && CurrentContext is not null)
         {
-            AttachRowMenu(row, () => new (string Text, Action? Action, bool Enabled)[]
+            AttachRowMenu(row, () =>
             {
-                (Loc.T("复制路径"), () => CopyPathToClipboard(entry.FullPath), true),
-                (Loc.T("重命名"), () => _ = RenameRemoteAsync(entry), true),
+                var menu = new List<(string Text, Action? Action, bool Enabled)>
+                {
+                    (Loc.T("复制路径"), () => CopyPathToClipboard(entry.FullPath), true),
+                    (Loc.T("重命名"), () => _ = RenameRemoteAsync(entry), true),
+                    (Loc.T("修改权限"), () => _ = ChangePermissionsAsync(entry), true),
+                };
+                // 符号链接与目录不提供文本编辑:前者不跟随,后者不是文本。
+                if (!entry.IsDirectory && !entry.IsSymbolicLink)
+                    menu.Add((Loc.T("编辑文本"), () => _ = EditRemoteTextAsync(entry), true));
                 // 建在当前目录里,不是建在选中项里面 —— 选中的是文件时后者根本说不通。
-                (Loc.T("在此新建目录"), () => _ = NewRemoteFolderAsync(), true),
-                (Loc.T("下载到本机"),
+                menu.Add((Loc.T("在此新建目录"), () => _ = NewRemoteFolderAsync(), true));
+                menu.Add((Loc.T("下载到本机"),
                     () => _ = DownloadRemoteAsync(new RemoteDragPayload(entry.FullPath, entry.Name,
-                        entry.IsDirectory, entry.Size)), true),
-                (Loc.T("删除"), () => _ = DeleteEntryAsync(entry), true),
+                        entry.IsDirectory, entry.Size)), true));
+                menu.Add((Loc.T("删除"), () => _ = DeleteEntryAsync(entry), true));
+                return menu.ToArray();
             });
         }
 
@@ -607,6 +615,88 @@ public sealed partial class SftpView
                 DisconnectIfCurrent(context);
             if (IsCurrent(context))
                 SetStatus(Loc.T($"重命名失败: {ex.Message}"));
+        }
+    }
+
+    private async Task ChangePermissionsAsync(SftpEntry entry)
+    {
+        var context = CurrentContext;
+        if (context is null || Owner is not { } owner)
+            return;
+
+        var initial = entry.ModeText.Length > 0 ? entry.ModeText : "0644";
+        var input = await PromptDialog.AskAsync(owner, Loc.T("修改权限"),
+            Loc.T($"修改「{entry.Name}」的权限(八进制):"), initial, Loc.T("修改"));
+        if (input is null)
+            return;
+        if (!SftpMode.TryParse(input, out var mode))
+        {
+            SetStatus(Loc.T("权限只能是 0000-7777 的八进制数"));
+            return;
+        }
+
+        try
+        {
+            await Task.Run(() => context.Client.SetPermissions(entry.FullPath, mode, context.Token), context.Token);
+            if (!IsCurrent(context))
+                return;
+            SetStatus(Loc.T($"已修改权限 {entry.Name}"));
+            await ReloadRemoteAsync(context);
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus(Loc.T($"修改权限失败: {ex.Message}"));
+        }
+    }
+
+    private async Task EditRemoteTextAsync(SftpEntry entry)
+    {
+        var context = CurrentContext;
+        if (context is null || Owner is not { } owner)
+            return;
+
+        SftpTextContent content;
+        try
+        {
+            SetStatus(Loc.T($"正在读取 {entry.Name}…"));
+            content = await Task.Run(() => context.Client.ReadText(entry.FullPath, context.Token), context.Token);
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus(Loc.T($"读取失败: {ex.Message}"));
+            return;
+        }
+
+        if (!IsCurrent(context))
+            return;
+
+        // 截断的文件只剩前半段,写回去会把后半段抹掉 —— 只给看,不给改。
+        var edited = await MultilineEditorDialog.EditAsync(owner, entry.Name, content.Text,
+            content.Truncated, content.Truncated ? Loc.T("文件超过 64 KiB,只能查看,不能编辑") : "");
+        if (edited is null || edited == content.Text)
+            return;
+
+        try
+        {
+            SetStatus(Loc.T($"正在保存 {entry.Name}…"));
+            await Task.Run(() => context.Client.WriteText(entry.FullPath, edited, context.Token), context.Token);
+            if (!IsCurrent(context))
+                return;
+            SetStatus(Loc.T($"已保存 {entry.Name}"));
+            await ReloadRemoteAsync(context);
+        }
+        catch (Exception ex)
+        {
+            if (ex is OperationCanceledException)
+                DisconnectIfCurrent(context);
+            if (IsCurrent(context))
+                SetStatus(Loc.T($"保存失败: {ex.Message}"));
         }
     }
 

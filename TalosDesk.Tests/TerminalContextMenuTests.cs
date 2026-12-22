@@ -1,6 +1,10 @@
 using System.Linq;
+using System.Reflection;
 using System.Text;
-using System.Windows.Controls;
+using System.Threading;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Threading;
 using TalosDesk.Terminal;
 using Xunit;
 
@@ -9,22 +13,64 @@ namespace TalosDesk.Tests;
 /// <summary>
 /// 终端右键菜单与全选。SSH/Telnet/cmd/串口共用这一个控件,
 /// 右键以前只在远端接管鼠标时有反应,本地是死的 —— 这里钉住菜单条目与禁用态。
-/// 碰 WPF 元素,走 STA。
 /// </summary>
 public class TerminalContextMenuTests
 {
-    private static string[] HeadersOf(ContextMenu menu) =>
-        menu.Items.OfType<MenuItem>().Select(i => (string)i.Header).ToArray();
+    private static void Pump() => Dispatcher.UIThread.RunJobs(null);
+
+    private static StackPanel MenuStack(Popup popup) =>
+        (StackPanel)((Border)((Border)popup.Child!).Child!).Child!;
+
+    private static string[] HeadersOf(Popup popup) =>
+        MenuStack(popup).Children.OfType<Button>()
+            .Select(b => ((TextBlock)b.Content!).Text ?? "")
+            .ToArray();
+
+    private static Button CopyButton(Popup popup) =>
+        MenuStack(popup).Children.OfType<Button>()
+            .First(b => ((TextBlock)b.Content!).Text == "复制");
+
+    private static Popup? OpenMenu(TerminalView terminal)
+    {
+        typeof(TerminalView)
+            .GetMethod("ShowContextMenu", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(terminal, null);
+
+        Popup? popup = null;
+        for (var i = 0; i < 100 && popup is null; i++)
+        {
+            Pump();
+            popup = (Popup?)typeof(TerminalView)
+                .GetField("_contextPopup", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(terminal);
+            if (popup is null)
+                Thread.Sleep(10);
+        }
+
+        return popup;
+    }
+
+    private static (Window Window, TerminalView Terminal) Host()
+    {
+        var terminal = new TerminalView();
+        var grid = new Grid();
+        grid.Children.Add(terminal);
+        var window = new Window { Width = 400, Height = 300, Content = grid };
+        window.Show();
+        Pump();
+        return (window, terminal);
+    }
 
     [Fact]
-    public void RightClickMenuListsCoreActions()
+    public void RightClickMenuListsCoreActions() => AvaloniaUi.Run(() =>
     {
-        Sta.Run(() =>
+        var (window, terminal) = Host();
+        try
         {
-            var terminal = new TerminalControl();
-            var menu = terminal.BuildContextMenu();
+            var popup = OpenMenu(terminal);
+            Assert.NotNull(popup);
 
-            var headers = HeadersOf(menu);
+            var headers = HeadersOf(popup!);
             Assert.Contains("复制", headers);
             Assert.Contains("粘贴", headers);
             Assert.Contains("全选", headers);
@@ -32,17 +78,21 @@ public class TerminalContextMenuTests
             Assert.Contains("清屏", headers);
 
             // 没选区时复制置灰,不让用户点一个什么都不做的条目。
-            var copy = menu.Items.OfType<MenuItem>().First(i => (string)i.Header == "复制");
-            Assert.False(copy.IsEnabled);
-        });
-    }
+            Assert.False(CopyButton(popup!).IsEnabled);
+        }
+        finally
+        {
+            window.Close();
+            Pump();
+        }
+    });
 
     [Fact]
-    public void SelectAllCoversHistoryAndEnablesCopy()
+    public void SelectAllCoversHistoryAndEnablesCopy() => AvaloniaUi.Run(() =>
     {
-        Sta.Run(() =>
+        var (window, terminal) = Host();
+        try
         {
-            var terminal = new TerminalControl();
             var feed = new StringBuilder();
             for (var i = 0; i < 60; i++)
                 feed.Append($"line-{i}\r\n");
@@ -54,21 +104,31 @@ public class TerminalContextMenuTests
             Assert.Contains("line-0", text);
             Assert.Contains("line-59", text);
 
-            var menu = terminal.BuildContextMenu();
-            var copy = menu.Items.OfType<MenuItem>().First(i => (string)i.Header == "复制");
-            Assert.True(copy.IsEnabled);
-        });
-    }
+            var popup = OpenMenu(terminal);
+            Assert.NotNull(popup);
+            Assert.True(CopyButton(popup!).IsEnabled);
+        }
+        finally
+        {
+            window.Close();
+            Pump();
+        }
+    });
 
     [Fact]
-    public void SelectAllOnFreshScreenDoesNotThrow()
+    public void SelectAllOnFreshScreenDoesNotThrow() => AvaloniaUi.Run(() =>
     {
-        Sta.Run(() =>
+        var (window, terminal) = Host();
+        try
         {
-            var terminal = new TerminalControl();
             terminal.SelectAll();
             _ = terminal.GetSelectedText();
-            _ = terminal.BuildContextMenu();
-        });
-    }
+            Assert.NotNull(OpenMenu(terminal));
+        }
+        finally
+        {
+            window.Close();
+            Pump();
+        }
+    });
 }

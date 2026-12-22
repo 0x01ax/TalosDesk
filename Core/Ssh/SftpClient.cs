@@ -11,9 +11,12 @@ namespace TalosDesk.Ssh;
 /// 目录里的一条。大小和修改时间在部分服务端上可能是空的,所以给默认值。
 /// </summary>
 public sealed record SftpEntry(string Name, string FullPath, bool IsDirectory, long Size, DateTime Modified,
-    bool IsSymbolicLink = false)
+    bool IsSymbolicLink = false, uint Permissions = 0)
 {
     public string SizeText => IsDirectory ? "" : HumanSize(Size);
+
+    /// <summary>权限位文本(四位八进制,如 0644);服务端没给权限位时为空串。</summary>
+    public string ModeText => Permissions == 0 ? "" : SftpMode.Format(Permissions);
 
     private static string HumanSize(long bytes) => bytes switch
     {
@@ -85,6 +88,7 @@ public sealed class SftpClient : IDisposable
     private const uint LocalMaxPacket = 32 * 1024;
     private const int BlockSize = 32 * 1024;
     private const int MaxTextReadBytes = 64 * 1024;
+    private const int MaxTextWriteBytes = 1024 * 1024;
     private const string LstatExtension = "lstat@openssh.com";
     private const string PosixRenameExtension = "posix-rename@openssh.com";
     private const string LinkExtension = "link@openssh.com";
@@ -101,6 +105,7 @@ public sealed class SftpClient : IDisposable
     private const byte FxpRead = 5;
     private const byte FxpWrite = 6;
     private const byte FxpLstat = 7;
+    private const byte FxpSetstat = 9;
     private const byte FxpOpendir = 11;
     private const byte FxpReaddir = 12;
     private const byte FxpRemove = 13;
@@ -632,7 +637,8 @@ public sealed class SftpClient : IDisposable
         var trimmed = path.TrimEnd('/');
         var name = trimmed[(trimmed.LastIndexOf('/') + 1)..];
         var directory = attributes.Permissions is { } mode && (mode & 0xF000) == 0x4000;
-        return new SftpEntry(name, path, directory, attributes.Size ?? 0, attributes.Modified ?? DateTime.MinValue);
+        return new SftpEntry(name, path, directory, attributes.Size ?? 0, attributes.Modified ?? DateTime.MinValue,
+            false, attributes.Permissions ?? 0);
     }
 
     /// <summary>
@@ -669,7 +675,7 @@ public sealed class SftpClient : IDisposable
         var directory = (mode & 0xF000) == 0x4000;
         var symlink = (mode & 0xF000) == 0xA000;
         return new SftpEntry(name, path, directory, attributes.Size ?? 0,
-            attributes.Modified ?? DateTime.MinValue, symlink);
+            attributes.Modified ?? DateTime.MinValue, symlink, mode);
     }
 
     private SftpEntry? RequireRemoteRegularFile(string path, CancellationToken token)
@@ -754,6 +760,76 @@ public sealed class SftpClient : IDisposable
         var length = Math.Max(0, info.Size);
         var truncated = total >= MaxTextReadBytes && length != total;
         return new SftpTextContent(text.ToString(), total, length, truncated);
+    }
+
+    /// <summary>
+    /// SETSTAT(SSH_FXP_SETSTAT,9) 改权限位。只带 SSH_FILEXFER_ATTR_PERMISSIONS(0x4),
+    /// 不碰文件类型位、时间与属主;符号链接一律拒绝,免得跟着链接改到别处。
+    /// </summary>
+    public void SetPermissions(string path, uint mode) => SetPermissions(path, mode, CancellationToken.None);
+
+    public void SetPermissions(string path, uint mode, CancellationToken token) =>
+        RunSerialized(() => SetPermissionsCore(path, mode, token), token);
+
+    private void SetPermissionsCore(string path, uint mode, CancellationToken token)
+    {
+        SafePath.ValidateRemotePath(path);
+        if (mode > 0xFFF)
+            throw new ArgumentOutOfRangeException(nameof(mode), "权限只能是 0000-7777 的八进制数");
+
+        var info = LStatCore(path, token) ?? throw new SftpException(2, $"路径不存在: {path}");
+        if (info.IsSymbolicLink)
+            throw new IOException($"拒绝修改远端符号链接权限: {path}");
+
+        var id = ++_id;
+        var writer = new SshWriter().Byte(FxpSetstat).UInt32(id).String(path);
+        writer.UInt32(0x4);
+        writer.UInt32(mode);
+        Call(id, writer.ToArray(), token);
+    }
+
+    /// <summary>
+    /// 把文本整段写回远端已有文件(截断重写),UTF-8 编码,上限 1 MiB。
+    /// 只接受已存在的普通文件:不新建、不跟随符号链接、不覆盖目录。
+    /// </summary>
+    public void WriteText(string path, string text) => WriteText(path, text, CancellationToken.None);
+
+    public void WriteText(string path, string text, CancellationToken token) =>
+        RunSerialized(() => WriteTextCore(path, text, token), token);
+
+    private void WriteTextCore(string path, string text, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var info = LStatCore(path, token) ?? throw new SftpException(2, $"文件不存在: {path}");
+        if (info.IsSymbolicLink)
+            throw new IOException($"拒绝写入远端符号链接: {path}");
+        if (info.IsDirectory)
+            throw new InvalidOperationException($"不能把目录当文本写入: {path}");
+
+        var data = Encoding.UTF8.GetBytes(text);
+        if (data.Length > MaxTextWriteBytes)
+            throw new InvalidOperationException($"文本超过 {MaxTextWriteBytes / 1024} KiB 上限,不能写回远端");
+
+        var handle = OpenFile(path, OpenWrite | OpenTruncate, "OPEN(写文本)", token);
+        try
+        {
+            var offset = 0;
+            while (offset < data.Length)
+            {
+                token.ThrowIfCancellationRequested();
+                var count = Math.Min(BlockSize, data.Length - offset);
+                var id = ++_id;
+                var writer = new SshWriter().Byte(FxpWrite).UInt32(id).String(handle);
+                WriteUInt64(writer, (ulong)offset);
+                writer.String(data.AsSpan(offset, count));
+                Expect(id, writer.ToArray(), FxpStatus, "WRITE", token);
+                offset += count;
+            }
+        }
+        finally
+        {
+            CloseHandle(handle, token);
+        }
     }
 
     public void CreateDirectory(string path) => CreateDirectory(path, CancellationToken.None);
@@ -1616,7 +1692,7 @@ public sealed class SftpClient : IDisposable
             fullPath = "/" + fullPath;
 
         return new SftpEntry(name, fullPath, directory, attributes.Size ?? 0,
-            attributes.Modified ?? DateTime.MinValue, symlink);
+            attributes.Modified ?? DateTime.MinValue, symlink, mode);
     }
 
     private static (long? Size, uint? Permissions, DateTime? Modified) ReadAttributes(SshReader reader)
@@ -1663,6 +1739,30 @@ public sealed class SftpClient : IDisposable
     }
 
     public void Dispose() => Abort();
+}
+
+/// <summary>SFTP 权限位的解析与显示:只接受 1-4 位八进制,范围 0000-7777。</summary>
+public static class SftpMode
+{
+    public static bool TryParse(string? text, out uint mode)
+    {
+        mode = 0;
+        var trimmed = (text ?? "").Trim();
+        if (trimmed.Length is 0 or > 4)
+            return false;
+
+        foreach (var ch in trimmed)
+        {
+            if (ch is < '0' or > '7')
+                return false;
+        }
+
+        mode = Convert.ToUInt32(trimmed, 8);
+        return true;
+    }
+
+    public static string Format(uint permissions) =>
+        Convert.ToString((int)(permissions & 0xFFF), 8).PadLeft(4, '0');
 }
 
 /// <summary>

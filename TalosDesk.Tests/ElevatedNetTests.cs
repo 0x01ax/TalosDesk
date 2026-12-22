@@ -1,3 +1,5 @@
+// 管理员助手只有 Windows 实现(Platform.Windows / Sys\ElevatedNet.cs);Linux 走 pkexec,不编译这组用例。
+#if TALOS_WINDOWS
 using System.IO;
 using System.Text.Json;
 using TalosDesk.Sys;
@@ -132,3 +134,4 @@ public class ElevatedNetTests
         Assert.False(ElevatedNet.TryRunFromArgs(new[] { ElevatedNet.Switch, "only-one-path" }));
     }
 }
+#endif

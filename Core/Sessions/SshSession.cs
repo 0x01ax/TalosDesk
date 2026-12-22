@@ -127,7 +127,10 @@ public sealed class SshSession : ITerminalSession
 
             connection.Closed += code =>
             {
-                Emit(Encoding.UTF8.GetBytes($"\r\n[连接已断开,退出码 {code}]\r\n"));
+                var reason = connection.CloseReason;
+                Emit(Encoding.UTF8.GetBytes(reason is null
+                    ? $"\r\n[连接已断开,退出码 {code}]\r\n"
+                    : $"\r\n[连接已断开:{reason}]\r\n"));
                 if (MarkDisconnected())
                     Disconnected?.Invoke();
                 Exited?.Invoke(code);

@@ -40,6 +40,7 @@ public partial class MainWindow
             _vaultView = new VaultView();
             _vaultView.CloseRequested += ClosePage;
             _vaultView.HostsChanged += RefreshHosts;
+            _vaultView.SendToTerminalRequested += SendSnippetToTerminal;
             VaultViewHost.Children.Add(_vaultView);
         }
 

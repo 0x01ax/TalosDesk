@@ -137,4 +137,100 @@ public class TerminalSearchTests
     {
         Assert.Empty(TerminalSearch.Find(Screen("short"), "a much longer phrase"));
     }
+
+    [Fact]
+    public void RegexFindsPatternIgnoringCase()
+    {
+        var hits = TerminalSearch.Find(Screen("Error: 404 Not Found"), @"not\s+found",
+            new TerminalSearchOptions(Regex: true));
+
+        var hit = Assert.Single(hits);
+        Assert.Equal(0, hit.Row);
+        Assert.Equal(11, hit.StartCol);
+        Assert.Equal(19, hit.EndCol);
+    }
+
+    [Fact]
+    public void RegexMapsColumnsAfterWideCharacters()
+    {
+        var hits = TerminalSearch.Find(Screen("中文字符 abc"), "[a-z]+",
+            new TerminalSearchOptions(Regex: true));
+
+        var hit = Assert.Single(hits);
+        Assert.Equal(9, hit.StartCol);
+        Assert.Equal(11, hit.EndCol);
+    }
+
+    [Fact]
+    public void InvalidRegexFindsNothingInsteadOfThrowing()
+    {
+        Assert.Empty(TerminalSearch.Find(Screen("anything"), "(", new TerminalSearchOptions(Regex: true)));
+    }
+
+    [Fact]
+    public void WholeWordSkipsPartialAndUnderscoreMatches()
+    {
+        // foo(0) foobar(4, 后跟字母) foo_bar(11, 后跟下划线) barfoo(19, 前有字母) foo(26)
+        var hits = TerminalSearch.Find(Screen("foo foobar foo_bar barfoo foo"), "foo",
+            new TerminalSearchOptions(WholeWord: true));
+
+        Assert.Equal([0, 26], hits.Select(h => h.StartCol));
+    }
+
+    [Fact]
+    public void WholeWordAppliesToRegexMatchesToo()
+    {
+        // 1 前有字母、2 后跟字母,只有 30 是独立单词
+        var hits = TerminalSearch.Find(Screen("a1 2b 30"), @"\d+",
+            new TerminalSearchOptions(Regex: true, WholeWord: true));
+
+        var hit = Assert.Single(hits);
+        Assert.Equal(6, hit.StartCol);
+        Assert.Equal(7, hit.EndCol);
+    }
+
+    [Fact]
+    public void CrossLinePlainMatchSpansRows()
+    {
+        var screen = Screen("abc\r\ndef");
+
+        Assert.Empty(TerminalSearch.Find(screen, "cde"));
+
+        var hit = Assert.Single(TerminalSearch.Find(screen, "cde", new TerminalSearchOptions(CrossLine: true)));
+        Assert.Equal(0, hit.Row);
+        Assert.Equal(2, hit.StartCol);
+        Assert.Equal(1, hit.EndRow);
+        Assert.Equal(1, hit.EndCol);
+        Assert.True(hit.SpansLines);
+    }
+
+    [Fact]
+    public void CrossLineRegexMatchesAcrossRealNewline()
+    {
+        var hits = TerminalSearch.Find(Screen("abc\r\ndef"), @"abc\ndef",
+            new TerminalSearchOptions(Regex: true, CrossLine: true));
+
+        var hit = Assert.Single(hits);
+        Assert.Equal(0, hit.Row);
+        Assert.Equal(0, hit.StartCol);
+        Assert.Equal(1, hit.EndRow);
+        Assert.Equal(2, hit.EndCol);
+    }
+
+    [Fact]
+    public void CrossLineRegexTreatsWrappedRowsAsOneLogicalLine()
+    {
+        // 5 列写 8 个字符:第一行写满被折到第二行,中间没有换行
+        var screen = Screen("abcdefgh", cols: 5, rows: 4);
+
+        var soft = Assert.Single(TerminalSearch.Find(screen, "defg",
+            new TerminalSearchOptions(Regex: true, CrossLine: true)));
+        Assert.Equal(0, soft.Row);
+        Assert.Equal(3, soft.StartCol);
+        Assert.Equal(1, soft.EndRow);
+        Assert.Equal(1, soft.EndCol);
+
+        Assert.Empty(TerminalSearch.Find(screen, @"e\nf",
+            new TerminalSearchOptions(Regex: true, CrossLine: true)));
+    }
 }

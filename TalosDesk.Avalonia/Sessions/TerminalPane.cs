@@ -45,6 +45,10 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
     private readonly TextBlock _searchCount;
     private readonly Path _searchIcon;
     private readonly List<(Path Path, string BrushKey)> _glyphIcons = new();
+    private readonly List<(Button Button, Func<bool> IsOn)> _searchToggles = new();
+    private bool _searchRegex;
+    private bool _searchWholeWord;
+    private bool _searchCrossLine;
 
     public TerminalView Terminal { get; }
     public string Title { get; }
@@ -206,6 +210,7 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
         _searchCount.Foreground = ThemeLookup.Brush("TextDimBrush");
         foreach (var (path, key) in _glyphIcons)
             path.Stroke = ThemeLookup.Brush(key);
+        RefreshSearchToggles();
     }
 
     /// <summary>把文本写进会话(命令回显、粘贴都以这个入口)。</summary>
@@ -332,7 +337,7 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
 
         var box = new TextBox
         {
-            Width = 190,
+            Width = 150,
             Classes = { "field" },
             Padding = new Thickness(6, 3, 6, 3),
         };
@@ -373,9 +378,35 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
             return button;
         }
 
+        Button OptionButton(string label, string tip, Func<bool> isOn, Action<bool> set)
+        {
+            var button = new Button
+            {
+                Classes = { "flat" },
+                Padding = new Thickness(5, 2),
+                Margin = new Thickness(3, 0, 0, 0),
+                FontSize = 11.5,
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = ThemeLookup.Brush("TextDimBrush"),
+                Content = label,
+            };
+            ToolTip.SetTip(button, tip);
+            button.Click += (_, _) =>
+            {
+                set(!isOn());
+                RefreshSearchToggles();
+                ApplySearch(_searchBox.Text);
+            };
+            _searchToggles.Add((button, isOn));
+            return button;
+        }
+
         var row = new StackPanel { Orientation = Orientation.Horizontal };
         row.Children.Add(magnifier);
         row.Children.Add(box);
+        row.Children.Add(OptionButton(".*", Loc.T("正则"), () => _searchRegex, on => _searchRegex = on));
+        row.Children.Add(OptionButton(Loc.T("整词"), Loc.T("整词匹配"), () => _searchWholeWord, on => _searchWholeWord = on));
+        row.Children.Add(OptionButton(Loc.T("跨行"), Loc.T("跨行匹配"), () => _searchCrossLine, on => _searchCrossLine = on));
         row.Children.Add(count);
         row.Children.Add(GlyphButton("M4.6,9.4 L8,6 L11.4,9.4", Loc.T("上一个 · Shift+Enter"), () => StepSearch(-1)));
         row.Children.Add(GlyphButton("M4.6,6.6 L8,10 L11.4,6.6", Loc.T("下一个 · Enter"), () => StepSearch(1)));
@@ -419,7 +450,15 @@ public sealed class TerminalPane : Grid, IAgentTerminal, IDisposable
         Terminal.Focus();
     }
 
-    private void ApplySearch(string? query) => _searchCount.Text = FormatCount(Terminal.Search(query));
+    private void ApplySearch(string? query) => _searchCount.Text = FormatCount(
+        Terminal.Search(query, new TerminalSearchOptions(_searchRegex, _searchCrossLine, _searchWholeWord)));
+
+    /// <summary>开着的选项用强调色,关着的压暗。</summary>
+    private void RefreshSearchToggles()
+    {
+        foreach (var (button, isOn) in _searchToggles)
+            button.Foreground = ThemeLookup.Brush(isOn() ? "AccentBrush" : "TextDimBrush");
+    }
 
     private void StepSearch(int delta) => _searchCount.Text = FormatCount(Terminal.StepSearch(delta));
 

@@ -1,5 +1,8 @@
-using System.Windows;
-using System.Windows.Controls;
+using System.Linq;
+using System.Reflection;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Threading;
 using TalosDesk.Hosts;
 using TalosDesk.Net;
 using TalosDesk.Views;
@@ -7,107 +10,100 @@ using Xunit;
 
 namespace TalosDesk.Tests;
 
-// 【不能和其他 WPF 类并行跑】共用进程级 Application 与主题资源。同集合串行。
-[Collection("WPF 共享 Application")]
 public class NetworkDiagnosticsViewTests
 {
-    private static readonly Application App = TestApp.Ensure();
+    private static T Field<T>(object target, string name) =>
+        (T)target.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(target)!;
 
-    private static void OnUi(Action action) => App.Dispatcher.Invoke(action);
-
-    private static void EnsureTheme()
-    {
-        if (App.Resources.MergedDictionaries.Any(d =>
-                d.Source?.OriginalString.Contains("Themes/Dark.xaml") == true))
-            return;
-
-        App.Resources.MergedDictionaries.Add(new ResourceDictionary
-        {
-            Source = new Uri("pack://application:,,,/TalosDesk;component/Themes/Dark.xaml", UriKind.Absolute),
-        });
-    }
-
-    private static NetworkDiagnosticsView Make()
-    {
-        EnsureTheme();
-        return new NetworkDiagnosticsView();
-    }
+    private static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
     [Fact]
-    public void EachKindShowsOnlyItsOwnParameters() => OnUi(() =>
+    public void EachKindShowsOnlyItsOwnParameters() => AvaloniaUi.Run(() =>
     {
-        var view = Make();
+        var view = new NetworkDiagnosticsView();
+        var pingParams = Field<StackPanel>(view, "_pingParams");
+        var dnsParams = Field<StackPanel>(view, "_dnsParams");
+        var tcpParams = Field<StackPanel>(view, "_tcpParams");
+        var udpParams = Field<StackPanel>(view, "_udpParams");
+        var kindPingButton = Field<Button>(view, "_kindPingButton");
+        var kindTcpButton = Field<Button>(view, "_kindTcpButton");
+        var kindUdpButton = Field<Button>(view, "_kindUdpButton");
+        var kindDnsButton = Field<Button>(view, "_kindDnsButton");
+        var startButton = Field<Button>(view, "_startButton");
+        var tcpPortBox = Field<TextBox>(view, "_tcpPortBox");
+        var udpPortBox = Field<TextBox>(view, "_udpPortBox");
+        var familyBox = Field<ComboBox>(view, "_familyBox");
 
         // 默认 Ping:次数/包大小/超时,没有端口
-        Assert.Equal(Visibility.Visible, view.PingParams.Visibility);
-        Assert.Equal(Visibility.Collapsed, view.DnsParams.Visibility);
-        Assert.Equal(Visibility.Collapsed, view.TcpParams.Visibility);
-        Assert.Equal(Visibility.Collapsed, view.UdpParams.Visibility);
-        Assert.Equal("active", view.KindPingButton.Tag);
-        Assert.Equal("开始测试", view.StartButton.Content);
+        Assert.True(pingParams.IsVisible);
+        Assert.False(dnsParams.IsVisible);
+        Assert.False(tcpParams.IsVisible);
+        Assert.False(udpParams.IsVisible);
+        Assert.Equal("active", kindPingButton.Tag);
+        Assert.Equal("开始测试", startButton.Content?.ToString());
 
-        view.KindTcpButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.Equal(Visibility.Collapsed, view.PingParams.Visibility);
-        Assert.Equal(Visibility.Visible, view.TcpParams.Visibility);
-        Assert.Equal("22", view.TcpPortBox.Text);
-        Assert.Null(view.KindPingButton.Tag);
-        Assert.Equal("active", view.KindTcpButton.Tag);
+        Click(kindTcpButton);
+        Assert.False(pingParams.IsVisible);
+        Assert.True(tcpParams.IsVisible);
+        Assert.Equal("22", tcpPortBox.Text);
+        Assert.Null(kindPingButton.Tag);
+        Assert.Equal("active", kindTcpButton.Tag);
 
-        view.KindUdpButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.Equal(Visibility.Visible, view.UdpParams.Visibility);
-        Assert.Equal("53", view.UdpPortBox.Text);
+        Click(kindUdpButton);
+        Assert.True(udpParams.IsVisible);
+        Assert.Equal("53", udpPortBox.Text);
 
-        view.KindDnsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.Equal(Visibility.Visible, view.DnsParams.Visibility);
-        Assert.Equal(Visibility.Collapsed, view.UdpParams.Visibility);
-        Assert.Equal(0, view.FamilyBox.SelectedIndex);
+        Click(kindDnsButton);
+        Assert.True(dnsParams.IsVisible);
+        Assert.False(udpParams.IsVisible);
+        Assert.Equal(0, familyBox.SelectedIndex);
     });
 
     [Fact]
-    public void SwitchingKindDropsTheOldResult() => OnUi(() =>
+    public void SwitchingKindDropsTheOldResult() => AvaloniaUi.Run(() =>
     {
-        var view = Make();
-        view.ResultText.Text = "Ping 的结果";
-        view.ResultPanel.Visibility = Visibility.Visible;
+        var view = new NetworkDiagnosticsView();
+        var resultText = Field<TextBox>(view, "_resultText");
+        var resultPanel = Field<Border>(view, "_resultPanel");
+        resultText.Text = "Ping 的结果";
+        resultPanel.IsVisible = true;
 
-        view.KindTcpButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Click(Field<Button>(view, "_kindTcpButton"));
 
         // 换成TCP 后,上一条 Ping 的结果不能再留着冒充 TCP 的结论。
-        Assert.Equal(Visibility.Collapsed, view.ResultPanel.Visibility);
-        Assert.Equal("", view.ResultText.Text);
+        Assert.False(resultPanel.IsVisible);
+        Assert.Equal("", resultText.Text ?? "");
     });
 
     [Fact]
-    public void RawOutputBlockIsHiddenUntilThereIsSome() => OnUi(() =>
+    public void RawOutputBlockIsHiddenUntilThereIsSome() => AvaloniaUi.Run(() =>
     {
-        var view = Make();
-        Assert.Equal(Visibility.Collapsed, view.RawPanel.Visibility);
+        var view = new NetworkDiagnosticsView();
+        var rawPanel = Field<Border>(view, "_rawPanel");
+        Assert.False(rawPanel.IsVisible);
 
         // 报错时没有原始输出,黑框不该空着。
-        view.RawPanel.Visibility = Visibility.Visible;
-        view.StartButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        rawPanel.IsVisible = true;
+        Click(Field<Button>(view, "_startButton"));
 
-        Assert.Equal(Visibility.Collapsed, view.RawPanel.Visibility);
+        Assert.False(rawPanel.IsVisible);
     });
 
     [Fact]
-    public void VaultShowsNetworkDiagnosticsPage() => OnUi(() =>
+    public void VaultShowsNetworkDiagnosticsPage() => AvaloniaUi.Run(() =>
     {
-        // 单独跑这个用例时没人先加载主题,UiFont 这类 StaticResource 就找不到。
-        EnsureTheme();
         var view = new VaultView();
 
         view.ShowSection(VaultSection.NetworkDiagnostics);
 
         // 这一页自带内层滚动:整页进铺满槽、外层滚动让开,类型标签才不会跟着结果滚走。
         Assert.IsType<NetworkDiagnosticsView>(Assert.Single(view.PageFillHost.Children));
-        Assert.Equal(Visibility.Collapsed, view.PageScroll.Visibility);
+        Assert.False(view.PageScroll.IsVisible);
     });
 
     [Fact]
-    public void NetworkSettingsTabsSitOutsideTheScrollingBody() => OnUi(() =>
+    public void NetworkSettingsTabsSitOutsideTheScrollingBody() => AvaloniaUi.Run(() =>
     {
-        EnsureTheme();
         var view = new VaultView();
 
         view.ShowSection(VaultSection.NetworkSettings);
@@ -115,92 +111,106 @@ public class NetworkDiagnosticsViewTests
         // 三段标签挂在滚动区上方的固定槽里,正文怎么滚它们都不动。
         var tabs = Assert.IsType<StackPanel>(Assert.Single(view.PageTabsHost.Children));
         Assert.Equal(3, tabs.Children.Count);
-        Assert.Equal("路由", ((Button)tabs.Children[0]).Content);
-        Assert.Equal("系统代理", ((Button)tabs.Children[2]).Content);
+        Assert.Equal("路由", ((Button)tabs.Children[0]).Content?.ToString());
+        Assert.Equal("系统代理", ((Button)tabs.Children[2]).Content?.ToString());
 
         // 换到没有二级分段的页:标签槽收起来,外层滚动还回来。
         view.ShowSection(VaultSection.Logs);
-        Assert.Equal(Visibility.Collapsed, view.PageTabsHost.Visibility);
-        Assert.Equal(Visibility.Visible, view.PageScroll.Visibility);
+        Assert.False(view.PageTabsHost.IsVisible);
+        Assert.True(view.PageScroll.IsVisible);
     });
 
     [Fact]
-    public void EditingTargetClearsStaleResult() => OnUi(() =>
+    public void EditingTargetClearsStaleResult() => AvaloniaUi.Run(() =>
     {
-        var view = Make();
-        view.ResultText.Text = "旧结果";
-        view.ResultPanel.Visibility = Visibility.Visible;
+        var view = new NetworkDiagnosticsView();
+        var resultText = Field<TextBox>(view, "_resultText");
+        var resultPanel = Field<Border>(view, "_resultPanel");
+        var rawText = Field<TextBox>(view, "_rawText");
+        resultText.Text = "旧结果";
+        resultPanel.IsVisible = true;
 
-        view.HostBox.Text = "192.0.2.10";
+        Field<TextBox>(view, "_hostBox").Text = "192.0.2.10";
+        Dispatcher.UIThread.RunJobs(null);
 
-        Assert.Equal(Visibility.Collapsed, view.ResultPanel.Visibility);
-        Assert.Equal("", view.ResultText.Text);
-        Assert.Equal("", view.RawText.Text);
+        Assert.False(resultPanel.IsVisible);
+        Assert.Equal("", resultText.Text ?? "");
+        Assert.Equal("", rawText.Text ?? "");
     });
 
     [Fact]
-    public void CopyIsOnlyOfferedWhenSomethingCameBack() => OnUi(() =>
+    public void CopyIsOnlyOfferedWhenSomethingCameBack() => AvaloniaUi.Run(() =>
     {
-        var view = Make();
-        Assert.False(view.CopyButton.IsEnabled);
+        var view = new NetworkDiagnosticsView();
+        var copyButton = Field<Button>(view, "_copyButton");
+        Assert.False(copyButton.IsEnabled);
 
         // 报错文案也是可以复制的。
-        view.StartButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.True(view.CopyButton.IsEnabled);
+        Click(Field<Button>(view, "_startButton"));
+        Assert.True(copyButton.IsEnabled);
 
         // 改输入就把旧结果连同复制入口一起收掉。
-        view.HostBox.Text = "192.0.2.10";
-        Assert.False(view.CopyButton.IsEnabled);
+        Field<TextBox>(view, "_hostBox").Text = "192.0.2.10";
+        Dispatcher.UIThread.RunJobs(null);
+        Assert.False(copyButton.IsEnabled);
     });
 
     [Fact]
-    public void OutOfRangeParameterIsReportedNotSilentlyClamped() => OnUi(() =>
+    public void OutOfRangeParameterIsReportedNotSilentlyClamped() => AvaloniaUi.Run(() =>
     {
-        var view = Make();
-        view.HostBox.Text = "192.0.2.7";
+        var view = new NetworkDiagnosticsView();
+        Field<TextBox>(view, "_hostBox").Text = "192.0.2.7";
         // 0 现在代表「一直 ping」,越界得用超过上限的数来验。
-        view.CountBox.Text = (PingProbe.MaxCount + 1).ToString();
+        Field<TextBox>(view, "_countBox").Text = (PingProbe.MaxCount + 1).ToString();
+        Dispatcher.UIThread.RunJobs(null);
 
-        view.StartButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Click(Field<Button>(view, "_startButton"));
 
-        Assert.Equal(Visibility.Visible, view.ResultPanel.Visibility);
-        Assert.Contains("次数", view.ResultText.Text);
-        Assert.Equal(Visibility.Collapsed, view.RawPanel.Visibility);
+        Assert.True(Field<Border>(view, "_resultPanel").IsVisible);
+        Assert.Contains("次数", Field<TextBox>(view, "_resultText").Text ?? "");
+        Assert.False(Field<Border>(view, "_rawPanel").IsVisible);
     });
 
     [Fact]
-    public void EmptyHostShowsVisibleError() => OnUi(() =>
+    public void EmptyHostShowsVisibleError() => AvaloniaUi.Run(() =>
     {
-        var view = Make();
+        var view = new NetworkDiagnosticsView();
 
-        view.StartButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Click(Field<Button>(view, "_startButton"));
 
-        Assert.Equal(Visibility.Visible, view.ResultPanel.Visibility);
-        Assert.Contains("主机地址不能为空", view.ResultText.Text);
+        Assert.True(Field<Border>(view, "_resultPanel").IsVisible);
+        Assert.Contains("主机地址不能为空", Field<TextBox>(view, "_resultText").Text ?? "");
     });
 
     [Fact]
-    public void TracepathHasItsOwnParameters() => OnUi(() =>
+    public void TracepathHasItsOwnParameters() => AvaloniaUi.Run(() =>
     {
-        var view = Make();
+        var view = new NetworkDiagnosticsView();
+        var traceParams = Field<StackPanel>(view, "_traceParams");
+        var pingParams = Field<StackPanel>(view, "_pingParams");
+        var tcpParams = Field<StackPanel>(view, "_tcpParams");
+        var maxHopsBox = Field<TextBox>(view, "_maxHopsBox");
+        var hopTimeoutBox = Field<TextBox>(view, "_hopTimeoutBox");
+        var mtuCheck = Field<CheckBox>(view, "_mtuCheck");
+        var kindTraceButton = Field<Button>(view, "_kindTraceButton");
 
-        view.KindTraceButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Click(kindTraceButton);
 
-        Assert.Equal(Visibility.Visible, view.TraceParams.Visibility);
-        Assert.Equal(Visibility.Collapsed, view.PingParams.Visibility);
-        Assert.Equal(Visibility.Collapsed, view.TcpParams.Visibility);
-        Assert.Equal("20", view.MaxHopsBox.Text);
-        Assert.Equal("1000", view.HopTimeoutBox.Text);
-        Assert.True(view.MtuCheck.IsChecked);
-        Assert.Equal("active", view.KindTraceButton.Tag);
+        Assert.True(traceParams.IsVisible);
+        Assert.False(pingParams.IsVisible);
+        Assert.False(tcpParams.IsVisible);
+        Assert.Equal("20", maxHopsBox.Text);
+        Assert.Equal("1000", hopTimeoutBox.Text);
+        Assert.True(mtuCheck.IsChecked);
+        Assert.Equal("active", kindTraceButton.Tag);
     });
 
     [Fact]
-    public void ChoosingAProxyDisablesIcmpKindsAndFallsBackToTcp() => OnUi(() =>
+    public void ChoosingAProxyDisablesIcmpKindsAndFallsBackToTcp() => AvaloniaUi.Run(() =>
     {
-        var view = Make();
-        view.ViaBox.ItemsSource = new[]
-        {
+        var view = new NetworkDiagnosticsView();
+        SetViaOptions(view,
+        [
             new ProbeViaOption("直连", null),
             new ProbeViaOption("办公室", new ProxyRecord
             {
@@ -208,32 +218,37 @@ public class NetworkDiagnosticsViewTests
                 Host = "10.0.0.9",
                 Port = 1080,
             }),
-        };
+        ]);
 
-        view.ViaBox.SelectedIndex = 1;
+        var kindPingButton = Field<Button>(view, "_kindPingButton");
+        var kindTraceButton = Field<Button>(view, "_kindTraceButton");
+        var kindDnsButton = Field<Button>(view, "_kindDnsButton");
+        var kindTcpButton = Field<Button>(view, "_kindTcpButton");
+        var kindUdpButton = Field<Button>(view, "_kindUdpButton");
+        var viaHint = Field<TextBox>(view, "_viaHint");
 
         // Ping / Tracepath 走 ICMP、DNS 用本机解析:选了连路就不能再选它们。
-        Assert.False(view.KindPingButton.IsEnabled);
-        Assert.False(view.KindTraceButton.IsEnabled);
-        Assert.False(view.KindDnsButton.IsEnabled);
-        Assert.True(view.KindTcpButton.IsEnabled);
-        Assert.True(view.KindUdpButton.IsEnabled);
-        Assert.Equal("active", view.KindTcpButton.Tag);
-        Assert.Equal(Visibility.Visible, view.ViaHint.Visibility);
-        Assert.Contains("SOCKS5", view.ViaHint.Text);
+        Assert.False(kindPingButton.IsEnabled);
+        Assert.False(kindTraceButton.IsEnabled);
+        Assert.False(kindDnsButton.IsEnabled);
+        Assert.True(kindTcpButton.IsEnabled);
+        Assert.True(kindUdpButton.IsEnabled);
+        Assert.Equal("active", kindTcpButton.Tag);
+        Assert.True(viaHint.IsVisible);
+        Assert.Contains("SOCKS5", viaHint.Text ?? "");
 
         // 换回直连:全部恢复。
-        view.ViaBox.SelectedIndex = 0;
-        Assert.True(view.KindPingButton.IsEnabled);
-        Assert.Equal(Visibility.Collapsed, view.ViaHint.Visibility);
+        Field<ComboBox>(view, "_viaBox").SelectedIndex = 0;
+        Assert.True(kindPingButton.IsEnabled);
+        Assert.False(viaHint.IsVisible);
     });
 
     [Fact]
-    public void HttpProxyLeavesUdpUnavailable() => OnUi(() =>
+    public void HttpProxyLeavesUdpUnavailable() => AvaloniaUi.Run(() =>
     {
-        var view = Make();
-        view.ViaBox.ItemsSource = new[]
-        {
+        var view = new NetworkDiagnosticsView();
+        SetViaOptions(view,
+        [
             new ProbeViaOption("直连", null),
             new ProbeViaOption("公司出口", new ProxyRecord
             {
@@ -241,13 +256,23 @@ public class NetworkDiagnosticsViewTests
                 Host = "10.0.0.9",
                 Port = 8080,
             }),
-        };
-
-        view.ViaBox.SelectedIndex = 1;
+        ]);
 
         // HTTP CONNECT 只转 TCP,UDP 只能走 SOCKS5。
-        Assert.True(view.KindTcpButton.IsEnabled);
-        Assert.False(view.KindUdpButton.IsEnabled);
-        Assert.Contains("只有 TCP", view.ViaHint.Text);
+        Assert.True(Field<Button>(view, "_kindTcpButton").IsEnabled);
+        Assert.False(Field<Button>(view, "_kindUdpButton").IsEnabled);
+        Assert.Contains("只有 TCP", Field<TextBox>(view, "_viaHint").Text ?? "");
     });
+
+    private static void SetViaOptions(NetworkDiagnosticsView view, List<ProbeViaOption> options)
+    {
+        var stored = Field<List<ProbeViaOption>>(view, "_viaOptions");
+        stored.Clear();
+        stored.AddRange(options);
+
+        var viaBox = Field<ComboBox>(view, "_viaBox");
+        viaBox.ItemsSource = stored.Select(option => option.Label).ToList();
+        viaBox.SelectedIndex = 0;
+        viaBox.SelectedIndex = 1;
+    }
 }

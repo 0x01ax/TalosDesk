@@ -4,10 +4,13 @@
     <!--
       目标平台判定:RID 优先 —— 在 Windows 上用 `-r linux-x64` 交叉发布时,
       MSBuild 的 IsOSPlatform 看的是宿主而不是目标,必须按 RuntimeIdentifier 区分;
+      SDK 给 ProjectReference 传属性时会剥掉 RuntimeIdentifier(测试工程交叉构建就是
+      走 ProjectReference),那种场合由引用方显式传 TalosTargetRid 带过来。
       没给 RID 时再回退到宿主 OS。
       既非 Windows 也非 Linux(例如 macOS 上开发)时按非 Windows 基线走,编译 Platform.Linux 的 PTY。
     -->
-    <_TalosTargetRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier.ToLowerInvariant())</_TalosTargetRid>
+    <_TalosTargetRid Condition="'$(TalosTargetRid)' != ''">$(TalosTargetRid.ToLowerInvariant())</_TalosTargetRid>
+    <_TalosTargetRid Condition="'$(RuntimeIdentifier)' != '' and '$(_TalosTargetRid)' == ''">$(RuntimeIdentifier.ToLowerInvariant())</_TalosTargetRid>
     <_TalosIsLinux Condition="'$(_TalosTargetRid)' != ''">$(_TalosTargetRid.StartsWith('linux'))</_TalosIsLinux>
     <_TalosIsWindows Condition="'$(_TalosTargetRid)' != ''">$(_TalosTargetRid.StartsWith('win'))</_TalosIsWindows>
     <_TalosIsWindows Condition="'$(_TalosTargetRid)' == '' and $([MSBuild]::IsOSPlatform('Windows'))">true</_TalosIsWindows>

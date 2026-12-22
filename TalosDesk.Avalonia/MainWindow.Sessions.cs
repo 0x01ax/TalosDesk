@@ -41,6 +41,7 @@ public partial class MainWindow
         KeyStore.Instance.Load();
         ProxyStore.Instance.Load();
         ForwardStore.Instance.Load();
+        TalosDesk.Notes.NotesStore.Instance.Load();
         Tunnel.SubscriptionStore.Instance.Load();
         Tunnel.SubscriptionSync.Start();
 
@@ -437,6 +438,20 @@ public partial class MainWindow
     }
 
     private void FindInTerminal() => _active?.ActivePane?.ShowSearch();
+
+    /// <summary>代码片段页「发送到终端」:写进当前会话窗格,并把画面切回该标签。</summary>
+    private void SendSnippetToTerminal(string input)
+    {
+        var pane = _active?.ActivePane;
+        if (pane is null || !pane.IsAlive)
+        {
+            Notify(Loc.T("没有可用的终端会话"), Loc.T("先打开一个会话再发送片段"), ToastKind.Info);
+            return;
+        }
+
+        pane.Send(input);
+        ActivateTab(_active!);
+    }
 
     // ---- 标签条 ----
 

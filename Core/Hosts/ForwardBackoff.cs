@@ -15,14 +15,43 @@ public static class ForwardBackoff
     /// <summary>间隔上限。</summary>
     public static readonly TimeSpan Ceiling = TimeSpan.FromSeconds(30);
 
+    public const int DefaultCeilingSeconds = 30;
+    public const int MinAttempts = 1;
+    public const int MaxAttemptsLimit = 50;
+    public const int MinCeilingSeconds = 5;
+    public const int MaxCeilingSeconds = 300;
+
     /// <param name="attempt">第几次重试,从 1 开始。</param>
-    public static TimeSpan Delay(int attempt)
+    public static TimeSpan Delay(int attempt) => Delay(attempt, Ceiling);
+
+    /// <param name="attempt">第几次重试,从 1 开始。</param>
+    /// <param name="ceiling">本次配置的间隔上限,低于 1 秒按 1 秒算。</param>
+    public static TimeSpan Delay(int attempt, TimeSpan ceiling)
     {
+        if (ceiling < TimeSpan.FromSeconds(1))
+            ceiling = TimeSpan.FromSeconds(1);
+
         if (attempt <= 1)
             return TimeSpan.FromSeconds(1);
 
-        // 第 6 次起就到上限了:1,2,4,8,16,30,30…
-        var seconds = Math.Min(Ceiling.TotalSeconds, Math.Pow(2, Math.Min(attempt - 1, 5)));
+        // 第 6 次起就到默认上限了:1,2,4,8,16,30,30…;上限调小后更早封顶。
+        var seconds = Math.Min(ceiling.TotalSeconds, Math.Pow(2, Math.Min(attempt - 1, 5)));
         return TimeSpan.FromSeconds(seconds);
+    }
+
+    /// <summary>当前配置的重连次数(界面可改,越界归默认)。</summary>
+    public static int ConfiguredMaxAttempts()
+    {
+        var value = AppPreferences.Instance.ForwardRetryAttempts;
+        return value is >= MinAttempts and <= MaxAttemptsLimit ? value : MaxAttempts;
+    }
+
+    /// <summary>当前配置的退避上限(界面可改,越界归默认)。</summary>
+    public static TimeSpan ConfiguredCeiling()
+    {
+        var value = AppPreferences.Instance.ForwardRetryCeilingSeconds;
+        return TimeSpan.FromSeconds(value is >= MinCeilingSeconds and <= MaxCeilingSeconds
+            ? value
+            : DefaultCeilingSeconds);
     }
 }

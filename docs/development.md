@@ -3,7 +3,22 @@
 ## 环境
 
 - .NET SDK 10
-- Windows 10 1809 以上(ConPTY)
+- Windows 10 1809 以上(ConPTY);Linux 桌面版另见 `docs/status.md`「Linux 桌面版」
+
+## 交叉构建与 Linux 单元测试
+
+主工程与测试工程都按目标 RID/宿主切换 TFM(Windows 目标为 `net10.0-windows`,否则 `net10.0`),
+可以在 Windows 上交叉构建 Linux 产物:
+
+```powershell
+dotnet build TalosDesk.Avalonia\TalosDesk.Avalonia.csproj -c Release -r linux-x64
+dotnet build TalosDesk.Tests\TalosDesk.Tests.csproj -c Release -r linux-x64
+```
+
+测试工程在 Linux 上同样可以 `dotnet test`(Headless + Skia,CI 的 `test-linux` 任务负责在
+ubuntu-latest 上跑全量;需要 `libfontconfig1`)。Windows 专有测试(ElevatedNet、HostNetwork)整文件
+按 `TALOS_WINDOWS` 条件编译排除。测试工程把 RID 以自定义属性 `TalosTargetRid` 传给 ProjectReference,
+因为 SDK 给 ProjectReference 传属性时会剥掉 `RuntimeIdentifier`。
 
 ## 运行
 

@@ -44,7 +44,7 @@ $artifacts = Join-Path $desk 'artifacts'
 $name = "TalosDesk-$Version-win-x64"
 $out = Join-Path $artifacts $name
 $zip = Join-Path $artifacts "$name.zip"
-# 桌面主线是 Avalonia 壳(WPF 兼容壳已停用,仅保留源码,不参与构建与出包)。
+# 桌面主线是 Avalonia 壳(WPF 兼容壳源码已移除)。
 $appProject = Join-Path $desk 'TalosDesk.Avalonia\TalosDesk.Avalonia.csproj'
 $exeName = 'TalosDesk.Avalonia.exe'
 
@@ -92,6 +92,10 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败,退出码 $LASTEXITCODE"
 Write-Host "== 组装 $name" -ForegroundColor Cyan
 # 安装包/免安装目录都不需要调试符号:SkiaSharp / HarfBuzzSharp 原生库自带的 pdb 单个就几十 MB。
 Get-ChildItem $out -Filter '*.pdb' -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
+
+# 配置了签名凭据就给主程序签名(未配置只提示跳过),必须在压缩与清洁检查之前完成。
+& (Join-Path $PSScriptRoot 'sign.ps1') -Path (Join-Path $out $exeName)
+if ($LASTEXITCODE -ne 0) { throw "签名失败,退出码 $LASTEXITCODE" }
 
 # 发行物清洁门禁:参考源码与第三方客户端不许随包走(理由见 tools\check-release-clean.ps1)。
 & (Join-Path $PSScriptRoot 'check-release-clean.ps1') -Dir $out

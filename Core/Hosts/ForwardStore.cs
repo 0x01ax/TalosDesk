@@ -236,7 +236,7 @@ public sealed class ForwardRunner
         }
 
         // 先订阅再接进表里:万一连接在这一瞬间就断了,也得有人接住这条死讯。
-        running.Forwarder!.Disconnected += reason => OnDisconnected(rule, device, password, keyPassphrase, hostKeyAcceptor, running.Forwarder, reason);
+        running.Forwarder!.Disconnected += reason => OnDisconnected(rule, password, keyPassphrase, hostKeyAcceptor, running.Forwarder, reason);
 
         if (!Replace(rule.Id, running))
         {
@@ -245,7 +245,29 @@ public sealed class ForwardRunner
             return;
         }
 
+        SyncRuleBoundPort(rule, running.BoundPort);
         Notify();
+    }
+
+    /// <summary>
+    /// 服务端实际分配的端口和规则里存的不一样就回写到规则并落盘。
+    /// 只动 -R:本地监听端口由本机系统分配,重连沿用旧端口本来就稳定;
+    /// 服务端回收旧监听后可能换一个端口,外面配好的客户端得跟着新端口走。
+    /// </summary>
+    internal static bool SyncBoundPort(ForwardRule rule, int bound)
+    {
+        if (rule.Direction != ForwardDirection.Remote || bound <= 0 || rule.ListenPort == bound)
+            return false;
+        rule.ListenPort = bound;
+        return true;
+    }
+
+    private static void SyncRuleBoundPort(ForwardRule rule, int bound)
+    {
+        if (!SyncBoundPort(rule, bound))
+            return;
+        ForwardStore.Instance.Save();
+        AppLog.Write($"转发规则「{rule.Name}」实际监听端口同步为 {rule.ListenPort}");
     }
 
     /// <summary>
@@ -336,7 +358,7 @@ public sealed class ForwardRunner
     /// 链路意外断了:心跳超时、被中间设备清掉、服务端重启都走这里。
     /// 卡片立刻改成"重连中",而不是继续显示运行中 —— 用户得知道现在连不通。
     /// </summary>
-    private void OnDisconnected(ForwardRule rule, DeviceRecord device, string password, string? keyPassphrase,
+    private void OnDisconnected(ForwardRule rule, string password, string? keyPassphrase,
         Func<HostKeyVerification, bool>? hostKeyAcceptor, SshPortForwarder source, string reason)
     {
         var cancel = new CancellationTokenSource();
@@ -355,7 +377,7 @@ public sealed class ForwardRunner
             _running[rule.Id] = new Running
             {
                 State = ForwardState.Reconnecting,
-                Detail = $"第 1 次重连,{ForwardBackoff.Delay(1).TotalSeconds:F0} 秒后重试",
+                Detail = $"第 1 次重连,{ForwardBackoff.Delay(1, ForwardBackoff.ConfiguredCeiling()).TotalSeconds:F0} 秒后重试",
                 Error = reason,
                 Cancel = cancel,
                 BoundPort = bound,
@@ -364,15 +386,19 @@ public sealed class ForwardRunner
 
         AppLog.Write($"转发规则「{rule.Name}」断开:{reason}");
         Notify();
-        _ = Task.Run(() => ReconnectLoop(rule, device, password, keyPassphrase, hostKeyAcceptor, bound, cancel.Token));
+        _ = Task.Run(() => ReconnectLoop(rule, password, keyPassphrase, hostKeyAcceptor, bound, cancel));
     }
 
-    private async Task ReconnectLoop(ForwardRule rule, DeviceRecord device, string password, string? keyPassphrase,
-        Func<HostKeyVerification, bool>? hostKeyAcceptor, int bound, CancellationToken token)
+    private async Task ReconnectLoop(ForwardRule rule, string password, string? keyPassphrase,
+        Func<HostKeyVerification, bool>? hostKeyAcceptor, int bound, CancellationTokenSource cancel)
     {
-        for (var attempt = 1; attempt <= ForwardBackoff.MaxAttempts; attempt++)
+        var token = cancel.Token;
+        var maxAttempts = ForwardBackoff.ConfiguredMaxAttempts();
+        var ceiling = ForwardBackoff.ConfiguredCeiling();
+
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            var delay = ForwardBackoff.Delay(attempt);
+            var delay = ForwardBackoff.Delay(attempt, ceiling);
             SetReconnecting(rule.Id, attempt, delay);
 
             try
@@ -387,10 +413,11 @@ public sealed class ForwardRunner
             AppLog.Write($"转发规则「{rule.Name}」第 {attempt} 次重连");
 
             Running running;
+            DeviceRecord? current = null;
             try
             {
                 // 设备可能在这期间被改过(换地址、换端口),用最新的那份;被删了就没得连。
-                var current = ForwardStore.Instance.FindDevice(rule);
+                current = ForwardStore.Instance.FindDevice(rule);
                 if (current is null)
                     throw new InvalidOperationException("设备已从主机清单删除");
 
@@ -399,18 +426,21 @@ public sealed class ForwardRunner
             catch (Exception ex)
             {
                 AppLog.Write($"转发规则「{rule.Name}」第 {attempt} 次重连失败: {ex.Message}");
-                Replace(rule.Id, new Running
-                {
-                    State = ForwardState.Reconnecting,
-                    Detail = $"第 {attempt} 次重连失败,{ForwardBackoff.Delay(attempt + 1).TotalSeconds:F0} 秒后再试",
-                    Error = ex.Message,
-                });
+                if (!Replace(rule.Id, new Running
+                    {
+                        State = ForwardState.Reconnecting,
+                        Detail = $"第 {attempt} 次重连失败,{ForwardBackoff.Delay(attempt + 1, ceiling).TotalSeconds:F0} 秒后再试",
+                        Error = ex.Message,
+                        Cancel = cancel,
+                        BoundPort = bound,
+                    }))
+                    return;
                 Notify();
                 continue;
             }
 
             running.Forwarder!.Disconnected +=
-                reason => OnDisconnected(rule, device, password, keyPassphrase, hostKeyAcceptor, running.Forwarder, reason);
+                reason => OnDisconnected(rule, password, keyPassphrase, hostKeyAcceptor, running.Forwarder, reason);
 
             // 连上了,但要确认用户没在这期间点停止 / 删规则。
             if (!Replace(rule.Id, running))
@@ -419,6 +449,9 @@ public sealed class ForwardRunner
                 return;
             }
 
+            SyncRuleBoundPort(rule, running.BoundPort);
+            if (running.BoundPort > 0)
+                bound = running.BoundPort;
             AppLog.Write($"转发规则「{rule.Name}」重连成功,{running.Detail}");
             Notify();
             return;
@@ -428,9 +461,9 @@ public sealed class ForwardRunner
         Replace(rule.Id, new Running
         {
             State = ForwardState.Failed,
-            Error = $"连续 {ForwardBackoff.MaxAttempts} 次重连都失败,已停止重试",
+            Error = $"连续 {maxAttempts} 次重连都失败,已停止重试",
         });
-        AppLog.Write($"转发规则「{rule.Name}」连续 {ForwardBackoff.MaxAttempts} 次重连失败,已停止重试");
+        AppLog.Write($"转发规则「{rule.Name}」连续 {maxAttempts} 次重连失败,已停止重试");
         Notify();
     }
 

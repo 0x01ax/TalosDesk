@@ -75,6 +75,7 @@ public class ShellBridgeTests
         Assert.Equal("err boom", reader.ReadLine());
     }
 
+#if TALOS_WINDOWS
     [Fact]
     public void ProfileIsWrittenWithBomAndTelnetFunction()
     {
@@ -149,4 +150,5 @@ public class ShellBridgeTests
             TempClean.Delete(dir);
         }
     }
+#endif
 }

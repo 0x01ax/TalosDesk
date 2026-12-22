@@ -26,6 +26,35 @@ public class ForwardReconnectTests
         Assert.Equal(TimeSpan.FromSeconds(seconds), ForwardBackoff.Delay(attempt));
     }
 
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 2)]
+    [InlineData(3, 4)]
+    [InlineData(4, 5)]
+    [InlineData(10, 5)]
+    public void BackoffHonoursConfiguredCeiling(int attempt, int seconds)
+    {
+        Assert.Equal(TimeSpan.FromSeconds(seconds), ForwardBackoff.Delay(attempt, TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void RemoteBoundPortSyncsIntoRuleOnlyWhenChanged()
+    {
+        var rule = new ForwardRule { Direction = ForwardDirection.Remote, ListenPort = 0 };
+
+        // 服务端重新分配了端口,规则跟着改;没变就不写盘。
+        Assert.True(ForwardRunner.SyncBoundPort(rule, 22022));
+        Assert.Equal(22022, rule.ListenPort);
+        Assert.False(ForwardRunner.SyncBoundPort(rule, 22022));
+
+        // 本地转发由本机系统分配,无效端口也不动规则。
+        var local = new ForwardRule { Direction = ForwardDirection.Local, ListenPort = 8080 };
+        Assert.False(ForwardRunner.SyncBoundPort(local, 9999));
+        Assert.Equal(8080, local.ListenPort);
+        Assert.False(ForwardRunner.SyncBoundPort(rule, 0));
+        Assert.Equal(22022, rule.ListenPort);
+    }
+
     [Fact]
     public void BackoffNeverGoesBackwards()
     {

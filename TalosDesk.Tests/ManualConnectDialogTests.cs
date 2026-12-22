@@ -1,4 +1,4 @@
-using System.Windows;
+using Avalonia.Threading;
 using TalosDesk.Hosts;
 using Xunit;
 
@@ -11,48 +11,26 @@ namespace TalosDesk.Tests;
 ///
 /// 【为什么不 ShowDialog】模态弹窗会阻塞测试线程,只构造不显示,断言界面状态。
 /// </summary>
-// 【不能和其他 WPF 类并行跑】共用进程级 Application 与主题资源。同集合串行。
-[Collection("WPF 共享 Application")]
 public class ManualConnectDialogTests
 {
-    private static readonly Application App = TestApp.Ensure();
-
-    private static void OnUi(Action action) => App.Dispatcher.Invoke(action);
-
-    private static void EnsureTheme()
-    {
-        if (App.Resources.MergedDictionaries.Any(d =>
-                d.Source?.OriginalString.Contains("Themes/Dark.xaml") == true))
-            return;
-
-        App.Resources.MergedDictionaries.Add(new ResourceDictionary
-        {
-            Source = new Uri("pack://application:,,,/TalosDesk;component/Themes/Dark.xaml", UriKind.Absolute),
-        });
-    }
-
-    private static ManualConnectDialog Make(HostProtocol preset)
-    {
-        EnsureTheme();
-        return new ManualConnectDialog(preset);
-    }
+    private static ManualConnectDialog Make(HostProtocol preset) => new(preset);
 
     [Fact]
-    public void DefaultCtorStillLandsOnSsh() => OnUi(() =>
+    public void DefaultCtorStillLandsOnSsh() => AvaloniaUi.Run(() =>
     {
         var dialog = Make(HostProtocol.Ssh);
 
         Assert.Equal(HostProtocol.Ssh, dialog.Protocol);
         Assert.Equal("active", dialog.ProtoSsh.Tag);
         Assert.Equal("22", dialog.PortBox.Text);
-        Assert.Equal(Visibility.Visible, dialog.ProbePanel.Visibility);
+        Assert.True(dialog.ProbePanel.IsVisible);
         Assert.True(dialog.ProbeButton.IsEnabled);
         // SSH 才有私钥格。
-        Assert.Equal(Visibility.Visible, dialog.KeyPanel.Visibility);
+        Assert.True(dialog.KeyPanel.IsVisible);
     });
 
     [Fact]
-    public void PresetRdpLandsOnRdpPageWithDefaultPort() => OnUi(() =>
+    public void PresetRdpLandsOnRdpPageWithDefaultPort() => AvaloniaUi.Run(() =>
     {
         var dialog = Make(HostProtocol.Rdp);
 
@@ -61,45 +39,46 @@ public class ManualConnectDialogTests
         Assert.Null(dialog.ProtoSsh.Tag);
         Assert.Equal("3389", dialog.PortBox.Text);
         // RDP 是账号 + 密码,两格都在。
-        Assert.Equal(Visibility.Visible, dialog.UserPanel.Visibility);
-        Assert.Equal(Visibility.Visible, dialog.SecretPanel.Visibility);
+        Assert.True(dialog.UserPanel.IsVisible);
+        Assert.True(dialog.SecretPanel.IsVisible);
     });
 
     [Fact]
-    public void PresetTelnetJumpsPortTo23() => OnUi(() =>
+    public void PresetTelnetJumpsPortTo23() => AvaloniaUi.Run(() =>
     {
         var dialog = Make(HostProtocol.Telnet);
 
         Assert.Equal(HostProtocol.Telnet, dialog.Protocol);
         Assert.Equal("23", dialog.PortBox.Text);
-        Assert.Equal(Visibility.Collapsed, dialog.KeyPanel.Visibility);
+        Assert.False(dialog.KeyPanel.IsVisible);
     });
 
     [Fact]
-    public void EditingProbeTargetClearsStaleResult() => OnUi(() =>
+    public void EditingProbeTargetClearsStaleResult() => AvaloniaUi.Run(() =>
     {
         var dialog = Make(HostProtocol.Ssh);
         dialog.ProbeResultText.Text = "旧结果";
-        dialog.ProbeResultText.Visibility = Visibility.Visible;
+        dialog.ProbeResultText.IsVisible = true;
 
         dialog.HostBox.Text = "192.0.2.10";
+        Dispatcher.UIThread.RunJobs(null);
 
-        Assert.Equal(Visibility.Collapsed, dialog.ProbeResultText.Visibility);
+        Assert.False(dialog.ProbeResultText.IsVisible);
         Assert.Equal("", dialog.ProbeResultText.Text);
     });
 
     [Fact]
-    public void PresetSerialSwapsPortForBaudAndHidesCredentials() => OnUi(() =>
+    public void PresetSerialSwapsPortForBaudAndHidesCredentials() => AvaloniaUi.Run(() =>
     {
         var dialog = Make(HostProtocol.Serial);
 
         Assert.Equal(HostProtocol.Serial, dialog.Protocol);
         Assert.Equal("串口", dialog.HostLabel.Text);
-        Assert.Equal(Visibility.Visible, dialog.BaudPanel.Visibility);
-        Assert.Equal(Visibility.Collapsed, dialog.PortPanel.Visibility);
-        Assert.Equal(Visibility.Collapsed, dialog.ProbePanel.Visibility);
+        Assert.True(dialog.BaudPanel.IsVisible);
+        Assert.False(dialog.PortPanel.IsVisible);
+        Assert.False(dialog.ProbePanel.IsVisible);
         // 串口没有账号密码那一套。
-        Assert.Equal(Visibility.Collapsed, dialog.UserPanel.Visibility);
-        Assert.Equal(Visibility.Collapsed, dialog.SecretPanel.Visibility);
+        Assert.False(dialog.UserPanel.IsVisible);
+        Assert.False(dialog.SecretPanel.IsVisible);
     });
 }

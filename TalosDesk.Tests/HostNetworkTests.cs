@@ -1,3 +1,5 @@
+// 这组解析钉的是 Windows 的 route print / netsh 输出格式;Linux 的解析在 LinuxHostNetwork,不编译这组。
+#if TALOS_WINDOWS
 using System.Linq;
 using System.Net;
 using TalosDesk.Sys;
@@ -178,3 +180,4 @@ Disabled        Disconnected    Dedicated        Ethernet 5
     public void IsIPv4AcceptsOnlyDottedQuad(string input, bool expected) =>
         Assert.Equal(expected, HostNetwork.IsIPv4(input));
 }
+#endif

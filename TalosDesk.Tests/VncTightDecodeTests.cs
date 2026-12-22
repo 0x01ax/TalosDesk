@@ -1,7 +1,6 @@
 using System.Buffers.Binary;
 using System.IO;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
+using SkiaSharp;
 using TalosDesk.Ssh;
 using TalosDesk.Vnc;
 using Xunit;
@@ -299,7 +298,7 @@ public class VncTightDecodeTests
     [Fact]
     public void JpegSolidColorDecodesWithinTolerance()
     {
-        // 用 WPF 的 JPEG 编码器造真码流(纯色块对压缩损失最不敏感,±3 足够)。
+        // 用 Skia 的 JPEG 编码器造真码流(纯色块对压缩损失最不敏感,±3 足够)。
         const int w = 16, h = 16;
         var bgra = new byte[w * h * 4];
         for (var i = 0; i < bgra.Length; i += 4)
@@ -309,15 +308,15 @@ public class VncTightDecodeTests
             bgra[i + 2] = 200; // R
             bgra[i + 3] = 255;
         }
-        var source = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, bgra, w * 4);
-        var encoder = new JpegBitmapEncoder { QualityLevel = 100 };
-        encoder.Frames.Add(BitmapFrame.Create(source));
-        using var jpeg = new MemoryStream();
-        encoder.Save(jpeg);
+        using var bitmap = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Opaque));
+        System.Runtime.InteropServices.Marshal.Copy(bgra, 0, bitmap.GetPixels(), bgra.Length);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var encoded = image.Encode(SKEncodedImageFormat.Jpeg, 100);
+        var jpeg = encoded.ToArray();
 
         var script = new List<byte> { 0x90 };
-        CompactLength(script, (int)jpeg.Length);
-        script.AddRange(jpeg.ToArray());
+        CompactLength(script, jpeg.Length);
+        script.AddRange(jpeg);
 
         using var tight = new VncTightDecoder();
         var block = tight.Read(Reader(script.ToArray()), w, h);

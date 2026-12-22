@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using TalosDesk.Hosts;
+using TalosDesk.Platform;
 using Xunit;
 using Xunit.Sdk;
 
@@ -43,6 +44,21 @@ public sealed class RealHostFactAttribute : FactAttribute
     {
         if (!RealHostIntegration.Enabled)
             Skip = "真机集成测试默认关闭;设置 TALOS_REAL_HOST=1 启用";
+    }
+}
+
+/// <summary>
+/// 依赖平台 H.264 解码后端(Windows Media Foundation / Linux FFmpeg)的测试。
+/// 后端不可用时显式 Skip;平台后端注册在 PlatformTestBootstrap 里完成。
+/// </summary>
+[XunitTestCaseDiscoverer("Xunit.Sdk.FactDiscoverer", "xunit.execution.dotnet")]
+[AttributeUsage(AttributeTargets.Method)]
+public sealed class H264FactAttribute : FactAttribute
+{
+    public H264FactAttribute()
+    {
+        if (PlatformServices.H264 is not { IsAvailable: true })
+            Skip = "当前平台 H.264 解码后端不可用(Windows 需要 Media Foundation,Linux 需要 FFmpeg)";
     }
 }
 

@@ -20,14 +20,34 @@
 
 免安装目录是真自包含发布(`dotnet publish -r win-x64 --self-contained true`):
 运行时、Avalonia 框架程序集、`hostfxr` 连同 `TalosDesk.Avalonia.deps.json` 一起进目录,目标机不需要
-预装 .NET 10。打包目标是 Avalonia 主线工程(`TalosDesk.Avalonia`);WPF 兼容壳已停用，
-源码暂留仓库，不参与构建、测试与出包。
+预装 .NET 10。打包目标是 Avalonia 主线工程(`TalosDesk.Avalonia`);旧 WPF 壳源码已移除。
 
 早先为了免下 runtime pack,做过「框架依赖发布 + 拷本机 shared 运行时 + 把 runtimeconfig
 写成 includedFrameworks + 删 deps.json」的取巧布局。那套布局的 exe 仍是框架依赖版
 apphost:工作目录正好等于程序目录时(双击就是这种)宿主会判断错模式,打印一段宿主用法
 就退出,外面看就是「双击没反应」;换个工作目录启动才正常。已改为真自包含,不再走
 那条路。
+
+## 代码签名
+
+`tools/sign.ps1` 在 `build.ps1` 签主程序、`make-setup.ps1` 签安装包时调用;
+未配置凭据只打印「跳过签名」,不阻断普通构建。两种凭据任选其一:
+
+- 证书文件:`TALOS_SIGN_CERT=C:\path\codesign.pfx`,可选 `TALOS_SIGN_PASSWORD`
+- 证书库指纹:`TALOS_SIGN_THUMBPRINT=<SHA1 指纹>`
+
+可选 `TALOS_SIGNTOOL`(指定 signtool.exe)、`TALOS_SIGN_TIMESTAMP`
+(默认 `http://timestamp.digicert.com`,设为空串则不时间戳)。
+
+## 持续集成
+
+`.github/workflows/ci.yml` 在 push/PR 时跑两个任务:
+
+- `test`(windows-latest):构建 Avalonia 主线并跑全量单元测试
+- `test-linux`(ubuntu-latest):装 `libfontconfig1` 供 headless 渲染,构建 Avalonia 主线后在 Linux 上跑全量单元测试
+  (Windows 专有测试按 `TALOS_WINDOWS` 编译期排除)
+
+SSH/SFTP 桩测试依赖 Python paramiko(安装失败只影响相关用例,不阻断流水线)。
 
 ## 安装包
 

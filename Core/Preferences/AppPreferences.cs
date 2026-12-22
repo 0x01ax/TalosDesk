@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using TalosDesk.Hosts;
 using TalosDesk.Platform;
 using TalosDesk.Sessions;
 using TalosDesk.Ssh;
@@ -117,6 +118,15 @@ public sealed partial class AppPreferences
     /// REALITY 会在第二跳上拿到真实站点证书,被误判成「认证失败」。所以这个开关只影响拉订阅。
     /// </summary>
     public bool UseSystemProxy { get; set; } = true;
+
+    /// <summary>端口转发断线后最多自动重连几次,试满就停下等人点「重试」。</summary>
+    public int ForwardRetryAttempts { get; set; } = ForwardBackoff.MaxAttempts;
+
+    /// <summary>端口转发重连间隔的上限(秒)。</summary>
+    public int ForwardRetryCeilingSeconds { get; set; } = ForwardBackoff.DefaultCeilingSeconds;
+
+    /// <summary>终端 SSH 会话探活间隔(秒);0 关闭探活。</summary>
+    public int SshKeepAliveSeconds { get; set; } = 30;
 
     /// <summary>这个已验证端点是不是已经确认过不支持 SFTP。</summary>
     public bool IsSftpUnsupported(EndpointIdentity endpoint) => IsSftpUnsupported(endpoint, DateTime.UtcNow);
@@ -330,6 +340,13 @@ public sealed partial class AppPreferences
         prefs.CollapsedHostGroups ??= new List<string>();
         if (prefs.AgentPanelWidth < 280 || prefs.AgentPanelWidth > 720)
             prefs.AgentPanelWidth = 368;
+        if (prefs.ForwardRetryAttempts < ForwardBackoff.MinAttempts || prefs.ForwardRetryAttempts > ForwardBackoff.MaxAttemptsLimit)
+            prefs.ForwardRetryAttempts = ForwardBackoff.MaxAttempts;
+        if (prefs.ForwardRetryCeilingSeconds < ForwardBackoff.MinCeilingSeconds ||
+            prefs.ForwardRetryCeilingSeconds > ForwardBackoff.MaxCeilingSeconds)
+            prefs.ForwardRetryCeilingSeconds = ForwardBackoff.DefaultCeilingSeconds;
+        if (prefs.SshKeepAliveSeconds < 0 || prefs.SshKeepAliveSeconds > 600)
+            prefs.SshKeepAliveSeconds = 30;
 
         return prefs;
     }

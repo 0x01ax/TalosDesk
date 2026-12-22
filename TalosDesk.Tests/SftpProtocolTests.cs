@@ -109,6 +109,93 @@ public class SftpProtocolTests
     }
 
     [ParamikoFact]
+    public void WriteTextRewritesExistingFileInChunks()
+    {
+        using var stub = StubSftp.Start();
+        stub.WriteFile("edit.txt", "stale-content-that-must-disappear");
+        stub.WriteFile("empty.txt", "to-be-cleared");
+        stub.MakeDirectory("folder");
+        using var client = Open(stub);
+
+        // 超过 32 KiB 块大小,覆盖多块 WRITE 与 UTF-8 编码。
+        var next = "第一行\n" + new string('汉', 12000) + "\nlast-line";
+        client.WriteText("/edit.txt", next);
+        Assert.Equal(next, File.ReadAllText(stub.RootPath("edit.txt")));
+        Assert.Equal(next, client.ReadText("/edit.txt").Text);
+
+        client.WriteText("/empty.txt", "");
+        Assert.Equal("", File.ReadAllText(stub.RootPath("empty.txt")));
+        Assert.Equal(0, client.Stat("/empty.txt")!.Size);
+
+        Assert.Equal(2, Assert.Throws<SftpException>(() => client.WriteText("/missing.txt", "x")).Code);
+        Assert.Throws<InvalidOperationException>(() => client.WriteText("/folder", "x"));
+        Assert.Throws<InvalidOperationException>(
+            () => client.WriteText("/edit.txt", new string('x', 1024 * 1024 + 1)));
+        Assert.Equal(next, File.ReadAllText(stub.RootPath("edit.txt")));
+    }
+
+    [ParamikoFact]
+    public void WriteTextAndSetPermissionsRejectSymlink()
+    {
+        using var stub = StubSftp.Start(fakeSymlink: true);
+        stub.WriteFile("linked.txt", "target-content");
+        using var client = Open(stub);
+
+        Assert.Throws<IOException>(() => client.WriteText("/linked.txt", "new"));
+        Assert.Throws<IOException>(() => client.SetPermissions("/linked.txt", 0x180));
+        Assert.Equal("target-content", File.ReadAllText(stub.RootPath("linked.txt")));
+    }
+
+    [ParamikoFact]
+    public void SetPermissionsChangesModeAndRejectsInvalidInput()
+    {
+        using var stub = StubSftp.Start();
+        stub.WriteFile("perm.txt", "content");
+        using var client = Open(stub);
+
+        try
+        {
+            // 0444 在 Windows 与 Linux 上都能被 lstat 如实看见。
+            client.SetPermissions("/perm.txt", 0x124);
+            var changed = client.LStat("/perm.txt")!;
+            Assert.Equal(0x124u, changed.Permissions & 0xFFF);
+            Assert.Equal("0444", changed.ModeText);
+            var listed = Assert.Single(client.ListDirectory("/"), e => e.Name == "perm.txt");
+            Assert.Equal(0x124u, listed.Permissions & 0xFFF);
+        }
+        finally
+        {
+            // 清掉只读属性,方便测试结束清理临时目录。
+            client.SetPermissions("/perm.txt", 0x1A4);
+        }
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => client.SetPermissions("/perm.txt", 0x1000));
+        Assert.Equal(2, Assert.Throws<SftpException>(() => client.SetPermissions("/missing.txt", 0x1A4)).Code);
+    }
+
+    [Theory]
+    [InlineData("0644", true, 0x1A4u)]
+    [InlineData(" 755 ", true, 0x1EDu)]
+    [InlineData("1777", true, 0x3FFu)]
+    [InlineData("", false, 0u)]
+    [InlineData("888", false, 0u)]
+    [InlineData("17777", false, 0u)]
+    [InlineData("0o644", false, 0u)]
+    public void ModeTextParsingOnlyAcceptsOctal(string input, bool ok, uint expected)
+    {
+        Assert.Equal(ok, SftpMode.TryParse(input, out var mode));
+        if (ok)
+            Assert.Equal(expected, mode);
+    }
+
+    [Theory]
+    [InlineData(0x1A4u, "0644")]
+    [InlineData(0x1FFu, "0777")]
+    [InlineData(0xF1FFu, "0777")]
+    public void ModeFormattingUsesFourOctalDigits(uint permissions, string expected) =>
+        Assert.Equal(expected, SftpMode.Format(permissions));
+
+    [ParamikoFact]
     public void ConcurrentPublicOperationsRemainSerialized()
     {
         using var stub = StubSftp.Start();
@@ -567,6 +654,13 @@ public class SftpProtocolTests
 
     private static void CreateJunction(string junction, string target)
     {
+        // Windows 用 junction(不需要管理员权限);Unix 用符号链接,两边都被 RejectReparsePoint 看见。
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(junction, target);
+            return;
+        }
+
         var startInfo = new ProcessStartInfo("cmd.exe")
         {
             UseShellExecute = false,
