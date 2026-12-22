@@ -137,7 +137,7 @@ sh install.sh        # 或安装到 ~/.local/share/talosdesk,写桌面入口与 
 
 ## 已知限制
 
-- RDP 不支持 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响),位图色度二次采样未实现
+- RDP 不支持 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响)
 - RDP 静态虚拟通道只报一层:剪贴板拖拽传输、目录递归复制未做
 - SFTP 未做改权限与远端文本编辑;监控只采 SSH 设备且需要已存口令
 - 端口转发重连十次仍失败就停下等人点「重试」,不做无限重试

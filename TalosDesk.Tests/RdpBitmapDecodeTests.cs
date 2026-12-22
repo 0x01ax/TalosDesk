@@ -285,10 +285,94 @@ public class RdpBitmapDecodeTests
     }
 
     [Fact]
-    public void PlanarRejectsUnsupportedChromaSubsampling()
+    public void PlanarChromaSubsamplingRawExpandsChroma2x2()
     {
-        Assert.False(RdpPlanarDecoder.TryDecompress([0x09], 1, 1, out _));
-        Assert.Contains("色度二次采样", RdpPlanarDecoder.LastStop);
+        // CLL=1(AYCoCg)、CS=1、RLE=0、NA=1。2x2 的 Y 平面 4 字节,
+        // Co/Cg 是半尺寸平面(1x1)各 1 字节,末尾 1 字节 Pad。
+        byte[] src = [0x29, 0x80, 0x80, 0x80, 0x80, 0x10, 0x08, 0x00];
+
+        Assert.True(RdpPlanarDecoder.TryDecompress(src, 2, 2, out var pixels));
+        Assert.Equal(8, RdpPlanarDecoder.LastBytesConsumed);
+        // 四个像素共用同一个色度格:R = Y+Co-Cg = 0x88,G = 0x88,B = 0x68。
+        Assert.Equal(
+            [0x68, 0x88, 0x88, 0xFF, 0x68, 0x88, 0x88, 0xFF,
+             0x68, 0x88, 0x88, 0xFF, 0x68, 0x88, 0x88, 0xFF],
+            pixels[..16]);
+    }
+
+    [Fact]
+    public void PlanarChromaSubsamplingOddSizeUsesCeilChroma()
+    {
+        // 3x3、CS=1:色度平面是 ceil(3/2)=2 宽、2 高,共 4 字节。
+        // 右下角像素只有 1x1 的源范围,但照最近邻取 (1,1) 那一格即可。
+        byte[] src =
+        [
+            0x29,
+            0x80, 0x80, 0x80,             // Y 行 0
+            0x80, 0x80, 0x80,             // Y 行 1
+            0x80, 0x80, 0x80,             // Y 行 2
+            0x10, 0x20,                   // Co 子平面行 0(x=0/1 取 0x10,x=2 取 0x20)
+            0x30, 0x40,                   // Co 子平面行 1
+            0x00, 0x00, 0x00, 0x00,       // Cg 子平面全 0
+            0x00,                         // Pad
+        ];
+
+        Assert.True(RdpPlanarDecoder.TryDecompress(src, 3, 3, out var pixels));
+        Assert.Equal(19, RdpPlanarDecoder.LastBytesConsumed);
+        // Cg=0 时 R = Y+Co、G = Y、B = Y-Co。
+        Assert.Equal(
+            [
+                0x70, 0x80, 0x90, 0xFF, 0x70, 0x80, 0x90, 0xFF, 0x60, 0x80, 0xA0, 0xFF,
+                0x70, 0x80, 0x90, 0xFF, 0x70, 0x80, 0x90, 0xFF, 0x60, 0x80, 0xA0, 0xFF,
+                0x50, 0x80, 0xB0, 0xFF, 0x50, 0x80, 0xB0, 0xFF, 0x40, 0x80, 0xC0, 0xFF,
+            ],
+            pixels[..36]);
+    }
+
+    [Fact]
+    public void PlanarChromaSubsamplingRleDecodesSubsizedChromaPlanes()
+    {
+        // 4x4、CLL=1、CS=1、RLE=1、NA=1。
+        // Y 平面 4x4:每行「1 原始值 + 3 游程」共 2 字节;首行绝对值 0x80,后续行增量 0。
+        // Co/Cg 平面 2x2:行宽只有 2,control 的 nRunLength=1/2 是扩展游程的特殊码,
+        // 所以每行直接给 2 个原始值(control=0x20),首行绝对值,后续行增量 0。
+        byte[] src =
+        [
+            0x39,
+            0x13, 0x80, 0x13, 0x00, 0x13, 0x00, 0x13, 0x00,   // Y 4 行
+            0x20, 0x20, 0x20, 0x20, 0x00, 0x00,               // Co 2 行
+            0x20, 0x10, 0x10, 0x20, 0x00, 0x00,               // Cg 2 行
+        ];
+
+        Assert.True(RdpPlanarDecoder.TryDecompress(src, 4, 4, out var pixels));
+        Assert.Equal(21, RdpPlanarDecoder.LastBytesConsumed);
+        // Y=0x80 Co=0x20 Cg=0x10 → R=0x90,G=0x90,B=0x50,16 个像素一致。
+        for (var i = 0; i < 16 * 4; i += 4)
+        {
+            Assert.Equal(0x50, pixels[i]);
+            Assert.Equal(0x90, pixels[i + 1]);
+            Assert.Equal(0x90, pixels[i + 2]);
+            Assert.Equal(0xFF, pixels[i + 3]);
+        }
+    }
+
+    [Fact]
+    public void PlanarAyCoCgColorLossShiftsChromaBeforeSignExtend()
+    {
+        // CLL=2:编码端把色度右移了 1 位,解码要先左移回来再按有符号字节取。
+        // Co=0x06<<1=0x0C=12,Cg=0x02<<1=0x04=4,Y=0x80。
+        byte[] positive = [0x22, 0x80, 0x06, 0x02, 0x00];
+
+        Assert.True(RdpPlanarDecoder.TryDecompress(positive, 1, 1, out var pixels));
+        // R=128+12-4=0x88,G=128+4=0x84,B=128-12-4=0x70。
+        Assert.Equal([0x70, 0x84, 0x88, 0xFF], pixels[..4]);
+
+        // Co=0xFE<<1=0xFC → 有符号 -4;若当无符号 252 算会整体偏色。
+        byte[] negative = [0x22, 0x80, 0xFE, 0x00, 0x00];
+
+        Assert.True(RdpPlanarDecoder.TryDecompress(negative, 1, 1, out pixels));
+        // R=128-4=0x7C,G=128,B=128+4=0x84。
+        Assert.Equal([0x84, 0x80, 0x7C, 0xFF], pixels[..4]);
     }
 
     [Fact]

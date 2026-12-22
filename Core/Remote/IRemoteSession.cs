@@ -17,6 +17,12 @@ public interface IRemoteSession : IDisposable
     /// <summary>会话结束,参数为退出码。</summary>
     event Action<int>? Closed;
 
+    /// <summary>
+    /// 断开时服务端告知的 ERRINFO 错误码(只有 RDP 会填);不是服务端主动断开则为 null。
+    /// 断开后读它,可区分「被别处登录挤下线」这类不该自动重连的原因。
+    /// </summary>
+    uint? CloseErrorInfo => null;
+
     bool IsAlive { get; }
 
     int Width { get; }

@@ -7,13 +7,23 @@ namespace TalosDesk.Rdp;
 /// </summary>
 public static class RdpErrorInfo
 {
+    /// <summary>同一账户在别处登录,现有连接被挤下线(ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION)。</summary>
+    public const uint DisconnectedByOtherConnection = 0x00000005;
+
+    /// <summary>没有具体错误码。服务端仍发了 Set Error Info,说明是它主动结束这次连接。</summary>
+    public const uint None = 0x00000000;
+
+    /// <summary>服务端正在关机(Shutdown Request 没有错误码字段,本端用这个码统一表达断开原因)。</summary>
+    public const uint ServerShutdown = 0x00000019;
+
     public static string Describe(uint code) => code switch
     {
+        None => "服务端主动断开(未给出具体原因)",
         0x00000001 => "服务端断开连接(远程过程调用发起)",
         0x00000002 => "被服务端注销(远程过程调用发起)",
         0x00000003 => "会话空闲超时",
         0x00000004 => "登录超时",
-        0x00000005 => "同一账户在别处登录,本连接被挤下线",
+        DisconnectedByOtherConnection => "同一账户在别处登录,本连接被挤下线",
         0x00000006 => "服务端内存不足",
         0x00000007 => "服务端拒绝连接",
         0x00000009 => "权限不足,服务端拒绝连接",

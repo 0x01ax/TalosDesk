@@ -361,6 +361,12 @@ public sealed partial class RdpClient : IRemoteSession
     public event Action<int>? Closed;
 
     /// <summary>
+    /// 服务端断开时用 Set Error Info 告诉的 ERRINFO 错误码;不是这种方式断开的为 null。
+    /// 断开后读它,可区分「被别处登录挤下线」这类不该自动重连的原因。
+    /// </summary>
+    public uint? CloseErrorInfo { get; private set; }
+
+    /// <summary>
     /// 每收到一块 H.264 码块(AVC420/AVC444/AVC444v2)就回调一次(codec + 原始字节)。
     ///
     /// 只用于诊断:AVC444 的线格式必须对着真字节验(两个子流怎么切、
@@ -1368,8 +1374,13 @@ public sealed partial class RdpClient : IRemoteSession
         if (_disposed)
             return;
 
+        // 会话还活着就按规程先通知服务端正常断开(换成别人关连接会当成异常断线),
+        // 再关连接。已经断了(读循环已退出)就不必再发。
+        var wasAlive = _alive;
         _disposed = true;
         _alive = false;
+        if (wasAlive)
+            SendDisconnectUltimatum();
 
         Thread? tunnelThread;
         CancellationTokenSource? tunnelAbort;
@@ -1463,5 +1474,24 @@ public sealed partial class RdpClient : IRemoteSession
             // 关闭音频输出失败不影响关闭流程
         }
         _rdpsnd = null;
+    }
+
+    /// <summary>
+    /// 主动断开的 MCS Disconnect Provider Ultimatum;发不出去(连接已断/写失败)就静默略过,
+    /// 后面照常关连接。与其它写操作同走 _sendLock,免得和读线程回帧交错。
+    /// </summary>
+    private void SendDisconnectUltimatum()
+    {
+        try
+        {
+            lock (_sendLock)
+            {
+                _conn.WriteTpkt(RdpMcs.BuildDisconnectProviderUltimatum());
+            }
+        }
+        catch
+        {
+            // 连接已断或对端不收了:关连接时自然会断开。
+        }
     }
 }

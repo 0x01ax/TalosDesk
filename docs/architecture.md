@@ -88,7 +88,7 @@ TalosDesk/
     RdpProgressivePixel.cs  RLGR1 熵解码、逆量化、逆 DWT、YCbCr→RGB
     RdpProgressiveUpgrade.cs  UPGRADE 遍:Simplified-RL + 位平面精化
     RdpClearCodec.cs     CLEARCODEC 解压(残差/条带/子编码三层 + vBar/字形缓存)
-    RdpPlanarDecoder.cs  RDP 6.0 位图压缩(MS-RDPEGDI)解码;GFX 的 PLANAR 也走它
+    RdpPlanarDecoder.cs  RDP 6.0 位图压缩(MS-RDPEGDI)解码:ARGB/AYCoCg、CLL、RLE、色度二次采样;GFX 的 PLANAR 也走它
     RdpRleDecoder.cs     交错 RLE 位图解码
     RdpPointer.cs        FastPath 指针更新 + 光标形状(Color/New/Large)解析
     RdpAvc444Session.cs  常驻 AVC444/AVC444v2 解码会话:跨块参考帧、LC=0/1/2 配对

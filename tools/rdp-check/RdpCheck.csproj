@@ -125,6 +125,9 @@
     <Compile Include="Crop.cs" />
     <Compile Include="VerifyPng.cs" />
     <Compile Include="UdpProbe.cs" />
+    <Compile Include="PlanarCheck.cs" />
+    <Compile Include="MultiMonCheck.cs" />
+    <Compile Include="BwCheck.cs" />
     <Compile Include="Program.cs" />
   </ItemGroup>
 

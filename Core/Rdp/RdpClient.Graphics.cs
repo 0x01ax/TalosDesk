@@ -122,6 +122,7 @@ public sealed partial class RdpClient : IRemoteSession
         {
             if (RdpSharePdus.TryReadErrorInfo(rdp, out var errorInfo))
             {
+                CloseErrorInfo = errorInfo;
                 var reason = $"服务端断开:{RdpErrorInfo.Describe(errorInfo)}(0x{errorInfo:X8})";
                 _log($"RDP 服务端发来 Set Error Info: {reason}");
                 throw new RdpException(reason);
@@ -137,6 +138,9 @@ public sealed partial class RdpClient : IRemoteSession
             if (pduType2 == RdpSharePdus.PduType2ShutdownRequest)
             {
                 _log("RDP 服务端发来 Shutdown Request(服务端要关机或重启)");
+                // Shutdown Request 本身没有错误码字段;记成 ERRINFO 关机码,遮罩才能显示原因,
+                // 自动重连也会据此停手(服务端要关机,立刻重连只会白撞)。
+                CloseErrorInfo = RdpErrorInfo.ServerShutdown;
                 throw new RdpException("服务端正在关机或重启,会话已断开");
             }
 

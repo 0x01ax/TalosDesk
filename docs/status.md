@@ -41,8 +41,12 @@
   · 凭据错误识别:CredSSP 收尾 TSRequest 的 errorCode 与 NTSTATUS / SEC_E 翻成中文原因
     (密码错误、账户锁定、禁用、密码过期、要求先改密等);服务端验证后直接断开时给
     「NLA 身份验证失败」提示,不再只报笼统的「提前关闭」。
-  · 断开原因:慢路径 Set Error Info(0x2F)按 ERRINFO 码翻译成中文原因,Shutdown Request
-    报「服务端正在关机或重启」,不再只记日志。
+  · 断开原因:慢路径 Set Error Info(0x2F)按 ERRINFO 码翻译成中文原因(含 0x0 未给原因),
+    Shutdown Request 报「服务端正在关机或重启」并按 ERRINFO 0x19 记录,不再只记日志。
+  · 断开与重连:主动关闭(关标签页/退出程序)先发 T.125 Disconnect Provider Ultimatum 再关连接;
+    服务端 Set Error Info 主动断开(被别处登录挤下线 0x5、注销、空闲超时、关机等)与正常退出
+    不再自动重连,只留手动「重新连接」;只有非服务端告知的异常断线才按 1s/2s/4s 最多重连 3 次,
+    连接稳定 20 秒才清零计数;重连前先释放旧会话,回调按会话身份过滤,避免同账户双连接互踢。
   · FastPath 更新支持分片(FIRST/NEXT/LAST)重组与压缩更新丢弃保护;键盘补齐大写字母 keysym、
     小键盘数字/导航键与 KP_Enter,并支持 Pause(E1 前缀,慢路径 Extended1 0x0200 / FastPath eventFlags 0x04);
     SendText 覆盖控制字符。鼠标补齐横向滚轮(HWheel 0x0400 + 9 位补码,竖向与横向余量分开累计;
@@ -51,7 +55,15 @@
     「省带宽(禁用壁纸/主题/动画)」时传 0x0000000F(禁壁纸/整窗拖拽/菜单动画/主题)。
   · 调色板更新(TS_UPDATE_PALETTE,慢路径与 FastPath Palette 载荷相同)解成 256 项 BGRA;
     8bpp 索引位图(未压缩与交错 RLE)按当前调色板查色贴图。当前会话仍按 32bpp 协商,
-    正常不会收到 8bpp 位图。尚未真机复验。
+    正常不会收到 8bpp 位图。尚未真机复验:环境里唯一可达的 Windows 服务端按 32bpp
+    协商不会下发 8bpp/调色板位图,触发需改色深协商,暂未为此改产品代码。
+  · RDP 6.0 平面位图(慢路径 32bpp 压缩位图与 GFX PLANAR):ARGB/AYCoCg(CLL 1~7 色度
+    左移并作有符号扩展)、原始平面与 RLE 平面、色度二次采样(CS,Co/Cg 半尺寸平面
+    2x2 最近邻展开,奇数尺寸向上取整)均已解码;alpha 平面丢弃当作不透明。已在一台
+    Windows 服务端真机复验:GFX 关闭走慢路径时下发的贴片全部是 32bpp 64x64 压缩平面,
+    FormatHeader 全是 0x10(ARGB+RLE+有 alpha 平面),独立调用解码器 1346/1346 成功且
+    消费字节等于码流长度(省带宽 performanceFlags=0xF 对照 576/576 同样通过),截图正常;
+    该服务端未下发 CS 或 CLL>1 贴片,这两类仍只有单测覆盖。详见 docs/verification.md。
   · RDP-UDP 传输(MS-RDPEMT + MS-RDPEUDP 版本 1/2):握手协商 CS/SC_MULTITRANSPORT(能力位 0x201),
     在可靠的 UDP(仅 UDPFECR,V1/V2)上跑 TLS 并按主连接证书指纹校验,走 Create Request/Response;
     收到 Soft-Sync Request 后把 drdynvc 出站切到隧道(仅服务端也声明 0x200 时回 S_OK、数据改走
@@ -68,7 +80,11 @@
     把窗格桌面并排拆成两台等宽虚拟显示器(每台宽高夹成 200..8192 的偶数,总桌面仍与窗格一致),
     仅当服务端在 RDP_NEG_RSP 声明支持扩展客户端数据(0x01)时才随 GCC userData 发 CS_MONITOR
     (key 0xC005),否则记日志回退单显示器;改尺寸时发多屏显示器布局 PDU,若服务端 CAPS 明确
-    只支持 maxNumMonitors<2 则后续退回单屏布局并记一次日志。尚未真机复验。
+    只支持 maxNumMonitors<2 则后续退回单屏布局并记一次日志。已在一台 Windows 服务端
+    真机复验:CS_MONITOR 两台 512x768 宣告被服务端接受,DisplayControl 能力集显示器数 16/
+    区域 8192x8192,Resize(900,600) 发出 96 字节多显示器并排布局 PDU 且服务端确认帧尺寸
+    变 900x600(GFX 31 帧解出 31,截图左右两屏);第二次回切 Resize(1024,768) 前服务端以
+    0x00000005 挤下线未验,单显示回退分支未在真机触发。详见 docs/verification.md。
   测试:RdpClient 已按职责拆成 partial(core / Graphics / Channels / Clipboard / Rdpdr / Tunnel),
   新增 RdpRdpsndTests、RdpFastPathTests、RdpKeymapTests、RdpConnectionCancelTests(rdpsnd 应答逐字节校验、
   FastPath 分片重组与压缩丢弃、键盘扫描码与扩展位、建连取消),以及 RdpCredentialsTests、
@@ -77,8 +93,10 @@
   逐字节),以及 RdpSerialRedirTests(COMMPROP/SERIAL_STATUS/串口 IOCTL 逐字节,CREATE、READ 超时与取消、
   WAIT_ON_MASK、CLOSE 五零字节与 ENABLE_ASYNCIO 位),以及 RdpMultiMonitorTests(双屏切分、
   单/多屏 MS-RDPEDISP 布局逐字节、CS_MONITOR 闭区间坐标与 GCC 块摆放),以及 RdpPaletteUpdateTests
-  (调色板更新 RGB→BGRA 与异常载荷、8bpp 未压缩/交错 RLE 按调色板贴图)。全量单测 2301 通过 /
-  17 跳过 / 0 失败(共 2318 项),跳过的 17 项是实机与外网用例,需要真机环境才跑。
+  (调色板更新 RGB→BGRA 与异常载荷、8bpp 未压缩/交错 RLE 按调色板贴图),以及 RdpBitmapDecodeTests /
+  RdpGfxPlanarTests 的 RDP 6.0 平面解码用例(AYCoCg CLL 色度左移与符号扩展、色度二次采样
+  原始平面/奇数尺寸/RLE 半尺寸平面)。全量单测 2316 通过 /
+  17 跳过 / 0 失败(共 2333 项),跳过的 17 项是实机与外网用例,需要真机环境才跑。
   设备对话框的 RDP 会话选项:剪贴板、盘符映射、盘符可写、声音重定向、跳过 NLA、RDP-UDP 传输、串口重定向(带本机串口枚举)、多显示器、省带宽(禁用壁纸/主题/动画)、连接超时(秒)。
 - SFTP:改权限、远端文本编辑还没做
 - 监控:只能采 SSH 设备且需要已存口令;RDP / VNC / 串口没有采集项,如实写「采不到」
@@ -93,8 +111,10 @@
 - RDP 的 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响)
 - RDP CredSSP 仅为裸 NTLMv2:不支持 Kerberos、完整 SPNEGO MIC 与智能卡
 - RDP FastPath 压缩更新只丢弃不解压(能力协商 compressionTypes=0;服务端若无视仍发压缩更新,
-  丢弃并限频记日志,画面不误解码)
-- RDP 位图的色度二次采样(AYCoCg + CS);FastPath Orders(0x0)更新只记日志不渲染
+  丢弃并限频记日志,画面不误解码。10s 拖动实测四组会话丢弃累计均 0,服务端遵守协商;慢路径
+  流量约为 GFX 的 12.5 倍(333.5KB vs 26.6KB),但 10s 绝对量仅 0.3~0.4MB,首帧约 2.1s vs
+  1.9s,暂不做 RDP8 bulk 解压)
+- RDP FastPath Orders(0x0)更新只记日志不渲染
 - RDP 巨型协议项未做:打印机、智能卡、USB、摄像头重定向;RC4 标准安全层;
   RD Gateway;RemoteApp(RAIL)
 - RDP-UDP 传输只实现可靠 UDP(MS-RDPEUDP 版本 1/2 的 UDPFECR),没有尽力而为 UDPFECL
@@ -105,9 +125,11 @@
   仅 S1(设备宣告与被服务端接收)已在真机复验,收发、参数切换、打开失败与关闭释放待补齐环境后复验
 - 多显示器扩展只做逻辑并排切分:固定宣告两台显示器,窗格内 1:1 显示整幅虚拟桌面,不能把每台
   显示器拖到独立窗口或对应到本机物理屏;不逐屏声明不同 DPI/方向;服务端不声明扩展客户端数据时
-  不启用;尚未真机复验
+  不启用;已在一台 Windows 服务端真机复验(两台宣告与 900x600 多屏布局确认通过,回切与
+  单显示回退未验)
 - 8bpp 位图只按最近一次调色板更新查色,不做调色板缓存;调色板缺项时按黑贴图;当前会话按 32bpp
-  协商,正常不会走这条路径,尚未真机复验
+  协商,正常不会走这条路径;环境里唯一可达的 Windows 服务端按 32bpp 协商不会下发 8bpp,
+  尚未真机复验
 - rdpsnd 只播未压缩 16bit PCM(1-2 声道),ADPCM/GSM/AAC 等编码协商阶段即筛掉;
   不做远端音量/音质控制(SETVOLUME/SETPITCH 读掉忽略),不加密、不走 UDP
 

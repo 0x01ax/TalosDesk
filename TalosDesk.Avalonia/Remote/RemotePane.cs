@@ -131,6 +131,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// <summary>非正常断开后自动重连的最大尝试次数(退避 1s/2s/4s)。</summary>
     private const int MaxAutoReconnect = 3;
 
+    /// <summary>连接稳住这么久才把自动重连计数清零;连上几秒就再断不算恢复,免得无限重连。</summary>
+    private static readonly TimeSpan AutoReconnectHealthy = TimeSpan.FromSeconds(20);
+
     private int _autoReconnectAttempts;
 
     /// <summary>自动重连的世代号:手动重连、连上、销毁都把它加一,旧定时器回调自行失效。</summary>
@@ -201,6 +204,12 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// <summary>放行的帧数(诊断用)。</summary>
     public int FramesPassed => _framesPassed;
     private int _framesPassed;
+
+    /// <summary>
+    /// 最近一次断开时服务端 Set Error Info 给的 ERRINFO 错误码(RDP);不是服务端告知的断开为 null。
+    /// 遮罩与状态条据此显示真实原因,自动重连也据此避开「被别处登录挤下线」。
+    /// </summary>
+    public uint? CloseErrorInfo { get; private set; }
 
     /// <summary>会话断开,参数是退出码。</summary>
     public event Action<RemotePane, int>? Closed;
@@ -464,12 +473,24 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         _session = session;
 
-        _session.Frame += OnFrame;
-        _session.Status += text => Dispatcher.UIThread.Post(() => _status.Text = text);
-        _session.Closed += code => Dispatcher.UIThread.Post(() => OnSessionClosed(code));
-        _session.Pointer += state => Dispatcher.UIThread.Post(() => ApplyPointer(state));
+        // 旧会话迟到的帧/断开回调不能动到新会话:每个回调都认准自己属于哪一次会话。
+        _session.Frame += frame => OnFrame(session, frame);
+        _session.Status += text => Dispatcher.UIThread.Post(() =>
+        {
+            if (ReferenceEquals(_session, session))
+                _status.Text = text;
+        });
+        _session.Closed += code => Dispatcher.UIThread.Post(() => OnSessionClosed(session, code));
+        _session.Pointer += state => Dispatcher.UIThread.Post(() =>
+        {
+            if (ReferenceEquals(_session, session))
+                ApplyPointer(state);
+        });
         _session.PointerPosition += (x, y) => Dispatcher.UIThread.Post(() =>
         {
+            if (!ReferenceEquals(_session, session))
+                return;
+
             _serverPointer = (x, y);
             UpdateCursorOverlay();
         });
@@ -480,8 +501,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _session.ClipboardFetchProgress += (done, total, name) =>
             Dispatcher.UIThread.Post(() => ClipboardFetchProgress?.Invoke(this, done, total, name));
 
-        // 连上了:取消 pending 的自动重连,次数归零。
-        _autoReconnectAttempts = 0;
+        // 连上了:取消 pending 的自动重连。次数不在这里清零 —— 连上几秒又被踢下来
+        // 说明重连没稳住,清零会让 1s/2s/4s 的上限失效,和无上限重连一样。
         _autoReconnectGen++;
 
         // 【首帧早到被丢,画面就永远停在「正在连接…」】VNC 的读线程在 Connect 返回前
@@ -492,9 +513,17 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         if (!session.IsAlive)
         {
             // 会话在挂事件之前就已经断了:Closed 事件同样错过,直接走断开流程。
-            OnSessionClosed(-1);
+            OnSessionClosed(session, -1);
             return;
         }
+
+        // 稳住一段时间才算真的恢复:此时才把自动重连计数清零。
+        var settled = session;
+        DispatcherTimer.RunOnce(() =>
+        {
+            if (!_disposed && ReferenceEquals(_session, settled) && settled.IsAlive)
+                _autoReconnectAttempts = 0;
+        }, AutoReconnectHealthy);
 
         session.RequestFullUpdate();
     }
@@ -503,14 +532,18 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// 会话断了。把画面重新盖上,并写清楚为什么断、能不能重连 ——
     /// 不然画面上留着断前那一帧,用户看着像「卡住了」。
     /// </summary>
-    private void OnSessionClosed(int code)
+    private void OnSessionClosed(IRemoteSession session, int code)
     {
-        if (_disposed)
+        if (_disposed || !ReferenceEquals(_session, session))
             return;
+
+        // 趁会话还没清掉,把服务端 Set Error Info 给的原因记下来(遮罩文案、自动重连判断都要用)。
+        var closeError = session.CloseErrorInfo;
+        CloseErrorInfo = closeError;
 
         try
         {
-            _session?.Dispose();
+            session.Dispose();
         }
         catch
         {
@@ -528,18 +561,27 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             _drainScheduled = false;
         }
 
-        ShowDisconnectOverlay(code);
+        ShowDisconnectOverlay(code, closeError);
         Closed?.Invoke(this, code);
-        ScheduleAutoReconnect(code);
+        ScheduleAutoReconnect(code, closeError);
     }
 
     /// <summary>
-    /// 非正常断开(退出码非 0)后按 1s/2s/4s 退避自动重连;手动重连、重连成功、销毁
-    /// 都会取消它。正常退出(退出码 0)不自动连，免得用户主动注销又被弹回来。
+    /// 这次断开要不要排队自动重连。正常退出(退出码 0)不连,免得主动注销又被弹回来;
+    /// 服务端发来 Set Error Info 主动断开(被别处登录挤下线、用户注销、空闲超时、关机等)
+    /// 也不连 —— 服务端已经明确终止了这次连接,本端立刻重连会把对方顶掉或原地打转,
+    /// 远端还会卡在登录过渡界面,只留手动重连按钮。
     /// </summary>
-    private void ScheduleAutoReconnect(int code)
+    internal static bool ShouldAutoReconnect(int code, uint? closeError) =>
+        code != 0 && closeError is null;
+
+    /// <summary>
+    /// 非正常断开(退出码非 0 且不是服务端 Set Error Info)后按 1s/2s/4s 退避自动重连;
+    /// 手动重连、连上并稳住、销毁都会取消它。正常退出(退出码 0)不自动连，免得用户主动注销又被弹回来。
+    /// </summary>
+    private void ScheduleAutoReconnect(int code, uint? closeError = null)
     {
-        if (_disposed || code == 0 || _autoReconnectAttempts >= MaxAutoReconnect)
+        if (_disposed || !ShouldAutoReconnect(code, closeError) || _autoReconnectAttempts >= MaxAutoReconnect)
             return;
 
         var gen = ++_autoReconnectGen;
@@ -556,9 +598,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     }
 
     /// <summary>盖上遮罩层,写明断开原因,并给一个重连入口。</summary>
-    private void ShowDisconnectOverlay(int code)
+    private void ShowDisconnectOverlay(int code, uint? closeError = null)
     {
-        _status.Text = DisconnectMessage(code);
+        _status.Text = DisconnectMessage(code, closeError);
         _status.Foreground = ThemeLookup.Brush("DangerBrush");
 
         // 重连按钮每次重建:上一次那个已经跟着旧会话一起没意义了。
@@ -592,19 +634,25 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     }
 
     /// <summary>把断开原因翻译成一句人话(画面遮罩上用,完整一句)。</summary>
-    private static string DisconnectMessage(int code) => code switch
-    {
-        0 => Loc.T("远程主机已正常关闭会话"),
-        -1 => Loc.T("远程会话被中断"),
-        _ => Loc.T($"与远程主机的连接已断开(退出码 {code})"),
-    };
+    private static string DisconnectMessage(int code, uint? closeError = null) => closeError is uint e
+        ? Loc.T($"与远程主机的连接已断开:{RdpErrorInfo.Describe(e)}")
+        : code switch
+        {
+            0 => Loc.T("远程主机已正常关闭会话"),
+            -1 => Loc.T("远程会话被中断"),
+            _ => Loc.T($"与远程主机的连接已断开(退出码 {code})"),
+        };
 
     /// <summary>把断开原因翻译成一句人话(提示条正文用,短一点)。</summary>
-    public static string DescribeDisconnect(int code) => code switch
+    public static string DescribeDisconnect(int code, uint? closeError = null) => closeError switch
     {
-        0 => Loc.T("远程主机已正常关闭会话"),
-        -1 => Loc.T("远程会话被中断"),
-        _ => Loc.T($"退出码 {code}"),
+        uint e => Loc.T(RdpErrorInfo.Describe(e)),
+        _ => code switch
+        {
+            0 => Loc.T("远程主机已正常关闭会话"),
+            -1 => Loc.T("远程会话被中断"),
+            _ => Loc.T($"退出码 {code}"),
+        },
     };
 
     /// <summary>
@@ -624,6 +672,21 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
     private void ReconnectCore()
     {
+        // 会话还在(例如连着的时候按了重连快捷键):先把旧会话按规程断干净,
+        // 不能直接建第二条 —— 同账户两条连接会互相顶,旧连接还一直占着。
+        var previous = _session;
+        _session = null;
+        if (previous is not null)
+        {
+            try
+            {
+                previous.Dispose();
+            }
+            catch
+            {
+                // 旧会话关不掉不影响新连接。
+            }
+        }
 
         // 正在重连的时候别让人连点。
         if (_reconnectButton is not null)
@@ -635,6 +698,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         _closed = false;
         _sawFrame = false;
+        CloseErrorInfo = null;
 
         // 首屏覆盖图也要重置:新会话的画面得重新攒齐才能整屏呈现,
         // 不然会拿旧会话的覆盖进度直接放行,首屏只出半张。
@@ -737,9 +801,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
     // ---- 画面 ----
 
-    private void OnFrame(RemoteFrame frame)
+    private void OnFrame(IRemoteSession source, RemoteFrame frame)
     {
-        if (_disposed || _closed)
+        if (_disposed || _closed || !ReferenceEquals(_session, source))
             return;
 
         bool needPresent;

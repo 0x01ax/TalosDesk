@@ -1368,6 +1368,21 @@ internal static class Program
         if (args.Length >= 1 && args[0] == "--udpcheck")
             return UdpProbe.Run(args);
 
+        // --planarcheck <host> <port> <user> <pass|-> [秒] [宽] [高] [输出目录]:
+        // 强制关闭 GFX,统计服务端实际下发的 RDP 6.0 平面位片格式头(CLL/CS/RLE/NA)并逐一独立解码。
+        if (args.Length >= 1 && args[0] == "--planarcheck")
+            return PlanarCheck.Run(args);
+
+        // --multimoncheck <host> <port> <user> <pass|-> [秒] [宽] [高] [输出目录]:
+        // 多显示器扩展(CS_MONITOR + MS-RDPEDISP)真机复验,含两次 Resize 与整屏截图。
+        if (args.Length >= 1 && args[0] == "--multimoncheck")
+            return MultiMonCheck.Run(args);
+
+        // --bwcheck <host> <port> <user> <pass|-> [gfx|gfxoff] [秒] [宽] [高] [tap]:
+        // GFX 开/关的带宽、首帧耗时与 FastPath 压缩丢弃对照。
+        if (args.Length >= 1 && args[0] == "--bwcheck")
+            return BwCheck.Run(args);
+
         if (args.Length >= 1 && args[0] == "--showpass")
         {
             if (args.Length < 2)

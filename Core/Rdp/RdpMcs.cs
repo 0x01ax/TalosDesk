@@ -414,6 +414,14 @@ public static class RdpMcs
             .Raw(payload)
             .ToArray();
 
+    /// <summary>
+    /// MCS Disconnect Provider Ultimatum:客户端主动断开时发给服务端(T.125 BASIC-PER 对齐变体)。
+    /// 载荷 <c>02 F0 80 21 80</c> = X.224 Data + <c>0x21 0x80</c>(disconnectProviderUltimatum,
+    /// reason=rn-user-requested);TPKT 头由 <see cref="RdpConnection.WriteTpkt"/> 套上,整包 9 字节。
+    /// 模板字节对照 MS-RDPBCGR 2.2.1.21 / FreeRDP 对同一条 PDU 的注释。
+    /// </summary>
+    public static byte[] BuildDisconnectProviderUltimatum() => [0x02, 0xF0, 0x80, 0x21, 0x80];
+
     /// <summary>从服务端帧中取 RDP 业务数据:剥 TPKT / X.224 / Send Data Indication 头(含 userData 长度)。</summary>
     public static byte[] StripServerEnvelope(byte[] pdu)
     {

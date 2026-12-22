@@ -184,7 +184,7 @@ public sealed class SessionTab
         remote.Closed += (pane, code) =>
         {
             IsDisconnected = true;
-            DisconnectReason = RemotePane.DescribeDisconnect(code);
+            DisconnectReason = RemotePane.DescribeDisconnect(code, pane.CloseErrorInfo);
             RemoteClosed?.Invoke(this, pane, code);
         };
         remote.Restored += pane =>

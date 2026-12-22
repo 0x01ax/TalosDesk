@@ -23,9 +23,18 @@ namespace TalosDesk.Rdp;
 ///     bit4   RLE   1 = 各颜色平面用 RDP 6.0 RLE 压缩,0 = 原始字节
 ///     bit5   NA    1 = 没有 alpha 平面(当作全不透明),0 = 有 alpha 平面
 ///   然后是 4 个(或 3 个)颜色平面:
-///     有 alpha:Alpha, Red, Green, Blue
-///     无 alpha:Red, Green, Blue
+///     有 alpha:Alpha, LumaOrRed(Y/R), OrangeChromaOrGreen(Co/G), GreenChromaOrBlue(Cg/B)
+///     无 alpha:LumaOrRed, OrangeChromaOrGreen, GreenChromaOrBlue
 ///   RLE==0 时末尾还有 1 字节 Pad。
+///
+/// 【色度二次采样(CS,MS-RDPEGDI 3.1.9.1.3)】
+///   CS=1 时 Co/Cg 平面是 2x2 平均下采样后的半尺寸:宽 ceil(width/2)、高 ceil(height/2),
+///   奇数尺寸的边缘一格对应 2x1 / 1x2 / 1x1 像素。解码按最近邻 2x2 展开即可
+///   (与 FreeRDP planar_subsample_expand 一致),RLE 时 Co/Cg 各按自己的半尺寸独立解。
+///
+/// 【颜色损失(CLL,MS-RDPEGDI 3.1.9.1.4)】
+///   CLL = 1~7 时编码端把色度右移了 (CLL-1) 位,解码要先左移回来,
+///   再按 8bit 有符号数取(Co/Cg 是 9bit 的 -255..255,不是无符号 0..255)。
 ///
 /// 【RDP 6.0 RLE Segment(MS-RDPEGDI 2.2.2.5.1.2)】
 ///   controlByte (1 字节):bit0-3 = nRunLength,bit4-7 = cRawBytes
@@ -105,13 +114,13 @@ public static class RdpPlanarDecoder
             return false;
         }
 
-        if (cs)
-        {
-            LastStop = "暂不支持色度二次采样(AYCoCg + CS)";
-            return false;
-        }
-
         var planeSize = width * height;
+
+        // CS=1 时 Co/Cg 是半尺寸:宽高各自向上取整,奇数边缘那一格对应 2x1 / 1x2 / 1x1。
+        var chromaWidth = cs ? (width + 1) / 2 : width;
+        var chromaHeight = cs ? (height + 1) / 2 : height;
+        var chromaSize = chromaWidth * chromaHeight;
+
         var planes = RentPlanes(planeSize);
 
         try
@@ -136,20 +145,21 @@ public static class RdpPlanarDecoder
 
                 pos += usedR;
 
-                if (!TryDecodePlane(src, pos, width, height, planes[1], out var usedG))
+                // 色度平面有自己的尺寸:CS 时按半尺寸解,不能拿全尺寸去读。
+                if (!TryDecodePlane(src, pos, chromaWidth, chromaHeight, planes[1], out var usedG))
                     return false;
 
                 pos += usedG;
 
-                if (!TryDecodePlane(src, pos, width, height, planes[2], out var usedB))
+                if (!TryDecodePlane(src, pos, chromaWidth, chromaHeight, planes[2], out var usedB))
                     return false;
 
                 pos += usedB;
             }
             else
             {
-                // 原始平面:整段字节,顺序同样是 Alpha(可选)、R、G、B。
-                var need = hasAlpha ? planeSize * 4 : planeSize * 3;
+                // 原始平面:整段字节,顺序同样是 Alpha(可选)、Y/R、Co/G、Cg/B。
+                var need = (hasAlpha ? planeSize : 0) + planeSize + chromaSize * 2;
                 if (src.Length - pos < need)
                 {
                     LastStop = $"原始平面数据不足:需要 {need} 字节,实际 {src.Length - pos}";
@@ -168,18 +178,20 @@ public static class RdpPlanarDecoder
 
                 src.Slice(pos, planeSize).CopyTo(planes[0]);
                 pos += planeSize;
-                src.Slice(pos, planeSize).CopyTo(planes[1]);
-                pos += planeSize;
-                src.Slice(pos, planeSize).CopyTo(planes[2]);
-                pos += planeSize;
+                src.Slice(pos, chromaSize).CopyTo(planes[1]);
+                pos += chromaSize;
+                src.Slice(pos, chromaSize).CopyTo(planes[2]);
+                pos += chromaSize;
 
-                // RLE==0 时末尾还有 1 字节 Pad。
-                pos += 1;
+                // RLE==0 时末尾还有 1 字节 Pad。有的发送方不带这一字节,
+                // 有就跳过,没有不算错。
+                if (pos < src.Length)
+                    pos += 1;
             }
 
             LastBytesConsumed = pos;
             LastPlanes = planes;
-            @out = Combine(planes[0], planes[1], planes[2], planes[3], width, height, cll != 0);
+            @out = Combine(planes[0], planes[1], planes[2], planes[3], width, height, cll, chromaWidth, cs);
             return true;
         }
         catch (Exception ex)
@@ -318,9 +330,16 @@ public static class RdpPlanarDecoder
         return true;
     }
 
-    private static byte[] Combine(byte[] r, byte[] g, byte[] b, byte[] a, int width, int height, bool yCoCg)
+    private static byte[] Combine(
+        byte[] r, byte[] g, byte[] b, byte[] a,
+        int width, int height, int cll, int chromaWidth, bool chromaSubsampling)
     {
         var count = width * height;
+        var yCoCg = cll != 0;
+
+        // 编码端按 CLL 把色度右移了 (CLL-1) 位,解码得左移回来;
+        // 移位后超出 8bit 的高位是色度的符号位,要当 sbyte 取。
+        var shift = cll > 0 ? cll - 1 : 0;
 
         // 输出缓冲同样复用:这是每块里最大的一笔分配(4 字节/像素),
         // 也是 GC 最容易停一下的地方。
@@ -331,37 +350,48 @@ public static class RdpPlanarDecoder
             _combined = result;
         }
 
-        for (var i = 0; i < count; i++)
+        for (var y = 0; y < height; y++)
         {
-            byte br, bg, bb;
+            var row = y * width;
+            var chromaRow = chromaSubsampling ? (y >> 1) * chromaWidth : row;
 
-            if (yCoCg)
+            for (var x = 0; x < width; x++)
             {
-                // AYCoCg → RGB:R = Y + Co - Cg,G = Y + Cg,B = Y - Co - Cg
-                var y = r[i];
-                var co = g[i];
-                var cg = b[i];
-                br = (byte)Clamp(y + co - cg);
-                bg = (byte)Clamp(y + cg);
-                bb = (byte)Clamp(y - co - cg);
-            }
-            else
-            {
-                br = r[i];
-                bg = g[i];
-                bb = b[i];
-            }
+                var i = row + x;
+                byte br, bg, bb;
 
-            result[i * 4] = bb;
-            result[i * 4 + 1] = bg;
-            result[i * 4 + 2] = br;
+                if (yCoCg)
+                {
+                    // AYCoCg → RGB:R = Y + Co - Cg,G = Y + Cg,B = Y - Co - Cg
+                    // CS 时色度按最近邻 2x2 展开:第 (x,y) 个像素取半尺寸平面上 (x/2,y/2) 那一格。
+                    var ci = chromaSubsampling ? chromaRow + (x >> 1) : i;
+                    var yv = r[i];
+                    var co = (sbyte)(byte)(g[ci] << shift);
+                    var cg = (sbyte)(byte)(b[ci] << shift);
+                    var t = yv - cg;
+                    br = (byte)Clamp(t + co);
+                    bg = (byte)Clamp(yv + cg);
+                    bb = (byte)Clamp(t - co);
+                }
+                else
+                {
+                    br = r[i];
+                    bg = g[i];
+                    bb = b[i];
+                }
 
-            // alpha 平面直接忽略,一律当不透明。
-            //
-            // RDP 的屏幕像素本来就没有透明度语义,FreeRDP 也是用 BGRX(无 alpha)格式
-            // 落地,直接丢掉 alpha 平面。实测 .59 上的服务端给的 alpha 平面全是 0,
-            // 如果照搬就会把整屏画成全透明(看起来就是一片白)。
-            result[i * 4 + 3] = 0xFF;
+                var o = i * 4;
+                result[o] = bb;
+                result[o + 1] = bg;
+                result[o + 2] = br;
+
+                // alpha 平面直接忽略,一律当不透明。
+                //
+                // RDP 的屏幕像素本来就没有透明度语义,FreeRDP 也是用 BGRX(无 alpha)格式
+                // 落地,直接丢掉 alpha 平面。实测 .59 上的服务端给的 alpha 平面全是 0,
+                // 如果照搬就会把整屏画成全透明(看起来就是一片白)。
+                result[o + 3] = 0xFF;
+            }
         }
 
         return result;
