@@ -73,9 +73,14 @@ TalosDesk/
     RdpSharePdus.cs      Confirm Active 之后的三件套(Synchronize / Control / Font List)
     RdpClientInfo.cs     Client Info PDU:把凭据交给服务端
     RdpCredSsp.cs        CredSSP(NLA)客户端
+    RdpCredentials.cs    登录名拆分:DOMAIN\user 拆域,user@domain 按 UPN
+    RdpKnownHosts.cs     RDP 服务端证书指纹记录(TOFU,%APPDATA%\TalosDesk\rdp_certs.json)
+    RdpCertificateVerifier.cs  证书指纹校验:首次记录、一致放行、变化须人工确认
+    RdpErrorInfo.cs      服务端断开原因(ERRINFO)码到中文
     RdpNtlm.cs           NTLMv2
     RdpFastPath.cs       FastPath 输出/输入封装
-    RdpBitmapUpdate.cs   位图更新解析 + 整屏帧缓冲
+    RdpBitmapUpdate.cs   位图更新解析 + 整屏帧缓冲(含 8bpp 调色板索引贴图)
+    RdpPaletteUpdate.cs  调色板更新(TS_UPDATE_PALETTE)解析:RGB 项转 256 项 BGRA
     RdpGfxWire.cs        GFX 通道信封:拆 RDP_SEGMENTED_DATA、解 RDP8、认命令号
     RdpGfxRenderer.cs    GFX 绘图命令分派:surface/缓存/成帧,输出直接写帧缓冲
     RdpGfxSurface.cs     一块 GFX surface:CA_PROGRESSIVE 的系数基准、脏区、上屏
@@ -93,11 +98,18 @@ TalosDesk/
     RdpGfxProbe.cs       GFX 能力集(默认 8.0 + 10.4 / AVC_THINCLIENT)与命令速读
     RdpInput.cs / RdpKeymap.cs  键鼠事件编码与扫描码换算
     RdpChannelChunker.cs 静态虚拟通道的分块/重组(MS-RDPBCGR 2.2.6.1)
-    RdpDynamicChannel.cs 动态虚拟通道(MS-RDPEDYC)
+    RdpDynamicChannel.cs 动态虚拟通道(MS-RDPEDYC)与显示器布局(MS-RDPEDISP,单/多显示器切分)
+    RdpUdpWire.cs        RDP-UDP(MS-RDPEUDP V1/V2)线格式:大端头、SYN/SYN+ACK、ACK 向量 RLE、数据报拼装
+    RdpUdpConnection.cs  可靠 UDP 字节流:握手、重传、窗口、保活、停顿检测(SslStream 的底层流)
+    RdpTunnel.cs         MS-RDPEMT 隧道 PDU 与客户端隧道(UDP → TLS 指纹比对 → Create Request/Response)
+    RdpMultitransport.cs Multitransport 协商报文与 Soft-Sync 请求/响应字节布局
+    RdpClient.Tunnel.cs  RdpClient 的隧道接线:Multitransport 协商、隧道线程、Soft-Sync 出站切换
     RdpCliprdr.cs        剪贴板通道 cliprdr 报文(MS-RDPECLIP)
     RdpClipFiles.cs      文件剪贴板的 FILEGROUPDESCRIPTORW 与 FILECONTENTS 编解码
     RdpRdpdr.cs          设备重定向通道 rdpdr 报文(MS-RDPEFS)
     RdpRdpdrDrive.cs     rdpdr 只读文件系统后端:IRP→本地盘映射、目录枚举、读文件
+    RdpSerialProtocol.cs 串口重定向协议常量与结构构建(MS-RDPESP:IOCTL 码、COMMPROP、SERIAL_STATUS)
+    RdpRdpdrSerial.cs    rdpdr 串口后端:IRP→本机串口,挂起 READ/WAIT_ON_MASK、事件采样
     RdpAsn1.cs / RdpWire.cs / RdpFrameReader.cs  DER 编解码与报文读写
     RdpTap.cs            诊断:把 TLS 记录按类型/长度成帧打出来
     RdpDiagnostics.cs    诊断开关总闸:cliprdr 报文摆法、CS_NET 通道声明位、FastPath 长度口径

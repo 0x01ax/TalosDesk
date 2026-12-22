@@ -144,6 +144,24 @@ public sealed partial class RdpClient : IRemoteSession
     /// </summary>
     private RdpRdpdrDrive? _rdpdrDrive;
 
+    /// <summary>串口重定向的本地端口名(如 COM3)。为空表示不开串口重定向。</summary>
+    private string? _rdpdrSerialPort;
+
+    /// <summary>串口设备后端:宣告设备清单时建好,之后该设备 id 的 IRP 全交它处理。</summary>
+    private RdpRdpdrSerial? _rdpdrSerial;
+
+    /// <summary>设备选项里的「多显示器」开关:连接时把桌面并排宣告成两台显示器。</summary>
+    private bool _multiMonitorEnabled;
+
+    /// <summary>本次会话是否真的以多显示器建立(服务端声明了扩展客户端数据且已发 CS_MONITOR)。</summary>
+    private bool _multiMonitorActive;
+
+    /// <summary>服务端在显示器布局通道 CAPS 里报的最大显示器数(0 = 还没收到)。</summary>
+    private uint _serverMaxMonitors;
+
+    /// <summary>服务端明说只支持单台显示器、回退单屏的日志只打一次。</summary>
+    private bool _multiMonitorFallbackNoted;
+
     /// <summary>服务端在 SC_NET 里写的分块上限,往服务端发通道数据按它拆。</summary>
     private uint _channelChunkSize = RdpChannelChunker.DefaultChunkSize;
 
@@ -260,6 +278,9 @@ public sealed partial class RdpClient : IRemoteSession
 
     /// <summary>同一种非位图更新(FastPath)只记一次日志,不然每帧刷一屏。</summary>
     private readonly HashSet<int> _notedUpdates = [];
+
+    /// <summary>最近一次调色板更新(256 项 BGRA),8bpp 位图靠它查色;没收过为 null。只在接收线程读写。</summary>
+    private byte[]? _palette;
 
     private ushort _userId;
     private ushort _ioChannel;
@@ -396,13 +417,19 @@ public sealed partial class RdpClient : IRemoteSession
     /// 任何写请求一律回写保护。生产路径保持关,避免默认把本地盘暴露给远端。</param>
     /// <param name="proxy">设备挂的代理设置。为空直连;给了就走 SOCKS5 / HTTP CONNECT / 跳板机,
     /// 和 SSH 系完全同一套连路语义。</param>
+    /// <param name="serialPort">串口重定向的本地端口名(如 COM3)。非空时在设备清单里宣告一台串口设备,
+    /// 并把它的 IRP 落到本机串口;空则不开串口重定向。</param>
+    /// <param name="multiMonitor">是否以多显示器会话连接:把窗格桌面并排拆成两台等宽显示器,
+    /// 经 CS_MONITOR 宣告给服务端。服务端未声明支持扩展客户端数据时自动退回单显示器。</param>
     public static RdpClient Connect(
         string host, int port, string user, string password, Action<string> log,
         string? expectedFingerprint = null, int width = DefaultWidth, int height = DefaultHeight,
         RdpProtocol requestedProtocols = RdpProtocol.Tls | RdpProtocol.Hybrid | RdpProtocol.HybridEx,
         bool driveRedirection = false, ProxyRecord? proxy = null,
         bool driveWritable = false, bool clipboard = true, bool audio = false,
-        bool skipNla = false, int timeoutSeconds = 0, CancellationToken cancellationToken = default)
+        bool skipNla = false, int timeoutSeconds = 0, CancellationToken cancellationToken = default,
+        Func<RdpCertificateVerification, bool>? certificateAcceptor = null, bool udpTransport = false,
+        string? serialPort = null, bool multiMonitor = false)
     {
         RdpConnection? conn = null;
         CancellationTokenRegistration interrupt = default;
@@ -418,9 +445,14 @@ public sealed partial class RdpClient : IRemoteSession
                 // 调用方也可以把它钉成单个 TLS 来强制跳过 NLA(验证纯 TLS 全链时用)。
                 RequestedProtocols = skipNla ? RdpProtocol.Tls : requestedProtocols,
                 ExpectedFingerprint = expectedFingerprint,
+                CertificateAcceptor = certificateAcceptor,
                 TimeoutSeconds = timeoutSeconds > 0 ? timeoutSeconds : 15,
                 Proxy = proxy,
                 CancellationToken = cancellationToken,
+                // 只有显式启用 RDP-UDP 或多显示器时才向服务端要「扩展客户端数据」(RDP_NEG_RSP.flags 的 0x01):
+                // 前者用 CS_MULTITRANSPORT,后者用 CS_MONITOR,两者都是扩展客户端数据块。
+                // 默认连接保持原样,不改变已有链路的协商报文。
+                ExtendedClientData = udpTransport || multiMonitor,
                 Log = log,
             });
             cancellationToken.ThrowIfCancellationRequested();
@@ -438,12 +470,16 @@ public sealed partial class RdpClient : IRemoteSession
                 }
             });
 
+            // 用户名支持 DOMAIN\user;user@domain 按 UPN 原样作用户名(域留空)。
+            var credentials = RdpCredentials.Split(user);
+            var nla = conn.Result.Protocol is RdpProtocol.Hybrid or RdpProtocol.HybridEx;
+
             // 服务端选了 CredSSP/Hybrid:MCS 之前必须先在这条 TLS 隧道上把 NLA 走完,
-            // 否则第一个 MCS 报文就会被服务端直接断掉。本地账户的域传空串。
-            if (conn.Result.Protocol is RdpProtocol.Hybrid or RdpProtocol.HybridEx)
+            // 否则第一个 MCS 报文就会被服务端直接断掉。
+            if (nla)
             {
-                log("RDP 服务端要求 NLA,开始 CredSSP 身份验证");
-                RdpCredSsp.Authenticate(conn, user, "", password, log);
+                log($"RDP 服务端要求 NLA,开始 CredSSP 身份验证(账户 {credentials.Display})");
+                RdpCredSsp.Authenticate(conn, credentials.User, credentials.Domain, password, log);
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
@@ -452,7 +488,10 @@ public sealed partial class RdpClient : IRemoteSession
             client._rdpdrWritable = driveRedirection && driveWritable;
             client._clipboardEnabled = clipboard;
             client._audioEnabled = audio;
-            client.Handshake(user, password);
+            client._udpTransportEnabled = udpTransport;
+            client._rdpdrSerialPort = string.IsNullOrWhiteSpace(serialPort) ? null : serialPort.Trim();
+            client._multiMonitorEnabled = multiMonitor;
+            client.Handshake(credentials, password, nla);
             cancellationToken.ThrowIfCancellationRequested();
 
             // 握手完成:取消注册到此为止,之后关闭会话不再受建连令牌影响。
@@ -478,7 +517,7 @@ public sealed partial class RdpClient : IRemoteSession
 
     // ---- 握手 ----
 
-    private void Handshake(string user, string password)
+    private void Handshake(RdpCredentials credentials, string password, bool nla)
     {
         // 握手阶段是一次次「发一条、等一条」,这里要的是长超时;
         // 等到 500ms 轮询节拍去等 Demand Active,会把正常延迟误判成没数据。
@@ -500,15 +539,46 @@ public sealed partial class RdpClient : IRemoteSession
             };
         }
 
-        var initial = RdpMcs.BuildConnectInitial((ushort)_frame.Width, (ushort)_frame.Height, serverSelectedProtocol: selectedProtocol);
+        // 多显示器:两台并排虚拟显示器(总桌面尺寸与窗格一致)。CS_MONITOR 是扩展客户端数据块,
+        // 只有服务端在 RDP_NEG_RSP 里声明支持(0x01)才能发;否则退回单显示器。
+        IReadOnlyList<RdpMonitor>? monitors = null;
+        if (_multiMonitorEnabled)
+        {
+            if (_conn.Result.ExtendedClientData)
+            {
+                monitors = RdpDynamicChannel.SplitMonitors(_frame.Width, _frame.Height);
+                _multiMonitorActive = true;
+                var totalWidth = monitors[^1].Left + monitors[^1].Width;
+                var totalHeight = monitors[0].Height;
+                if (totalWidth != _frame.Width || totalHeight != _frame.Height)
+                {
+                    _frame = new RdpFramebuffer(totalWidth, totalHeight);
+                    _log($"RDP 多显示器:桌面尺寸对齐到 {totalWidth}x{totalHeight}");
+                }
+                _log($"RDP 多显示器:宣告 {monitors.Count} 台并排显示器" +
+                    $"(每台 {monitors[0].Width}x{monitors[0].Height},虚拟桌面 {totalWidth}x{totalHeight})");
+            }
+            else
+            {
+                _log("RDP 多显示器:服务端没声明支持扩展客户端数据,退回单显示器");
+            }
+        }
+
+        // 只有本次显式启用 RDP-UDP 且服务端回 RDP_NEG_RSP 声明支持扩展客户端数据时才带
+        // CS_MULTITRANSPORT;老服务端看到多出来的未知 GCC 块会直接拒绝连接。
+        var initial = RdpMcs.BuildConnectInitial((ushort)_frame.Width, (ushort)_frame.Height,
+            serverSelectedProtocol: selectedProtocol,
+            multitransport: _udpTransportEnabled && _conn.Result.ExtendedClientData,
+            monitors: monitors);
         _conn.WriteTpkt(initial);
         _log($"发出 MCS Connect Initial({initial.Length + 4} 字节,serverSelectedProtocol=0x{selectedProtocol:X}),等 Connect Response");
-        var info = RdpMcs.ParseConnectResponse(RdpConnection.ReadTpkt(_conn.Stream, _log));
+        var info = RdpMcs.ParseConnectResponse(ReadConnectResponse(nla));
         if (info.Result != 0)
             throw new RdpException($"MCS 连接被服务端拒绝(结果码 {info.Result})");
 
         _ioChannel = info.IoChannelId;
         _channelChunkSize = info.ChannelChunkSize;
+        _serverMultitransport = info.MultitransportFlags;
         BindChannelNames(info);
         _log($"RDP MCS 已建立: {info}");
 
@@ -538,9 +608,9 @@ public sealed partial class RdpClient : IRemoteSession
         }
         _log($"RDP 通道已加入 {targets.Count} 个(含虚拟通道 {string.Join(",", info.VirtualChannels)})");
 
-        var clientInfo = RdpClientInfo.Build("", user, password);
+        var clientInfo = RdpClientInfo.Build(credentials.Domain, credentials.User, password);
         _conn.WriteTpkt(RdpMcs.BuildSendDataRequest(_userId, _ioChannel, clientInfo));
-        _log($"RDP 凭据已发出(用户 {user}),等服务端下发能力协商");
+        _log($"RDP 凭据已发出(用户 {credentials.Display}),等服务端下发能力协商");
 
         // 之后服务端随时可能安静,改成短超时把「没动静」变成可轮询的节拍。
         _conn.Stream.ReadTimeout = 500;
@@ -557,6 +627,29 @@ public sealed partial class RdpClient : IRemoteSession
         // 我们直到 Monitor Ready 才补第一句,前面那轮就没人认领。
         if (!RdpDiagnostics.CliprdrLateCaps)
             SendClipCapabilities(ownIntent: true);
+    }
+
+    /// <summary>
+    /// 读 MCS Connect Response。NLA 走完时服务端可能先发一条收尾 TSRequest(DER,0x30 开头):
+    /// 成功(errorCode=0)就吞掉继续读 TPKT;失败则翻译成明确的 NLA 错误。
+    /// </summary>
+    private byte[] ReadConnectResponse(bool nla)
+    {
+        if (!nla)
+            return RdpConnection.ReadTpkt(_conn.Stream, _log);
+
+        try
+        {
+            return RdpConnection.ReadTpkt(_conn.Stream, _log, stream => RdpCredSsp.HandleServerFinal(stream, _log));
+        }
+        catch (RdpException ex) when (ex.Message.Contains("提前关闭"))
+        {
+            // 这条消息刻意不含「提前关闭」:RemotePane.IsTransient 会把带这个词的错误当偶发故障重连,
+            // 而凭据被拒重试多少次都一样。
+            throw new RdpException(
+                "NLA 身份验证失败:服务端在身份验证后关闭了连接,请检查用户名、密码、域是否正确," +
+                "以及账户是否被锁定、禁用或密码已过期。", ex);
+        }
     }
 
     /// <summary>读帧直到 Demand Active 处理完(此时会话才算建立),顺带把之前来的 PDU 都过一遍。</summary>
@@ -636,6 +729,9 @@ public sealed partial class RdpClient : IRemoteSession
         {
             while (_alive)
             {
+                // 隧道线程只负责收;drdynvc/GFX 状态都在 Pump 线程处理,先喂掉隧道攒下的数据。
+                DrainTunnelInbox();
+
                 RdpFrame? frame;
                 try
                 {
@@ -814,7 +910,9 @@ public sealed partial class RdpClient : IRemoteSession
         if (!_alive || _shareId == 0)
             return;
 
-        var targetWidth = ClampEven(width, MinWidth, MaxWidth);
+        // 多显示器下每台至少 200 宽:两台并排总宽下限 400,否则每台会被服务端夹到 200。
+        var minWidth = _multiMonitorActive ? RdpDynamicChannel.MinMonitorSize * 2 : MinWidth;
+        var targetWidth = ClampEven(width, minWidth, MaxWidth);
         var targetHeight = ClampEven(height, MinHeight, MaxHeight);
         if (targetWidth == _frame.Width && targetHeight == _frame.Height)
             return;
@@ -842,9 +940,25 @@ public sealed partial class RdpClient : IRemoteSession
 
         try
         {
-            var layout = RdpDynamicChannel.BuildMonitorLayout(targetWidth, targetHeight);
+            // 服务端能力集明说只支持单台显示器时,多显示器会话也只能按单屏发布局。
+            var useMulti = _multiMonitorActive && (_serverMaxMonitors == 0 || _serverMaxMonitors >= 2);
+            if (_multiMonitorActive && !useMulti && !_multiMonitorFallbackNoted)
+            {
+                _multiMonitorFallbackNoted = true;
+                _log($"RDP 显示器布局:服务端能力集只支持 {_serverMaxMonitors} 台显示器,后续改尺寸按单显示器发");
+            }
+
+            RdpMonitor[]? monitors = useMulti
+                ? RdpDynamicChannel.SplitMonitors(targetWidth, targetHeight)
+                : null;
+            var layout = monitors is not null
+                ? RdpDynamicChannel.BuildMonitorLayout(monitors)
+                : RdpDynamicChannel.BuildMonitorLayout(targetWidth, targetHeight);
             SendChannelData(drdynvc, RdpDynamicChannel.BuildData(display, layout));
-            _log($"RDP 请求远端桌面改成 {targetWidth}x{targetHeight}" +
+            var size = monitors is not null
+                ? $"多显示器并排 {monitors.Length} 台(每台 {monitors[0].Width}x{monitors[0].Height},虚拟桌面 {targetWidth}x{targetHeight})"
+                : $"{targetWidth}x{targetHeight}";
+            _log($"RDP 请求远端桌面改成 {size}" +
                 $"(布局 PDU {layout.Length} 字节: {Convert.ToHexString(layout.AsSpan(0, Math.Min(16, layout.Length)))})");
         }
         catch (Exception ex)
@@ -1168,6 +1282,34 @@ public sealed partial class RdpClient : IRemoteSession
         _disposed = true;
         _alive = false;
 
+        Thread? tunnelThread;
+        CancellationTokenSource? tunnelAbort;
+        RdpTunnelConnection? tunnel;
+        lock (_tunnelLock)
+        {
+            tunnelThread = _tunnelThread;
+            tunnelAbort = _tunnelAbort;
+            tunnel = _tunnel;
+        }
+
+        try
+        {
+            tunnelAbort?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 隧道线程收尾时已经把这个 CTS 释放了
+        }
+
+        try
+        {
+            tunnel?.Dispose();
+        }
+        catch
+        {
+            // 关隧道只是为了让隧道读线程尽快醒来
+        }
+
         Thread? input;
         lock (_inputLock)
         {
@@ -1188,6 +1330,9 @@ public sealed partial class RdpClient : IRemoteSession
         if (_loop is { IsAlive: true } && _loop != Thread.CurrentThread)
             _loop.Join(500);
 
+        if (tunnelThread is { IsAlive: true } && tunnelThread != Thread.CurrentThread)
+            tunnelThread.Join(500);
+
         if (input is { IsAlive: true } && input != Thread.CurrentThread)
             input.Join(500);
 
@@ -1207,6 +1352,17 @@ public sealed partial class RdpClient : IRemoteSession
             // 释放文件句柄失败不影响关闭流程
         }
         _rdpdrDrive = null;
+
+        // 接收线程停了再关串口后端:它会取消并等挂起的 READ/WAIT_ON_MASK 结束再端口。
+        try
+        {
+            _rdpdrSerial?.Dispose();
+        }
+        catch
+        {
+            // 关闭串口失败不影响关闭流程
+        }
+        _rdpdrSerial = null;
 
         // 接收线程停了再关声音播放流,免得两边同时动后端。
         try

@@ -17,19 +17,55 @@
   · rdpdr(设备重定向):走完门票握手后宣告本地固定盘,IRP 落地由 RdpRdpdrDrive 转发到本机磁盘;
     默认只读(任何 WRITE/SET 一律回 STATUS_MEDIA_WRITE_PROTECTED),设备对话框里开了可写才允许写;
     设备宣告默认关闭,以免默认把本地盘暴露给远端。
+  · rdpdr 串口重定向(MS-RDPESP):设备对话框填端口名(如 COM3)即随磁盘一起宣告一台串口设备,
+    启用时能力应答的 extraFlags1 置 ENABLE_ASYNCIO;CREATE/CLOSE/READ/WRITE/DEVICE_CONTROL
+    全接到本机串口。READ 按 SERIAL_TIMEOUTS 挂起等数据(超时回 STATUS_TIMEOUT,取消回
+    STATUS_CANCELLED),WAIT_ON_MASK 轮询 RXCHAR/CTS/DSR/RLSD/BREAK 变化,SET_WAIT_MASK 停掉
+    挂起的等待;CLOSE 先取消并等挂起请求再关口。尚未真机复验。
   · rdpsnd(声音重定向,MS-RDPEA):按服务端格式表筛出本端能播的 16bit PCM(1-2 声道,8k~96kHz)
     回给服务端;支持 TRAINING 回显、WAVE_INFO+续片(前 4 字节替换占位)、WAVE2,播完回两条
     WAVECONFIRM(第二条带耗时与延迟推进的时间戳,按 65535 取模),积压超限只丢不播但照常确认。
     Windows 走 winmm waveOut,Linux 走 paplay(优先)或 aplay。默认关闭,在设备对话框里开。
   · 连接取消:建连阶段(DNS/TCP、代理握手、X.224、TLS、CredSSP、MCS)支持 CancellationToken,
     窗格销毁/重连会取消在建任务;诊断落盘(TALOSDESK_RDP_DUMP)失败只记日志,不影响会话。
+  · 服务端证书:首次连接按 TOFU 记录 SHA-256 指纹到 `%APPDATA%\TalosDesk\rdp_certs.json`
+    (与 SSH 的 known_hosts 分开存);之后一致放行,指纹变化时弹确认框,人工核对确认后才替换记录,
+    拒绝或无法确认即断开;显式指定 expectedFingerprint 时严格比对且不落本地记录。
+  · 域账户:登录名支持 `DOMAIN\user`(拆出域写进 CredSSP 与 Client Info)与 `user@domain`
+    (按 UPN 原样作用户名、域留空);本地账户域为空。
+  · 凭据错误识别:CredSSP 收尾 TSRequest 的 errorCode 与 NTSTATUS / SEC_E 翻成中文原因
+    (密码错误、账户锁定、禁用、密码过期、要求先改密等);服务端验证后直接断开时给
+    「NLA 身份验证失败」提示,不再只报笼统的「提前关闭」。
+  · 断开原因:慢路径 Set Error Info(0x2F)按 ERRINFO 码翻译成中文原因,Shutdown Request
+    报「服务端正在关机或重启」,不再只记日志。
   · FastPath 更新支持分片(FIRST/NEXT/LAST)重组与压缩更新丢弃保护;键盘补齐大写字母 keysym、
     小键盘数字/导航键与 KP_Enter;SendText 覆盖控制字符。
-  测试:RdpClient 已按职责拆成 partial(core / Graphics / Channels / Clipboard / Rdpdr),
+  · 调色板更新(TS_UPDATE_PALETTE,慢路径与 FastPath Palette 载荷相同)解成 256 项 BGRA;
+    8bpp 索引位图(未压缩与交错 RLE)按当前调色板查色贴图。当前会话仍按 32bpp 协商,
+    正常不会收到 8bpp 位图。尚未真机复验。
+  · RDP-UDP 传输(MS-RDPEMT + MS-RDPEUDP 版本 1/2):握手协商 CS/SC_MULTITRANSPORT(能力位 0x201),
+    在可靠的 UDP(仅 UDPFECR,V1/V2)上跑 TLS 并按主连接证书指纹校验,走 Create Request/Response;
+    收到 Soft-Sync Request 后把 drdynvc 出站切到隧道(仅服务端也声明 0x200 时回 S_OK、数据改走
+    Tunnel Data;未声明则维持 TCP)。默认关闭,需在设备对话框勾「RDP-UDP 传输」或显式调用
+    RdpClient.Connect(..., udpTransport: true);只在主连接为 TLS 直连(无代理/跳板机)、服务端声明
+    UDPFECR 且回扩展客户端数据时启用;不满足条件或隧道建不起来回 E_ABORT 继续走 TCP,隧道就绪后
+    再断则结束会话。尚未在真机服务端复验。
+  · 多显示器扩展(MS-RDPBCGR CS_MONITOR + MS-RDPEDISP):设备对话框勾「多显示器」后,连接时
+    把窗格桌面并排拆成两台等宽虚拟显示器(每台宽高夹成 200..8192 的偶数,总桌面仍与窗格一致),
+    仅当服务端在 RDP_NEG_RSP 声明支持扩展客户端数据(0x01)时才随 GCC userData 发 CS_MONITOR
+    (key 0xC005),否则记日志回退单显示器;改尺寸时发多屏显示器布局 PDU,若服务端 CAPS 明确
+    只支持 maxNumMonitors<2 则后续退回单屏布局并记一次日志。尚未真机复验。
+  测试:RdpClient 已按职责拆成 partial(core / Graphics / Channels / Clipboard / Rdpdr / Tunnel),
   新增 RdpRdpsndTests、RdpFastPathTests、RdpKeymapTests、RdpConnectionCancelTests(rdpsnd 应答逐字节校验、
-  FastPath 分片重组与压缩丢弃、键盘扫描码与扩展位、建连取消)。全量单测 2179 通过 / 17 跳过 / 0 失败(共 2196 项),
-  跳过的 17 项是实机与外网用例,需要真机环境才跑。
-  设备对话框的 RDP 会话选项:剪贴板、盘符映射、盘符可写、声音重定向、跳过 NLA、连接超时(秒)。
+  FastPath 分片重组与压缩丢弃、键盘扫描码与扩展位、建连取消),以及 RdpCredentialsTests、
+  RdpCertificateVerifierTests、RdpErrorInfoTests、RdpUdpTests(用户名拆分、证书 TOFU、Set Error Info /
+  Shutdown / CredSSP 错误翻译;UDP 头 / SYN / ACK 向量 / 隧道 PDU / Multitransport 与 CS/SC_MULTITRANSPORT
+  逐字节),以及 RdpSerialRedirTests(COMMPROP/SERIAL_STATUS/串口 IOCTL 逐字节,CREATE、READ 超时与取消、
+  WAIT_ON_MASK、CLOSE 五零字节与 ENABLE_ASYNCIO 位),以及 RdpMultiMonitorTests(双屏切分、
+  单/多屏 MS-RDPEDISP 布局逐字节、CS_MONITOR 闭区间坐标与 GCC 块摆放),以及 RdpPaletteUpdateTests
+  (调色板更新 RGB→BGRA 与异常载荷、8bpp 未压缩/交错 RLE 按调色板贴图)。全量单测 2300 通过 /
+  17 跳过 / 0 失败(共 2317 项),跳过的 17 项是实机与外网用例,需要真机环境才跑。
+  设备对话框的 RDP 会话选项:剪贴板、盘符映射、盘符可写、声音重定向、跳过 NLA、RDP-UDP 传输、串口重定向、多显示器、连接超时(秒)。
 - SFTP:改权限、远端文本编辑还没做
 - 监控:只能采 SSH 设备且需要已存口令;RDP / VNC / 串口没有采集项,如实写「采不到」
 - 密钥:只登记路径与指纹,不能「先试一下这把钥匙能不能登录这台」
@@ -41,9 +77,21 @@
 ## 协议层明确不支持
 
 - RDP 的 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响)
-- RDP 位图的色度二次采样(AYCoCg + CS)与部分 FastPath 更新类型(调色板)
-- RDP 巨型协议项未做:打印机、智能卡、USB、串口、摄像头重定向;RC4 标准安全层;
-  RD Gateway;UDP 传输(RDP-UDP);RemoteApp(RAIL);多显示器扩展
+- RDP CredSSP 仅为裸 NTLMv2:不支持 Kerberos、完整 SPNEGO MIC 与智能卡
+- RDP FastPath 压缩更新只丢弃不解压(能力协商 compressionTypes=0;服务端若无视仍发压缩更新,
+  丢弃并限频记日志,画面不误解码)
+- RDP 位图的色度二次采样(AYCoCg + CS);FastPath Orders(0x0)更新只记日志不渲染
+- RDP 巨型协议项未做:打印机、智能卡、USB、摄像头重定向;RC4 标准安全层;
+  RD Gateway;RemoteApp(RAIL)
+- RDP-UDP 传输只实现可靠 UDP(MS-RDPEUDP 版本 1/2 的 UDPFECR),没有尽力而为 UDPFECL
+  与版本 3;经代理/跳板机不启用;尚未真机复验
+- 串口重定向只支持单台串口(端口名手填,没有端口枚举);不支持 DTR/DSR、DCD 握手与 ERROR_ABORT /
+  BREAK_CHAR / XOFF_CONTINUE(回 STATUS_NOT_SUPPORTED);串口队列固定上限 4096;尚未真机复验
+- 多显示器扩展只做逻辑并排切分:固定宣告两台显示器,窗格内 1:1 显示整幅虚拟桌面,不能把每台
+  显示器拖到独立窗口或对应到本机物理屏;不逐屏声明不同 DPI/方向;服务端不声明扩展客户端数据时
+  不启用;尚未真机复验
+- 8bpp 位图只按最近一次调色板更新查色,不做调色板缓存;调色板缺项时按黑贴图;当前会话按 32bpp
+  协商,正常不会走这条路径,尚未真机复验
 - rdpsnd 只播未压缩 16bit PCM(1-2 声道),ADPCM/GSM/AAC 等编码协商阶段即筛掉;
   不做远端音量/音质控制(SETVOLUME/SETPITCH 读掉忽略),不加密、不走 UDP
 
@@ -91,7 +139,9 @@ Linux 平台能力与边界(与 Windows 实现路径不同,限制如实列明):
   不提供 `ssh` / `telnet` 等内建 shell 函数;提权助手只用于上述网络写操作的一次性提权
 - RDP 声音重定向:后端把 PCM 喂给 `paplay`(PulseAudio/PipeWire)或回退 `aplay`(ALSA)子进程播放;
   两者都没装时后端不可用,能力协商照常但不宣告声音、入站声音报文静默丢弃。
-  该后端与其余 RDP 会话一样未在 Linux 真机上逐个复验
+  1.1.84 已在 Ubuntu 24.04 真机(无 paplay、有 aplay)上复验播放链路:连 Windows Server 的 RDP
+  会话里远端播放 WAV 时 rdpsnd 通道启用,服务端 26 种格式筛成本端 1 种(44100Hz/2ch/16bit)
+  并开始播放;靶机无声卡,实际出声未验证(aplay 打不开声卡时静默失败,不影响会话)
 - 托盘图标依赖桌面环境的 StatusNotifier 宿主,没有时仅记日志降级,不影响主窗口启动
 - Linux 下不跑 xUnit(测试工程仍为 Windows 目标);未做 deb / rpm / AppImage 与签名
 - 发布包的 runtimeconfig 关闭了 .NET 10 的 W^X(`System.Runtime.EnableWriteXorExecute=false`):
@@ -108,5 +158,9 @@ Linux 平台能力与边界(与 Windows 实现路径不同,限制如实列明):
   连本机 sshd(127.0.0.1:22,test 用户,密码认证,curve25519-sha256 / rsa-sha2-512,
   aes128-ctr + zlib 压缩),终端命令输入与输出回显、提示符正常;SFTP 自动探测并挂载底部
   文件面板(SFTP 版本 3,扩展 11),上传与下载各 1 个文件且远端 / 本机落盘内容逐字节一致
-  (状态栏回显「已上传 / 已下载」)。其余协议会话(Telnet / 串口 / VNC / RDP 等)未在 Linux
+  (状态栏回显「已上传 / 已下载」)。1.1.84 在同机复验了 RDP 会话:连一台 Windows Server
+  (3389,NLA 裸 NTLMv2),首次连接记录 TLS 证书 SHA-256 指纹到 `~/.config/TalosDesk/rdp_certs.json`,
+  二次连接指纹一致静默放行;系统无 FFmpeg 运行库时自动不宣告 AVC,走 GFX ClearCodec 渲染出
+  1280x800 首帧,鼠标双击与键盘输入均在远端生效,rdpdr / cliprdr 通道就绪;声音重定向在远端
+  播放 WAV 时触发并通过格式协商(见上节)。其余协议会话(Telnet / 串口 / VNC)未在 Linux
   真机逐个复验

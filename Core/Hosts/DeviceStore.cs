@@ -194,6 +194,21 @@ public sealed class DeviceRecord
     /// <summary>跳过 NLA,强制走纯 TLS 协商(老服务端/没有 CredSSP 的场景)。</summary>
     public bool RdpSkipNla { get; set; }
 
+    /// <summary>
+    /// RDP-UDP 传输(MS-RDPEMT):允许服务端把 drdynvc 切到基于 UDP 的可靠隧道。
+    /// 默认关;只对支持 multitransport 且直连(非代理、主连接是 TLS)的服务端生效。
+    /// </summary>
+    public bool RdpUdpTransport { get; set; }
+
+    /// <summary>
+    /// 多显示器扩展:把会话桌面并排拆成两台虚拟显示器,经 CS_MONITOR 宣告给服务端。
+    /// 默认关;服务端声明支持扩展客户端数据时才生效,否则退回单显示器。
+    /// </summary>
+    public bool RdpMultiMonitor { get; set; }
+
+    /// <summary>串口重定向的本地端口名(如 COM3)。空 = 不开串口重定向。</summary>
+    public string RdpSerialPort { get; set; } = "";
+
     /// <summary>建连超时(秒),1-300。</summary>
     public int RdpTimeoutSeconds { get; set; } = 15;
 

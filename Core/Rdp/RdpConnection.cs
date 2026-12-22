@@ -21,8 +21,11 @@ public sealed class RdpConnectOptions
     /// <summary>我们能接受的安全层。服务端会在其中挑一个。</summary>
     public RdpProtocol RequestedProtocols { get; init; } = RdpProtocol.Tls | RdpProtocol.Hybrid | RdpProtocol.HybridEx;
 
-    /// <summary>上次记住的服务端证书 SHA-256(大写十六进制)。留空表示首次连接,只记录不拦。</summary>
+    /// <summary>上次记住的服务端证书 SHA-256(大写十六进制)。留空表示走 TOFU(首次记录,变化时询问)。</summary>
     public string? ExpectedFingerprint { get; init; }
+
+    /// <summary>服务端证书指纹变化时的人工确认入口(界面层提供);为空或返回 false 则拒绝连接。</summary>
+    public Func<RdpCertificateVerification, bool>? CertificateAcceptor { get; init; }
 
     public int TimeoutSeconds { get; init; } = 10;
 
@@ -41,6 +44,9 @@ public sealed class RdpConnectOptions
     /// 建连完成后的会话读写不再受它影响。
     /// </summary>
     public CancellationToken CancellationToken { get; init; }
+
+    /// <summary>是否在 X.224 协商里请求扩展客户端数据(0x01);RDP-UDP 需要它来带 CS_MULTITRANSPORT。</summary>
+    public bool ExtendedClientData { get; init; }
 
     public Action<string>? Log { get; init; }
 }
@@ -67,6 +73,12 @@ public sealed class RdpConnection : IDisposable
 
     /// <summary>连接时用的主机名或地址。CredSSP 要拿它拼 TERMSRV/... 服务名。</summary>
     public string Host { get; private set; } = "";
+
+    /// <summary>连接用的端口。RDP-UDP 隧道连同一地址的同一端口(UDP)。</summary>
+    public int Port { get; private set; }
+
+    /// <summary>是否经代理/跳板机建连;UDP 到不了服务端,隧道协商据此拒绝。</summary>
+    public bool UsesProxy { get; private set; }
 
     public SslStream? Tls { get; }
 
@@ -118,7 +130,7 @@ public sealed class RdpConnection : IDisposable
                 net.WriteTimeout = options.TimeoutSeconds * 1000;
             }
 
-            var request = RdpNegotiation.BuildConnectionRequest(options.RequestedProtocols);
+            var request = RdpNegotiation.BuildConnectionRequest(options.RequestedProtocols, options.ExtendedClientData);
             stream.Write(request, 0, request.Length);
             token.ThrowIfCancellationRequested();
             log($"发出 X.224 连接请求({request.Length} 字节),请求协议 0x{(int)options.RequestedProtocols:X}");
@@ -149,20 +161,24 @@ public sealed class RdpConnection : IDisposable
             var (tls, certificate, fingerprint) = StartTls(stream, options.Host, log);
             token.ThrowIfCancellationRequested();
 
-            // 和 SSH 的主机密钥一样:记了指纹就要求一致,没记就只报不拦。
-            if (!string.IsNullOrEmpty(options.ExpectedFingerprint) &&
-                !string.Equals(options.ExpectedFingerprint, fingerprint, StringComparison.OrdinalIgnoreCase))
+            // 和 SSH 的主机密钥一样做 TOFU:首次记录,之后一致放行,变化时人工确认。
+            try
+            {
+                RdpCertificateVerifier.Verify(options.Host, options.Port, fingerprint, certificate.Subject,
+                    options.ExpectedFingerprint, options.CertificateAcceptor, log);
+            }
+            catch
             {
                 tls.Dispose();
-                throw new RdpException(
-                    $"服务端证书和上次不一样(当前 {fingerprint},记录中 {options.ExpectedFingerprint})。\n" +
-                    "如果确实换过证书,把记录里的指纹改掉再连。");
+                throw;
             }
 
             interrupt.Dispose();
             return new RdpConnection(link, tls, tls, result)
             {
                 Host = options.Host,
+                Port = options.Port,
+                UsesProxy = options.Proxy is not null,
                 CertificateSha256 = fingerprint,
                 ServerCertificate = certificate,
             };
@@ -255,8 +271,12 @@ public sealed class RdpConnection : IDisposable
         return (tls, certificate, fingerprint);
     }
 
-    /// <summary>按 TPKT 读一整包(头是 03 00 + 大端长度)。log 给了就把跳过的 MF_RR 报一声。</summary>
-    public static byte[] ReadTpkt(Stream stream, Action<string>? log = null)
+    /// <summary>
+    /// 按 TPKT 读一整包(头是 03 00 + 大端长度)。log 给了就把跳过的 MF_RR 报一声。
+    /// onNonTpkt 用于接住上一阶段(如 NLA 收尾)没被读走的报文:它拿到的是「已读出的 4 字节 +
+    /// 底层流」拼成的流;返回 null 表示这段已消化、继续读下一包 TPKT,返回异常则抛出。
+    /// </summary>
+    public static byte[] ReadTpkt(Stream stream, Action<string>? log = null, Func<Stream, Exception?>? onNonTpkt = null)
     {
         while (true)
         {
@@ -273,6 +293,26 @@ public sealed class RdpConnection : IDisposable
 
             if (header[0] != 0x03)
             {
+                if (onNonTpkt is not null)
+                {
+                    Exception? failure;
+                    using (var prefixed = new PrefixedStream(stream, header))
+                    {
+                        try
+                        {
+                            failure = onNonTpkt(prefixed);
+                        }
+                        catch (Exception ex)
+                        {
+                            failure = ex;
+                        }
+                    }
+
+                    if (failure is not null)
+                        throw failure;
+                    continue;
+                }
+
                 // 对端在这里发过来的多半不是 TPKT,而是上一阶段没被接走的字节。
                 // 只报一个版本号看不出名堂,顺手再读一截原文贴进异常里。
                 var extra = "";
@@ -326,6 +366,60 @@ public sealed class RdpConnection : IDisposable
     {
         Stream.Write(payload);
         Stream.Flush();
+    }
+
+    /// <summary>已读出的前缀字节 + 底层流,供 onNonTpkt 回调从报文的第一个字节开始重新解析。</summary>
+    private sealed class PrefixedStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly byte[] _prefix;
+        private int _position;
+
+        public PrefixedStream(Stream inner, byte[] prefix)
+        {
+            _inner = inner;
+            _prefix = prefix;
+        }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (count <= 0)
+                return 0;
+
+            if (_position < _prefix.Length)
+            {
+                var take = Math.Min(count, _prefix.Length - _position);
+                Array.Copy(_prefix, _position, buffer, offset, take);
+                _position += take;
+                return take;
+            }
+
+            return _inner.Read(buffer, offset, count);
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private static byte[] ReadExactly(Stream stream, int count)

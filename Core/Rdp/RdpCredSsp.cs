@@ -1007,6 +1007,17 @@ public static class RdpCredSsp
             throw new RdpException($"CredSSP: 服务端回的报文不是 SEQUENCE(tag 0x{tag:X2})");
 
         wire?.Invoke($"TSRequest 收到 {Convert.ToHexString(Der.Tagged(tag, body))}");
+        return ParseTsRequest(tag, body);
+    }
+
+    /// <summary>
+    /// 解析一条 TSRequest(SEQUENCE)。NLA 收尾时服务端回的就是这个:errorCode 为 0 表示身份验证通过,
+    /// 非 0 是 NTSTATUS。
+    /// </summary>
+    internal static TsRequest ParseTsRequest(byte tag, byte[] body)
+    {
+        if (tag != 0x30)
+            throw new RdpException($"CredSSP: 服务端回的报文不是 SEQUENCE(tag 0x{tag:X2})");
 
         var reader = new DerReader(body);
         var version = 0;
@@ -1052,6 +1063,26 @@ public static class RdpCredSsp
             ErrorCode = errorCode,
             ClientNonce = clientNonce,
         };
+    }
+
+    /// <summary>
+    /// 接住 NLA 之后服务端发来的收尾 TSRequest(不是 TPKT,开头是 DER 的 0x30)。
+    /// errorCode 为 0:身份验证通过,吞掉后继续读 MCS 的 TPKT 回应(返回 null);
+    /// 非 0:翻译成明确的中文错误抛出。
+    /// </summary>
+    internal static Exception? HandleServerFinal(Stream stream, Action<string> log)
+    {
+        var (tag, body) = ReadDerElement(stream);
+        var request = ParseTsRequest(tag, body);
+        if (request.ErrorCode == 0)
+        {
+            log($"CredSSP: 收到服务端收尾 TSRequest(version {request.Version}, errorCode 0),进入 MCS");
+            return null;
+        }
+
+        var code = (uint)request.ErrorCode;
+        log($"CredSSP: 服务端收尾返回 errorCode 0x{code:X8}({DescribeError(code)})");
+        return new RdpException($"NLA 身份验证失败:{DescribeError(code)}(0x{code:X8})");
     }
 
     /// <summary>negoTokens [1] = SEQUENCE OF SEQUENCE { [0] OCTET STRING },取第一个令牌。</summary>
@@ -1361,17 +1392,42 @@ public static class RdpCredSsp
             return;
 
         var code = (uint)request.ErrorCode;
-        throw new RdpException(code switch
-        {
-            0xC000006D => $"CredSSP({stage}):用户名或密码不对",
-            0xC000006A => $"CredSSP({stage}):密码错误",
-            0xC0000064 => $"CredSSP({stage}):账户不存在",
-            0xC0000072 => $"CredSSP({stage}):账户被禁用",
-            0xC0000224 => $"CredSSP({stage}):要求先修改密码",
-            0xC0000234 => $"CredSSP({stage}):账户已被锁定",
-            0xC0000071 => $"CredSSP({stage}):密码已过期",
-            0xC0000133 => $"CredSSP({stage}):客户端与服务端时钟差太多",
-            _ => $"CredSSP({stage})失败,NTSTATUS 0x{code:X8}",
-        });
+        throw new RdpException($"CredSSP({stage})失败:{DescribeError(code)}(0x{code:X8})");
     }
+
+    /// <summary>
+    /// CredSSP 错误码(NTSTATUS / SEC_E_*)到中文的映射。
+    /// 账户类的几个码是用户在「密码错误 / 被锁 / 密码过期」时真正会看到的,不能只报握手失败。
+    /// </summary>
+    internal static string DescribeError(uint code) => code switch
+    {
+        // NTLM / Winlogon 账户类 NTSTATUS
+        0xC000006D => "用户名或密码错误",
+        0xC000006A => "密码错误",
+        0xC0000064 => "账户不存在",
+        0xC000006E => "账户受限(例如要求修改密码或禁止本时段登录)",
+        0xC000006F => "不在允许登录的时间段",
+        0xC0000070 => "不允许从这台客户端登录",
+        0xC0000071 => "密码已过期",
+        0xC0000072 => "账户已被禁用",
+        0xC000015B => "该账户不允许这种登录方式",
+        0xC0000193 => "账户已过期",
+        0xC0000224 => "要求先修改密码",
+        0xC0000234 => "账户已被锁定",
+        0xC0000133 => "客户端与服务端时钟相差太大",
+        0xC000005E => "找不到可用的域控制器",
+        0xC000018B => "域信任关系失败(检查域名是否正确)",
+        // SSPI 安全包 SEC_E_*
+        0x8009030C => "登录被拒绝(用户名、密码或域不正确)",
+        0x8009030D => "服务端未识别本端凭据",
+        0x8009030E => "没有可用的凭据",
+        0x80090311 => "找不到域控制器/认证中心",
+        0x80090322 => "服务端主体名不匹配(检查连接地址与证书)",
+        0x80090308 => "身份验证令牌无效",
+        0x80090303 => "服务端目标未知",
+        0x80090302 => "服务端不支持该认证方式",
+        0x80090304 => "安全包内部错误",
+        0x80090346 => "通道绑定校验失败(服务端证书与通道不匹配)",
+        _ => $"错误码 0x{code:X8}",
+    };
 }

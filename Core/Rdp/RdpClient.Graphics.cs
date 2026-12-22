@@ -34,6 +34,12 @@ public sealed partial class RdpClient : IRemoteSession
                     continue;
                 }
 
+                if (update.UpdateCode == RdpFastPath.UpdateTypePalette)
+                {
+                    ApplyPalette(update.Data);
+                    continue;
+                }
+
                 if (update.UpdateCode is >= RdpFastPath.UpdateTypePointerHidden
                         and <= RdpFastPath.UpdateTypeLargePointer &&
                     update.UpdateCode != RdpFastPath.UpdateTypeSynchronize)
@@ -63,6 +69,14 @@ public sealed partial class RdpClient : IRemoteSession
         if (TryHandleLicenseStatus(rdp))
             return;
 
+        // Server Initiate Multitransport Request 也走 I/O 通道、不自带会话 PDU 头,
+        // 不先认就会落到下面被当成「无法识别的帧」丢掉。
+        if (RdpMultitransport.TryParseInitiateRequest(rdp, out var multitransportRequest))
+        {
+            HandleMultitransportRequest(multitransportRequest);
+            return;
+        }
+
         if (!RdpSharePdus.TryReadHeader(rdp, out var pduType, out var pduSource, out var pduType2, out var offset))
         {
             // 只报「读不出头部」不够:这条要么是被认错通道号的虚拟通道数据,要么是更麻烦的东西。
@@ -90,10 +104,43 @@ public sealed partial class RdpClient : IRemoteSession
 
         if (pduType == RdpSharePdus.PduTypeData &&
             pduType2 == RdpSharePdus.PduType2Update &&
-            offset + RdpSharePdus.ShareDataHeaderLength < rdp.Length)
+            offset + RdpSharePdus.ShareDataHeaderLength + 2 <= rdp.Length)
         {
-            // 慢路径位图:共享控制头 6 + 共享数据头 12 之后才是 updateType。
-            ApplyBitmap(rdp[(offset + RdpSharePdus.ShareDataHeaderLength)..]);
+            // 慢路径更新:共享控制头 6 + 共享数据头 12 之后是 updateType(2) + 更新体。
+            var updateStart = offset + RdpSharePdus.ShareDataHeaderLength;
+            var updateType = rdp[updateStart] | (rdp[updateStart + 1] << 8);
+            if (updateType == RdpBitmapUpdate.UpdateTypeBitmap)
+                ApplyBitmap(rdp[updateStart..]);
+            else if (updateType == RdpPaletteUpdate.UpdateTypePalette)
+                ApplyPalette(rdp[updateStart..]);
+            else
+                NoteUpdate(updateType, rdp.Length - updateStart);
+            return;
+        }
+
+        if (pduType == RdpSharePdus.PduTypeData && pduType2 == RdpSharePdus.PduType2SetErrorInfo)
+        {
+            if (RdpSharePdus.TryReadErrorInfo(rdp, out var errorInfo))
+            {
+                var reason = $"服务端断开:{RdpErrorInfo.Describe(errorInfo)}(0x{errorInfo:X8})";
+                _log($"RDP 服务端发来 Set Error Info: {reason}");
+                throw new RdpException(reason);
+            }
+
+            _log("RDP 服务端发来 Set Error Info,但载荷不够 4 字节,读不出错误码");
+            return;
+        }
+
+        if (pduType == RdpSharePdus.PduTypeData &&
+            pduType2 is RdpSharePdus.PduType2ShutdownRequest or RdpSharePdus.PduType2ShutdownDenied)
+        {
+            if (pduType2 == RdpSharePdus.PduType2ShutdownRequest)
+            {
+                _log("RDP 服务端发来 Shutdown Request(服务端要关机或重启)");
+                throw new RdpException("服务端正在关机或重启,会话已断开");
+            }
+
+            _log("RDP 服务端发来 Shutdown Denied");
             return;
         }
 
@@ -153,7 +200,7 @@ public sealed partial class RdpClient : IRemoteSession
         {
             try
             {
-                _frame.Apply(rect);
+                _frame.Apply(rect, _palette);
             }
             catch (RdpException ex)
             {
@@ -236,9 +283,32 @@ public sealed partial class RdpClient : IRemoteSession
         _decodeMaxTicks = 0;
     }
 
+    /// <summary>
+    /// 调色板更新(FastPath Palette 与慢路径 updateType=0x0002 载荷布局相同)。
+    /// 当前会话按 32bpp 协商,服务端一般不发 8bpp 位图;收到就记下,
+    /// 之后若有 8bpp 索引位图到达就按它查色。同一种更新只记一次日志。
+    /// </summary>
+    private void ApplyPalette(byte[] data)
+    {
+        byte[] palette;
+        try
+        {
+            palette = RdpPaletteUpdate.Parse(data);
+        }
+        catch (RdpException ex)
+        {
+            _log($"RDP 调色板更新解析失败: {ex.Message}");
+            return;
+        }
+
+        _palette = palette;
+        if (_notedUpdates.Add(RdpFastPath.UpdateTypePalette))
+            _log($"RDP 收到调色板更新({palette.Length / RdpPaletteUpdate.BytesPerEntry} 色)");
+    }
+
     private void NoteUpdate(int updateCode, int size)
     {
-        // 调色板这些先不渲染,但第一次见到要留个记号:排查「为什么没有鼠标」时用得上。
+        // 其它非位图更新先不渲染,但第一次见到要留个记号:排查「为什么没有鼠标」时用得上。
         if (_notedUpdates.Add(updateCode))
             _log($"RDP 收到 {RdpFastPath.DescribeType(updateCode)}({size} 字节),暂不渲染");
     }

@@ -74,7 +74,11 @@ public partial class MainWindow
                 audio: device?.RdpAudio ?? false,
                 skipNla: device?.RdpSkipNla ?? false,
                 timeoutSeconds: device?.RdpTimeoutSeconds ?? 15,
-                cancellationToken: ct);
+                cancellationToken: ct,
+                certificateAcceptor: RdpCertificatePrompt.Confirm,
+                udpTransport: device?.RdpUdpTransport ?? false,
+                serialPort: device?.RdpSerialPort,
+                multiMonitor: device?.RdpMultiMonitor ?? false);
 
             AttachBitmapDump(client);
             return client;

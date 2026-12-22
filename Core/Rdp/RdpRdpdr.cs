@@ -89,6 +89,10 @@ public static class RdpRdpdr
     public const uint StatusDiskFull = 0xC000007F;
     public const uint StatusInvalidParameter = 0xC000000D;
     public const uint StatusObjectPathNotFound = 0xC000003A;
+    public const uint StatusBufferTooSmall = 0xC0000023;
+    public const uint StatusTimeout = 0xC00000B5;
+    public const uint StatusCancelled = 0xC0000120;
+    public const uint StatusIoDeviceError = 0xC0000185;
 
     // ---- MajorFunction(IRP 干什么,MS-RDPEFS 2.2.2.1;取值以 FreeRDP 能互操作的枚举为准)----
     public const uint MjCreate = 0x00000000;
@@ -355,8 +359,10 @@ public static class RdpRdpdr
     /// 两边不一致时 Windows 服务端会直接按它自己的读,读歪了就不再有下文。
     /// extendedPDU 只报"永远置位"那一位 —— 它许的是"本端能收后加报文",
     /// 现在还没实现那些报文的处理,先不许,免得服务端发了我们只能丢。
+    /// extraFlags1 的 ENABLE_ASYNCIO 位只在启用串口重定向时置 1:READ/WAIT_ON_MASK
+    /// 要挂起等数据或事件,没有这一位服务端不会发异步完成。
     /// </summary>
-    public static byte[] BuildCapabilityResponse(General server)
+    public static byte[] BuildCapabilityResponse(General server, bool asyncIo = false)
     {
         // 服务端没带通用能力集时 Version 会是 0,此时按现行版本 2 报,别报出一个对方没预告的版本。
         var version = server.Version == 1 ? 1u : 2u;
@@ -373,7 +379,7 @@ public static class RdpRdpdr
             .UInt32(server.IoCode1)       // ioCode1:镜像,服务端据此决定能发哪种 I/O 请求
             .UInt32(0)                    // ioCode2:预留,必须 0
             .UInt32(0x00000002)           // extendedPDU:只报"总是置位"那一位
-            .UInt32(0)                    // extraFlags1:先不开异步 I/O
+            .UInt32(asyncIo ? 0x00000001u : 0)  // extraFlags1:ENABLE_ASYNCIO(2.2.2.7.2),串口重定向才开
             .UInt32(0);                   // extraFlags2:预留,必须 0
         if (version != 1)
             caps.UInt32(0);               // specialTypeDeviceCap:不预重定向智能卡/串口
@@ -582,6 +588,31 @@ public static class RdpRdpdr
         return true;
     }
 
+    /// <summary>
+    /// DEVICE_CONTROL 的 ExtraInfo:定长 32 字节(OutputBufferLength 4 + InputBufferLength 4 +
+    /// IoControlCode 4 + Padding 20)之后再跟 InputBufferLength 字节的输入数据。
+    /// </summary>
+    public readonly record struct DeviceControlRequest(uint OutputBufferLength, uint InputBufferLength,
+        uint IoControlCode, byte[] Input);
+
+    public static bool TryReadDeviceControl(byte[] extra, out DeviceControlRequest req)
+    {
+        req = default;
+        if (extra.Length < 32)
+            return false;
+        var outputLen = ReadUInt32(extra, 0);
+        var inputLen = ReadUInt32(extra, 4);
+        var ioctl = ReadUInt32(extra, 8);
+        if (inputLen > (uint)(extra.Length - 32))
+            return false;
+
+        var input = new byte[inputLen];
+        if (inputLen > 0)
+            Buffer.BlockCopy(extra, 32, input, 0, (int)inputLen);
+        req = new DeviceControlRequest(outputLen, inputLen, ioctl, input);
+        return true;
+    }
+
     /// <summary>SET_INFORMATION 的 ExtraInfo:定长 32 字节(FsInformationClass 4 + Length 4 + Padding 24)+数据。</summary>
     public readonly record struct SetInformationRequest(uint InformationClass, byte[] Data);
 
@@ -623,9 +654,24 @@ public static class RdpRdpdr
     public static byte[] BuildCloseResponse() =>
         new RdpWriter().UInt32(0).ToArray();
 
+    /// <summary>串口 CLOSE 应答:5 字节填充(照 FreeRDP serial 路径 Stream_Zero 5)。</summary>
+    public static byte[] BuildSerialCloseResponse() => new byte[5];
+
     /// <summary>DEVICE_CONTROL 应答:OutputBufferLength(4)=0,一律按成功回(照 FreeRDP)。</summary>
     public static byte[] BuildDeviceControlResponse() =>
         new RdpWriter().UInt32(0).ToArray();
+
+    /// <summary>
+    /// DEVICE_CONTROL 应答带输出缓冲:OutputBufferLength(4)=payload 长度 + payload。
+    /// 空输出也写 4 字节 0(和 <see cref="BuildDeviceControlResponse()"/> 一致)。
+    /// </summary>
+    public static byte[] BuildDeviceControlResponse(ReadOnlySpan<byte> output)
+    {
+        var w = new RdpWriter().UInt32((uint)output.Length);
+        if (!output.IsEmpty)
+            w.Raw(output);
+        return w.ToArray();
+    }
 
     /// <summary>READ 应答:Length(4)+ 数据本体。数据为空也要写 Length=0。</summary>
     public static byte[] BuildReadResponse(ReadOnlySpan<byte> data)

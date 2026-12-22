@@ -20,6 +20,9 @@ public static class RdpMcs
     private const ushort CsNet = 0xC003;
     private const ushort CsCluster = 0xC004;
 
+    /// <summary>CS_MONITOR 的 GCC 块类型(扩展客户端数据块;只有服务端声明支持扩展客户端数据时才发)。</summary>
+    public const ushort CsMonitor = 0xC005;
+
     /// <summary>动态虚拟通道管理器的通道名。显示器布局(改分辨率)挂在它下面。</summary>
     public const string DrdynvcChannelName = "drdynvc";
 
@@ -66,9 +69,9 @@ public static class RdpMcs
     /// <param name="serverSelectedProtocol">CS_CORE.serverSelectedProtocol 的实际选型值:
     /// 纯 TLS 为 PROTOCOL_SSL=0x01,CredSSP/Hybrid 为 PROTOCOL_HYBRID=0x02,HybridEx 为 0x08。
     /// 必须回写服务端在 X.224 协商里真正选中的那一个,否则 NLA 会话下服务端会在 MCS 交接处直接断开。</param>
-    public static byte[] BuildConnectInitial(ushort width, ushort height, ushort highColorDepth = HighColorDepth32Bpp, uint serverSelectedProtocol = 0x00000001)
+    public static byte[] BuildConnectInitial(ushort width, ushort height, ushort highColorDepth = HighColorDepth32Bpp, uint serverSelectedProtocol = 0x00000001, bool multitransport = false, IReadOnlyList<RdpMonitor>? monitors = null)
     {
-        var userData = BuildGccUserData(width, height, highColorDepth, serverSelectedProtocol);
+        var userData = BuildGccUserData(width, height, highColorDepth, serverSelectedProtocol, multitransport, monitors);
 
         var content = new RdpWriter()
             // callingDomainSelector / calledDomainSelector:两个都是 0x01
@@ -94,7 +97,7 @@ public static class RdpMcs
     }
 
     /// <summary>T.124 GCC ConferenceCreateRequest:object 头 + connectPDU 长 + 固定 12 字节 + userData 值长 + 各 CS 结构。</summary>
-    private static byte[] BuildGccUserData(ushort width, ushort height, ushort highColorDepth, uint serverSelectedProtocol)
+    private static byte[] BuildGccUserData(ushort width, ushort height, ushort highColorDepth, uint serverSelectedProtocol, bool multitransport, IReadOnlyList<RdpMonitor>? monitors)
     {
         var core = BuildClientCoreData(width, height, highColorDepth, serverSelectedProtocol);
         var cluster = BuildClientClusterData();
@@ -107,6 +110,12 @@ public static class RdpMcs
         AppendGccEntry(csEntries, CsCluster, cluster);
         AppendGccEntry(csEntries, CsSecurity, security);
         AppendGccEntry(csEntries, CsNet, network);
+        // CS_MONITOR 是扩展客户端数据块:多显示器会话才带,是否可发由调用方按服务端声明门控。
+        if (monitors is { Count: > 0 })
+            AppendGccEntry(csEntries, CsMonitor, BuildClientMonitorData(monitors));
+        // CS_MULTITRANSPORT 只有在显式启用 RDP-UDP 且服务端协商支持扩展客户端数据时才声明。
+        if (multitransport)
+            AppendGccEntry(csEntries, RdpMultitransport.CsMultitransport, RdpMultitransport.BuildClientCapabilities());
         var cs = csEntries.ToArray();
 
         // 固定 12 字节:T.124 ConferenceCreateRequest 头 + H.221 键 "Duca"。
@@ -181,6 +190,33 @@ public static class RdpMcs
             .Byte(0x02).Byte(0x02).Byte(0xFF).Byte(0xFF)     // maxMCSPDUsize = 65535
             .Int(0x02)                                       // protocolVersion = 2
             .ToArray();
+    }
+
+    /// <summary>
+    /// TS_UD_CS_MONITOR 的载荷:flags(=0) + monitorCount + TS_MONITOR_DEF 数组。
+    /// 每项 20 字节:left/top/right/bottom(右下角含,闭区间) + flags(主显示器 1)。
+    /// </summary>
+    public static byte[] BuildClientMonitorData(IReadOnlyList<RdpMonitor> monitors)
+    {
+        if (monitors.Count == 0 || monitors.Count > RdpDynamicChannel.MaxMonitorCount)
+            throw new ArgumentOutOfRangeException(nameof(monitors), "显示器数量要在 1..16 之间");
+
+        var writer = new RdpWriter()
+            .UInt32(0) // flags:保留,规范要求为 0
+            .UInt32((uint)monitors.Count);
+        foreach (var monitor in monitors)
+        {
+            var width = Math.Clamp(monitor.Width & ~1, RdpDynamicChannel.MinMonitorSize, RdpDynamicChannel.MaxMonitorSize);
+            var height = Math.Clamp(monitor.Height & ~1, RdpDynamicChannel.MinMonitorSize, RdpDynamicChannel.MaxMonitorSize);
+            // right/bottom 是闭区间(包含右下角像素),比 EDISP 的宽高少 1。
+            writer
+                .UInt32((uint)monitor.Left)
+                .UInt32((uint)monitor.Top)
+                .UInt32((uint)(monitor.Left + width - 1))
+                .UInt32((uint)(monitor.Top + height - 1))
+                .UInt32(monitor.Primary ? 1u : 0u);
+        }
+        return writer.ToArray();
     }
 
     /// <summary>Client Core Data(version 0x00080004),按 spec 补全到 serverSelectedProtocol。</summary>
@@ -318,13 +354,15 @@ public static class RdpMcs
     /// <summary>MCS Connect Response 里客户端后续要用到的信息。</summary>
     /// <param name="ChannelChunkSize">SC_NET 的 channelChunkSize:客户端往服务端发通道数据时按它拆片。
     /// 服务端没写(或读不出来)就按规范默认的 1600。</param>
+    /// <param name="MultitransportFlags">SC_MULTITRANSPORT 的能力位;服务端没回就是 0。</param>
     public sealed record McsConnectInfo(
         uint Result, ushort MaxMcspduSize, ushort IoChannelId, ushort[] VirtualChannels,
-        uint ChannelChunkSize = RdpChannelChunker.DefaultChunkSize)
+        uint ChannelChunkSize = RdpChannelChunker.DefaultChunkSize,
+        uint MultitransportFlags = 0)
     {
         public override string ToString() =>
             $"result={Result} maxMCSPDU={MaxMcspduSize} IO通道={IoChannelId} 虚拟通道=[{string.Join(",", VirtualChannels)}] " +
-            $"分块={ChannelChunkSize}";
+            $"分块={ChannelChunkSize} multitransport=0x{MultitransportFlags:X}";
     }
 
     /// <summary>X.224 Data + MCS Erect Domain Request,字节取自 MS-RDPBCGR 2.2.1.5 官方样板。</summary>
@@ -441,6 +479,7 @@ public static class RdpMcs
         ushort ioChannel = 0;
         var chunkSize = RdpChannelChunker.DefaultChunkSize;
         var channels = new List<ushort>();
+        uint multitransportFlags = 0;
         if (i < end && pdu[i] == 0x04)                // userData(GCC)
         {
             i++;
@@ -448,32 +487,45 @@ public static class RdpMcs
             int udEnd = Math.Min(i + udLen, end);
             for (int p = i; p + 7 < udEnd; p++)
             {
-                if (pdu[p] != 0x03 || pdu[p + 1] != 0x0C) continue;   // SC_NET(0x0C03,小端)
-                int entryLen = pdu[p + 2] | (pdu[p + 3] << 8);
-                int data = p + 4;
-                int dataEnd = Math.Min(data + entryLen - 4, udEnd);
-                if (dataEnd - data < 4) continue;
-                ioChannel = (ushort)(pdu[data] | (pdu[data + 1] << 8));
-                int count = pdu[data + 2] | (pdu[data + 3] << 8);
-                for (var c = 0; c < count; c++)
+                if (pdu[p] == 0x03 && pdu[p + 1] == 0x0C)   // SC_NET(0x0C03,小端)
                 {
-                    int off = data + 4 + c * 2;
-                    if (off + 1 >= dataEnd) break;
-                    channels.Add((ushort)(pdu[off] | (pdu[off + 1] << 8)));
+                    int entryLen = pdu[p + 2] | (pdu[p + 3] << 8);
+                    int data = p + 4;
+                    int dataEnd = Math.Min(data + entryLen - 4, udEnd);
+                    if (dataEnd - data < 4) continue;
+                    ioChannel = (ushort)(pdu[data] | (pdu[data + 1] << 8));
+                    int count = pdu[data + 2] | (pdu[data + 3] << 8);
+                    for (var c = 0; c < count; c++)
+                    {
+                        int off = data + 4 + c * 2;
+                        if (off + 1 >= dataEnd) break;
+                        channels.Add((ushort)(pdu[off] | (pdu[off + 1] << 8)));
+                    }
+
+                    // 通道号后面才是 channelChunkSize(4 字节)。个数是奇数时中间多 2 字节 PADDING ——
+                    // 漏掉这 2 字节会把 PADDING 当长度读成一个很小的数,客户端发出去的分片就全是错的尺寸。
+                    var at = data + 4 + count * 2;
+                    if ((count & 1) == 1)
+                        at += 2;
+                    if (at + 3 < dataEnd)
+                        chunkSize = (uint)(pdu[at] | (pdu[at + 1] << 8) | (pdu[at + 2] << 16) | (pdu[at + 3] << 24));
+                    // 不能 break:同一段 GCC 里后面还可能跟着 SC_MULTITRANSPORT。
+                    continue;
                 }
 
-                // 通道号后面才是 channelChunkSize(4 字节)。个数是奇数时中间多 2 字节 PADDING ——
-                // 漏掉这 2 字节会把 PADDING 当长度读成一个很小的数,客户端发出去的分片就全是错的尺寸。
-                var at = data + 4 + count * 2;
-                if ((count & 1) == 1)
-                    at += 2;
-                if (at + 3 < dataEnd)
-                    chunkSize = (uint)(pdu[at] | (pdu[at + 1] << 8) | (pdu[at + 2] << 16) | (pdu[at + 3] << 24));
-                break;
+                if (pdu[p] == 0x08 && pdu[p + 1] == 0x0C)   // SC_MULTITRANSPORT(0x0C08,小端)
+                {
+                    int entryLen = pdu[p + 2] | (pdu[p + 3] << 8);
+                    int data = p + 4;
+                    int dataEnd = Math.Min(data + entryLen - 4, udEnd);
+                    if (dataEnd - data < 4) continue;
+                    multitransportFlags = (uint)(pdu[data] | (pdu[data + 1] << 8) |
+                                                 (pdu[data + 2] << 16) | (pdu[data + 3] << 24));
+                }
             }
         }
 
-        return new McsConnectInfo(result, maxMcspdu, ioChannel, channels.ToArray(), chunkSize);
+        return new McsConnectInfo(result, maxMcspdu, ioChannel, channels.ToArray(), chunkSize, multitransportFlags);
     }
 
     /// <summary>

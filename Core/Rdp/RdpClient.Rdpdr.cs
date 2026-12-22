@@ -70,28 +70,48 @@ public sealed partial class RdpClient : IRemoteSession
 
                 _log($"RDP rdpdr 服务端能力请求已到(能力集 {caps.Count} 条," +
                     $"通用版本 {server.Version},协议 {server.Major}.{server.Minor})—— 本端 id 确认已被收下");
-                SendChannelData(rdpdr, RdpRdpdr.BuildCapabilityResponse(server));
+                SendChannelData(rdpdr, RdpRdpdr.BuildCapabilityResponse(
+                    server, asyncIo: _rdpdrSerialPort is not null));
                 _rdpdrState = RdpdrState.Capable;
 
                 // 门票过了才轮到设备清单。默认关:打开即把本地盘只读暴露给远端,只在探针里显式开。
-                // 宣告同时建好只读后端,之后服务端逐台回 Device Reply(出站铁证)并下发 IRP,交后端应答。
+                // 串口重定向也一样,配置了端口名才宣告;串口的 READ/WAIT_ON_MASK 要挂起等,
+                // 上面能力应答里的 ENABLE_ASYNCIO 位也跟着串口开关走。
+                // 宣告同时建好后端,之后服务端逐台回 Device Reply(出站铁证)并下发 IRP,交后端应答。
+                var devices = new List<RdpRdpdr.Device>();
+                var roots = new Dictionary<uint, string>();
                 if (_rdpdrDriveRedir)
+                    devices.AddRange(EnumerateLocalDrives(out roots));
+
+                uint serialId = 0;
+                if (_rdpdrSerialPort is { } serialPort)
                 {
-                    var drives = EnumerateLocalDrives(out var roots);
-                    if (drives.Count == 0)
-                    {
+                    foreach (var d in devices)
+                        if (d.Id > serialId)
+                            serialId = d.Id;
+                    serialId++;
+                    devices.Add(new RdpRdpdr.Device(RdpRdpdr.DtypSerial, serialId, serialPort,
+                        RdpSerialProtocol.BuildDeviceData(serialPort)));
+                }
+
+                if (devices.Count == 0)
+                {
+                    if (_rdpdrDriveRedir)
                         _log("RDP rdpdr 没找到可宣告的本地磁盘,设备清单跳过");
-                    }
-                    else
-                    {
-                        // 先按"设备 id→本地根"建好只读后端,再宣告 —— 服务端逐台回接收后
-                        // 会立刻下发 CREATE/VOLUME 等 IRP,后端必须在第一条 IRP 到达前就位。
-                        _rdpdrDrive?.Dispose();
-                        _rdpdrDrive = new RdpRdpdrDrive(roots, _rdpdrWritable);
-                        SendChannelData(rdpdr, RdpRdpdr.BuildDeviceListAnnounce(drives));
-                        var names = string.Join(",", System.Linq.Enumerable.Select(drives, d => d.Name));
-                        _log($"RDP rdpdr 本端已宣告设备清单({drives.Count} 台:{names}),只读后端已就位,等服务端逐台应答");
-                    }
+                }
+                else
+                {
+                    // 先按"设备 id→本地根"与串口端口建好后端,再宣告 —— 服务端逐台回接收后
+                    // 会立刻下发 CREATE/VOLUME 等 IRP,后端必须在第一条 IRP 到达前就位。
+                    _rdpdrDrive?.Dispose();
+                    _rdpdrDrive = roots.Count > 0 ? new RdpRdpdrDrive(roots, _rdpdrWritable) : null;
+                    _rdpdrSerial?.Dispose();
+                    _rdpdrSerial = serialId != 0
+                        ? new RdpRdpdrSerial(serialId, _rdpdrSerialPort!, pdu => SendChannelData(rdpdr, pdu), _log)
+                        : null;
+                    SendChannelData(rdpdr, RdpRdpdr.BuildDeviceListAnnounce(devices));
+                    var names = string.Join(",", System.Linq.Enumerable.Select(devices, d => d.Name));
+                    _log($"RDP rdpdr 本端已宣告设备清单({devices.Count} 台:{names}),后端已就位,等服务端逐台应答");
                 }
                 break;
             }
@@ -128,6 +148,11 @@ public sealed partial class RdpClient : IRemoteSession
                     _log($"RDP rdpdr I/O 请求正文不够({msg.Data.Length} 字节),对不上完成 id,不回");
                     break;
                 }
+
+                // 串口设备按设备 id 先分派:它的 READ/WAIT_ON_MASK 会挂起,完成包由后端
+                // 从后台线程经 SendChannelData 写回。
+                if (_rdpdrSerial?.TryHandle(irp) == true)
+                    break;
 
                 if (_rdpdrDrive is null)
                 {

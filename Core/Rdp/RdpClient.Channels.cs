@@ -56,6 +56,21 @@ public sealed partial class RdpClient : IRemoteSession
         if (channelName != RdpMcs.DrdynvcChannelName)
             return;
 
+        HandleDrdynvcPayload(payload);
+    }
+
+    /// <summary>
+    /// 处理一条 drdynvc 报文(裸报文:TCP drdynvc 静态通道剥掉 CHANNEL_PDU_HEADER 后的载荷,
+    /// 或 RDP-UDP 隧道 Tunnel Data 的载荷)。Soft-Sync Request 不是 drdynvc 命令,先单独认。
+    /// </summary>
+    private void HandleDrdynvcPayload(byte[] payload)
+    {
+        if (RdpMultitransport.TryParseSoftSyncRequest(payload, out var softSyncRequest))
+        {
+            HandleSoftSyncRequest(softSyncRequest);
+            return;
+        }
+
         if (_drdynvcChannel is not { } drdynvc)
             return;
 
@@ -150,6 +165,7 @@ public sealed partial class RdpClient : IRemoteSession
             return;
         }
 
+        _serverMaxMonitors = maxMonitors;
         _log($"RDP 显示器布局 服务端能力集: 显示器数 {maxMonitors} 区域 {areaA}x{areaB}");
     }
 
@@ -493,6 +509,22 @@ public sealed partial class RdpClient : IRemoteSession
         {
             if (_disposed)
                 return;
+
+            // Soft-Sync 之后 drdynvc 出站走 RDP-UDP 隧道:裸报文,不拆片、不带 CHANNEL_PDU_HEADER。
+            // 这里和「发 Soft-Sync Response + 置 _drdynvcOnTunnel」在同一把 _sendLock 内,
+            // 不会出现 Response 已发、数据却还往 TCP 写的情况。
+            if (channel == _drdynvcChannel && _drdynvcOnTunnel && _tunnel is { } tunnel)
+            {
+                try
+                {
+                    tunnel.Send(payload);
+                }
+                catch (Exception ex)
+                {
+                    _log($"RDP-UDP 隧道发送失败: {ex.Message}");
+                }
+                return;
+            }
 
             foreach (var chunk in RdpChannelChunker.Split(payload, _channelChunkSize, showProtocol))
                 _conn.WriteTpkt(RdpMcs.BuildSendDataRequest(_userId, channel, chunk));

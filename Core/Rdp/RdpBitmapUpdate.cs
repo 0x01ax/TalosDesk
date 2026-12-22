@@ -41,7 +41,7 @@ public sealed class RdpBitmapRect
     ///   "Compressed bitmaps not in 32 bpp format are compressed using Interleaved RLE ...
     ///    while compressed bitmaps at a color depth of 32 bpp are compressed using
     ///    RDP 6.0 Bitmap Compression ..."
-    /// 所以 32bpp 走 RDP 6.0,其余(15/16/24bpp)才走交错 RLE。
+    /// 所以 32bpp 走 RDP 6.0,其余(8/15/16/24bpp)才走交错 RLE。
     /// </summary>
     public bool IsPlanarCompressed => IsCompressed && BitsPerPixel == 32;
 
@@ -163,8 +163,19 @@ public sealed class RdpFramebuffer
     /// </summary>
     public void Apply(RdpBitmapRect rect)
     {
-        if (rect.BitsPerPixel is not (15 or 16 or 24 or 32))
+        Apply(rect, null);
+    }
+
+    /// <summary>
+    /// 带调色板的贴图:8bpp 索引位图按 <paramref name="palette"/>(256 项 BGRA,由
+    /// <see cref="RdpPaletteUpdate.Parse"/> 产出)查色。其它位深不需要调色板,传 null 即可。
+    /// </summary>
+    public void Apply(RdpBitmapRect rect, byte[]? palette)
+    {
+        if (rect.BitsPerPixel is not (8 or 15 or 16 or 24 or 32))
             throw new RdpException($"不支持的位深:{rect.BitsPerPixel}");
+        if (rect.BitsPerPixel == 8 && (palette is null || palette.Length < RdpPaletteUpdate.MaxColors * RdpPaletteUpdate.BytesPerEntry))
+            throw new RdpException("收到 8bpp 位图,但此前没有可用的调色板");
 
         // 15bpp 的像素在流里也是 2 字节,和 16bpp 同样宽度。
         var bytesPerPixel = rect.BitsPerPixel == 15 ? 2 : rect.BitsPerPixel / 8;
@@ -220,14 +231,14 @@ public sealed class RdpFramebuffer
             topDown = false;
         }
 
-        Blit(source, rect, bytesPerPixel, stride, topDown, alphaIsOpaque, ref _pixelBytes);
+        Blit(source, rect, palette, bytesPerPixel, stride, topDown, alphaIsOpaque, ref _pixelBytes);
 
         RectCount++;
     }
 
     private void Blit(
-        byte[] source, RdpBitmapRect rect, int bytesPerPixel, int stride, bool topDown, bool alphaIsOpaque,
-        ref long pixelBytes)
+        byte[] source, RdpBitmapRect rect, byte[]? palette, int bytesPerPixel, int stride, bool topDown,
+        bool alphaIsOpaque, ref long pixelBytes)
     {
         var written = 0L;
 
@@ -273,6 +284,15 @@ public sealed class RdpFramebuffer
                 var dst = (dstY * Width + dstX) * 4;
                 switch (rect.BitsPerPixel)
                 {
+                    case 8:
+                    {
+                        var p = source[src] * 4;
+                        Pixels[dst] = palette![p];
+                        Pixels[dst + 1] = palette[p + 1];
+                        Pixels[dst + 2] = palette[p + 2];
+                        Pixels[dst + 3] = 0xFF;
+                        break;
+                    }
                     case 15:
                     {
                         var v = (ushort)(source[src] | (source[src + 1] << 8));

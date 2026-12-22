@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text;
 
 namespace TalosDesk.Rdp;
@@ -40,6 +41,15 @@ public static class RdpDynamicChannel
 
     private const uint MonitorPrimary = 0x00000001;
     private const uint MonitorLayoutSize = 40;
+
+    /// <summary>单台显示器边长下限(MS-RDPEDISP:客户端发送前先夹到 200..8192 的偶数)。</summary>
+    public const int MinMonitorSize = 200;
+
+    /// <summary>单台显示器边长上限。</summary>
+    public const int MaxMonitorSize = 8192;
+
+    /// <summary>一次布局里最多几台显示器(CS_MONITOR 与 DISPLAY_CONTROL_MONITOR_LAYOUT_PDU 都是 16)。</summary>
+    public const int MaxMonitorCount = 16;
 
     /// <summary>
     /// 静态虚拟通道自己还有一层 8 字节头(CHANNEL_PDU_HEADER):长度 + 标志。
@@ -87,7 +97,23 @@ public static class RdpDynamicChannel
     }
 
     /// <summary>
-    /// MS-RDPEDISP 的显示器布局请求:告诉服务端「我要这么大一块桌面」。
+    /// 把总桌面并排切成 <paramref name="count"/> 台等宽显示器(多显示器扩展)。
+    /// 每台宽高按 MS-RDPEDISP 夹成 200..8192 的偶数,主屏在最左。
+    /// 窗格太窄时(如 320)每台兜底 200,总宽会大于传入值;调用方以返回布局的总尺寸为准。
+    /// </summary>
+    public static RdpMonitor[] SplitMonitors(int totalWidth, int totalHeight, int count = 2)
+    {
+        count = Math.Clamp(count, 1, MaxMonitorCount);
+        var width = Math.Clamp((totalWidth / count) & ~1, MinMonitorSize, MaxMonitorSize);
+        var height = Math.Clamp(totalHeight & ~1, MinMonitorSize, MaxMonitorSize);
+        var monitors = new RdpMonitor[count];
+        for (var i = 0; i < count; i++)
+            monitors[i] = new RdpMonitor(i * width, 0, width, height, i == 0);
+        return monitors;
+    }
+
+    /// <summary>
+    /// MS-RDPEDISP 的显示器布局请求:告诉服务端「我要这么大一块桌面」(单显示器)。
     ///
     /// 头部是 <c>type + length</c> —— 和 RDP 其它 PDU 反着来,
     /// 写反了服务端会把长度当类型,默默丢掉(实测过:一点反应都没有)。
@@ -105,32 +131,40 @@ public static class RdpDynamicChannel
     /// 后一条正是画面缩放坏掉的根源 —— 客户端只在 Confirm Active 里换帧缓冲,
     /// GFX 模式下那条路根本不会走。
     /// </summary>
-    public static byte[] BuildMonitorLayout(int width, int height)
+    public static byte[] BuildMonitorLayout(int width, int height) =>
+        BuildMonitorLayout([new RdpMonitor(0, 0, width, height, true)]);
+
+    /// <summary>多显示器布局请求:NumMonitors 台按 Left/Top/Width/Height 摆放。</summary>
+    public static byte[] BuildMonitorLayout(IReadOnlyList<RdpMonitor> monitors)
     {
-        // 服务端只认偶数边长,且 200..8192(FreeRDP 同样先夹一遍再发)。
-        width = Math.Clamp(width & ~1, 200, 8192);
-        height = Math.Clamp(height & ~1, 200, 8192);
+        if (monitors.Count == 0 || monitors.Count > MaxMonitorCount)
+            throw new ArgumentOutOfRangeException(nameof(monitors), "显示器数量要在 1..16 之间");
 
-        var monitor = new RdpWriter()
-            .UInt32(MonitorPrimary)      // Flags:这是主显示器
-            .UInt32(0)                   // Left
-            .UInt32(0)                   // Top
-            .UInt32((uint)width)         // Width
-            .UInt32((uint)height)        // Height
-            .UInt32(0)                   // PhysicalWidth(0 = 不声明)
-            .UInt32(0)                   // PhysicalHeight
-            .UInt32(0)                   // Orientation = 0°
-            .UInt32(100)                 // DesktopScaleFactor = 100%
-            .UInt32(100)                 // DeviceScaleFactor = 100%
-            .ToArray();
-
-        return new RdpWriter()
+        var writer = new RdpWriter()
             .UInt32(DisplayControlMonitorLayout) // type(必须在前)
-            .UInt32(8 + 8 + MonitorLayoutSize)   // length:头部 8 + 固定 8 + 一个监视器
+            .UInt32(16u + MonitorLayoutSize * (uint)monitors.Count) // length:头部 8 + 固定 8 + 每台 40
             .UInt32(MonitorLayoutSize)
-            .UInt32(1)                           // NumMonitors
-            .Raw(monitor)
-            .ToArray();
+            .UInt32((uint)monitors.Count);
+
+        foreach (var monitor in monitors)
+        {
+            // 服务端只认偶数边长,且 200..8192(FreeRDP 同样先夹一遍再发)。
+            var width = Math.Clamp(monitor.Width & ~1, MinMonitorSize, MaxMonitorSize);
+            var height = Math.Clamp(monitor.Height & ~1, MinMonitorSize, MaxMonitorSize);
+            writer
+                .UInt32(monitor.Primary ? MonitorPrimary : 0) // Flags:只有主显示器置 1
+                .UInt32((uint)monitor.Left)                   // Left(有符号坐标按补码写)
+                .UInt32((uint)monitor.Top)                    // Top
+                .UInt32((uint)width)                          // Width
+                .UInt32((uint)height)                         // Height
+                .UInt32(0)                                    // PhysicalWidth(0 = 不声明)
+                .UInt32(0)                                    // PhysicalHeight
+                .UInt32(0)                                    // Orientation = 0°
+                .UInt32(100)                                  // DesktopScaleFactor = 100%
+                .UInt32(100);                                 // DeviceScaleFactor = 100%
+        }
+
+        return writer.ToArray();
     }
 
     /// <summary>
@@ -223,3 +257,9 @@ public static class RdpDynamicChannel
             ? ((byte)0, [(byte)channelId])
             : ((byte)1, [(byte)channelId, (byte)(channelId >> 8)]);
 }
+
+/// <summary>
+/// 一台显示器在虚拟桌面里的矩形。Left/Top 相对主显示器左上角(主屏恒为 0,0),
+/// 与 CS_MONITOR 的 TS_MONITOR_DEF 及 MS-RDPEDISP 的布局条目共用。
+/// </summary>
+public readonly record struct RdpMonitor(int Left, int Top, int Width, int Height, bool Primary = false);

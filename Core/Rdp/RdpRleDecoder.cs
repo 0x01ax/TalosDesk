@@ -337,10 +337,10 @@ public static class RdpRleDecoder
 
     /// <summary>把同一个像素值重复写 count 次(纯色 run / 首行前景 run 用)。</summary>
     /// <remarks>
-    /// 会走进来的只有 15/16bpp(pixelSize=2)和 24bpp(pixelSize=3):32bpp 的压缩位图是
-    /// RDP 6.0 平面编码,根本不经过交错 RLE(见 RdpBitmapRect.IsPlanarCompressed)。
+    /// 会走进来的有 8bpp(pixelSize=1)、15/16bpp(pixelSize=2)和 24bpp(pixelSize=3):
+    /// 32bpp 的压缩位图是 RDP 6.0 平面编码,根本不经过交错 RLE(见 RdpBitmapRect.IsPlanarCompressed)。
     /// 纯色 run 在一次全屏重绘里能占掉大半像素,2 字节像素一趟 ushort fill 就够;
-    /// 3 字节没有对应的基础类型,只能逐像素写。
+    /// 1/3 字节没有对应的基础类型,只能逐像素写。
     /// </remarks>
     private static void FillRun(byte[] dst, int dstPos, uint value, int count, int pixelSize)
     {
@@ -358,7 +358,7 @@ public static class RdpRleDecoder
 
     /// <summary>前景 run 的非首行写法:每个像素 = 上一扫描行同列 XOR 前景色。</summary>
     /// <remarks>
-    /// 交错 RLE 只承载 15/16/24bpp(像素 2 或 3 字节),所以这里没有 uint 版 —— 3 字节像素
+    /// 交错 RLE 承载 8/15/16/24bpp(像素 1~3 字节),所以这里没有 uint 版 —— 1/3 字节像素
     /// 本来就得逐字节拼装。32bpp 走 RDP 6.0 平面编码,不会到这里。
     /// </remarks>
     private static void XorAbove(byte[] dst, int dstPos, int rowDelta, int count, uint fgPel, int pixelSize)
@@ -419,6 +419,7 @@ public static class RdpRleDecoder
 
     private static uint WhitePixel(int pixelSize) => pixelSize switch
     {
+        1 => 0xFF,
         2 => 0xFFFF,
         3 => 0xFFFFFF,
         _ => 0xFFFFFFFF,
@@ -431,6 +432,7 @@ public static class RdpRleDecoder
 
         return pixelSize switch
         {
+            1 => buffer[pos],
             2 => (uint)(buffer[pos] | (buffer[pos + 1] << 8)),
             3 => (uint)(buffer[pos] | (buffer[pos + 1] << 8) | (buffer[pos + 2] << 16)),
             _ => (uint)(buffer[pos] | (buffer[pos + 1] << 8) | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24)),
@@ -443,7 +445,8 @@ public static class RdpRleDecoder
             return;
 
         buffer[pos] = (byte)value;
-        buffer[pos + 1] = (byte)(value >> 8);
+        if (pixelSize >= 2)
+            buffer[pos + 1] = (byte)(value >> 8);
         if (pixelSize >= 3)
             buffer[pos + 2] = (byte)(value >> 16);
         if (pixelSize >= 4)

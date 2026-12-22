@@ -58,6 +58,9 @@ public partial class DeviceDialog : Window
         RdpDriveWriteBox.IsEnabled = Record.RdpDriveRedirect;
         RdpAudioBox.IsChecked = Record.RdpAudio;
         RdpSkipNlaBox.IsChecked = Record.RdpSkipNla;
+        RdpUdpBox.IsChecked = Record.RdpUdpTransport;
+        RdpMultiMonitorBox.IsChecked = Record.RdpMultiMonitor;
+        RdpSerialBox.Text = Record.RdpSerialPort;
         RdpTimeoutBox.Text = Record.RdpTimeoutSeconds.ToString();
         RdpDriveBox.IsCheckedChanged += (_, _) =>
             RdpDriveWriteBox.IsEnabled = RdpDriveBox.IsChecked == true;
@@ -326,6 +329,9 @@ public partial class DeviceDialog : Window
         Record.RdpDriveWritable = isRdp && RdpDriveBox.IsChecked == true && RdpDriveWriteBox.IsChecked == true;
         Record.RdpAudio = isRdp && RdpAudioBox.IsChecked == true;
         Record.RdpSkipNla = isRdp && RdpSkipNlaBox.IsChecked == true;
+        Record.RdpUdpTransport = isRdp && RdpUdpBox.IsChecked == true;
+        Record.RdpMultiMonitor = isRdp && RdpMultiMonitorBox.IsChecked == true;
+        Record.RdpSerialPort = isRdp ? (RdpSerialBox.Text ?? "").Trim() : "";
         Record.RdpTimeoutSeconds = isRdp ? rdpTimeout : 15;
 
         // 编辑时密码框永远不回填明文。空着保存等于"密码没改",不能把已存的那份抹掉。

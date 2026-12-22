@@ -190,6 +190,12 @@ public sealed class DerReader
         var (tag, body) = ReadElement();
         if (tag != 0x02 && tag != 0x0A)
             throw new RdpException($"这里应该是 INTEGER,收到 tag 0x{tag:X2}");
+
+        // 服务端把 NTSTATUS 当无符号数编码时会多补一个 0x00 前导字节(00 C0 00 00 6D),
+        // 去掉它再按 32 位读,结果与四字节编码一致。
+        if (body.Length > 4 && body[0] == 0x00)
+            body = body[1..];
+
         if (body.Length is 0 or > 4)
             throw new RdpException($"INTEGER 长度不对({body.Length})");
 

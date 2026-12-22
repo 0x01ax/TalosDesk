@@ -22,6 +22,15 @@ public static class RdpSharePdus
     /// <summary>PDUTYPE2_UPDATE:后面跟一个 updateType 的更新包(位图/调色板等)。</summary>
     public const byte PduType2Update = 0x02;
 
+    /// <summary>PDUTYPE2_SET_ERROR_INFO:断开前服务端告知原因,负载是 4 字节 LE 的 ERRINFO 码。</summary>
+    public const byte PduType2SetErrorInfo = 0x2F;
+
+    /// <summary>PDUTYPE2_SHUTDOWN_REQUEST_NOTIFY:服务端要求客户端配合关机/重启。</summary>
+    public const byte PduType2ShutdownRequest = 0x24;
+
+    /// <summary>PDUTYPE2_SHUTDOWN_DENIED_NOTIFY:服务端拒绝客户端的关机请求。</summary>
+    public const byte PduType2ShutdownDenied = 0x25;
+
     /// <summary>TS_SHAREDATAHEADER 的固定长度:shareId(4)+pad1+streamId+uncompressedLength(2)+pduType2+compressedType+compressedLength(2)。</summary>
     public const int ShareDataHeaderLength = 12;
 
@@ -114,6 +123,26 @@ public static class RdpSharePdus
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// 从一条慢路径帧里读 Set Error Info 的 errorInfo 码(4 字节小端)。
+    /// 只认 DATAPDU + pduType2=0x2F 且共享数据头后的载荷够 4 字节的。
+    /// </summary>
+    internal static bool TryReadErrorInfo(byte[] rdp, out uint errorInfo)
+    {
+        errorInfo = 0;
+        if (!TryReadHeader(rdp, out var pduType, out _, out var pduType2, out var offset))
+            return false;
+        if (pduType != PduTypeData || pduType2 != PduType2SetErrorInfo)
+            return false;
+
+        var at = offset + ShareDataHeaderLength;
+        if (at + 4 > rdp.Length)
+            return false;
+
+        errorInfo = (uint)(rdp[at] | (rdp[at + 1] << 8) | (rdp[at + 2] << 16) | (rdp[at + 3] << 24));
+        return true;
     }
 
     /// <summary>

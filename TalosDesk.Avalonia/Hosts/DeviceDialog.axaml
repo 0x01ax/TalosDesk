@@ -82,7 +82,7 @@
                   Margin="0,14,0,0" />
       </StackPanel>
 
-      <!-- RDP 会话选项:剪贴板、磁盘/声音重定向、纯 TLS、超时。 -->
+      <!-- RDP 会话选项:剪贴板、磁盘/串口/声音重定向、纯 TLS、超时。 -->
       <StackPanel x:Name="RdpPanel" IsVisible="False">
         <CheckBox x:Name="RdpClipboardBox" Content="{loc:T '剪贴板重定向'}" Classes="checkItem"
                   Margin="0,14,0,0" />
@@ -94,6 +94,14 @@
                   Margin="0,10,0,0" />
         <CheckBox x:Name="RdpSkipNlaBox" Content="{loc:T '跳过 NLA(纯 TLS)'}" Classes="checkItem"
                   Margin="0,10,0,0" />
+        <CheckBox x:Name="RdpUdpBox" Content="{loc:T 'RDP-UDP 传输'}" Classes="checkItem"
+                  Margin="0,10,0,0" />
+        <CheckBox x:Name="RdpMultiMonitorBox" Content="{loc:T '多显示器'}" Classes="checkItem"
+                  Margin="0,10,0,0" />
+
+        <TextBlock Text="{loc:T '串口重定向'}" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,14,0,6" />
+        <TextBox x:Name="RdpSerialBox" Classes="field" />
 
         <TextBlock Text="{loc:T '连接超时(秒)'}" Foreground="{DynamicResource TextDimBrush}"
                    FontSize="10.5" Margin="0,14,0,6" />
