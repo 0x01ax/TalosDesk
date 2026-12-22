@@ -209,6 +209,12 @@ public sealed class DeviceRecord
     /// <summary>串口重定向的本地端口名(如 COM3)。空 = 不开串口重定向。</summary>
     public string RdpSerialPort { get; set; } = "";
 
+    /// <summary>
+    /// 省带宽:建连时在 Client Info 里带上 performanceFlags(禁壁纸/整窗拖拽/菜单动画/主题)。
+    /// 默认关 —— 保留壁纸与主题观感;链路差时再打开。
+    /// </summary>
+    public bool RdpBandwidthSaving { get; set; }
+
     /// <summary>建连超时(秒),1-300。</summary>
     public int RdpTimeoutSeconds { get; set; } = 15;
 

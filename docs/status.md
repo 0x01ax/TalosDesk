@@ -14,14 +14,19 @@
   MS-RDPEGFX(AVC420 / AVC444)已通。对外能力现状:
   · cliprdr(剪贴板):文本、位图(CF_DIB)、HTML 片段双向已通;剪贴板文件双向已通,支持
     目录递归取回、取回进度上报,以及断线/退出后的临时目录清理。拖拽传输还没做。
-  · rdpdr(设备重定向):走完门票握手后宣告本地固定盘,IRP 落地由 RdpRdpdrDrive 转发到本机磁盘;
+  · rdpdr(设备重定向):走完门票握手后宣告本地磁盘(固定盘 + 已就绪的可移动盘/U 盘,未就绪的跳过),
+    IRP 落地由 RdpRdpdrDrive 转发到本机磁盘;
     默认只读(任何 WRITE/SET 一律回 STATUS_MEDIA_WRITE_PROTECTED),设备对话框里开了可写才允许写;
     设备宣告默认关闭,以免默认把本地盘暴露给远端。
-  · rdpdr 串口重定向(MS-RDPESP):设备对话框填端口名(如 COM3)即随磁盘一起宣告一台串口设备,
+  · rdpdr 串口重定向(MS-RDPESP):设备对话框列出本机串口可点选(也可手填,如 COM3)即随磁盘一起宣告一台串口设备,
     启用时能力应答的 extraFlags1 置 ENABLE_ASYNCIO;CREATE/CLOSE/READ/WRITE/DEVICE_CONTROL
     全接到本机串口。READ 按 SERIAL_TIMEOUTS 挂起等数据(超时回 STATUS_TIMEOUT,取消回
     STATUS_CANCELLED),WAIT_ON_MASK 轮询 RXCHAR/CTS/DSR/RLSD/BREAK 变化,SET_WAIT_MASK 停掉
-    挂起的等待;CLOSE 先取消并等挂起请求再关口。尚未真机复验。
+    挂起的等待;CLOSE 先取消并等挂起请求再关口。已在 Windows 服务端真机复验设备宣告与接收
+    (S1:rdpdr 1.13 握手后本端宣告 1 台 COM1,服务端接收设备 id 1 status 0x00000000);双向全字节、
+    256KB 大块、参数切换、打开失败、服务端禁用策略与关闭释放(S2–S5、S7–S9)需在服务端打开/操作
+    重定向串口,本机仅 COM1 且无本地回环对端、服务端无远程执行通道(DCOM 拒绝访问、WinRM 未启用、
+    SMB 管理共享拒绝),这些场景尚未真机复验。
   · rdpsnd(声音重定向,MS-RDPEA):按服务端格式表筛出本端能播的 16bit PCM(1-2 声道,8k~96kHz)
     回给服务端;支持 TRAINING 回显、WAVE_INFO+续片(前 4 字节替换占位)、WAVE2,播完回两条
     WAVECONFIRM(第二条带耗时与延迟推进的时间戳,按 65535 取模),积压超限只丢不播但照常确认。
@@ -39,7 +44,11 @@
   · 断开原因:慢路径 Set Error Info(0x2F)按 ERRINFO 码翻译成中文原因,Shutdown Request
     报「服务端正在关机或重启」,不再只记日志。
   · FastPath 更新支持分片(FIRST/NEXT/LAST)重组与压缩更新丢弃保护;键盘补齐大写字母 keysym、
-    小键盘数字/导航键与 KP_Enter;SendText 覆盖控制字符。
+    小键盘数字/导航键与 KP_Enter,并支持 Pause(E1 前缀,慢路径 Extended1 0x0200 / FastPath eventFlags 0x04);
+    SendText 覆盖控制字符。鼠标补齐横向滚轮(HWheel 0x0400 + 9 位补码,竖向与横向余量分开累计;
+    窗格把触控板 X 分量与 Shift+竖向转成横向);建连后按本机锁键状态发送初始 FastPath SyncEvent。
+  · 性能标志:Client Info 的 performanceFlags 默认 0(保留壁纸/主题/动画);设备对话框勾选
+    「省带宽(禁用壁纸/主题/动画)」时传 0x0000000F(禁壁纸/整窗拖拽/菜单动画/主题)。
   · 调色板更新(TS_UPDATE_PALETTE,慢路径与 FastPath Palette 载荷相同)解成 256 项 BGRA;
     8bpp 索引位图(未压缩与交错 RLE)按当前调色板查色贴图。当前会话仍按 32bpp 协商,
     正常不会收到 8bpp 位图。尚未真机复验。
@@ -49,7 +58,12 @@
     Tunnel Data;未声明则维持 TCP)。默认关闭,需在设备对话框勾「RDP-UDP 传输」或显式调用
     RdpClient.Connect(..., udpTransport: true);只在主连接为 TLS 直连(无代理/跳板机)、服务端声明
     UDPFECR 且回扩展客户端数据时启用;不满足条件或隧道建不起来回 E_ABORT 继续走 TCP,隧道就绪后
-    再断则结束会话。尚未在真机服务端复验。
+    再断则结束会话。已在一台 Windows 服务端真机复验(SC multitransport=0x201,UDP 版本 2/MTU 1232,
+    TLS 1.2):完整握手链含 Soft-Sync 切隧道、UDP 流量佐证、Soft-Sync 后缩放布局落地、UDP 不可达
+    回 E_ABORT 继续 TCP 与关闭开关的对照均通过;阻断 UDP 后该服务端约 9.5 秒先行 RST 断开会话,
+    客户端 peer timeout(65 秒)与隧道中断结束会话的分支未直接触发。同时修掉缩放布局在通道未就绪
+    或服务端吞掉首条布局请求时丢失的问题(先记目标等能力集到达补发,2 秒未确认重发最多 2 次)。
+    详见 docs/verification.md。
   · 多显示器扩展(MS-RDPBCGR CS_MONITOR + MS-RDPEDISP):设备对话框勾「多显示器」后,连接时
     把窗格桌面并排拆成两台等宽虚拟显示器(每台宽高夹成 200..8192 的偶数,总桌面仍与窗格一致),
     仅当服务端在 RDP_NEG_RSP 声明支持扩展客户端数据(0x01)时才随 GCC userData 发 CS_MONITOR
@@ -63,9 +77,9 @@
   逐字节),以及 RdpSerialRedirTests(COMMPROP/SERIAL_STATUS/串口 IOCTL 逐字节,CREATE、READ 超时与取消、
   WAIT_ON_MASK、CLOSE 五零字节与 ENABLE_ASYNCIO 位),以及 RdpMultiMonitorTests(双屏切分、
   单/多屏 MS-RDPEDISP 布局逐字节、CS_MONITOR 闭区间坐标与 GCC 块摆放),以及 RdpPaletteUpdateTests
-  (调色板更新 RGB→BGRA 与异常载荷、8bpp 未压缩/交错 RLE 按调色板贴图)。全量单测 2300 通过 /
-  17 跳过 / 0 失败(共 2317 项),跳过的 17 项是实机与外网用例,需要真机环境才跑。
-  设备对话框的 RDP 会话选项:剪贴板、盘符映射、盘符可写、声音重定向、跳过 NLA、RDP-UDP 传输、串口重定向、多显示器、连接超时(秒)。
+  (调色板更新 RGB→BGRA 与异常载荷、8bpp 未压缩/交错 RLE 按调色板贴图)。全量单测 2301 通过 /
+  17 跳过 / 0 失败(共 2318 项),跳过的 17 项是实机与外网用例,需要真机环境才跑。
+  设备对话框的 RDP 会话选项:剪贴板、盘符映射、盘符可写、声音重定向、跳过 NLA、RDP-UDP 传输、串口重定向(带本机串口枚举)、多显示器、省带宽(禁用壁纸/主题/动画)、连接超时(秒)。
 - SFTP:改权限、远端文本编辑还没做
 - 监控:只能采 SSH 设备且需要已存口令;RDP / VNC / 串口没有采集项,如实写「采不到」
 - 密钥:只登记路径与指纹,不能「先试一下这把钥匙能不能登录这台」
@@ -84,9 +98,11 @@
 - RDP 巨型协议项未做:打印机、智能卡、USB、摄像头重定向;RC4 标准安全层;
   RD Gateway;RemoteApp(RAIL)
 - RDP-UDP 传输只实现可靠 UDP(MS-RDPEUDP 版本 1/2 的 UDPFECR),没有尽力而为 UDPFECL
-  与版本 3;经代理/跳板机不启用;尚未真机复验
-- 串口重定向只支持单台串口(端口名手填,没有端口枚举);不支持 DTR/DSR、DCD 握手与 ERROR_ABORT /
-  BREAK_CHAR / XOFF_CONTINUE(回 STATUS_NOT_SUPPORTED);串口队列固定上限 4096;尚未真机复验
+  与版本 3;经代理/跳板机不启用;已在 Windows 服务端真机复验(含 Soft-Sync 切隧道与 UDP 不可达
+  回退 TCP;阻断 UDP 后服务端先于客户端 peer timeout 断开,该分支未直接触发)
+- 串口重定向只支持单台串口(设备对话框列出本机串口可点选,也可手填);不支持 DTR/DSR、DCD 握手与 ERROR_ABORT /
+  BREAK_CHAR / XOFF_CONTINUE(回 STATUS_NOT_SUPPORTED);串口队列固定上限 4096;
+  仅 S1(设备宣告与被服务端接收)已在真机复验,收发、参数切换、打开失败与关闭释放待补齐环境后复验
 - 多显示器扩展只做逻辑并排切分:固定宣告两台显示器,窗格内 1:1 显示整幅虚拟桌面,不能把每台
   显示器拖到独立窗口或对应到本机物理屏;不逐屏声明不同 DPI/方向;服务端不声明扩展客户端数据时
   不启用;尚未真机复验
@@ -103,10 +119,12 @@
 - `TALOS_GFX_OFF=1`:不声明/不接受 MS-RDPEGFX,退回 RDPEGDI 位图慢路径
 - `TALOS_RDP_NO_HEAL=1`:关闭「一波密集帧后画面静止补发全屏重绘」的自愈刷新(`RdpIdleHealPolicy`)
 - `TALOS_GFX_TRACE=1` / `TALOS_GFX_NOACK=1`:打印 GFX 入站命令与回执 / 不回 FRAME_ACKNOWLEDGE
-- `TALOS_INPUT_FLAGS` / `TALOS_CS_EARLY_FLAGS`(十六进制)/ `TALOS_FP_LEN=excl`:能力位与
-  FastPath 长度口径的单变量覆盖
+- `TALOS_INPUT_FLAGS` / `TALOS_CS_EARLY_FLAGS` / `TALOS_CS_MT_FLAGS` / `TALOS_CS_VERSION`(十六进制)/
+  `TALOS_FP_LEN=excl`:输入标志、早能力位、CS_MULTITRANSPORT 能力位、客户端版本号与 FastPath
+  长度口径的单变量覆盖
 - `RDP_TAP=1`:裸流 TLS 记录旁路打印;`TALOSDESK_RDP_DUMP=<路径>`:原始位图码流落盘
   (初始化与写入均 try/catch,失败只记日志,不影响会话)
+- `TALOS_DUMP_MCS=1`:把 MCS Connect Response 以十六进制打进日志(核对服务端多传输与虚拟通道声明时用)
 
 ## Linux 桌面版
 

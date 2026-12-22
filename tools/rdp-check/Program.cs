@@ -1363,6 +1363,11 @@ internal static class Program
             return NtlmOracle.Check(args[1], domain, args[2], spn);
         }
 
+        // --udpcheck <host> <port> <user> <pass|-> [秒] [串口] [udp|noudp] [resize]:
+        // RDP-UDP 传输与串口重定向真机复验,直调产品 RdpClient.Connect 并原样打印日志。
+        if (args.Length >= 1 && args[0] == "--udpcheck")
+            return UdpProbe.Run(args);
+
         if (args.Length >= 1 && args[0] == "--showpass")
         {
             if (args.Length < 2)

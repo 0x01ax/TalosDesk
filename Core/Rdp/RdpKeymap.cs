@@ -13,10 +13,18 @@ namespace TalosDesk.Rdp;
 /// </summary>
 internal static class RdpKeymap
 {
-    /// <summary>换算一个 keysym。返回 false 表示这个键没有对应的物理扫描码(Pause 等)。</summary>
-    public static bool TryMap(int keysym, out ushort scanCode, out bool extended)
+    /// <summary>换算一个 keysym。返回 false 表示这个键没有对应的物理扫描码。</summary>
+    public static bool TryMap(int keysym, out ushort scanCode, out bool extended) =>
+        TryMap(keysym, out scanCode, out extended, out _);
+
+    /// <summary>
+    /// 换算一个 keysym,并区分 E0(Extended)与 E1(Extended1)两种前缀。
+    /// 只有 Pause 走 E1:它和 NumLock 共享扫描码 0x45,单靠 Extended 表达不出 E1 前缀。
+    /// </summary>
+    public static bool TryMap(int keysym, out ushort scanCode, out bool extended, out bool extended1)
     {
         extended = false;
+        extended1 = false;
         scanCode = 0;
 
         // 小写字母:a=0x1E … z=0x2C,PS/2 的字母区排列是乱的,只能查表。
@@ -121,8 +129,10 @@ internal static class RdpKeymap
             case 0xFFAA: scanCode = 0x37; return true;                     // KP_Multiply
             case 0xFFAF: return ExtKey(0x35, ref scanCode, ref extended);       // KP_Divide
 
-            // Pause 在 PS/2 上是 E1 前缀加一串假码,这里没有 Pause 标志位可用,
-            // 硬发 0x45 只会变成 NumLock —— 干脆不发。
+            // Pause:PS/2 上是 E1 1D 45,线上把码值写 0x45 并置 Extended1 位,
+            // 服务端据此还原 E1 前缀(不带 Extended1 的 0x45 是 NumLock)。
+            case 0xFF13: scanCode = 0x45; extended1 = true; return true;
+
             default: return false;
         }
     }

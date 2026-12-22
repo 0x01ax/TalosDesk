@@ -167,6 +167,14 @@ public sealed partial class RdpClient : IRemoteSession
 
         _serverMaxMonitors = maxMonitors;
         _log($"RDP 显示器布局 服务端能力集: 显示器数 {maxMonitors} 区域 {areaA}x{areaB}");
+
+        // 连接初期通道还没建好时 Resize 先把目标记在了 _pendingResize,能力集到了才真能发。
+        if (_pendingResize is { } pending)
+        {
+            _pendingResize = null;
+            if (pending.Width != _frame.Width || pending.Height != _frame.Height)
+                SendMonitorLayout(pending.Width, pending.Height);
+        }
     }
 
     /// <summary>

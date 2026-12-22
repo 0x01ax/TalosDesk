@@ -171,10 +171,39 @@ public class RdpKeymapTests
     }
 
     [Fact]
-    public void PauseHasNoUsableScanCodeAndIsRejected()
+    public void PauseUsesExtended1FlagAndUnknownKeysymIsRejected()
     {
-        // Pause 是 E1 前缀加一串假码,硬发 0x45 会变成 NumLock —— 干脆不发。
-        Assert.False(RdpKeymap.TryMap(0xFF13, out _, out _));
-        Assert.False(RdpKeymap.TryMap(0x1234, out _, out _));
+        // Pause 在 PS/2 上是 E1 前缀键:码值写 0x45 并置 Extended1,不带 Extended。
+        // 若只发 0x45 且不带 Extended1,服务端会把它当成 NumLock。
+        Assert.True(RdpKeymap.TryMap(0xFF13, out var scan, out var ext, out var ext1));
+        Assert.Equal((ushort)0x45, scan);
+        Assert.False(ext);
+        Assert.True(ext1);
+
+        // 普通键不受 Extended1 影响。
+        Assert.True(RdpKeymap.TryMap('a', out scan, out ext, out ext1));
+        Assert.Equal((ushort)0x1E, scan);
+        Assert.False(ext);
+        Assert.False(ext1);
+
+        Assert.False(RdpKeymap.TryMap(0x1234, out _, out _, out _));
+    }
+
+    [Fact]
+    public void FastPathPauseSetsExtended1EventFlagAndSyncEventCarriesToggleBits()
+    {
+        // FastPath 键盘事件 2 字节:eventHeader 低 5 位里 bit2 = Extended1(0x04),bit0 = release。
+        var down = RdpInput.KeyEvent(0x45, down: true, extended: false, extended1: true);
+        Assert.Equal(new byte[] { 0x04, 0x45 }, down);
+
+        var up = RdpInput.KeyEvent(0x45, down: false, extended: false, extended1: true);
+        Assert.Equal(new byte[] { 0x05, 0x45 }, up);
+
+        // 同步事件:eventCode=3 占高 3 位(0x60),scroll=0x01、num=0x02、caps=0x04。
+        Assert.Equal(new byte[] { 0x61 }, RdpInput.SyncEvent(numLock: false, capsLock: false, scrollLock: true));
+        Assert.Equal(new byte[] { 0x66 }, RdpInput.SyncEvent(numLock: true, capsLock: true, scrollLock: false));
+
+        var pdu = RdpInput.BuildFastPathSync(numLock: true, capsLock: false, scrollLock: true);
+        Assert.Equal(new byte[] { 0x04, 0x03, 0x63 }, pdu);
     }
 }

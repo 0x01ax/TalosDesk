@@ -28,13 +28,15 @@
 - **Telnet / 串口**:与 SSH 共用同一套窗格与标签生命周期
 - **VNC**:RFB 3.8,含认证、Tight 编码与缩放、ExtendedDesktopSize 改分辨率
 - **RDP**:纯 TLS + 自研 MCS + FastPath,不用系统自带客户端
+  - 输入:Pause(E1 前缀)、横向滚轮(触控板 X 分量 / Shift+竖向)、建连后按本机锁键发初始同步事件
   - GFX:CA_PROGRESSIVE(RLGR1 / 逆量化 / 逆 DWT / 位平面精化)、CLEARCODEC、PLANAR、交错 RLE
   - H.264:AVC420 / AVC444 / AVC444v2,Windows 走 Media Foundation 硬解,Linux 走系统 FFmpeg
     (`libavcodec` / `libavutil` 动态加载软解),常驻会话跨块保留参考帧,
     低延迟模式关掉解码器内部重排序缓冲
   - 光标形状(Color / New / Large)、指针缓存与反色像素
   - 剪贴板:文本与文件双向(MS-RDPECLIP),文件按 FILEGROUPDESCRIPTORW + FILECONTENTS 分块
-  - 设备重定向:rdpdr 只读盘映射(IRP 应答、目录枚举、按偏移读);动态通道自适应分辨率
+  - 设备重定向:rdpdr 磁盘映射(固定盘与已就绪的可移动盘,默认只读)、串口重定向(列本机串口可点选);
+    动态通道自适应分辨率与多显示器扩展;设备对话框可勾「省带宽」禁壁纸/主题/动画
   - 实测:端到端延迟中位 8~9ms、首屏 100% 一次呈现、解码管线占用 3~6%
     (数据与口径见 [验证记录](docs/verification.md))
 

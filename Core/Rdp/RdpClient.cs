@@ -276,6 +276,13 @@ public sealed partial class RdpClient : IRemoteSession
     /// <summary>重激活期间攒下的目标尺寸,确认完新尺寸后补发。</summary>
     private (int Width, int Height)? _pendingResize;
 
+    /// <summary>已发出、还没等到服务端落地的布局目标。真机实测服务端会话刚起时会偶发吞掉第一条布局请求(隧道已 ACK 但尺寸不变),靠它定时重发。</summary>
+    private (int Width, int Height)? _layoutInFlight;
+    private DateTime _layoutSentAt;
+    private int _layoutRetries;
+    private const int LayoutRetrySeconds = 2;
+    private const int LayoutMaxRetries = 2;
+
     /// <summary>同一种非位图更新(FastPath)只记一次日志,不然每帧刷一屏。</summary>
     private readonly HashSet<int> _notedUpdates = [];
 
@@ -308,6 +315,12 @@ public sealed partial class RdpClient : IRemoteSession
     /// </summary>
     private int _wheelRemainder;
 
+    /// <summary>横向滚轮的不足一格余量,和竖向分开攒,免得两个方向互相抵消。</summary>
+    private int _hwheelRemainder;
+
+    /// <summary>Client Info PDU 里提交给服务端的性能标志(0 = 服务端默认,不做降质)。</summary>
+    private uint _performanceFlags;
+
     // ---- 输入发送线程 ----
     //
     // 【为什么输入不在调用线程(UI 线程)直接写 TLS】
@@ -322,7 +335,7 @@ public sealed partial class RdpClient : IRemoteSession
     private Thread? _inputThread;
     private bool _inputStop;
 
-    private enum InputKind { Pointer, Key, Text, Wheel }
+    private enum InputKind { Pointer, Key, Text, Wheel, HWheel }
 
     private readonly record struct InputOp(
         InputKind Kind, int X, int Y, int Buttons, int Keysym, bool Down, int Delta, string? Payload)
@@ -338,6 +351,9 @@ public sealed partial class RdpClient : IRemoteSession
 
         public static InputOp WheelEvent(int x, int y, int delta) =>
             new(InputKind.Wheel, x, y, 0, 0, false, delta, null);
+
+        public static InputOp HWheelEvent(int x, int y, int delta) =>
+            new(InputKind.HWheel, x, y, 0, 0, false, delta, null);
     }
 
     public event Action<RemoteFrame>? Frame;
@@ -429,7 +445,7 @@ public sealed partial class RdpClient : IRemoteSession
         bool driveWritable = false, bool clipboard = true, bool audio = false,
         bool skipNla = false, int timeoutSeconds = 0, CancellationToken cancellationToken = default,
         Func<RdpCertificateVerification, bool>? certificateAcceptor = null, bool udpTransport = false,
-        string? serialPort = null, bool multiMonitor = false)
+        string? serialPort = null, bool multiMonitor = false, uint performanceFlags = 0)
     {
         RdpConnection? conn = null;
         CancellationTokenRegistration interrupt = default;
@@ -491,6 +507,7 @@ public sealed partial class RdpClient : IRemoteSession
             client._udpTransportEnabled = udpTransport;
             client._rdpdrSerialPort = string.IsNullOrWhiteSpace(serialPort) ? null : serialPort.Trim();
             client._multiMonitorEnabled = multiMonitor;
+            client._performanceFlags = performanceFlags;
             client.Handshake(credentials, password, nla);
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -572,13 +589,17 @@ public sealed partial class RdpClient : IRemoteSession
             monitors: monitors);
         _conn.WriteTpkt(initial);
         _log($"发出 MCS Connect Initial({initial.Length + 4} 字节,serverSelectedProtocol=0x{selectedProtocol:X}),等 Connect Response");
-        var info = RdpMcs.ParseConnectResponse(ReadConnectResponse(nla));
+        var connectResponse = ReadConnectResponse(nla);
+        if (Environment.GetEnvironmentVariable("TALOS_DUMP_MCS") == "1")
+            _log($"MCS Connect Response({connectResponse.Length} 字节): {Convert.ToHexString(connectResponse)}");
+        var info = RdpMcs.ParseConnectResponse(connectResponse);
         if (info.Result != 0)
             throw new RdpException($"MCS 连接被服务端拒绝(结果码 {info.Result})");
 
         _ioChannel = info.IoChannelId;
         _channelChunkSize = info.ChannelChunkSize;
         _serverMultitransport = info.MultitransportFlags;
+        _messageChannel = info.MessageChannelId;
         BindChannelNames(info);
         _log($"RDP MCS 已建立: {info}");
 
@@ -590,8 +611,13 @@ public sealed partial class RdpClient : IRemoteSession
         _log($"RDP 已挂上用户通道 userId={_userId}");
 
         // 顺序有讲究:先自己的用户通道,再 I/O 通道,最后才是各虚拟通道。
+        // 服务端回了 SC_MCS_MSGCHANNEL(声明过 CS_MCS_MSGCHANNEL 才会有)的话,
+        // 把消息通道也加进去 —— Server Initiate Multitransport Request 走的就是它,
+        // MCS 不加入这条通道就收不到上面的数据。
         var targets = new List<ushort> { _userId, info.IoChannelId };
         targets.AddRange(info.VirtualChannels);
+        if (info.MessageChannelId != 0)
+            targets.Add(info.MessageChannelId);
         foreach (var channel in targets)
         {
             _conn.WriteTpkt(RdpMcs.BuildChannelJoinRequest(_userId, channel));
@@ -608,7 +634,8 @@ public sealed partial class RdpClient : IRemoteSession
         }
         _log($"RDP 通道已加入 {targets.Count} 个(含虚拟通道 {string.Join(",", info.VirtualChannels)})");
 
-        var clientInfo = RdpClientInfo.Build(credentials.Domain, credentials.User, password);
+        var clientInfo = RdpClientInfo.Build(credentials.Domain, credentials.User, password,
+            performanceFlags: _performanceFlags);
         _conn.WriteTpkt(RdpMcs.BuildSendDataRequest(_userId, _ioChannel, clientInfo));
         _log($"RDP 凭据已发出(用户 {credentials.Display}),等服务端下发能力协商");
 
@@ -618,6 +645,12 @@ public sealed partial class RdpClient : IRemoteSession
 
         _alive = true;
         _log($"RDP 会话就绪 shareId=0x{_shareId:X8} 桌面 {_frame.Width}x{_frame.Height}");
+
+        // 把本机锁键状态作为第一条输入同步给服务端,免得远端 CapsLock/NumLock 指示灯
+        // 和本地状态错位(首键被误判大小写/小键盘失效)。
+        var lockState = RdpKeyboardState.Read();
+        SendRaw(RdpInput.BuildFastPathSync(lockState.NumLock, lockState.CapsLock, lockState.ScrollLock));
+        _log($"RDP 初始键盘同步事件已发(NumLock={lockState.NumLock} CapsLock={lockState.CapsLock} ScrollLock={lockState.ScrollLock})");
 
         // 能力交换的第一步由客户端开头:通道一开就主动报本端能力集,而不是等服务端那句
         // Monitor Ready(3 ms 前它的能力集刚到,回得再快也已经在人家后面了)。
@@ -731,6 +764,7 @@ public sealed partial class RdpClient : IRemoteSession
             {
                 // 隧道线程只负责收;drdynvc/GFX 状态都在 Pump 线程处理,先喂掉隧道攒下的数据。
                 DrainTunnelInbox();
+                RetryLayoutIfNeeded();
 
                 RdpFrame? frame;
                 try
@@ -870,6 +904,8 @@ public sealed partial class RdpClient : IRemoteSession
 
         // 重激活期间攒下的最后一个目标尺寸(窗口可能还在拖),这时才是能发的时候。
         _reactivating = false;
+        if (_layoutInFlight is { } sent && sent.Width == width && sent.Height == height)
+            _layoutInFlight = null;
         if (_pendingResize is { } pending)
         {
             _pendingResize = null;
@@ -930,11 +966,41 @@ public sealed partial class RdpClient : IRemoteSession
         SendMonitorLayout(targetWidth, targetHeight);
     }
 
-    private void SendMonitorLayout(int targetWidth, int targetHeight)
+    /// <summary>
+    /// 布局请求发出两秒还没见于服务端就重发。服务端会话刚起时偶发把第一条布局请求吞掉
+    /// (UDP 隧道已 ACK、日志也无报错,尺寸就是不变),重发一次通常就能落地。
+    /// </summary>
+    private void RetryLayoutIfNeeded()
+    {
+        if (_layoutInFlight is not { } target)
+            return;
+        if (_frame.Width == target.Width && _frame.Height == target.Height)
+        {
+            _layoutInFlight = null;
+            return;
+        }
+        if (_reactivating || (DateTime.UtcNow - _layoutSentAt).TotalSeconds < LayoutRetrySeconds)
+            return;
+        if (_layoutRetries >= LayoutMaxRetries)
+        {
+            _layoutInFlight = null;
+            _log($"RDP 服务端没确认 {target.Width}x{target.Height} 的尺寸变化,已重试 {LayoutMaxRetries} 次,不再重发");
+            return;
+        }
+
+        _layoutRetries++;
+        _log($"RDP 尺寸 {target.Width}x{target.Height} 还没等到服务端确认,重发布局(第 {_layoutRetries} 次)");
+        SendMonitorLayout(target.Width, target.Height, retry: true);
+    }
+
+    private void SendMonitorLayout(int targetWidth, int targetHeight, bool retry = false)
     {
         if (_drdynvcChannel is not { } drdynvc || _displayChannel is not { } display)
         {
-            _log($"RDP 服务端没开显示器布局通道,{targetWidth}x{targetHeight} 这次改不了");
+            // 通道还没建起来(连接初期服务端建通道有早有晚)时先记下目标,
+            // 等能力集到了再补发,免得这一次改尺寸白丢。
+            _pendingResize = (targetWidth, targetHeight);
+            _log($"RDP 服务端还没开显示器布局通道,{targetWidth}x{targetHeight} 先记下,等通道就绪再发");
             return;
         }
 
@@ -955,6 +1021,10 @@ public sealed partial class RdpClient : IRemoteSession
                 ? RdpDynamicChannel.BuildMonitorLayout(monitors)
                 : RdpDynamicChannel.BuildMonitorLayout(targetWidth, targetHeight);
             SendChannelData(drdynvc, RdpDynamicChannel.BuildData(display, layout));
+            if (!retry || _layoutInFlight is not { } old || old.Width != targetWidth || old.Height != targetHeight)
+                _layoutRetries = 0;
+            _layoutInFlight = (targetWidth, targetHeight);
+            _layoutSentAt = DateTime.UtcNow;
             var size = monitors is not null
                 ? $"多显示器并排 {monitors.Length} 台(每台 {monitors[0].Width}x{monitors[0].Height},虚拟桌面 {targetWidth}x{targetHeight})"
                 : $"{targetWidth}x{targetHeight}";
@@ -972,7 +1042,7 @@ public sealed partial class RdpClient : IRemoteSession
 
     public void SendKey(bool down, int keysym)
     {
-        if (!_alive || !RdpKeymap.TryMap(keysym, out _, out _))
+        if (!_alive || !RdpKeymap.TryMap(keysym, out _, out _, out _))
             return;
 
         EnqueueInput(InputOp.KeyEvent(down, keysym));
@@ -980,12 +1050,12 @@ public sealed partial class RdpClient : IRemoteSession
 
     private void SendKeyCore(bool down, int keysym)
     {
-        if (!_alive || !RdpKeymap.TryMap(keysym, out var scanCode, out var extended))
+        if (!_alive || !RdpKeymap.TryMap(keysym, out var scanCode, out var extended, out var extended1))
             return;
 
         try
         {
-            SendRaw(RdpInput.BuildFastPathKey(scanCode, down, extended));
+            SendRaw(RdpInput.BuildFastPathKey(scanCode, down, extended, extended1));
         }
         catch (Exception ex)
         {
@@ -1145,19 +1215,33 @@ public sealed partial class RdpClient : IRemoteSession
         EnqueueInput(InputOp.WheelEvent(x, y, delta));
     }
 
-    private void SendWheelCore(int x, int y, int delta)
+    /// <summary>横向滚轮:delta 为正向右、为负向左。</summary>
+    public void SendHWheel(int x, int y, int buttons, int delta)
+    {
+        if (!_alive || delta == 0)
+            return;
+
+        EnqueueInput(InputOp.HWheelEvent(x, y, delta));
+    }
+
+    private void SendWheelCore(int x, int y, int delta, bool horizontal = false)
     {
         if (!_alive || delta == 0)
             return;
 
         // 一格 = WHEEL_DELTA(120)。零碎增量先攒着,凑满一格才发。
         // 反向时丢掉上一方向的零头,不然往回滚的第一格会被它抵掉。
-        if (_wheelRemainder != 0 && Math.Sign(_wheelRemainder) != Math.Sign(delta))
-            _wheelRemainder = 0;
+        var remainder = horizontal ? _hwheelRemainder : _wheelRemainder;
+        if (remainder != 0 && Math.Sign(remainder) != Math.Sign(delta))
+            remainder = 0;
 
-        var total = _wheelRemainder + delta;
+        var total = remainder + delta;
         var notches = total / 120;
-        _wheelRemainder = total - notches * 120;
+        remainder = total - notches * 120;
+        if (horizontal)
+            _hwheelRemainder = remainder;
+        else
+            _wheelRemainder = remainder;
         if (notches == 0)
             return;
 
@@ -1170,13 +1254,15 @@ public sealed partial class RdpClient : IRemoteSession
             while (notches != 0)
             {
                 var step = Math.Clamp(notches, -RdpInput.MaxNotchesPerPdu, RdpInput.MaxNotchesPerPdu);
-                SendRaw(RdpInput.BuildFastPathWheel(step, px, py));
+                SendRaw(horizontal
+                    ? RdpInput.BuildFastPathHWheel(step, px, py)
+                    : RdpInput.BuildFastPathWheel(step, px, py));
                 notches -= step;
             }
         }
         catch (Exception ex)
         {
-            _log($"RDP 发送滚轮失败: {ex.Message}");
+            _log(horizontal ? $"RDP 发送横向滚轮失败: {ex.Message}" : $"RDP 发送滚轮失败: {ex.Message}");
         }
     }
 
@@ -1270,6 +1356,9 @@ public sealed partial class RdpClient : IRemoteSession
                 break;
             case InputKind.Wheel:
                 SendWheelCore(op.X, op.Y, op.Delta);
+                break;
+            case InputKind.HWheel:
+                SendWheelCore(op.X, op.Y, op.Delta, horizontal: true);
                 break;
         }
     }

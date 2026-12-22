@@ -59,6 +59,12 @@ public interface IRemoteSession : IDisposable
     void SendWheel(int x, int y, int buttons, int delta);
 
     /// <summary>
+    /// 横向滚轮。delta 为正向右。
+    /// 缺省实现空——VNC 没协商横向滚轮伪编码,RDP 用 HWEEL 旗标发 FastPath 鼠标事件。
+    /// </summary>
+    void SendHWheel(int x, int y, int buttons, int delta) { }
+
+    /// <summary>
     /// 远端光标形状/可见性变化(RDP 走指针更新;缺省实现是空 ——
     /// VNC 没协商光标伪编码,光标本来就烧在像素里,不需要这一路)。
     /// </summary>

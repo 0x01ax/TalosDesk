@@ -12,8 +12,8 @@ namespace RdpCheck;
 /// UI 自动化那套(Win+E / 地址栏)在有人抢焦点时根本不可靠,直接点坐标才是确定的。
 ///
 /// 用法: rdpcheck --desk &lt;host&gt; &lt;port&gt; &lt;user&gt; &lt;password&gt; 动作...
-///   动作: click:X,Y  dclick:X,Y  move:X,Y  key:NAME  type:文本  prnt  shot:文件.png  sleep:毫秒
-///   key:NAME 支持 esc enter tab space win win_e win_r win_up alt_f4 ctrl_c ctrl_v ctrl_a ctrl_x
+///   动作: click:X,Y  dclick:X,Y  move:X,Y  key:NAME  type:文本  prnt  shot:文件.png  sleep:毫秒  clipwait:秒
+///   key:NAME 支持 esc enter tab space win win_e win_r win_up alt_d alt_f4 ctrl_c ctrl_v ctrl_a ctrl_x
 /// </summary>
 internal static class RemoteDesk
 {
@@ -36,6 +36,8 @@ internal static class RemoteDesk
     public static int Run(string host, int port, string user, string password, string[] actions)
     {
         var clipLines = new List<string>();
+        var clipTexts = new List<string>();
+        var clipTextsGate = new object();
         var canvas = new ProbeCanvas();
 
         using var client = RdpClient.Connect(host, port, user, password, line =>
@@ -54,6 +56,10 @@ internal static class RemoteDesk
         // 同上:把服务端落到 cliprdr 通道上的原始字节(攒分片之前)打出来。
         // 远端 Ctrl+C 之后到底有没有 FORMAT_LIST 落进来,看这一行才算数。
         client.DumpChannelData = true;
+        client.ClipboardFromRemote += text =>
+        {
+            lock (clipTextsGate) clipTexts.Add(text);
+        };
 
         client.Frame += canvas.Apply;
         Console.WriteLine($"会话已建立({client.Width}x{client.Height}),等首帧…");
@@ -168,6 +174,43 @@ internal static class RemoteDesk
                     Console.WriteLine($"截图已存 {arg}");
                     break;
 
+                case "clipwait":
+                {
+                    // 等远端剪贴板文本落到本端(远端刚执行过 "... | clip" 之类),把末次全文打出来。
+                    var wait = int.TryParse(arg, out var w) ? w : 3;
+                    var untilClip = DateTime.UtcNow.AddSeconds(wait);
+                    while (DateTime.UtcNow < untilClip && client.IsAlive)
+                    {
+                        lock (clipTextsGate)
+                        {
+                            if (clipTexts.Count > 0)
+                                break;
+                        }
+                        Thread.Sleep(100);
+                    }
+
+                    string[] snapshot;
+                    lock (clipTextsGate)
+                    {
+                        snapshot = clipTexts.ToArray();
+                        clipTexts.Clear();
+                    }
+
+                    if (snapshot.Length == 0)
+                    {
+                        Console.WriteLine("clipwait: 未收到远端剪贴板文本");
+                    }
+                    else
+                    {
+                        var last = snapshot[^1];
+                        Console.WriteLine($"clipwait: 收到 {snapshot.Length} 次,末次 {last.Length} 字:");
+                        Console.WriteLine("----8<----");
+                        Console.WriteLine(last);
+                        Console.WriteLine("---->8----");
+                    }
+                    break;
+                }
+
                 case "sleep":
                     Thread.Sleep(int.Parse(arg));
                     break;
@@ -235,6 +278,7 @@ internal static class RemoteDesk
             case "win_e": Combo(client, SuperL, 0x65); break;
             case "win_r": Combo(client, SuperL, 0x72); break;
             case "win_up": Combo(client, SuperL, UpKey); break;
+            case "alt_d": Combo(client, AltL, 0x64); break;
             case "alt_f4": Combo(client, AltL, F4); break;
             case "ctrl_c": Combo(client, CtrlL, 0x63); break;
             case "ctrl_v": Combo(client, CtrlL, 0x76); break;

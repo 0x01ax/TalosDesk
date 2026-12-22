@@ -124,6 +124,7 @@
     <Compile Include="AsciiView.cs" />
     <Compile Include="Crop.cs" />
     <Compile Include="VerifyPng.cs" />
+    <Compile Include="UdpProbe.cs" />
     <Compile Include="Program.cs" />
   </ItemGroup>
 

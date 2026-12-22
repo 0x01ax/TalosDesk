@@ -120,6 +120,7 @@
   "RDP-UDP 传输": "RDP-UDP transport",
   "串口重定向": "Serial redirection",
   "多显示器": "Multiple monitors",
+  "省带宽(禁用壁纸/主题/动画)": "Save bandwidth (disable wallpaper/theme/animations)",
   "RDP/VNC 会话的 id 或标题": "RDP/VNC session id or title",
   "rule 不能空:填 list_forwards 里的 id 或名字。": "rule cannot be empty: give an id or name from list_forwards.",
   "SFTP 参数无效,操作未执行: {0}": "Invalid SFTP parameters, operation not executed: {0}",

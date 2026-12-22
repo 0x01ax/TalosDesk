@@ -60,6 +60,7 @@ public partial class DeviceDialog : Window
         RdpSkipNlaBox.IsChecked = Record.RdpSkipNla;
         RdpUdpBox.IsChecked = Record.RdpUdpTransport;
         RdpMultiMonitorBox.IsChecked = Record.RdpMultiMonitor;
+        RdpBandwidthBox.IsChecked = Record.RdpBandwidthSaving;
         RdpSerialBox.Text = Record.RdpSerialPort;
         RdpTimeoutBox.Text = Record.RdpTimeoutSeconds.ToString();
         RdpDriveBox.IsCheckedChanged += (_, _) =>
@@ -134,6 +135,8 @@ public partial class DeviceDialog : Window
 
         if (serial)
             RefreshSerialPorts();
+        if (rdp)
+            RefreshRdpSerialPorts();
 
         SecretLabel.Text = Loc.T("密码");
 
@@ -186,6 +189,47 @@ public partial class DeviceDialog : Window
             var name = port;
             chip.Click += (_, _) => HostBox.Text = name;
             SerialListPanel.Children.Add(chip);
+        }
+    }
+
+    /// <summary>
+    /// 列出本机串口给串口重定向挑(点一下填进口名框)。复用普通串口那份枚举,
+    /// 只是落到 RdpSerialBox 而不是主机框。
+    /// </summary>
+    private void RefreshRdpSerialPorts()
+    {
+        RdpSerialListPanel.Children.Clear();
+
+        var ports = SerialPort.GetPortNames()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(name => name.Length)
+            .ThenBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (ports.Length == 0)
+        {
+            RdpSerialListPanel.Children.Add(new TextBox
+            {
+                Classes = { "selectable" },
+                Text = Loc.T("没检测到串口"),
+                FontSize = 11,
+                Foreground = ThemeLookup.Brush("TextFaintBrush"),
+                TextWrapping = TextWrapping.NoWrap,
+            });
+            return;
+        }
+
+        foreach (var port in ports)
+        {
+            var chip = new Button
+            {
+                Classes = { "viewTab" },
+                Content = port,
+                Margin = new Thickness(0, 0, 4, 0),
+            };
+            var name = port;
+            chip.Click += (_, _) => RdpSerialBox.Text = name;
+            RdpSerialListPanel.Children.Add(chip);
         }
     }
 
@@ -331,6 +375,7 @@ public partial class DeviceDialog : Window
         Record.RdpSkipNla = isRdp && RdpSkipNlaBox.IsChecked == true;
         Record.RdpUdpTransport = isRdp && RdpUdpBox.IsChecked == true;
         Record.RdpMultiMonitor = isRdp && RdpMultiMonitorBox.IsChecked == true;
+        Record.RdpBandwidthSaving = isRdp && RdpBandwidthBox.IsChecked == true;
         Record.RdpSerialPort = isRdp ? (RdpSerialBox.Text ?? "").Trim() : "";
         Record.RdpTimeoutSeconds = isRdp ? rdpTimeout : 15;
 

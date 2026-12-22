@@ -3,8 +3,11 @@ namespace TalosDesk.Rdp;
 /// <summary>TS_KEYBOARD_EVENT 的 keyboardFlags(MS-RDPBCGR 2.2.8.1.1.3.1.1)。</summary>
 public static class RdpKeyboard
 {
-    /// <summary>扩展键(方向键、Home/End、右 Ctrl/Alt 等)。</summary>
+    /// <summary>扩展键(方向键、Home/End、右 Ctrl/Alt 等,对应 PS/2 的 E0 前缀)。</summary>
     public const ushort Extended = 0x0100;
+
+    /// <summary>E1 前缀键(Pause):与 Extended 互斥,码值仍是 PS/2 末字节。</summary>
+    public const ushort Extended1 = 0x0200;
 
     public const ushort Down = 0x4000;
 
@@ -65,19 +68,24 @@ public static class RdpInput
     private const ushort InputEventMouse = 0x8001;
 
     /// <summary>键按下。scanCode 是 PS/2 扫描码(例如 'A' = 0x1E),不是虚拟键码。</summary>
-    public static byte[] BuildKeyDown(ushort clientChannel, uint shareId, ushort scanCode, bool extended = false) =>
-        BuildKeyboard(clientChannel, shareId, scanCode, down: true, extended);
+    public static byte[] BuildKeyDown(ushort clientChannel, uint shareId, ushort scanCode,
+        bool extended = false, bool extended1 = false) =>
+        BuildKeyboard(clientChannel, shareId, scanCode, down: true, extended, extended1);
 
     /// <summary>键抬起。</summary>
-    public static byte[] BuildKeyUp(ushort clientChannel, uint shareId, ushort scanCode, bool extended = false) =>
-        BuildKeyboard(clientChannel, shareId, scanCode, down: false, extended);
+    public static byte[] BuildKeyUp(ushort clientChannel, uint shareId, ushort scanCode,
+        bool extended = false, bool extended1 = false) =>
+        BuildKeyboard(clientChannel, shareId, scanCode, down: false, extended, extended1);
 
     public static byte[] BuildKeyboard(
-        ushort clientChannel, uint shareId, ushort scanCode, bool down, bool extended = false)
+        ushort clientChannel, uint shareId, ushort scanCode, bool down, bool extended = false,
+        bool extended1 = false)
     {
         var flags = (ushort)(down ? RdpKeyboard.Down : RdpKeyboard.Release);
         if (extended)
             flags |= RdpKeyboard.Extended;
+        if (extended1)
+            flags |= RdpKeyboard.Extended1;
 
         // messageType 叫 INPUT_EVENT_SCANCODE,keyCode 字段要填 PS/2 扫描码:
         //   字母/数字/F1~F12 是单字节扫描码;方向键、Win、右 Ctrl/Alt、小键盘 ÷ 等是扩展键,
@@ -204,18 +212,22 @@ public static class RdpInput
     /// <summary>扩展键(方向键、Win、右 Ctrl/Alt 等)。</summary>
     private const byte KbdFastpathExtended = 0x02;
 
+    /// <summary>E1 前缀键(Pause)。eventFlags 低 5 位里的 bit2,和慢路径的 Extended1 同义。</summary>
+    private const byte KbdFastpathExtended1 = 0x04;
+
     /// <summary>
     /// 单条 FastPath 键盘事件(2 字节):eventHeader + keyCode。
     /// eventHeader = eventCode(高 3 位,SCANCODE=0) | eventFlags(低 5 位)。
     /// </summary>
-    public static byte[] KeyEvent(ushort scanCode, bool down, bool extended = false)
+    public static byte[] KeyEvent(ushort scanCode, bool down, bool extended = false, bool extended1 = false)
     {
         byte flags = 0;
         if (!down)
             flags |= KbdFastpathRelease;
         if (extended)
             flags |= KbdFastpathExtended;
-
+        if (extended1)
+            flags |= KbdFastpathExtended1;
         // PS/2 扫描码是单字节,高位只会是 0xE0/0xE1 那种前缀,靠 extended 位表达,不进 keyCode。
         return [(byte)(EventCodeScancode << 5 | flags), (byte)scanCode];
     }
@@ -318,8 +330,8 @@ public static class RdpInput
     }
 
     /// <summary>一条 FastPath 键盘事件。</summary>
-    public static byte[] BuildFastPathKey(ushort scanCode, bool down, bool extended = false) =>
-        BuildFastPathInput(KeyEvent(scanCode, down, extended));
+    public static byte[] BuildFastPathKey(ushort scanCode, bool down, bool extended = false, bool extended1 = false) =>
+        BuildFastPathInput(KeyEvent(scanCode, down, extended, extended1));
 
     /// <summary>一条 FastPath 鼠标事件。</summary>
     public static byte[] BuildFastPathMouse(ushort flags, ushort x, ushort y) =>
@@ -347,7 +359,14 @@ public static class RdpInput
     /// 一条事件最多带 <see cref="MaxNotchesPerEvent"/> 格,格数多就拆成多条事件塞进同一条 PDU。
     /// 超过 <see cref="MaxNotchesPerPdu"/> 的部分直接钳住,调用方自己按这个上限分批。
     /// </summary>
-    public static byte[] BuildFastPathWheel(int notches, ushort x, ushort y)
+    public static byte[] BuildFastPathWheel(int notches, ushort x, ushort y) =>
+        BuildFastPathWheelCore(notches, x, y, horizontal: false);
+
+    /// <summary>横向滚轮:notches 为正向右、为负向左(和 Vertical 共用 9 位补码口径)。</summary>
+    public static byte[] BuildFastPathHWheel(int notches, ushort x, ushort y) =>
+        BuildFastPathWheelCore(notches, x, y, horizontal: true);
+
+    private static byte[] BuildFastPathWheelCore(int notches, ushort x, ushort y, bool horizontal)
     {
         var left = Math.Abs(Math.Clamp(notches, -MaxNotchesPerPdu, MaxNotchesPerPdu));
         if (left == 0)
@@ -358,7 +377,7 @@ public static class RdpInput
         while (left > 0)
         {
             var step = Math.Min(left, MaxNotchesPerEvent);
-            events.Add(MouseEvent(WheelFlags(sign * step), x, y));
+            events.Add(MouseEvent(WheelFlags(sign * step, horizontal), x, y));
             left -= step;
         }
 
@@ -373,12 +392,13 @@ public static class RdpInput
     /// 向下 1 格却成了 -255 单位(约 2 格),两个方向的速度相差 255 倍。
     /// 对照实现:FreeRDP <c>xf_button_flags</c> 里是 <c>PTR_FLAGS_WHEEL | 0x78</c> 与
     /// <c>PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | (0x100 - 0x78)</c>。
+    /// 横向滚轮只把 <see cref="RdpPointer.Wheel"/> 换成 <see cref="RdpPointer.HWheel"/>。
     /// </summary>
-    private static ushort WheelFlags(int notches)
+    private static ushort WheelFlags(int notches, bool horizontal = false)
     {
         var units = Math.Abs(notches) * WheelNotchUnits;
         var rotation = notches > 0 ? units : 0x200 - units;
-        return (ushort)(RdpPointer.Wheel | rotation);
+        return (ushort)((horizontal ? RdpPointer.HWheel : RdpPointer.Wheel) | rotation);
     }
 
     private static ushort ButtonFlag(int button) => button switch

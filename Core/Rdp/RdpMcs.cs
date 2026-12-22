@@ -23,6 +23,12 @@ public static class RdpMcs
     /// <summary>CS_MONITOR 的 GCC 块类型(扩展客户端数据块;只有服务端声明支持扩展客户端数据时才发)。</summary>
     public const ushort CsMonitor = 0xC005;
 
+    /// <summary>CS_MCS_MSGCHANNEL 的 GCC 块类型:声明支持 MCS 消息通道(服务端 Initiates Multitransport Request 走它)。</summary>
+    private const ushort CsMessageChannel = 0xC006;
+
+    /// <summary>SC_MCS_MSGCHANNEL 的 GCC 块类型:服务端回的消息通道号(2 字节)。</summary>
+    private const ushort ScMessageChannel = 0x0C04;
+
     /// <summary>动态虚拟通道管理器的通道名。显示器布局(改分辨率)挂在它下面。</summary>
     public const string DrdynvcChannelName = "drdynvc";
 
@@ -114,8 +120,15 @@ public static class RdpMcs
         if (monitors is { Count: > 0 })
             AppendGccEntry(csEntries, CsMonitor, BuildClientMonitorData(monitors));
         // CS_MULTITRANSPORT 只有在显式启用 RDP-UDP 且服务端协商支持扩展客户端数据时才声明。
+        // 系统自带远程桌面与 FreeRDP 都是先声明 CS_MCS_MSGCHANNEL(0xC006,flags=0) 再发
+        // CS_MULTITRANSPORT;Windows 服务端只有在客户端声明了消息通道时才回 SC_MULTITRANSPORT
+        // 与 SC_MCS_MSGCHANNEL,且 Server Initiate Multitransport Request / 客户端回执都走这条消息通道
+        //(实测只发 CS_MULTITRANSPORT 不发消息通道时,服务端永远不回 SC_MULTITRANSPORT)。
         if (multitransport)
+        {
+            AppendGccEntry(csEntries, CsMessageChannel, new byte[4]);
             AppendGccEntry(csEntries, RdpMultitransport.CsMultitransport, RdpMultitransport.BuildClientCapabilities());
+        }
         var cs = csEntries.ToArray();
 
         // 固定 12 字节:T.124 ConferenceCreateRequest 头 + H.221 键 "Duca"。
@@ -223,7 +236,7 @@ public static class RdpMcs
     private static byte[] BuildClientCoreData(ushort width, ushort height, ushort highColorDepth, uint serverSelectedProtocol)
     {
         var writer = new RdpWriter()
-            .UInt32(0x00080004)        // version(RDP 5.0)
+            .UInt32(RdpDiagnostics.ClientVersionOverride ?? 0x00080004u) // version(默认 RDP 5.0)
             .UInt16(width)
             .UInt16(height)
             .UInt16(ColorDepth8Bpp)    // colorDepth:规范要求写 8bpp
@@ -358,10 +371,12 @@ public static class RdpMcs
     public sealed record McsConnectInfo(
         uint Result, ushort MaxMcspduSize, ushort IoChannelId, ushort[] VirtualChannels,
         uint ChannelChunkSize = RdpChannelChunker.DefaultChunkSize,
-        uint MultitransportFlags = 0)
+        uint MultitransportFlags = 0,
+        ushort MessageChannelId = 0)
     {
         public override string ToString() =>
             $"result={Result} maxMCSPDU={MaxMcspduSize} IO通道={IoChannelId} 虚拟通道=[{string.Join(",", VirtualChannels)}] " +
+            (MessageChannelId != 0 ? $"消息通道={MessageChannelId} " : "") +
             $"分块={ChannelChunkSize} multitransport=0x{MultitransportFlags:X}";
     }
 
@@ -480,6 +495,7 @@ public static class RdpMcs
         var chunkSize = RdpChannelChunker.DefaultChunkSize;
         var channels = new List<ushort>();
         uint multitransportFlags = 0;
+        ushort messageChannel = 0;
         if (i < end && pdu[i] == 0x04)                // userData(GCC)
         {
             i++;
@@ -513,6 +529,16 @@ public static class RdpMcs
                     continue;
                 }
 
+                if (pdu[p] == (byte)(ScMessageChannel & 0xFF) && pdu[p + 1] == (byte)(ScMessageChannel >> 8))   // SC_MCS_MSGCHANNEL(0x0C04,小端)
+                {
+                    int entryLen = pdu[p + 2] | (pdu[p + 3] << 8);
+                    int data = p + 4;
+                    int dataEnd = Math.Min(data + entryLen - 4, udEnd);
+                    if (dataEnd - data >= 2)
+                        messageChannel = (ushort)(pdu[data] | (pdu[data + 1] << 8));
+                    continue;
+                }
+
                 if (pdu[p] == 0x08 && pdu[p + 1] == 0x0C)   // SC_MULTITRANSPORT(0x0C08,小端)
                 {
                     int entryLen = pdu[p + 2] | (pdu[p + 3] << 8);
@@ -525,7 +551,8 @@ public static class RdpMcs
             }
         }
 
-        return new McsConnectInfo(result, maxMcspdu, ioChannel, channels.ToArray(), chunkSize, multitransportFlags);
+        return new McsConnectInfo(result, maxMcspdu, ioChannel, channels.ToArray(), chunkSize,
+            multitransportFlags, messageChannel);
     }
 
     /// <summary>

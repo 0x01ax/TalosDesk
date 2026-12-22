@@ -78,6 +78,38 @@ public class RdpWheelTests
     public void ZeroNotchesIsRejected()
     {
         Assert.Throws<RdpException>(() => RdpInput.BuildFastPathWheel(0, 10, 20));
+        Assert.Throws<RdpException>(() => RdpInput.BuildFastPathHWheel(0, 10, 20));
+    }
+
+    [Fact]
+    public void HorizontalWheelRightOneNotchIsHwheelPlus120()
+    {
+        var pdu = RdpInput.BuildFastPathHWheel(1, 10, 20);
+
+        // 横向滚轮只把 WHEEL(0x0200) 换成 HWHEEL(0x0400),旋转量口径不变。
+        Assert.Equal(0x0478, Flags(pdu, 0));
+        Assert.Equal(120, Rotation(pdu, 0));
+    }
+
+    [Fact]
+    public void HorizontalWheelLeftOneNotchIsNineBitTwosComplement()
+    {
+        var pdu = RdpInput.BuildFastPathHWheel(-1, 10, 20);
+
+        Assert.Equal(0x0588, Flags(pdu, 0));
+        Assert.Equal(-120, Rotation(pdu, 0));
+    }
+
+    [Fact]
+    public void HorizontalWheelBurstSplitsAndClampsLikeVertical()
+    {
+        var pdu = RdpInput.BuildFastPathHWheel(-5, 10, 20);
+
+        Assert.Equal(3, EventCount(pdu));
+        Assert.Equal(-240, Rotation(pdu, 0));
+        Assert.Equal(-240, Rotation(pdu, 1));
+        Assert.Equal(-120, Rotation(pdu, 2));
+        Assert.Equal(15, EventCount(RdpInput.BuildFastPathHWheel(99, 10, 20)));
     }
 
     private static int EventCount(byte[] pdu) => pdu[0] >> 2;

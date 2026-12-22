@@ -183,7 +183,8 @@ public sealed partial class RdpClient : IRemoteSession
         }
     }
 
-    /// <summary>把本地固定盘列成待宣告的设备表:一台文件系统设备,盘符当 8 字节 DOS 名,设备数据留空。
+    /// <summary>把本地磁盘(固定盘 + 已就绪的可移动盘/U 盘)列成待宣告的设备表:
+    /// 一台文件系统设备,盘符当 8 字节 DOS 名,设备数据留空。
     /// 同时产出"设备 id→本地根路径"映射,交给只读后端 <see cref="RdpRdpdrDrive"/> 做 IRP 落地。</summary>
     private static List<RdpRdpdr.Device> EnumerateLocalDrives(out Dictionary<uint, string> roots)
     {
@@ -194,7 +195,10 @@ public sealed partial class RdpClient : IRemoteSession
         {
             try
             {
-                if (drive.DriveType != DriveType.Fixed)
+                if (drive.DriveType is not (DriveType.Fixed or DriveType.Removable))
+                    continue;
+                // 读卡器空槽/介质没插时盘符存在但没就绪,映出去远端一读就报错,跳过。
+                if (!drive.IsReady)
                     continue;
                 // 盘符取根路径首字母("C:\" → "C"),这是服务端认设备的 DOS 名。
                 var letter = drive.Name.Length > 0 ? drive.Name[..1] : drive.Name;
@@ -204,7 +208,7 @@ public sealed partial class RdpClient : IRemoteSession
             }
             catch
             {
-                // 可移动/网络盘枚举时偶发抛异常,跳过这一台就是,不影响其余设备。
+                // 光驱拔介质/网络盘掉线时枚举会偶发抛异常,跳过这一台就是,不影响其余设备。
             }
         }
         return list;

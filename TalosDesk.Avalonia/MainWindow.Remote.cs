@@ -78,7 +78,8 @@ public partial class MainWindow
                 certificateAcceptor: RdpCertificatePrompt.Confirm,
                 udpTransport: device?.RdpUdpTransport ?? false,
                 serialPort: device?.RdpSerialPort,
-                multiMonitor: device?.RdpMultiMonitor ?? false);
+                multiMonitor: device?.RdpMultiMonitor ?? false,
+                performanceFlags: (device?.RdpBandwidthSaving ?? false) ? RdpClientInfo.BandwidthSavingFlags : 0);
 
             AttachBitmapDump(client);
             return client;

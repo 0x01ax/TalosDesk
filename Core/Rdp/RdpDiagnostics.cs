@@ -160,6 +160,22 @@ public static class RdpDiagnostics
         ParseInputFlags(Environment.GetEnvironmentVariable("TALOS_CS_EARLY_FLAGS"));
 
     /// <summary>
+    /// 探针用的覆盖开关:环境变量 TALOS_CS_MT_FLAGS(十六进制)非空时替代
+    /// CS_MULTITRANSPORT 里的客户端能力位(默认 0x201 = UDPFECR|SOFTSYNC)。
+    /// 排查「服务端认哪几个能力位才回 SC_MULTITRANSPORT」时做单变量对照,产品路径不会设它。
+    /// </summary>
+    public static uint? MultitransportFlagsOverride { get; } =
+        ParseUInt32(Environment.GetEnvironmentVariable("TALOS_CS_MT_FLAGS"));
+
+    /// <summary>
+    /// 探针用的覆盖开关:环境变量 TALOS_CS_VERSION(十六进制)非空时替代
+    /// CS_CORE 里的 version 字段(默认 0x00080004 = RDP 5.0)。
+    /// 排查「服务端是否按客户端版本号决定回不回 SC_MULTITRANSPORT」时做单变量对照,产品路径不会设它。
+    /// </summary>
+    public static uint? ClientVersionOverride { get; } =
+        ParseUInt32(Environment.GetEnvironmentVariable("TALOS_CS_VERSION"));
+
+    /// <summary>
     /// length 字段是否只算事件字节(不含 fpInputHeader/length1)。
     /// 探针用环境变量 TALOS_FP_LEN=excl 把它切成另一种写法做单变量对照:规范在输入方向上
     /// 只说了“长度”而没说含不含头,这一字之差恰好能解释“服务端收了但不当回事”。
@@ -170,6 +186,10 @@ public static class RdpDiagnostics
     /// <summary>解析 TALOS_INPUT_FLAGS:十六进制,解析不出来当作没设。</summary>
     internal static ushort? ParseInputFlags(string? raw) =>
         ushort.TryParse(raw, NumberStyles.HexNumber, null, out var flags) ? flags : null;
+
+    /// <summary>解析 TALOS_CS_MT_FLAGS:十六进制,解析不出来当作没设。</summary>
+    internal static uint? ParseUInt32(string? raw) =>
+        uint.TryParse(raw, NumberStyles.HexNumber, null, out var flags) ? flags : null;
 
     /// <summary>解析 TALOS_FP_LEN:只认 excl(不分大小写)。</summary>
     internal static bool ParseFastPathLength(string? raw) =>

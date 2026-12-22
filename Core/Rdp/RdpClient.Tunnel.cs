@@ -19,6 +19,10 @@ public sealed partial class RdpClient : IRemoteSession
     /// <summary>服务端在 SC_MULTITRANSPORT 里回的能力位(0 表示没回)。</summary>
     private uint _serverMultitransport;
 
+    /// <summary>SC_MCS_MSGCHANNEL 回的消息通道号(0 表示服务端没开消息通道)。
+    /// Server Initiate Multitransport Request 与客户端回执都走这条通道。</summary>
+    private ushort _messageChannel;
+
     private readonly ConcurrentQueue<byte[]> _tunnelInbox = new();
     private readonly object _tunnelLock = new();
     private volatile RdpTunnelConnection? _tunnel;
@@ -32,7 +36,7 @@ public sealed partial class RdpClient : IRemoteSession
     private volatile bool _drdynvcOnTunnel;
 
     /// <summary>
-    /// 处理 Server Initiate Multitransport Request(走 I/O 通道,带 4 字节安全头)。
+    /// 处理 Server Initiate Multitransport Request(走 MCS 消息通道,带 4 字节安全头)。
     /// 在 Pump 线程调用。不满足条件的场合一律回 E_ABORT,主连接继续走 TCP。
     /// </summary>
     private void HandleMultitransportRequest(MultitransportInitiateRequest request)
@@ -133,7 +137,9 @@ public sealed partial class RdpClient : IRemoteSession
                 _log("RDP-UDP 隧道就绪,服务端未协商 Soft-Sync,不发 S_OK");
             }
 
-            while (_alive && !abort.IsCancellationRequested)
+            // 握手期间(_alive 尚未置 true)Bootstrap 就会触发 multitransport,这里不能看 _alive,
+            // 否则隧道刚就绪就误判成会话已结束而收尾。会话关闭统一走 Dispose(置 _disposed 并取消 abort)。
+            while (!_disposed && !abort.IsCancellationRequested)
             {
                 if (!tunnel.TryReadPdu(out var action, out var payload))
                     throw new RdpException("RDP-UDP 隧道被对端关闭");
@@ -144,13 +150,13 @@ public sealed partial class RdpClient : IRemoteSession
                 // 其它 Action(Create Response 重发等)忽略
             }
         }
-        catch (OperationCanceledException) when (abort.IsCancellationRequested || !_alive || _disposed)
+        catch (OperationCanceledException) when (abort.IsCancellationRequested || _disposed)
         {
             // 会话关闭或主动取消:静默收尾
         }
         catch (Exception ex)
         {
-            if (_alive && !_disposed)
+            if (!_disposed)
             {
                 if (_tunnelReady)
                 {
@@ -215,7 +221,9 @@ public sealed partial class RdpClient : IRemoteSession
             {
                 if (_disposed)
                     return false;
-                _conn.WriteTpkt(RdpMcs.BuildSendDataRequest(_userId, _ioChannel, pdu));
+                // 规范(与 FreeRDP 一致):回执走 MCS 消息通道,不是 I/O 通道。
+                var channel = _messageChannel != 0 ? _messageChannel : _ioChannel;
+                _conn.WriteTpkt(RdpMcs.BuildSendDataRequest(_userId, channel, pdu));
             }
 
             _log($"已回 Client Initiate Multitransport Response(requestId={requestId},hr=0x{(uint)hr:X8})");

@@ -1688,11 +1688,24 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             return;
 
         // 框架的滚轮一格约 1.0,协议口径是 120/格。
-        var delta = (int)Math.Round(e.Delta.Y * 120);
-        if (delta == 0)
+        // 横向优先用 X 分量(触控板/横向滚轮);按住 Shift 时竖向也转成横向(Windows 惯例)。
+        var dx = e.Delta.X;
+        var dy = e.Delta.Y;
+        if (dx == 0 && (e.KeyModifiers & KeyModifiers.Shift) != 0)
+        {
+            dx = dy;
+            dy = 0;
+        }
+
+        var vertical = (int)Math.Round(dy * 120);
+        var horizontal = (int)Math.Round(dx * 120);
+        if (vertical == 0 && horizontal == 0)
             return;
 
-        _session?.SendWheel(x, y, _buttons, delta);
+        if (vertical != 0)
+            _session?.SendWheel(x, y, _buttons, vertical);
+        if (horizontal != 0)
+            _session?.SendHWheel(x, y, _buttons, horizontal);
         e.Handled = true;
     }
 

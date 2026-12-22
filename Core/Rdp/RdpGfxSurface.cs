@@ -116,7 +116,10 @@ public sealed class RdpGfxRenderStats
     /// <summary>SURFACE_TO_SURFACE 里目标矩形裁完为空(整块在 surface 外)的次数。</summary>
     public int SurfaceBlitDrops { get; set; }
 
-    /// <summary>认得出、但还没实现解码的 WIRE_TO_SURFACE(目前只剩 AVC420/AVC444/未压缩)。</summary>
+    /// <summary>
+    /// 认得出、但还没实现解码的 WIRE_TO_SURFACE(常见编码 ClearCodec/Planar/AVC420/AVC444/
+    /// Alpha/未压缩都已实现;这里只剩未知编码或带几何约束的 PDU_2 形状块被跳过)。
+    /// </summary>
     public int OtherCodecs { get; set; }
 
     /// <summary>

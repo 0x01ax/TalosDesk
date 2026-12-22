@@ -229,14 +229,18 @@ public class RdpMultiMonitorTests
         var plain = RdpMcs.BuildConnectInitial(1024, 768);
         var both = RdpMcs.BuildConnectInitial(1024, 768, multitransport: true, monitors: monitors);
 
-        Assert.Equal(plain.Length + 52 + 8, both.Length);
+        // 多出来的块:CS_MONITOR 52 + CS_MCS_MSGCHANNEL 8 + CS_MULTITRANSPORT 8。
+        Assert.Equal(plain.Length + 52 + 8 + 8, both.Length);
 
         byte[] monitorHeader = [0x05, 0xC0, 0x34, 0x00];
+        byte[] messageChannelHeader = [0x06, 0xC0, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
         byte[] multitransportHeader = [0x0A, 0xC0, 0x08, 0x00, 0x01, 0x02, 0x00, 0x00];
         var monitorIndex = IndexOf(both, monitorHeader);
+        var messageChannelIndex = IndexOf(both, messageChannelHeader);
         var multitransportIndex = IndexOf(both, multitransportHeader);
         Assert.True(monitorIndex >= 0);
-        Assert.True(multitransportIndex > monitorIndex);
+        Assert.True(messageChannelIndex > monitorIndex);
+        Assert.True(multitransportIndex > messageChannelIndex);
     }
 
     // ---- helpers ----

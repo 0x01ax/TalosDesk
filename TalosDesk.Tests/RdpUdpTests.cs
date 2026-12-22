@@ -395,11 +395,19 @@ public class RdpUdpTests
         var plain = RdpMcs.BuildConnectInitial(1024, 768);
         var withMt = RdpMcs.BuildConnectInitial(1024, 768, multitransport: true);
 
+        // CS_MCS_MSGCHANNEL:key 0xC006(LE 06 C0)+ length 8(LE 08 00)+ 4 字节 flags=0。
+        // Windows 服务端要看到这个消息通道块才回 SC_MULTITRANSPORT(对照 FreeRDP/system RD)。
+        var messageChannel = new byte[] { 0x06, 0xC0, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00 };
         // CS_MULTITRANSPORT:key 0xC00A(LE 0A C0)+ length 8(LE 08 00)+ 能力位 0x201(LE 01 02 00 00)
         var block = new byte[] { 0x0A, 0xC0, 0x08, 0x00, 0x01, 0x02, 0x00, 0x00 };
+        Assert.False(Contains(plain, messageChannel));
         Assert.False(Contains(plain, block));
+        Assert.True(Contains(withMt, messageChannel));
         Assert.True(Contains(withMt, block));
-        Assert.Equal(plain.Length + block.Length, withMt.Length);
+        var channelAt = IndexOf(withMt, messageChannel);
+        var blockAt = IndexOf(withMt, block);
+        Assert.True(channelAt >= 0 && blockAt > channelAt);
+        Assert.Equal(plain.Length + messageChannel.Length + block.Length, withMt.Length);
     }
 
     [Fact]
@@ -412,6 +420,16 @@ public class RdpUdpTests
         Assert.Equal((ushort)1003, info.IoChannelId);
         Assert.Equal(new ushort[] { 1004 }, info.VirtualChannels);
         Assert.Equal(1600u, info.ChannelChunkSize);
+        Assert.Equal(0x00000201u, info.MultitransportFlags);
+        Assert.Equal((ushort)0, info.MessageChannelId);
+    }
+
+    [Fact]
+    public void ConnectResponseParsesMessageChannelBlock()
+    {
+        var info = RdpMcs.ParseConnectResponse(BuildConnectResponseWithMultitransport(0x00000201, 1008));
+
+        Assert.Equal((ushort)1008, info.MessageChannelId);
         Assert.Equal(0x00000201u, info.MultitransportFlags);
     }
 
@@ -466,9 +484,9 @@ public class RdpUdpTests
     /// <summary>
     /// 最小但结构完整的 MCS Connect Response:TPKT+X.224 + Connect-Response BER +
     /// result/calledConnectId + 8 个 DomainParameters + userData(GCC:SC_NET 1 个虚拟通道,
-    /// 可选 SC_MULTITRANSPORT)。
+    /// 可选 SC_MCS_MSGCHANNEL、SC_MULTITRANSPORT)。
     /// </summary>
-    private static byte[] BuildConnectResponseWithMultitransport(uint? multitransportFlags)
+    private static byte[] BuildConnectResponseWithMultitransport(uint? multitransportFlags, ushort? messageChannel = null)
     {
         var gcc = new List<byte>();
         // SC_NET:key 03 0C + length 16(4+数据 12)+ ioChannel + 通道数 + 通道号 + PADDING + chunkSize
@@ -478,6 +496,14 @@ public class RdpUdpTests
         gcc.AddRange(new byte[] { 0xEC, 0x03 });               // 通道 1004
         gcc.AddRange(new byte[] { 0x00, 0x00 });               // 奇数个通道后的 PADDING
         gcc.AddRange(new byte[] { 0x40, 0x06, 0x00, 0x00 });   // channelChunkSize = 1600
+        if (messageChannel is { } msgChannel)
+        {
+            // SC_MCS_MSGCHANNEL:key 04 0C + length 6(4+2)+ 2 字节通道号
+            gcc.AddRange(new byte[] { 0x04, 0x0C, 0x06, 0x00 });
+            gcc.Add((byte)msgChannel);
+            gcc.Add((byte)(msgChannel >> 8));
+        }
+
         if (multitransportFlags is { } flags)
         {
             // SC_MULTITRANSPORT:key 08 0C + length 8 + 4 字节能力位
@@ -510,14 +536,16 @@ public class RdpUdpTests
         return pdu.ToArray();
     }
 
-    private static bool Contains(byte[] haystack, byte[] needle)
+    private static bool Contains(byte[] haystack, byte[] needle) => IndexOf(haystack, needle) >= 0;
+
+    private static int IndexOf(byte[] haystack, byte[] needle)
     {
         for (var i = 0; i + needle.Length <= haystack.Length; i++)
         {
             if (haystack.AsSpan(i, needle.Length).SequenceEqual(needle))
-                return true;
+                return i;
         }
 
-        return false;
+        return -1;
     }
 }

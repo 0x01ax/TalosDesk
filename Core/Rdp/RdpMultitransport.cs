@@ -80,7 +80,7 @@ public static class RdpMultitransport
     public const byte SoftSyncResponseCmd = 0x90;
 
     /// <summary>
-    /// 解析 Server Initiate Multitransport Request(已剥 MCS 信封、保留 4 字节安全头的 I/O 通道载荷)。
+    /// 解析 Server Initiate Multitransport Request(已剥 MCS 信封、保留 4 字节安全头的消息通道载荷)。
     /// </summary>
     public static bool TryParseInitiateRequest(byte[] rdp, out MultitransportInitiateRequest request)
     {
@@ -119,7 +119,8 @@ public static class RdpMultitransport
     public static byte[] BuildClientCapabilities()
     {
         var payload = new byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(payload, ClientMultitransportFlags);
+        BinaryPrimitives.WriteUInt32LittleEndian(payload,
+            RdpDiagnostics.MultitransportFlagsOverride ?? ClientMultitransportFlags);
         return payload;
     }
 

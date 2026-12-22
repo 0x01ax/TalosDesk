@@ -34,6 +34,12 @@ public static class RdpClientInfo
     /// </summary>
     private const uint DefaultPerformanceFlags = 0x00000000;
 
+    /// <summary>
+    /// 「省带宽」挡的性能标志组合:禁用壁纸(0x1)、整窗拖拽(0x2)、菜单动画(0x4)、主题(0x8)。
+    /// 只在用户显式勾选时使用;默认 0 保持服务端完整画面。
+    /// </summary>
+    public const uint BandwidthSavingFlags = 0x0000000F;
+
     /// <summary>组 Client Info PDU(不含 TPKT/MCS 封装)。</summary>
     public static byte[] Build(string domain, string user, string password,
         string clientAddress = "127.0.0.1", uint performanceFlags = DefaultPerformanceFlags)
