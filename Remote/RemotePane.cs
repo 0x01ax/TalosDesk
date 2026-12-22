@@ -699,6 +699,10 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             _vncCaps = (PInvoke.GetAsyncKeyState(0x14) & 1) != 0;
             _bakedDown.Clear();
             Activated?.Invoke(this);
+            // 已断开的窗格没有会话可转发键盘:别接管,挂了只会把本地击键吞掉;
+            // 重连成功由 AttachSession 在焦点仍在窗格上时补挂。
+            if (!IsAlive)
+                return;
             KeyboardGrab.Attach(this);
         };
         MouseDown += (_, _) => Keyboard.Focus(this);
@@ -1101,6 +1105,11 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         });
         _session.ClipboardFromRemote += text => Dispatcher.InvokeAsync(() => ClipboardFromRemote?.Invoke(this, text));
         _session.ClipboardFilesFromRemote += files => Dispatcher.InvokeAsync(() => ClipboardFilesFromRemote?.Invoke(this, files));
+
+        // 断开时 OnSessionClosed 已经释放过键盘托管:重连成功后焦点还在窗格上就补挂回来,
+        // 不然用户得再点一下窗格,键盘才重新交给远程。
+        if (IsKeyboardFocused)
+            KeyboardGrab.Attach(this);
     }
 
     /// <summary>
@@ -1131,6 +1140,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         _session = null;
         _closed = true;
+
+        // 会话没了就立刻放开键盘托管:断开的窗格不再有键可转发,继续挂着会把本地击键吞掉。
+        KeyboardGrab.Detach(this);
 
         // 断开后别再有排队中的上屏把遮罩收掉 —— 用户看到的应该是明确的断开提示,
         // 而不是断前那一帧又闪回来(像是没断开)。

@@ -229,6 +229,10 @@ internal static class KeyboardGrab
 
     internal static void Attach(RemotePane pane)
     {
+        // 已断开的窗格没有会话可转发键盘:不接管,挂了只会把本地击键吞掉。
+        if (!pane.IsAlive)
+            return;
+
         if (OperatingSystem.IsLinux())
         {
             AttachLinux(pane);
@@ -361,7 +365,7 @@ internal static class KeyboardGrab
     /// <summary>闸门是否成立:窗格可见 + 焦点在窗格本身 + 所在窗口是活动窗口。</summary>
     private static bool InLinuxGate()
     {
-        if (_target is null || !_target.IsEffectivelyVisible)
+        if (_target is null || !_target.IsAlive || !_target.IsEffectivelyVisible)
             return false;
         var top = TopLevel.GetTopLevel(_target);
         if (top is not Window { IsActive: true })
@@ -590,7 +594,7 @@ internal static class KeyboardGrab
     /// </summary>
     private static bool InGrabScope()
     {
-        if (_target is null)
+        if (_target is null || !_target.IsAlive)
             return false;
         if (OperatingSystem.IsLinux())
             return LinuxKeyboardGrab.GrabActive && InLinuxGate();

@@ -163,6 +163,10 @@ internal static class KeyboardGrab
 
     internal static void Attach(RemotePane pane)
     {
+        // 已断开的窗格没有会话可转发键盘:不接管,挂了只会把本地击键吞掉。
+        if (!pane.IsAlive)
+            return;
+
         // 钩子可能被 Windows 按超时静默摘过(句柄失效):接管前发现没了就重装。
         if (_hook.IsNull)
             Install();
@@ -332,7 +336,7 @@ internal static class KeyboardGrab
     /// </summary>
     private static bool InGrabScope()
     {
-        if (_target is null || _targetHwnd == default)
+        if (_target is null || !_target.IsAlive || _targetHwnd == default)
             return false;
         if (!_target.IsVisible)
             return false;

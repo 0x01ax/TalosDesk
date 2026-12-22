@@ -69,4 +69,25 @@ public class RemoteReconnectTests
         // reason=rn-user-requested(按 FreeRDP 注释的 T.125 PER 模板)。
         Assert.Equal([0x02, 0xF0, 0x80, 0x21, 0x80], RdpMcs.BuildDisconnectProviderUltimatum());
     }
+
+    [Fact]
+    public void FocusedAlivePaneGrabsKeyboard()
+    {
+        Assert.True(RemotePane.ShouldGrabKeyboard(isFocused: true, isAlive: true));
+    }
+
+    [Fact]
+    public void FocusedDisconnectedPaneDoesNotGrabKeyboard()
+    {
+        // 已断开的窗格被点击/聚焦时,以前照样挂键盘托管:没有会话可转发,
+        // 钩子却把本地击键吞掉,用户点别处打字全丢。
+        Assert.False(RemotePane.ShouldGrabKeyboard(isFocused: true, isAlive: false));
+    }
+
+    [Fact]
+    public void UnfocusedPaneNeverGrabsKeyboard()
+    {
+        Assert.False(RemotePane.ShouldGrabKeyboard(isFocused: false, isAlive: true));
+        Assert.False(RemotePane.ShouldGrabKeyboard(isFocused: false, isAlive: false));
+    }
 }

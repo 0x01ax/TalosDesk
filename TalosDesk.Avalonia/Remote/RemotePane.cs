@@ -347,7 +347,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             _bakedDown.Clear();
             Activated?.Invoke(this);
             // 激活回调里可能重建了布局、把焦点清掉:已经没有焦点了就别再挂键盘托管。
-            if (!IsFocused)
+            // 会话已断开也不挂:没有会话可转发键盘,挂上只会把本地击键吞掉,
+            // 等重连成功由 AttachSession 在焦点仍在窗格上时补挂。
+            if (!ShouldGrabKeyboard(IsFocused, IsAlive))
                 return;
             KeyboardGrab.Attach(this);
         };
@@ -526,6 +528,11 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }, AutoReconnectHealthy);
 
         session.RequestFullUpdate();
+
+        // 断开时 OnSessionClosed 已经释放过键盘托管:重连成功后焦点还在窗格上就补挂回来,
+        // 不然用户得再点一下窗格,键盘才重新交给远程。
+        if (ShouldGrabKeyboard(IsFocused, IsAlive))
+            KeyboardGrab.Attach(this);
     }
 
     /// <summary>
@@ -553,6 +560,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _session = null;
         _closed = true;
 
+        // 会话没了就立刻放开键盘托管:断开的窗格不再有键可转发,继续挂着会把本地击键吞掉。
+        KeyboardGrab.Detach(this);
+
         // 断开后别再有排队中的上屏把遮罩收掉 —— 用户看到的应该是明确的断开提示。
         _presentTimer.Stop();
         _firstScreenTimer.Stop();
@@ -574,6 +584,13 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// </summary>
     internal static bool ShouldAutoReconnect(int code, uint? closeError) =>
         code != 0 && closeError is null;
+
+    /// <summary>
+    /// 窗格此刻要不要把本地键盘交给托管:焦点在窗格上、且会话还活着。
+    /// 断开的窗格没有会话可转发键盘,挂上托管后钩子会吞键却不转发,本地击键就丢了。
+    /// </summary>
+    internal static bool ShouldGrabKeyboard(bool isFocused, bool isAlive) =>
+        isFocused && isAlive;
 
     /// <summary>
     /// 非正常断开(退出码非 0 且不是服务端 Set Error Info)后按 1s/2s/4s 退避自动重连;
