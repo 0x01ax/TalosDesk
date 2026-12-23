@@ -995,7 +995,7 @@ internal static class MediaFoundationH264
     internal static bool TryTakeOutput(
         IMFTransform transform, int alignedWidth, int alignedHeight,
         out byte[] frame, out string note) =>
-        TryTakeOutput(transform, alignedWidth, alignedHeight, null, null, out frame, out note);
+        TryTakeOutput(transform, alignedWidth, alignedHeight, null, out frame, out note);
 
     /// <summary>
     /// 取一帧输出,可复用调用方给的 NV12 缓冲(尺寸一致时原地写入)。
@@ -1006,29 +1006,24 @@ internal static class MediaFoundationH264
     /// </summary>
     internal static bool TryTakeOutput(
         IMFTransform transform, int alignedWidth, int alignedHeight, byte[]? reuse,
-        out byte[] frame, out string note) =>
-        TryTakeOutput(transform, alignedWidth, alignedHeight, reuse, null, out frame, out note);
-
-    /// <summary>
-    /// 取一帧输出,可以复用输出样本与缓冲(<paramref name="slot"/>)。
-    ///
-    /// 【为什么要复用输出样本】输出 NV12 缓冲按对齐画幅算约 3.2MB(1712×944),
-    /// 而这里每次尝试都新建样本+缓冲 —— 等待出帧时 ProcessOutput 返回
-    /// MF_E_TRANSFORM_NEED_MORE_INPUT 也同样白分配。稳态每帧多轮 3.2MB 进大对象堆,
-    /// Gen2 GC 一停读线程就卡。尺寸不变时复用一个样本/缓冲,尺寸变了才重建。
-    /// </summary>
-    internal static bool TryTakeOutput(
-        IMFTransform transform, int alignedWidth, int alignedHeight, byte[]? reuse,
-        MfOutputSlot? slot, out byte[] frame, out string note)
+        out byte[] frame, out string note)
     {
         frame = [];
         note = "";
 
-        var owned = slot is null;
-        slot ??= new MfOutputSlot();
-        try
+        for (var attempt = 0; attempt < 4; attempt++)
         {
-            for (var attempt = 0; attempt < 4; attempt++)
+            // 输出 sample 必须自己分配:解码器的 MFT_OUTPUT_STREAM_INFO.flags
+            // 是 0x00000007(WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER | FIXED_SAMPLE_SIZE),
+            // 没有 MFT_OUTPUT_STREAM_PROVIDES_SAMPLES(0x100)—— 意味着它不自己分配。
+            var hr = PInvoke.MFCreateSample(out var outSample);
+            if (hr.Failed || outSample is null)
+            {
+                note = $"创建输出样本失败 0x{hr.Value:X8}";
+                return false;
+            }
+
+            try
             {
                 // 缓冲给足:解码器报的 cbSize 是「最大分辨率」的量(实测 4147200
                 // = 1920×1080×2),给小了会写不下。给大一点无所谓,
@@ -1036,92 +1031,103 @@ internal static class MediaFoundationH264
                 var needed = (uint)Math.Max(
                     alignedWidth * alignedHeight * 3 / 2,
                     alignedWidth * alignedHeight * 2);
-
-                var outSample = slot.GetSample(needed, out note);
-                if (outSample is null)
+                hr = PInvoke.MFCreateMemoryBuffer(needed, out var outBuffer);
+                if (hr.Failed || outBuffer is null)
+                {
+                    note = $"创建输出缓冲失败 0x{hr.Value:X8}";
                     return false;
-
-                var outputs = slot.Outputs;
-                // 上一次调用的 dwStatus/pEvents 不能残留,每次从零填。
-                outputs[0] = default;
-                outputs[0].dwStreamID = 0;
-                outputs[0].pSample = outSample;
+                }
 
                 try
                 {
-                    transform.ProcessOutput(0, 1, outputs, out _);
-                }
-                catch (Exception ex)
-                {
-                    var hrCode = ex.HResult;
+                    outSample.AddBuffer(outBuffer);
 
-                    // 【诊断用】记下每次取输出的 HRESULT。
-                    // 异步 MFT 的行为很反直觉:喂完不取 → 一帧都取不到;
-                    // 边喂边取 → 隔二十几帧才开始出。这个序列是定位问题的关键线索。
-                    LastOutputHResult = hrCode;
+                    var outputs = new MFT_OUTPUT_DATA_BUFFER[1];
+                    outputs[0].dwStreamID = 0;
+                    outputs[0].pSample = outSample;
 
-                    // STREAM_CHANGE:解码器读完 SPS 才知道真实尺寸,
-                    // 于是要求重新协商输出类型。必须响应它,否则永远出不来画面。
-                    if (hrCode == HResultStreamChange)
+                    try
                     {
-                        if (!TrySetOutputType(transform, out note))
+                        transform.ProcessOutput(0, 1, outputs, out _);
+                    }
+                    catch (Exception ex)
+                    {
+                        var hrCode = ex.HResult;
+
+                        // 【诊断用】记下每次取输出的 HRESULT。
+                        // 异步 MFT 的行为很反直觉:喂完不取 → 一帧都取不到;
+                        // 边喂边取 → 隔二十几帧才开始出。这个序列是定位问题的关键线索。
+                        LastOutputHResult = hrCode;
+
+                        // STREAM_CHANGE:解码器读完 SPS 才知道真实尺寸,
+                        // 于是要求重新协商输出类型。必须响应它,否则永远出不来画面。
+                        if (hrCode == HResultStreamChange)
+                        {
+                            if (!TrySetOutputType(transform, out note))
+                                return false;
+                            continue;
+                        }
+
+                        // NEED_MORE_INPUT:还没攒够一帧,不是错误。
+                        if (hrCode == HResultNeedMoreInput)
                             return false;
-                        slot.Release();      // 尺寸/类型变了,下次按新尺寸重建样本
-                        continue;
+
+                        note = $"取输出失败 0x{hrCode:X8}: {ex.Message}";
+                        return false;
                     }
 
-                    // NEED_MORE_INPUT:还没攒够一帧,不是错误。
-                    if (hrCode == HResultNeedMoreInput)
+                    LastOutputHResult = 0;
+
+                    if (outputs[0].pSample is null)
                         return false;
 
-                    note = $"取输出失败 0x{hrCode:X8}: {ex.Message}";
-                    return false;
+                    // 【★ 不能在这里 ReleaseComObject(outputs[0].pSample)】
+                    // outputs[0].pSample 就是上面创建的 outSample —— 是同一个对象。
+                    // 释放它一次,下面的 finally 就会再释放一次,变成双重释放,
+                    // COM 直接把进程打挂(0xC0000409 栈缓冲区溢出)。
+                    //
+                    // 这个 bug 表现为「跑解码测试时测试宿主进程崩溃」,
+                    // 堆栈里只有 ProcessOutput,非常难定位 ——
+                    // 因为崩的是原生代码,C# 侧的 try/finally 完全拦不住。
+                    // 【★★ 尺寸和行距都必须问 MF,不能想当然】
+                    //
+                    // MF 的解码器输出的是**裁剪后**的尺寸(1460×850),
+                    // 不是「按 16 对齐」的尺寸(1472×864)。
+                    // SPS 里有 frame_cropping_offset,编码器把 1460×850
+                    // 编码成 1472×864 的宏块画幅,显示时裁回 1460×850。
+                    //
+                    // 之前按对齐尺寸取字节 → 色度平面整体错位 →
+                    // 每行色度取自错误位置 → **横向条纹**。
+                    //
+                    // 所以这里:先问 MF 真实输出多大、行距多少,再按那个取。
+                    var (mfW, mfH) = GetOutputSize(transform);
+                    var stride = GetOutputStride(transform);
+                    LastOutputStride = stride;
+                    LastOutputWidth = mfW;
+                    LastOutputHeight = mfH;
+
+                    // MF 报的尺寸优先;报不出来才用调用方传的。
+                    var outW = mfW > 0 ? mfW : alignedWidth;
+                    var outH = mfH > 0 ? mfH : alignedHeight;
+
+                    if (!TryExtract(outputs[0].pSample, outW, outH, stride, reuse,
+                            out frame, out note))
+                        return false;
+
+                    return frame.Length > 0;
                 }
-
-                LastOutputHResult = 0;
-
-                if (outputs[0].pSample is null)
-                    return false;
-
-                // 【★ 不能在这里 ReleaseComObject(outputs[0].pSample)】
-                // outputs[0].pSample 就是 slot 里的 outSample —— 后续要复用,
-                // 释放时机归 slot 管,在这里释放会双重释放。
-                //
-                // 【★★ 尺寸和行距都必须问 MF,不能想当然】
-                //
-                // MF 的解码器输出的是**裁剪后**的尺寸(1460×850),
-                // 不是「按 16 对齐」的尺寸(1472×864)。
-                // SPS 里有 frame_cropping_offset,编码器把 1460×850
-                // 编码成 1472×864 的宏块画幅,显示时裁回 1460×850。
-                //
-                // 之前按对齐尺寸取字节 → 色度平面整体错位 →
-                // 每行色度取自错误位置 → **横向条纹**。
-                //
-                // 所以这里:先问 MF 真实输出多大、行距多少,再按那个取。
-                var (mfW, mfH) = GetOutputSize(transform);
-                var stride = GetOutputStride(transform);
-                LastOutputStride = stride;
-                LastOutputWidth = mfW;
-                LastOutputHeight = mfH;
-
-                // MF 报的尺寸优先;报不出来才用调用方传的。
-                var outW = mfW > 0 ? mfW : alignedWidth;
-                var outH = mfH > 0 ? mfH : alignedHeight;
-
-                if (!TryExtract(outputs[0].pSample, outW, outH, stride, reuse,
-                        out frame, out note))
-                    return false;
-
-                return frame.Length > 0;
+                finally
+                {
+                    _ = Marshal.ReleaseComObject(outBuffer);
+                }
             }
+            finally
+            {
+                _ = Marshal.ReleaseComObject(outSample);
+            }
+        }
 
-            return false;
-        }
-        finally
-        {
-            if (owned)
-                slot.Dispose();
-        }
+        return false;
     }
 
     /// <summary>
@@ -1205,36 +1211,25 @@ internal static class MediaFoundationH264
                         ? buf
                         : new byte[yLen + uvLen];
 
-                    if (lumaStride == width)
+                    // Y 平面:逐行拷,每行 width 字节。
+                    for (var y = 0; y < height; y++)
                     {
-                        // 【整块拷快路】行距==宽度时源就是紧凑 NV12:
-                        // Y 后紧跟 UV(uvSrcBase == ySize == yLen),一次整块拷完,
-                        // 不用逐行调度几百次 CopyTo。
-                        new ReadOnlySpan<byte>(ptr, yLen + uvLen)
-                            .CopyTo(new Span<byte>(nv12, 0, yLen + uvLen));
+                        var src = (long)y * lumaStride;
+                        var dst = (long)y * width;
+                        new ReadOnlySpan<byte>(ptr + src, width)
+                            .CopyTo(new Span<byte>(nv12, (int)dst, width));
                     }
-                    else
-                    {
-                        // Y 平面:逐行拷,每行 width 字节。
-                        for (var y = 0; y < height; y++)
-                        {
-                            var src = (long)y * lumaStride;
-                            var dst = (long)y * width;
-                            new ReadOnlySpan<byte>(ptr + src, width)
-                                .CopyTo(new Span<byte>(nv12, (int)dst, width));
-                        }
 
-                        // UV 平面:紧跟 Y 平面之后,同样逐行拷。
-                        // NV12 里 UV 是交错的,一行 width 字节(= width/2 对 U/V)。
-                        var uvSrcBase = ySize;
-                        var uvDstBase = (long)yLen;
-                        for (var y = 0; y < height / 2; y++)
-                        {
-                            var src = uvSrcBase + (long)y * lumaStride;
-                            var dst = uvDstBase + (long)y * width;
-                            new ReadOnlySpan<byte>(ptr + src, width)
-                                .CopyTo(new Span<byte>(nv12, (int)dst, width));
-                        }
+                    // UV 平面:紧跟 Y 平面之后,同样逐行拷。
+                    // NV12 里 UV 是交错的,一行 width 字节(= width/2 对 U/V)。
+                    var uvSrcBase = ySize;
+                    var uvDstBase = (long)yLen;
+                    for (var y = 0; y < height / 2; y++)
+                    {
+                        var src = uvSrcBase + (long)y * lumaStride;
+                        var dst = uvDstBase + (long)y * width;
+                        new ReadOnlySpan<byte>(ptr + src, width)
+                            .CopyTo(new Span<byte>(nv12, (int)dst, width));
                     }
                 }
                 finally
@@ -1330,9 +1325,6 @@ internal static class MediaFoundationH264
     /// <summary>MF_E_TRANSFORM_STREAM_CHANGE:输出类型要重新协商。</summary>
     private const int HResultStreamChange = unchecked((int)0xC00D6D61);
 
-    /// <summary>MF_E_NOTACCEPTING:解码器输入队列满了,要先取输出才能继续喂。</summary>
-    internal const int HResultNotAccepting = unchecked((int)0xC00D36B5);
-
     /// <summary>
     /// 最近一次 ProcessInput 的 HRESULT(0 表示成功)。
     ///
@@ -1365,84 +1357,4 @@ internal static class MediaFoundationH264
 
     /// <summary>最近一次输出帧的真实高度(MF 报告的裁剪后尺寸)。</summary>
     public static int LastOutputHeight { get; private set; }
-}
-
-/// <summary>
-/// 常驻解码会话复用的「输出样本 + 缓冲」槽。
-///
-/// 【为什么要有】输出 NV12 缓冲约 3.2MB(1712×944),以前每次尝试取输出都重新分配,
-/// 连 NEED_MORE_INPUT 的空转也白分配 —— 稳态每帧几次大对象堆分配,GC 一停就能卡住
-/// 读线程。这里尺寸不变时复用一个 IMFSample/IMFMediaBuffer,只有所需容量变大
-/// (改分辨率)或 STREAM_CHANGE 后才重建。
-/// </summary>
-internal sealed class MfOutputSlot : IDisposable
-{
-    private IMFSample? _sample;
-    private IMFMediaBuffer? _buffer;
-    private uint _capacity;
-    private MFT_OUTPUT_DATA_BUFFER[]? _outputs;
-
-    /// <summary>ProcessOutput 用的单元素数组(复用,不每帧 new)。</summary>
-    public MFT_OUTPUT_DATA_BUFFER[] Outputs => _outputs ??= new MFT_OUTPUT_DATA_BUFFER[1];
-
-    /// <summary>
-    /// 拿一个容量至少 <paramref name="needed"/> 字节的输出样本。
-    /// 容量够就一直复用同一个;不够或尚未创建就重建。失败返回 null 并写原因。
-    /// </summary>
-    public IMFSample? GetSample(uint needed, out string note)
-    {
-        note = "";
-
-        if (_sample is not null && _buffer is not null && _capacity >= needed)
-            return _sample;
-
-        Release();
-
-        // 输出 sample 必须自己分配:解码器的 MFT_OUTPUT_STREAM_INFO.flags
-        // 是 0x00000007(WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER | FIXED_SAMPLE_SIZE),
-        // 没有 MFT_OUTPUT_STREAM_PROVIDES_SAMPLES(0x100)—— 意味着它不自己分配。
-        var hr = PInvoke.MFCreateSample(out var sample);
-        if (hr.Failed || sample is null)
-        {
-            note = $"创建输出样本失败 0x{hr.Value:X8}";
-            return null;
-        }
-
-        hr = PInvoke.MFCreateMemoryBuffer(needed, out var buffer);
-        if (hr.Failed || buffer is null)
-        {
-            _ = Marshal.ReleaseComObject(sample);
-            note = $"创建输出缓冲失败 0x{hr.Value:X8}";
-            return null;
-        }
-
-        sample.AddBuffer(buffer);
-        _sample = sample;
-        _buffer = buffer;
-        _capacity = needed;
-        return sample;
-    }
-
-    /// <summary>释放当前样本与缓冲(下次 GetSample 重建)。</summary>
-    public void Release()
-    {
-        if (_outputs is { } outputs)
-            outputs[0] = default;
-
-        if (_sample is not null)
-        {
-            _ = Marshal.ReleaseComObject(_sample);
-            _sample = null;
-        }
-
-        if (_buffer is not null)
-        {
-            _ = Marshal.ReleaseComObject(_buffer);
-            _buffer = null;
-        }
-
-        _capacity = 0;
-    }
-
-    public void Dispose() => Release();
 }
