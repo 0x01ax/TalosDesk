@@ -299,8 +299,8 @@ public sealed partial class RdpClient : IRemoteSession
     private int _firstFrame;
 
     /// <summary>
-    /// 「一波密集帧之后突然静止」的判定器:命中就补一条全屏 Refresh Rect,
-    /// 让服务端重画全屏,盖掉动画收尾时服务端漏发最终重绘留下的陈旧像素。
+    /// 「一段画面更新之后突然静止」的判定器:命中就按这一波改过的区域补一条
+    /// Refresh Rect,让服务端按真实桌面重画,盖掉动画收尾时漏发最终重绘留下的陈旧像素。
     /// 判定逻辑是纯函数,见 <see cref="RdpIdleHealPolicy"/>。
     /// </summary>
     private readonly RdpIdleHealPolicy _idleHeal = new();
@@ -787,15 +787,10 @@ public sealed partial class RdpClient : IRemoteSession
                 }
                 catch (Exception ex) when (IsReadTimeout(ex))
                 {
-                    // 读超时是这条线程唯一的「静下来了」节拍:动画收尾后服务端偶尔会漏发
-                    // 最终重绘(半透明窗口轮廓冻在画面上),靠这里补一条全屏 Refresh Rect,
-                    // 让服务端按真实桌面合成重画一遍。
-                    if (!RdpDiagnostics.IdleHealDisabled &&
-                        _idleHeal.TryTakeIdleRefresh(Environment.TickCount64, out var idleFrames))
-                    {
-                        _log($"RDP 连续 {idleFrames} 帧后画面静止,补发全屏重绘请求(防动画收尾残影)");
-                        RequestFullUpdate();
-                    }
+                    // 读超时是「静下来了」的节拍之一:动画收尾后服务端偶尔会漏发
+                    // 最终重绘(半透明窗口轮廓冻在画面上),靠这里对这一波改过的区域补一条
+                    // Refresh Rect,让服务端按真实桌面合成重画那一块。
+                    TryIdleHeal();
                     continue;
                 }
 
@@ -806,6 +801,10 @@ public sealed partial class RdpClient : IRemoteSession
                     _log($"RDP 读 t={GfxClock.ElapsedMilliseconds}ms {(frame.IsFastPath ? "快" : "慢")} {frame.Payload.Length} 字节 首 {Convert.ToHexString(head)}");
                 }
                 HandleFrame(frame);
+
+                // 服务端可能一直有零碎报文(指针/输入确认/通道数据)让读永不超时,
+                // 所以每过一帧也查一次:判定器自己看「距上次大改动有没有静够」。
+                TryIdleHeal();
             }
         }
         catch (Exception ex)
@@ -822,6 +821,21 @@ public sealed partial class RdpClient : IRemoteSession
             _alive = false;
             if (wasAlive)
                 Closed?.Invoke(1);
+        }
+    }
+
+    /// <summary>
+    /// 如果在读循环里调:命中「大改动后静够久」就给服务端补一条局部 Refresh Rect。
+    /// </summary>
+    private void TryIdleHeal()
+    {
+        if (RdpDiagnostics.IdleHealDisabled)
+            return;
+
+        if (_idleHeal.TryTakeIdleRefresh(Environment.TickCount64, out var idleFrames, out var healRect))
+        {
+            _log($"RDP 画面更新 {idleFrames} 帧后静止,补发重绘请求 {healRect}(防动画收尾残影)");
+            RequestRefresh(healRect);
         }
     }
 
@@ -941,12 +955,25 @@ public sealed partial class RdpClient : IRemoteSession
 
     public void RequestFullUpdate()
     {
-        if (!_alive || _shareId == 0)
+        RequestRefresh(new GfxRect(0, 0, _frame.Width, _frame.Height));
+    }
+
+    /// <summary>请求服务端重绘指定区域(局部 Refresh Rect;整屏走 <see cref="RequestFullUpdate"/>)。</summary>
+    private void RequestRefresh(GfxRect rect)
+    {
+        if (!_alive || _shareId == 0 || _frame.Width <= 0 || _frame.Height <= 0 ||
+            rect.Width <= 0 || rect.Height <= 0)
             return;
 
         try
         {
-            SendRefreshRect(0, 0, (ushort)(_frame.Width - 1), (ushort)(_frame.Height - 1));
+            var left = Math.Clamp(rect.X, 0, _frame.Width - 1);
+            var top = Math.Clamp(rect.Y, 0, _frame.Height - 1);
+            var right = Math.Clamp(rect.X + rect.Width - 1, left, _frame.Width - 1);
+            var bottom = Math.Clamp(rect.Y + rect.Height - 1, top, _frame.Height - 1);
+            SendRefreshRect(
+                (ushort)Math.Min(left, ushort.MaxValue), (ushort)Math.Min(top, ushort.MaxValue),
+                (ushort)Math.Min(right, ushort.MaxValue), (ushort)Math.Min(bottom, ushort.MaxValue));
         }
         catch (Exception ex)
         {

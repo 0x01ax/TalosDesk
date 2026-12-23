@@ -394,9 +394,9 @@ public sealed partial class RdpClient : IRemoteSession
             return;
 
         // 【自愈节拍只跟真正的画面更新走】Pump 每读一条 RDP 报文(含输入事件确认、
-        // 指针位置、通道数据)都算一帧的话,打字也会被误当成「一波密集帧」;
-        // 只有这里真的要推像素上屏了,才算画面动了一帧。
-        _idleHeal.OnFrame(Environment.TickCount64);
+        // 指针位置、通道数据)都算一帧的话,打字也会被误当成「画面在动」;
+        // 只有这里真的要推像素上屏了,才把这块脏区记进自愈判定。
+        _idleHeal.OnFrame(Environment.TickCount64, x, y, width, height);
 
         if (Interlocked.Exchange(ref _firstFrame, 1) == 0)
         {

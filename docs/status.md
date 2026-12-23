@@ -147,9 +147,9 @@
 (由 `RdpDiagnosticsTests` 钉住;`ClipOfferDropEffect` 是既定行为,默认 true):
 
 - `TALOS_GFX_OFF=1`:不声明/不接受 MS-RDPEGFX,退回 RDPEGDI 位图慢路径
-- `TALOS_GFX_AVC=1`:默认 GFX 能力集请求 AVC444v2(10.4 档置 AVC_THINCLIENT),回到
-  1.1.49~1.1.89 的行为;默认不设,10.4 档置 AVC_DISABLED 让服务端走 CA_PROGRESSIVE
-- `TALOS_RDP_NO_HEAL=1`:关闭「一波密集帧后画面静止补发全屏重绘」的自愈刷新(`RdpIdleHealPolicy`)
+- `TALOS_GFX_NO_AVC=1`:默认 GFX 能力集置 AVC_DISABLED(10.4 档 0x20),让服务端走
+  CA_PROGRESSIVE 位图;默认不设,10.4 档置 AVC_THINCLIENT(0x40) 优先 H.264(AVC444v2)
+- `TALOS_RDP_NO_HEAL=1`:关闭「画面更新后静止按脏区补发重绘请求」的自愈刷新(`RdpIdleHealPolicy`)
 - `TALOS_GFX_TRACE=1` / `TALOS_GFX_NOACK=1`:打印 GFX 入站命令与回执 / 不回 FRAME_ACKNOWLEDGE
 - `TALOS_INPUT_FLAGS` / `TALOS_CS_EARLY_FLAGS` / `TALOS_CS_MT_FLAGS` / `TALOS_CS_VERSION`(十六进制)/
   `TALOS_FP_LEN=excl`:输入标志、早能力位、CS_MULTITRANSPORT 能力位、客户端版本号与 FastPath

@@ -133,19 +133,19 @@ public static class RdpDiagnostics
     public static bool GfxNoAck { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_GFX_NOACK"));
 
     /// <summary>
-    /// 逃生开关:环境变量 TALOS_RDP_NO_HEAL=1 时,一波密集帧后画面静止也不补发
-    /// 全屏重绘请求(见 <see cref="RdpIdleHealPolicy"/>)。
+    /// 逃生开关:环境变量 TALOS_RDP_NO_HEAL=1 时,画面更新后静止也不补发
+    /// 重绘请求(见 <see cref="RdpIdleHealPolicy"/>)。
     /// 只用于 A/B 对照「不补刷新会不会留下半透明窗口残影」,产品路径不会设它。
     /// </summary>
     public static bool IdleHealDisabled { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_RDP_NO_HEAL"));
 
     /// <summary>
-    /// A/B 对照开关:环境变量 TALOS_GFX_AVC=1 时,默认能力集重新请求 AVC444v2
-    /// (10.4 档置 AVC_THINCLIENT=0x40),回到 1.1.49~1.1.89 的旧行为。
-    /// 默认关:10.4 档置 AVC_DISABLED(0x20),服务端走 CA_PROGRESSIVE 位图。
+    /// A/B 对照开关:环境变量 TALOS_GFX_NO_AVC=1 时,默认能力集不请求 H.264
+    /// (10.4 档置 AVC_DISABLED=0x20),服务端改走 CA_PROGRESSIVE / ClearCodec 位图。
+    /// 默认关:10.4 档置 AVC_THINCLIENT(0x40),优先 H.264(AVC444v2)。
     /// 只用于 A/B 对照,产品路径不设它;见 <see cref="RdpGfxProbe.BuildCapsAdvertise"/>。
     /// </summary>
-    public static bool GfxAvc444 { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_GFX_AVC"));
+    public static bool GfxNoAvc { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_GFX_NO_AVC"));
 
     // ---- 环境变量口径 ----
 

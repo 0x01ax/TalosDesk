@@ -59,8 +59,17 @@ internal static class RemoteDesk
             // cliprdr 与"通道"相关的行都留下:清完桌面顺手看一眼服务端有没有重新开口。
             // rdpdr 也要留:它是「我们主动发的字节服务端收不收」的唯一对照面 ——
             // 只有同一次连接里两条通道的记录摆在一起,「出站通了、cliprdr 不通」才算实测结论。
-            if (line.Contains("cliprdr", StringComparison.OrdinalIgnoreCase) ||
-                line.Contains("rdpdr", StringComparison.OrdinalIgnoreCase))
+            // 自愈重绘/能力集/首帧/异常这几类也要留:验证动画收尾残影时,日志里
+            // 「补发重绘请求」是唯一能分清「客户端补了刷新」还是「根本没触发自愈」的依据。
+            // TALOS_DESK_LOG_ALL=1 时全量打印(排查时序时用)。
+            if (Environment.GetEnvironmentVariable("TALOS_DESK_LOG_ALL") == "1" ||
+                line.Contains("cliprdr", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("rdpdr", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("补发重绘") ||
+                line.Contains("能力集已确认") ||
+                line.Contains("gfx 首帧") ||
+                line.Contains("RDP 首帧") ||
+                line.Contains("异常"))
             {
                 Console.WriteLine($"  [{DateTime.Now:HH:mm:ss.fff}] {line}");
                 clipLines.Add(line);
@@ -69,7 +78,9 @@ internal static class RemoteDesk
 
         // 同上:把服务端落到 cliprdr 通道上的原始字节(攒分片之前)打出来。
         // 远端 Ctrl+C 之后到底有没有 FORMAT_LIST 落进来,看这一行才算数。
-        client.DumpChannelData = true;
+        // 但 drdynvc 上每帧都有成百上千条 GFX 分片,全量 dump 会把日志撑到几十 MB ——
+        // 验证自愈时默认关,要看通道原始字节时再开 TALOS_DESK_DUMP=1。
+        client.DumpChannelData = Environment.GetEnvironmentVariable("TALOS_DESK_DUMP") == "1";
         client.ClipboardFromRemote += text =>
         {
             lock (clipTextsGate) clipTexts.Add(text);

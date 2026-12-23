@@ -46,8 +46,8 @@ internal static class FrameRate
         BuildInfo.Warn();
 
         // 三种能力集口径,用来做单变量对照:
-        //   default —— 8.0 + 10.4(10.4 档默认置 AVC_DISABLED=0x20,服务端走 CA_PROGRESSIVE;
-        //              环境变量 TALOS_GFX_AVC=1 时置 AVC_THINCLIENT=0x40 请求 AVC444v2)
+        //   default —— 8.0 + 10.4(10.4 档默认置 AVC_THINCLIENT=0x40 优先 H.264/AVC444v2;
+        //              环境变量 TALOS_GFX_NO_AVC=1 时置 AVC_DISABLED=0x20 走 CA_PROGRESSIVE 兜底)
         //   avc     —— 仅 8.1,flags=AVC420_ENABLED(明说支持 H.264)
         //   avc0    —— 仅 8.1,flags=0(同版本档位、只去掉 AVC 声明)
         // avc0 是关键那一格:它和 avc 只差一个 flags 位,
