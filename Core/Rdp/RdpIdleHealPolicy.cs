@@ -27,6 +27,12 @@ namespace TalosDesk.Rdp;
 ///     窗口动画只重画窗口那一块,代价小、不卡顿;
 ///   · 刷新回来的帧在 <see cref="EchoWindowMs"/> 内且与刷新区域相交,视为「回包」,
 ///     不开启新一波 —— 否则刷新回包会立刻又触发刷新,形成循环(1.1.81 的周期性卡顿根因);
+///     每个回包帧把窗口再续一拍(滑动),硬上限 <see cref="EchoHardCapMs"/> ——
+///     Linux progressive 的重绘回包是「q50 首遍(低清,像素必变)+ UPGRADE 精化」
+///     多遍跨秒陆续到达,首遍像素与画布(已精化)逐字节不同 → changed=true,
+///     1.1.92 给慢 H.264 加的 unchanged 抑制对它无效;固定 300ms 窗口兜不住,
+///     尾帧开新波 → 同区域退避 8s 一到又补发 → 区域每 8 秒被低清重画一次,
+///     视觉上就是周期性「残影」(1.1.92 Linux 真机日志钉死:832x256@0,448 每 8s 一次);
 ///   · 冷却 <see cref="MinIntervalMs"/> 只延迟、不丢弃:冷却期内又出现的新动画会等到
 ///     冷却结束立刻补发,不会像 1.1.90 那样被永久跳过;
 ///   · 同一区域(新波并集 ≥75% 落在上次刷新区域内)走更长的 <see cref="SameRegionBackoffMs"/>:
@@ -66,14 +72,26 @@ public sealed class RdpIdleHealPolicy
     /// 真机实测服务端 11~21ms 就回全屏帧,连同紧随其后的增量 300ms 足够覆盖。
     /// 窗口不能放大到秒级:补发后一两秒内用户真的关窗/最小化,那些动画帧不能
     /// 被当成回包整批吞掉,否则这波动画就再也等不到自愈。
+    /// 【滑动续命】每收到一个回包帧,窗口从该帧起再续这么多毫秒(封顶
+    /// <see cref="EchoHardCapMs"/>):密集到达的多遍回包(progressive 跨秒陆续到齐)
+    /// 全程被认作回包;而真正的用户动画要么在回包停止 300ms 之后才来(窗口已关),
+    /// 要么落在刷新区域之外,都不会被误吞。
     /// </summary>
     public const int EchoWindowMs = 300;
+
+    /// <summary>
+    /// 滑动回包窗口的硬上限:补发之后超过这么久,相交帧一律按新活动算。
+    /// 真机 progressive 回包波实测 1~3 秒到齐(慢 H.264 同量级),5 秒足够覆盖;
+    /// 再长就会把「补发后用户马上在同一区域关窗/最小化」的动画整批吞掉。
+    /// </summary>
+    public const int EchoHardCapMs = 5_000;
 
     /// <summary>最后一帧「大改动」的时刻;光标/打字这类小块不推迟静止判定。</summary>
     private long _lastFrameMs = -1;
     private long _lastHealMs = -1;
 
     private long _echoUntilMs = -1;
+    private long _echoHardLimitMs = -1;
     private bool _hasEcho;
     private int _echoLeft, _echoTop, _echoRight, _echoBottom;
 
@@ -101,9 +119,16 @@ public sealed class RdpIdleHealPolicy
         var bottom = y + height - 1;
 
         // 刷新回包:与我们刚请求的区域有交集,且在回包窗口内 —— 不算新活动。
+        // 每个回包帧把窗口再续一拍(滑动,封顶硬上限):progressive 的重绘回包
+        // 是低清首遍+精化多遍跨秒到达,首遍像素必与画布不同(changed=true),
+        // 固定 300ms 窗口会让尾帧开新波,同区域退避一到又补刷,每 8 秒自激一次。
         if (_hasEcho && nowMs <= _echoUntilMs &&
             x <= _echoRight && right >= _echoLeft && y <= _echoBottom && bottom >= _echoTop)
+        {
+            var extended = nowMs + EchoWindowMs;
+            _echoUntilMs = extended < _echoHardLimitMs ? extended : _echoHardLimitMs;
             return;
+        }
 
         if (_hasEcho && nowMs > _echoUntilMs)
             _hasEcho = false;
@@ -182,6 +207,7 @@ public sealed class RdpIdleHealPolicy
         _healBottom = rect.Y + rect.Height - 1;
         _hasEcho = true;
         _echoUntilMs = nowMs + EchoWindowMs;
+        _echoHardLimitMs = nowMs + EchoHardCapMs;
         _echoLeft = _healLeft;
         _echoTop = _healTop;
         _echoRight = _healRight;

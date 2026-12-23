@@ -296,4 +296,51 @@ public class RdpIdleHealPolicyTests
         Assert.Equal(6, frames);
         Assert.Equal(new GfxRect(0, 144, 1710, 752), rect);
     }
+
+    /// <summary>
+    /// 1.1.92 Linux 真机自激循环的回归:progressive 的重绘回包是低清首遍+精化
+    /// 多遍跨秒密集到达,首遍像素必与画布不同(changed=true,unchanged 抑制无效)。
+    /// 滑动回包窗口必须把它们全程吞掉,静止后不得再补发。
+    /// </summary>
+    [Fact]
+    public void ProgressiveEchoBurstDoesNotRetrigger()
+    {
+        var p = new RdpIdleHealPolicy();
+        p.OnFrame(10_000, 0, 448, 832, 256);
+        var healAt = 10_000 + RdpIdleHealPolicy.IdleDelayMs + 100;
+        Assert.True(p.TryTakeIdleRefresh(healAt, out _, out _));
+
+        // 回包帧每 100ms 一个、持续 2 秒,像素都在变(changed=true)、都与刷新区域相交。
+        for (var i = 1; i <= 20; i++)
+            p.OnFrame(healAt + i * 100, 0, 448, 832, 256);
+
+        // 静止后不开新波:旧实现在这里会在同区域退避(8s)一到就再补发,永不收敛。
+        var quiet = healAt + 20 * 100 + RdpIdleHealPolicy.IdleDelayMs + 100;
+        Assert.False(p.TryTakeIdleRefresh(quiet, out var frames, out _));
+        Assert.Equal(0, frames);
+        Assert.False(p.TryTakeIdleRefresh(
+            healAt + RdpIdleHealPolicy.SameRegionBackoffMs + 2_100, out _, out _));
+    }
+
+    /// <summary>
+    /// 滑动窗口不是无限续命:超过硬上限后到达的相交帧按新活动算,
+    /// 同区域退避过去后照常补发(只延后不丢波)。
+    /// </summary>
+    [Fact]
+    public void EchoSwallowStopsAtHardCap()
+    {
+        var p = new RdpIdleHealPolicy();
+        p.OnFrame(10_000, 0, 0, 1280, 800);
+        var healAt = 10_000 + RdpIdleHealPolicy.IdleDelayMs + 100;
+        Assert.True(p.TryTakeIdleRefresh(healAt, out _, out _));
+
+        // 密集相交帧持续 6 秒,超过 5 秒硬上限:上限前的 50 帧被吞,
+        // 上限后的 10 帧(+5100..+6000)开新波。
+        for (var i = 1; i <= 60; i++)
+            p.OnFrame(healAt + i * 100, 0, 0, 1280, 800);
+
+        // 同区域退避(8s)过去后应补发这一波。
+        Assert.True(p.TryTakeIdleRefresh(healAt + 8_200, out var frames, out _));
+        Assert.Equal(10, frames);
+    }
 }
