@@ -248,4 +248,187 @@ public class RdpH264PixelTests
         Assert.Equal(width, w);
         Assert.Equal(height, h);
     }
+
+    /// <summary>
+    /// ⑥ 区域限定的 NV12→YUV444 必须与全帧版在矩形内逐字节一致。
+    ///
+    /// 小更新只转换 regionRects 里的像素是性能优化的关键;
+    /// 一旦色度 2×2 块的边界裁错(尤其是奇数原点/边长),
+    /// 区域边缘就会出现颜色串位。
+    /// </summary>
+    [Fact]
+    public void LumaToYuv444RegionMatchesFullFrameInsideRect()
+    {
+        const int width = 64;
+        const int height = 32;
+        var nv12 = MakeNv12(width, height);
+
+        var fullY = new byte[width * height];
+        var fullU = new byte[width * height];
+        var fullV = new byte[width * height];
+        RdpAvc444Decoder.LumaToYuv444(nv12, fullY, fullU, fullV, width, height);
+
+        // 故意用奇数原点 / 奇数边长,覆盖色度块被矩形边缘裁一半的情况。
+        const int rx = 11, ry = 7, rw = 17, rh = 9;
+        var y = new byte[width * height];
+        var u = new byte[width * height];
+        var v = new byte[width * height];
+        RdpAvc444Decoder.LumaToYuv444Region(nv12, y, u, v, width, height, rx, ry, rw, rh);
+
+        for (var py = 0; py < height; py++)
+        {
+            for (var px = 0; px < width; px++)
+            {
+                var i = py * width + px;
+                var inside = px >= rx && px < rx + rw && py >= ry && py < ry + rh;
+                if (inside)
+                {
+                    Assert.Equal(fullY[i], y[i]);
+                    Assert.Equal(fullU[i], u[i]);
+                    Assert.Equal(fullV[i], v[i]);
+                }
+                else
+                {
+                    Assert.Equal(0, y[i]);
+                    Assert.Equal(0, u[i]);
+                    Assert.Equal(0, v[i]);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// ⑦ 区域限定的 YUV444→BGRA 必须与全帧版在矩形内逐字节一致,矩形外不动。
+    /// </summary>
+    [Fact]
+    public void Yuv444ToBgraRegionMatchesFullFrameInsideRect()
+    {
+        const int width = 64;
+        const int height = 32;
+        var y = new byte[width * height];
+        var u = new byte[width * height];
+        var v = new byte[width * height];
+        for (var i = 0; i < y.Length; i++)
+        {
+            y[i] = (byte)((i * 7) % 256);
+            u[i] = (byte)((i * 13 + 40) % 256);
+            v[i] = (byte)((i * 29 + 90) % 256);
+        }
+
+        var full = new byte[width * height * 4];
+        RdpAvc444Decoder.Yuv444ToBgra(y, u, v, width, height, full);
+
+        const int rx = 9, ry = 5, rw = 23, rh = 11;
+        var part = new byte[width * height * 4];
+        RdpAvc444Decoder.Yuv444ToBgraRegion(y, u, v, width, height, rx, ry, rw, rh, part);
+
+        for (var py = 0; py < height; py++)
+        {
+            for (var px = 0; px < width; px++)
+            {
+                var o = (py * width + px) * 4;
+                var inside = px >= rx && px < rx + rw && py >= ry && py < ry + rh;
+                for (var c = 0; c < 4; c++)
+                {
+                    if (inside)
+                        Assert.Equal(full[o + c], part[o + c]);
+                    else
+                        Assert.Equal(0, part[o + c]);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// ⑧ SIMD 版 YUV444→BGRA 必须与原来的标量查表版逐字节一致。
+    ///
+    /// 【为什么钉】向量化把查表换成了 16 位定点乘 + 饱和打包:
+    ///   · 负的色度差要靠算术右移向负无穷取整,与 C# int &gt;&gt; 16 一致;
+    ///   · 通道 &lt;0 或 &gt;255 要饱和到 0/255,不能绕回;
+    ///   · 宽高不是 16 的倍数时尾部走标量,区域起点不对齐时每行要重新起算。
+    /// 任何一处错了都是逐像素偏色/残影,所以对着独立的标量参考实现比。
+    /// </summary>
+    [Fact]
+    public void Yuv444ToBgraMatchesScalarTableReference()
+    {
+        // 覆盖:宽不是 16 的倍数(尾部标量)+ 区域起点不对齐 + 全范围的 Y/U/V 取值。
+        const int width = 61;
+        const int height = 37;
+        var count = width * height;
+        var rnd = new Random(20261223);
+        var y = new byte[count];
+        var u = new byte[count];
+        var v = new byte[count];
+        rnd.NextBytes(y);
+        rnd.NextBytes(u);
+        rnd.NextBytes(v);
+
+        // 故意塞入极值(色度 0/255 会把通道推到负数或超过 255)。
+        for (var i = 0; i < count; i += 97)
+        {
+            y[i] = (byte)(i % 256);
+            u[i] = (byte)(i % 2 == 0 ? 0 : 255);
+            v[i] = (byte)(i % 3 == 0 ? 0 : 255);
+        }
+
+        var expected = ScalarReference(y, u, v, count);
+
+        var actual = new byte[count * 4];
+        RdpAvc444Decoder.Yuv444ToBgra(y, u, v, width, height, actual);
+        for (var i = 0; i < count * 4; i++)
+            Assert.Equal(expected[i], actual[i]);
+
+        // 区域路径与标量参考在该矩形内逐字节一致,矩形外保持不动。
+        var region = new byte[count * 4];
+        const int rx = 7, ry = 3, rw = 41, rh = 23;
+        RdpAvc444Decoder.Yuv444ToBgraRegion(y, u, v, width, height, rx, ry, rw, rh, region);
+        for (var py = 0; py < height; py++)
+        {
+            for (var px = 0; px < width; px++)
+            {
+                var inside = px >= rx && px < rx + rw && py >= ry && py < ry + rh;
+                var o = (py * width + px) * 4;
+                for (var c = 0; c < 4; c++)
+                {
+                    if (inside)
+                        Assert.Equal(expected[o + c], region[o + c]);
+                    else
+                        Assert.Equal(0, region[o + c]);
+                }
+            }
+        }
+    }
+
+    /// <summary>原来标量查表实现的独立副本(作为逐字节等价的基准)。</summary>
+    private static byte[] ScalarReference(byte[] y, byte[] u, byte[] v, int count)
+    {
+        const int rV = 103213, gU = -12275, gV = -30677, bU = 121624;
+        var rTable = new int[256];
+        var gTableU = new int[256];
+        var gTableV = new int[256];
+        var bTable = new int[256];
+        for (var i = 0; i < 256; i++)
+        {
+            rTable[i] = (rV * (i - 128)) >> 16;
+            gTableU[i] = (gU * (i - 128)) >> 16;
+            gTableV[i] = (gV * (i - 128)) >> 16;
+            bTable[i] = (bU * (i - 128)) >> 16;
+        }
+
+        var dst = new byte[count * 4];
+        for (var i = 0; i < count; i++)
+        {
+            var yy = y[i];
+            var uu = u[i];
+            var vv = v[i];
+            var o = i * 4;
+            dst[o] = ClampByte(yy + bTable[uu]);
+            dst[o + 1] = ClampByte(yy + gTableU[uu] + gTableV[vv]);
+            dst[o + 2] = ClampByte(yy + rTable[vv]);
+            dst[o + 3] = 0xFF;
+        }
+        return dst;
+    }
+
+    private static byte ClampByte(int value) => value < 0 ? (byte)0 : value > 255 ? (byte)255 : (byte)value;
 }

@@ -117,6 +117,13 @@ public static class RdpGfxProbe
     public static uint AvcFlags { get; set; } = Avc420Enabled | SmallCache;
 
     /// <summary>
+    /// 测试钩子:覆盖默认能力集是否请求 AVC444v2 的判定。null = 走
+    /// <see cref="RdpDiagnostics.GfxAvc444"/>(环境变量 TALOS_GFX_AVC)。
+    /// 能力集默认摆法必须能被测试钉住,所以留这个口子,和 <see cref="AvcAvailableOverride"/> 同类。
+    /// </summary>
+    internal static Func<bool>? RequestAvc444Override { get; set; }
+
+    /// <summary>
     /// 非 null 时把每条解开压缩后的 GFX 报文原样写成 <c>msg-NNNN.bin</c>,
     /// 并把命令序列追加到同目录的 <c>index.txt</c>。
     ///
@@ -177,14 +184,19 @@ public static class RdpGfxProbe
     /// <summary>
     /// 拼一条 CAPS_ADVERTISE,两档让服务端自己挑。
     ///
-    /// 默认:8.0 + 10.4。
+    /// 默认:8.0 + 10.4,10.4 档置 AVC_DISABLED(0x20) —— 明说「H.264 一律别发」,
+    /// 服务端走 CA_PROGRESSIVE 位图。
     ///
-    /// 【★ 1.0.18 改版:10.4 档 + AVC_THINCLIENT(0x40),正式启用 H.264 流水线】
-    /// 之前默认是 8.0 + 10.3 且 10.3 档置 AVC_DISABLED(0x20),
-    /// 等于明说「别发 H.264」—— 服务端于是只发 CA_PROGRESSIVE 位图。
-    /// 现在 AVC444 / AVC444v2 的常驻解码会话已经落地
-    /// (见 <see cref="RdpAvc444Session"/>),可以正式签这份承诺:
-    /// 10.4 档置 AVC_THINCLIENT(0x40) = 「我优先要 YUV444 的 H.264」。
+    /// 【★ 1.1.90 改版:默认不再请求 AVC444v2,让服务端走 CA_PROGRESSIVE】
+    /// 1.0.18 起默认是 10.4 档 + AVC_THINCLIENT(0x40) = 「我优先要 YUV444 的 H.264」,
+    /// 服务端于是发 AVC444v2。176.59 实测(wind 循环 Win+D,12s):
+    ///   AVC444v2 1024x768 只有 106 帧,每次切换突发仅 7~13 帧、间隔 40~120ms 顿挫,
+    ///   服务端还大量跳帧号;640x480 同样只有 112 帧 —— 与分辨率无关,不是编码吞吐,
+    ///   是服务端 AVC444 路径本身的发帧节奏。客户端解码仅 2.7~3.5ms/帧、占用 2~3%。
+    ///   同激励走 CA_PROGRESSIVE(8.1 flags=0x12 实测)有 139 帧、突发内 12~52ms 稳定递进。
+    /// 所以 10.4 档改回 AVC_DISABLED(0x20) —— 即 1.0.18 之前 8.0+10.3+0x20 的老口径。
+    /// 需要 A/B 对照时置环境变量 TALOS_GFX_AVC=1 切回 10.4 + AVC_THINCLIENT,
+    /// 见 <see cref="RdpDiagnostics.GfxAvc444"/>。
     ///
     /// 规范依据(MS-RDPEGFX):
     ///   2.2.3.7 RDPGFX_CAPSET_VERSION104 的 flags 含
@@ -212,6 +224,10 @@ public static class RdpGfxProbe
         if (!avcReady)
             LogAvcFallbackOnce();
 
+        // 默认不请求 AVC444v2(见上面改版说明);TALOS_GFX_AVC=1 才切回旧的
+        // 10.4 + AVC_THINCLIENT(0x40)。没有 MF 时无论开关如何都置 AVC_DISABLED。
+        var requestAvc444 = avcReady && (RequestAvc444Override?.Invoke() ?? RdpDiagnostics.GfxAvc444);
+
         var body = AdvertiseAvc && avcReady
             ? new RdpWriter()
                 // ★ 只报 8.1 档。10.x 档带 AVC420_ENABLED(0x10)是非法组合,
@@ -221,7 +237,7 @@ public static class RdpGfxProbe
             : new RdpWriter()
                 .UInt16(2)
                 .UInt32(Version8).UInt32(4).UInt32(0)                // 8.0:不用 thin client,缓存按默认
-                .UInt32(Version104).UInt32(4).UInt32(avcReady ? AvcThinClient : AvcDisabled);  // 10.4:有 MF 优先 YUV444 的 H.264,没有则明说别发
+                .UInt32(Version104).UInt32(4).UInt32(requestAvc444 ? AvcThinClient : AvcDisabled);  // 10.4:默认 AVC_DISABLED 走 CA_PROGRESSIVE;TALOS_GFX_AVC=1 才请求 AVC444
 
         return WithHeader(CmdCapsAdvertise, body.ToArray());
     }

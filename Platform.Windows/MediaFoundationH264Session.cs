@@ -1,4 +1,6 @@
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 using TalosDesk.Platform;
 using Windows.Win32.Media.MediaFoundation;
 
@@ -46,6 +48,16 @@ internal sealed class MediaFoundationH264Session : IH264Session
     private byte[] _lastFrame = [];
 
     /// <summary>
+    /// 自上次 <see cref="TryTakeFrame"/> 之后有没有解出**新**的一帧。
+    ///
+    /// 【为什么必须有这个标记】MF 解码器在后台线程干活,喂完一段码流时
+    /// 输出可能还没就绪。以前 <see cref="TryTakeFrame"/> 不管有没有新帧都把
+    /// <c>_lastFrame</c> 交出去 —— 旧画面被当成新帧反复上屏,还白做一遍
+    /// 整帧的 YUV444→BGRA 转换。
+    /// </summary>
+    private bool _frameProduced;
+
+    /// <summary>
     /// 开一个会话。
     /// </summary>
     /// <param name="note">开不出来的原因。</param>
@@ -69,32 +81,69 @@ internal sealed class MediaFoundationH264Session : IH264Session
     ///
     /// 解出来的帧通过 <see cref="TryTakeFrame"/> 取走。
     /// </summary>
-    public void Push(byte[] annexB)
+    public void Push(ReadOnlySpan<byte> annexB)
     {
         var transform = _transform;
-        if (transform is null || _disposed)
+        if (transform is null || _disposed || annexB.Length == 0)
             return;
 
-        foreach (var au in MediaFoundationH264.SplitAccessUnitsByAud(annexB))
+        var fedAny = false;
+        var produced = false;
+
+        if (H264Bitstream.TrySplitAccessUnitsByAudRanges(annexB, _auRanges))
         {
-            if (!MediaFoundationH264.Feed(transform, au, _time, FrameDuration, out _))
-                break;
+            foreach (var (offset, length) in _auRanges)
+            {
+                if (!MediaFoundationH264.Feed(
+                        transform, annexB.Slice(offset, length), _time, FrameDuration, out _))
+                    break;
 
-            _time += FrameDuration;
+                _time += FrameDuration;
+                fedAny = true;
 
-            // 流控:把这一帧解出来的画面取走,别让解码器的输入队列堆满。
-            // (队列满了 ProcessInput 会返回 MF_E_NOTACCEPTING,画面就断了。)
-            DrainOutput();
+                // 流控:把这一帧解出来的画面取走,别让解码器的输入队列堆满。
+                // (队列满了 ProcessInput 会返回 MF_E_NOTACCEPTING,画面就断了。)
+                produced |= DrainOutput();
+            }
+        }
+        else
+        {
+            // 没有 AUD 的码流(old server 的 AVC420 等)退回按 VCL 切分的旧路径。
+            foreach (var au in H264Bitstream.SplitAccessUnits(annexB.ToArray()))
+            {
+                if (!MediaFoundationH264.Feed(transform, au, _time, FrameDuration, out _))
+                    break;
+
+                _time += FrameDuration;
+                fedAny = true;
+                produced |= DrainOutput();
+            }
+        }
+
+        if (!fedAny || produced)
+            return;
+
+        // 【异步解码器的瞬时延迟】MF 在后台线程解,刚喂完马上取可能还没出帧。
+        // 短暂等几拍再取,把这一帧拿回来;仍取不到就留空(不再拿上一帧顶替),
+        // 由上层按「解码器暂时没出画面」跳过这一块,下一块接着取。
+        for (var i = 0; i < 4 && !produced; i++)
+        {
+            Thread.Sleep(1);
+            produced = DrainOutput();
         }
     }
 
-    /// <summary>把解码器攒着的输出全部取走,只留最后一帧。</summary>
-    private void DrainOutput()
+    /// <summary>按 AUD 切出来的 AU 区间(字段复用,避免每块分配)。</summary>
+    private readonly List<(int Offset, int Length)> _auRanges = new();
+
+    /// <summary>把解码器攒着的输出全部取走,只留最后一帧。返回这次有没有取到新的输出。</summary>
+    private bool DrainOutput()
     {
         var transform = _transform;
         if (transform is null)
-            return;
+            return false;
 
+        var got = false;
         for (var i = 0; i < 8; i++)
         {
             // 把上一帧的缓冲传进去复用:尺寸不变时原地写入,稳态零分配。
@@ -103,6 +152,8 @@ internal sealed class MediaFoundationH264Session : IH264Session
                 break;
 
             _lastFrame = frame;
+            _frameProduced = true;
+            got = true;
 
             // 【★ 记下这一帧的真实输出尺寸】
             // MF 的解码器输出的是**裁剪后**的尺寸(SPS 的 frame_cropping_offset),
@@ -116,26 +167,42 @@ internal sealed class MediaFoundationH264Session : IH264Session
                 _decodedHeight = h;
             }
         }
+
+        return got;
     }
 
     /// <summary>
-    /// 取最近一帧解码结果。
+    /// 取最近一次 <see cref="Push"/> 解出的新帧。
     ///
-    /// 返回 false 表示这一帧还没解出来(后台线程还在解)。
+    /// 返回 false 表示还没有新帧(后台线程还在解) —— 这时 nv12 是空数组,
+    /// 不会把上一帧当新帧再交一遍。
     /// </summary>
     public bool TryTakeFrame(out byte[] nv12)
     {
+        if (!_frameProduced || _lastFrame.Length == 0)
+        {
+            nv12 = [];
+            return false;
+        }
+
+        _frameProduced = false;
         nv12 = _lastFrame;
-        return nv12.Length > 0;
+        return true;
     }
 
     /// <summary>记录画幅 —— SPS 只在 IDR 帧里出现,后面的 P 帧要用缓存的画幅。</summary>
     public void SetSize(int width, int height)
     {
-        if (width > 0)
+        if (width > 0 && width != _width)
+        {
             _width = width;
-        if (height > 0)
+            _frameProduced = false;
+        }
+        if (height > 0 && height != _height)
+        {
             _height = height;
+            _frameProduced = false;
+        }
     }
 
     /// <summary>解码输出的画幅宽(按 16 对齐)。</summary>

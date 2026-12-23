@@ -205,7 +205,8 @@ internal static class Program
             if (Array.IndexOf(args, "gfxavc0") > 0)
                 RdpGfxProbe.AvcFlags = 0;
 
-            // gfxdump:能力集走默认那两档(8.0 + 10.4,10.4 档置 AVC_THINCLIENT=0x40),
+            // gfxdump:能力集走默认那两档(8.0 + 10.4,10.4 档默认置 AVC_DISABLED=0x20;
+            // 环境变量 TALOS_GFX_AVC=1 时置 AVC_THINCLIENT=0x40,见 RdpGfxProbe.BuildCapsAdvertise),
             // 但把服务端发来的每条 GFX 报文
             // 拆完信封、解完 RDP8 之后原样写成 gfxdump\msg-NNNN.bin,
             // 给 CA_PROGRESSIVE 解码器的离线实验当 golden 数据。
@@ -218,8 +219,10 @@ internal static class Program
             Console.WriteLine("gfx:earlyCapabilityFlags=0x0143(加 DYNVC_GFX)," +
                 "接受 Graphics 通道,报" +
                 (RdpGfxProbe.AdvertiseAvc
-                    ? $"8.1 + 10.2 两档能力,flags=0x{RdpGfxProbe.AvcFlags:X}。"
-                    : "8.0 + 10.4 两档能力,10.4 档 flags=0x40(AVC_THINCLIENT)。"));
+                    ? $"8.1 单档能力,flags=0x{RdpGfxProbe.AvcFlags:X}。"
+                    : RdpDiagnostics.GfxAvc444
+                        ? "8.0 + 10.4 两档能力,10.4 档 flags=0x40(AVC_THINCLIENT)。"
+                        : "8.0 + 10.4 两档能力,10.4 档 flags=0x20(AVC_DISABLED → CA_PROGRESSIVE)。"));
         }
 
         // 全局诊断标记:nopers = 抹掉 PERSISTENT,noenc = 抹掉 ENCRYPT_RDP。

@@ -76,6 +76,15 @@ internal sealed class RdpAvc444Session : IDisposable
     /// <summary>最近一次失败的原因。</summary>
     public string LastStop { get; private set; } = "";
 
+    /// <summary>
+    /// 上一次 <see cref="TryDecode"/> 返回 false 是因为「解码器还在后台解、这一块暂时没吐帧」,
+    /// 而不是码流坏了。
+    ///
+    /// 异步解码器在画面刚恢复/刚建会话时偶尔晚一拍出帧。这种情况不该计成解码失败
+    /// (否则日志满是 H264 失败),也不该拿旧帧顶上,跳过这一块等下一块即可。
+    /// </summary>
+    public bool AwaitingOutput { get; private set; }
+
     /// <summary>最近一次解出来的画面宽(未对齐)。</summary>
     public int Width => _width;
 
@@ -182,6 +191,7 @@ internal sealed class RdpAvc444Session : IDisposable
         bgra = [];
         regions = [];
         LastStop = "";
+        AwaitingOutput = false;
 
         if (destWidth <= 0 || destHeight <= 0)
         {
@@ -232,9 +242,19 @@ internal sealed class RdpAvc444Session : IDisposable
 
             if (firstIsLuma)
             {
-                if (!TryDecodeSubStream(_luma, stream1, alignedW, alignedH, out luma, out lumaRegions))
+                if (!TryDecodeSubStream(
+                        _luma, stream1, alignedW, alignedH,
+                        out luma, out lumaRegions, out var lumaAwaiting))
                 {
-                    LastStop = $"主视图解码失败:{LastStop}";
+                    if (lumaAwaiting)
+                    {
+                        AwaitingOutput = true;
+                        LastStop = $"主视图暂时没有新画面:{LastStop}";
+                    }
+                    else
+                    {
+                        LastStop = $"主视图解码失败:{LastStop}";
+                    }
                     return false;
                 }
             }
@@ -242,9 +262,19 @@ internal sealed class RdpAvc444Session : IDisposable
             if (hasSecond)
             {
                 var second = firstIsLuma ? data[(headerLen + len1)..] : stream1;
-                if (!TryDecodeSubStream(_chroma, second, alignedW, alignedH, out chroma, out chromaRegions))
+                if (!TryDecodeSubStream(
+                        _chroma, second, alignedW, alignedH,
+                        out chroma, out chromaRegions, out var chromaAwaiting))
                 {
-                    LastStop = $"辅助视图解码失败:{LastStop}";
+                    if (chromaAwaiting)
+                    {
+                        AwaitingOutput = true;
+                        LastStop = $"辅助视图暂时没有新画面:{LastStop}";
+                    }
+                    else
+                    {
+                        LastStop = $"辅助视图解码失败:{LastStop}";
+                    }
                     return false;
                 }
             }
@@ -287,9 +317,32 @@ internal sealed class RdpAvc444Session : IDisposable
             // 停顿直接体现为「画面一顿一顿」。复用之后零分配。
             EnsurePlanes(width, height);
 
+            // 【★ 只转换这一帧真正更新到的区域】服务端大多数帧只给 1~4 个很小的
+            // regionRects。以前不管多小都对整幅解码帧做 YUV444 合成再整幅转 BGRA ——
+            // 2560×1440 一帧就要十几毫秒,而且跑在读包线程上,直接拖慢整个会话。
+            // 现在:区域非空且覆盖率 < 75% 时只更新/转换这些矩形;区域为空或
+            // 覆盖面接近整屏时仍走全帧路径。三张 YUV444 平面本身是跨帧累积的
+            // (LC=2 的纯色度帧要和之前的主视图配对),只改新矩形不会破坏它。
+            var outRegions = lumaRegions.Count > 0 ? lumaRegions : chromaRegions;
+            var framePixels = (long)width * height;
+            var lumaFull = NeedsFullFrame(lumaRegions, framePixels);
+            var outFull = NeedsFullFrame(outRegions, framePixels);
+
             if (luma is not null)
             {
-                RdpAvc444Decoder.LumaToYuv444(luma, _y444!, _u444!, _v444!, width, height);
+                if (lumaFull)
+                {
+                    RdpAvc444Decoder.LumaToYuv444(luma, _y444!, _u444!, _v444!, width, height);
+                }
+                else
+                {
+                    foreach (var region in lumaRegions)
+                    {
+                        RdpAvc444Decoder.LumaToYuv444Region(
+                            luma, _y444!, _u444!, _v444!, width, height,
+                            region.X, region.Y, region.Width, region.Height);
+                    }
+                }
                 _hasLuma = true;
             }
             else if (!_hasLuma)
@@ -317,12 +370,24 @@ internal sealed class RdpAvc444Session : IDisposable
                 _bgra = bgraBuf;
             }
 
-            RdpAvc444Decoder.Yuv444ToBgra(_y444!, _u444!, _v444!, width, height, bgraBuf);
+            if (outFull)
+            {
+                RdpAvc444Decoder.Yuv444ToBgra(_y444!, _u444!, _v444!, width, height, bgraBuf);
+            }
+            else
+            {
+                foreach (var region in outRegions)
+                {
+                    RdpAvc444Decoder.Yuv444ToBgraRegion(
+                        _y444!, _u444!, _v444!, width, height,
+                        region.X, region.Y, region.Width, region.Height, bgraBuf);
+                }
+            }
             bgra = bgraBuf;
             LastFrame = bgra;
             _width = destWidth;
             _height = destHeight;
-            regions = lumaRegions.Count > 0 ? lumaRegions : chromaRegions;
+            regions = outRegions;
             return true;
         }
         catch (Exception ex)
@@ -386,6 +451,24 @@ internal sealed class RdpAvc444Session : IDisposable
     }
 
     /// <summary>
+    /// 这一帧是否要对整幅做 YUV444 转换。
+    ///
+    /// 区域为空(服务端没给 regionRects)或者几块区域加起来盖住了大半帧时,
+    /// 整幅做更简单也更划算;只有小面积更新才走区域限定路径。
+    /// </summary>
+    private static bool NeedsFullFrame(List<GfxRect> regions, long framePixels)
+    {
+        if (regions.Count == 0 || framePixels <= 0)
+            return true;
+
+        long covered = 0;
+        foreach (var region in regions)
+            covered += (long)Math.Max(0, region.Width) * Math.Max(0, region.Height);
+
+        return covered * 4 >= framePixels * 3;   // 覆盖 ≥ 75%:整幅更划算
+    }
+
+    /// <summary>
     /// 解一个 RFX_AVC420_BITMAP_STREAM(元数据 + 码流),输出 NV12。
     ///
     /// 【regionRects 要原样带出去】规范 2.2.4.4:码流「MUST 被 regionRects
@@ -398,10 +481,11 @@ internal sealed class RdpAvc444Session : IDisposable
     private bool TryDecodeSubStream(
         IH264Session? session,
         ReadOnlySpan<byte> data, int alignedW, int alignedH,
-        out byte[] nv12, out List<GfxRect> regions)
+        out byte[] nv12, out List<GfxRect> regions, out bool noOutput)
     {
         nv12 = [];
         regions = [];
+        noOutput = false;
 
         if (session is null)
         {
@@ -432,20 +516,19 @@ internal sealed class RdpAvc444Session : IDisposable
             return false;
         }
 
-        var annexB = stream.ToArray();
-
         // 真实尺寸以 SPS 为准(对齐前的画幅)。SPS 只在 IDR 帧里出现,
-        // 之后的 P 帧沿用缓存的画幅。
-        if (H264Sps.TryParse(annexB, out var realW, out var realH) && realW > 0 && realH > 0)
+        // 之后的 P 帧沿用缓存的画幅。全程直接读调用方切片,不拷码流。
+        if (H264Sps.TryParse(stream, out var realW, out var realH) && realW > 0 && realH > 0)
         {
             session.SetSize((realW + 15) & ~15, (realH + 15) & ~15);
         }
 
-        session.Push(annexB);
+        session.Push(stream);
 
         if (!session.TryTakeFrame(out nv12) || nv12.Length == 0)
         {
             LastStop = "解码器暂时没有可用的画面";
+            noOutput = true;
             return false;
         }
 

@@ -24,8 +24,8 @@ public interface IH264Session : IDisposable
     /// <summary>记录画幅(按 16 对齐)。</summary>
     void SetSize(int width, int height);
 
-    /// <summary>喂一段 Annex B 码流(内部按访问单元切分并流控)。</summary>
-    void Push(byte[] annexB);
+    /// <summary>喂一段 Annex B 码流(内部按访问单元切分并流控,不要求调用方拷贝)。</summary>
+    void Push(ReadOnlySpan<byte> annexB);
 
     /// <summary>取最近一帧解码结果;返回 false 表示还没解出来。</summary>
     bool TryTakeFrame(out byte[] nv12);

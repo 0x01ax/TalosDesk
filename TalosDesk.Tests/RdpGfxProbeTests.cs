@@ -16,10 +16,11 @@ public class RdpGfxProbeTests
     [Fact]
     public void CapsAdvertiseHasTheSpecLayout()
     {
-        // 钉住「有 MF」时的布局:不依赖跑测试的机器装没装 Media Foundation。
+        // 钉住「有 MF」时的默认布局:不依赖跑测试的机器装没装 Media Foundation。
         try
         {
             RdpGfxProbe.AvcAvailableOverride = () => true;
+            RdpGfxProbe.RequestAvc444Override = () => false;   // 默认不请求 AVC444(环境变量 TALOS_GFX_AVC 未设)
             var pdu = RdpGfxProbe.BuildCapsAdvertise();
 
             // 8 字节头 + 2 字节套数 + 两套各 12 字节
@@ -38,22 +39,47 @@ public class RdpGfxProbeTests
             Assert.Equal(4u, BitConverter.ToUInt32(pdu, 14));   // capsDataLength
             Assert.Equal(0u, BitConverter.ToUInt32(pdu, 18));   // 不用 thin client
 
-            // 第二套:10.4,flags=0x40 即 AVC_THINCLIENT
+            // 第二套:10.4,flags=0x20 即 AVC_DISABLED
             //
-            // 【★ 1.0.18 改版】默认档从 8.0+10.3(AVC_DISABLED=0x20)换成 8.0+10.4(AVC_THINCLIENT=0x40)。
-            // 之前 10.3 档置 AVC_DISABLED = 明说「别发 H.264」,服务端于是只发 CA_PROGRESSIVE 位图。
-            // 现在 AVC444/AVC444v2 的常驻解码会话已落地(见 RdpAvc444Session),
-            // 可以正式签这份承诺:10.4 档置 AVC_THINCLIENT = 「我优先要 YUV444 的 H.264」。
+            // 【★ 1.1.90 改版】默认档从 10.4(AVC_THINCLIENT=0x40) 改回 AVC_DISABLED(0x20)。
+            // 176.59 实测:AVC444v2 路径下服务端满屏切换每次只发 7~13 帧、间隔 40~120ms 顿挫,
+            // 与分辨率无关;CA_PROGRESSIVE 路径突发更密更稳。置 0x20 = 明说「H.264 一律别发」,
+            // 服务端于是走 CA_PROGRESSIVE 位图(与 1.0.18 之前 8.0+10.3+0x20 同一口径)。
+            // 请求 AVC444v2 的 0x40(AVC_THINCLIENT) 保留在 TALOS_GFX_AVC=1 下作对照。
             //
             // 规范依据(MS-RDPEGFX):
             //   2.2.3.7 RDPGFX_CAPSET_VERSION104 的 flags 含 SMALL_CACHE/AVC_DISABLED/AVC_THINCLIENT。
             //   2.2.3.6 AVC_THINCLIENT 置上时 MUST NOT 同时置 AVC_DISABLED。
             Assert.Equal(0x000A0400u, BitConverter.ToUInt32(pdu, 22));
             Assert.Equal(4u, BitConverter.ToUInt32(pdu, 26));
+            Assert.Equal(0x20u, BitConverter.ToUInt32(pdu, 30));
+        }
+        finally
+        {
+            RdpGfxProbe.AvcAvailableOverride = null;
+            RdpGfxProbe.RequestAvc444Override = null;
+        }
+    }
+
+    [Fact]
+    public void Avc444SwitchRestoresThinClientCaps()
+    {
+        // A/B 对照开关 TALOS_GFX_AVC=1(这里经 RequestAvc444Override 模拟):
+        // 回到 1.1.49~1.1.89 的旧默认 —— 10.4 档置 AVC_THINCLIENT(0x40) 请求 YUV444 的 H.264。
+        try
+        {
+            RdpGfxProbe.AvcAvailableOverride = () => true;
+            RdpGfxProbe.RequestAvc444Override = () => true;
+            var pdu = RdpGfxProbe.BuildCapsAdvertise();
+
+            Assert.Equal(34, pdu.Length);
+            Assert.Equal(2, BitConverter.ToUInt16(pdu, 8));
+            Assert.Equal(0x000A0400u, BitConverter.ToUInt32(pdu, 22));
             Assert.Equal(0x40u, BitConverter.ToUInt32(pdu, 30));
         }
         finally
         {
+            RdpGfxProbe.RequestAvc444Override = null;
             RdpGfxProbe.AvcAvailableOverride = null;
         }
     }

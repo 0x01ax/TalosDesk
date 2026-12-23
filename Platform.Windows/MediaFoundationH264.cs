@@ -891,8 +891,15 @@ internal static class MediaFoundationH264
     /// <summary>
     /// 喂一个访问单元给解码器。
     /// </summary>
+    internal static bool Feed(
+        IMFTransform transform, byte[] au, long time, long duration, out string note) =>
+        Feed(transform, au.AsSpan(), time, duration, out note);
+
+    /// <summary>
+    /// 喂一个访问单元给解码器（直接读调用方的切片，不需要先拷成 byte[]）。
+    /// </summary>
     internal static unsafe bool Feed(
-        IMFTransform transform, byte[] au, long time, long duration, out string note)
+        IMFTransform transform, ReadOnlySpan<byte> au, long time, long duration, out string note)
     {
         note = "";
 
@@ -930,7 +937,8 @@ internal static class MediaFoundationH264
                     {
                         fixed (byte* src = au)
                         {
-                            Buffer.MemoryCopy(src, ptr, au.Length, au.Length);
+                            if (au.Length > 0)
+                                Buffer.MemoryCopy(src, ptr, au.Length, au.Length);
                         }
                     }
                     finally

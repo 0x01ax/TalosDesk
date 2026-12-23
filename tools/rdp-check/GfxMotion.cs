@@ -26,8 +26,14 @@ internal static class GfxMotion
     private const int Return = 0xFF0D;
     private const int ShiftL = 0xFFE1;
 
-    /// <summary>远端跑的那个命令:控制台不停打新行。</summary>
-    private const string MotionCommand = "cmd /k for /L %i in (1,200000) do @echo %time% %i";
+    /// <summary>
+    /// 远端跑的那个命令:控制台不停打新行。
+    ///
+    /// 【为什么是无限循环 (0,0,0)】for /L 的步长为 0 会一直循环;以前写 (1,200000)
+    /// 这种有上限的循环,cmd 几秒内就跑到头停在最后一行,4 秒稳定期之后窗口已经
+    /// 不动了,量出来 0 帧 —— 看着像激励没生效,其实是循环跑完了。
+    /// </summary>
+    private const string MotionCommand = "cmd /k for /L %i in (0,0,0) do @echo %time% %i";
 
     public static int Run(string host, int port, string user, string password, int seconds, int width, int height)
     {

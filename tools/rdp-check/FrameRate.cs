@@ -46,9 +46,10 @@ internal static class FrameRate
         BuildInfo.Warn();
 
         // 三种能力集口径,用来做单变量对照:
-        //   default —— 8.0 + 10.4(10.4 档置 AVC_THINCLIENT=0x40,产品默认)
-        //   avc     —— 8.1 + 10.2,flags=AVC420_ENABLED(明说支持 H.264)
-        //   avc0    —— 8.1 + 10.2,flags=0(同版本档位、只去掉 AVC 声明)
+        //   default —— 8.0 + 10.4(10.4 档默认置 AVC_DISABLED=0x20,服务端走 CA_PROGRESSIVE;
+        //              环境变量 TALOS_GFX_AVC=1 时置 AVC_THINCLIENT=0x40 请求 AVC444v2)
+        //   avc     —— 仅 8.1,flags=AVC420_ENABLED(明说支持 H.264)
+        //   avc0    —— 仅 8.1,flags=0(同版本档位、只去掉 AVC 声明)
         // avc0 是关键那一格:它和 avc 只差一个 flags 位,
         // 两者都跟 default 比,才能分清「回退是版本档位引起的还是 AVC 声明引起的」。
         //
@@ -83,6 +84,10 @@ internal static class FrameRate
 
         var frameCount = 0;
         var perSecond = new int[seconds];
+        var pduPerSecond = new long[seconds];
+        var verbose = Environment.GetEnvironmentVariable("TALOS_FR_VERBOSE") == "1";
+        var collectTimes = Environment.GetEnvironmentVariable("TALOS_FR_TIMES") == "1";
+        var frameTimes = new List<double>();
         var started = DateTime.UtcNow;
 
         // 桌面尺寸:默认 1460x850,能用 TALOS_FRSIZE=宽x高 覆盖。
@@ -108,7 +113,7 @@ internal static class FrameRate
             // 这里只留「成帧」和「能力集」两类,其余的丢回。
             line =>
             {
-                if (line.Contains("成帧") || line.Contains("能力集已确认"))
+                if (verbose || line.Contains("成帧") || line.Contains("能力集已确认"))
                     Console.WriteLine($"  {line}");
             },
             width: width, height: height,
@@ -121,7 +126,18 @@ internal static class FrameRate
             if (index >= 0 && index < perSecond.Length)
                 perSecond[index]++;
             frameCount++;
+            if (collectTimes)
+            {
+                lock (frameTimes)
+                    frameTimes.Add(clock.Elapsed.TotalMilliseconds);
+            }
         };
+        client.Status += text =>
+        {
+            if (verbose)
+                Console.WriteLine($"  [状态] {text}");
+        };
+        client.Closed += code => Console.WriteLine($"  [已关闭] {code}");
 
         // 【必须持续产生输入】静止的远端桌面本来就不发帧,
         // 只量「没人动的时候的帧率」量的是屏幕静止,不是交互手感。
@@ -132,8 +148,123 @@ internal static class FrameRate
         // 按住左键在桌面空白处拖,Windows 会画一个跟随光标的选择矩形,
         // 那一块像素每时每刻都在变,服务端才会持续重绘。
         // 这才是「操作时」的帧率,也是 H.264 帧间编码真正的主场。
+        // TALOS_FR_MOTION=click:换成「在左侧报告分类之间来回点」的激励。
+        // 远端的报告页(保密检查系统的检查结果)全是自绘卡片,拖选不产生重绘;
+        // 切分类会整块换掉右侧列表 —— 这才是用户翻报告时服务端真正在编的帧。
+        // 两个坐标是左侧「文件内容」与「关键词命中」两项(1460x850 布局),
+        // 只切视图,不碰「立即检查」之类的动作按钮。
+        var motion = Environment.GetEnvironmentVariable("TALOS_FR_MOTION") ?? "";
         var input = new Thread(() =>
         {
+            if (motion == "click")
+            {
+                // 可选的点击点列表:TALOS_FR_CLICK="x1,y1;x2,y2"(缺省为侧栏两行)。
+                var points = new List<(int X, int Y)>();
+                var rawPoints = Environment.GetEnvironmentVariable("TALOS_FR_CLICK");
+                if (!string.IsNullOrEmpty(rawPoints))
+                {
+                    foreach (var item in rawPoints.Split(';', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var xy = item.Split(',');
+                        if (xy.Length == 2 && int.TryParse(xy[0], out var px) && int.TryParse(xy[1], out var py))
+                            points.Add((px, py));
+                    }
+                }
+                if (points.Count == 0)
+                    points.AddRange([(105, 245), (105, 285)]);
+
+                // 等首帧落地、远端应用稳住再开始点。
+                Thread.Sleep(2500);
+                var turn = 0;
+                while (clock.Elapsed.TotalSeconds < seconds)
+                {
+                    var (cx, cy) = points[turn % points.Count];
+                    turn++;
+                    try
+                    {
+                        client.SendPointer(cx, cy, 0);
+                        Thread.Sleep(16);
+                        client.SendPointer(cx, cy, 1);
+                        Thread.Sleep(16);
+                        client.SendPointer(cx, cy, 0);
+                    }
+                    catch { }
+                    Thread.Sleep(180);
+                }
+                return;
+            }
+
+            if (motion == "wheel")
+            {
+                // TALOS_FR_MOTION=wheel:在指定坐标连续滚轮,激励「翻页/滚动」这类
+                // 持续内容变化。TALOS_FR_CLICK="x,y" 指定滚动点(缺省 700,400);
+                // TALOS_FR_WHEEL_DELTA 一格增量(缺省 -120 向下);TALOS_FR_WHEEL_MS 间隔。
+                var wx = 700;
+                var wy = 400;
+                var rawWheelPoint = Environment.GetEnvironmentVariable("TALOS_FR_CLICK");
+                if (!string.IsNullOrEmpty(rawWheelPoint))
+                {
+                    var xy = rawWheelPoint.Split(';')[0].Split(',');
+                    if (xy.Length == 2 && int.TryParse(xy[0], out var x0) && int.TryParse(xy[1], out var y0))
+                    {
+                        wx = x0;
+                        wy = y0;
+                    }
+                }
+                var wdelta = -120;
+                if (int.TryParse(Environment.GetEnvironmentVariable("TALOS_FR_WHEEL_DELTA"), out var wd) && wd != 0)
+                    wdelta = wd;
+                var wgap = 16;
+                if (int.TryParse(Environment.GetEnvironmentVariable("TALOS_FR_WHEEL_MS"), out var wm) && wm > 0)
+                    wgap = wm;
+
+                Thread.Sleep(2500);
+                try { client.SendPointer(wx, wy, 0); } catch { }
+                Thread.Sleep(100);
+                while (clock.Elapsed.TotalSeconds < seconds)
+                {
+                    try { client.SendWheel(wx, wy, 0, wdelta); } catch { }
+                    Thread.Sleep(wgap);
+                }
+                return;
+            }
+
+            if (motion == "none")
+            {
+                // TALOS_FR_MOTION=none:远端已经有持续动画源(比如 --desk 起的无限 echo
+                // 控制台在滚动),这里只观察、不注入任何输入,免得干扰那个动画源。
+                return;
+            }
+
+            if (motion == "wind")
+            {
+                // TALOS_FR_MOTION=wind:循环按 Win+D(显示桌面/恢复窗口),
+                // 每次切换都会触发 DWM 的窗口最小化/还原动画 —— 整屏变化的突发动画,
+                // 用来复现「开关/最小化窗口」这种大面积更新场景。
+                // TALOS_FR_WIN_MS 两次按键的间隔(缺省 900ms)。
+                var winGap = 900;
+                if (int.TryParse(Environment.GetEnvironmentVariable("TALOS_FR_WIN_MS"), out var wgm) && wgm > 0)
+                    winGap = wgm;
+
+                Thread.Sleep(2500);
+                while (clock.Elapsed.TotalSeconds < seconds)
+                {
+                    try
+                    {
+                        client.SendKey(true, 0xFFEB);   // Super_L 按下
+                        Thread.Sleep(30);
+                        client.SendKey(true, 'd');       // D 按下
+                        Thread.Sleep(30);
+                        client.SendKey(false, 'd');      // D 松开
+                        Thread.Sleep(30);
+                        client.SendKey(false, 0xFFEB);   // Super_L 松开
+                    }
+                    catch { }
+                    Thread.Sleep(winGap);
+                }
+                return;
+            }
+
             var t = 0.0;
             while (clock.Elapsed.TotalSeconds < seconds)
             {
@@ -150,9 +281,22 @@ internal static class FrameRate
         { IsBackground = true };
         input.Start();
 
-        // 固定窗口:只看时间,不看「有没有新帧」。
+        // 固定窗口:只看时间,不看「有没有新帧」。顺带每秒记一次收到的 RDP 帧 PDU 数 ——
+        // 它和 Frame 事件的差能分清「服务端没发字节」还是「发了但没解成帧」。
+        var sampleAt = 0;
+        var lastPdus = 0L;
         while (clock.Elapsed.TotalSeconds < seconds)
+        {
             Thread.Sleep(100);
+            var second = (int)clock.Elapsed.TotalSeconds;
+            while (sampleAt < seconds && sampleAt <= second)
+            {
+                var pdus = client.FramesReceived;
+                pduPerSecond[sampleAt] = pdus - lastPdus;
+                lastPdus = pdus;
+                sampleAt++;
+            }
+        }
 
         Console.WriteLine();
         Console.WriteLine($"=== {mode switch
@@ -168,6 +312,12 @@ internal static class FrameRate
         for (var i = 0; i < perSecond.Length; i++)
             sb.Append($"{perSecond[i]} ");
         Console.WriteLine(sb.ToString());
+
+        var psb = new System.Text.StringBuilder("逐秒收包: ");
+        for (var i = 0; i < pduPerSecond.Length; i++)
+            psb.Append($"{pduPerSecond[i]} ");
+        Console.WriteLine(psb.ToString());
+        Console.WriteLine($"会话存活: {client.IsAlive} 累计收包: {client.FramesReceived}");
 
         // 【帧率是实时指标,不能只看一个数】
         // 服务端按「画面有没有变」决定发不发帧,画面一动帧率就飙、屏幕一静就掉到个位数。
@@ -193,6 +343,29 @@ internal static class FrameRate
             Console.WriteLine(busy < 0.5
                 ? "判定: 管线有余裕 —— 帧率受限于服务端发帧节奏,不是我们解得慢。"
                 : "判定: 管线占用偏高 —— 帧率受限于我们的解码速度,需要继续优化。");
+        }
+
+        if (collectTimes)
+        {
+            // TALOS_FR_TIMES=1:把每一帧到达时刻的间隔打出来 ——
+            // 只看「每秒帧数」分不清「动画 250ms 内 60fps 跑完」还是「一秒内均匀 10fps 卡着走」。
+            double[] times;
+            lock (frameTimes)
+                times = frameTimes.ToArray();
+            var buckets = new int[4];                  // <20ms / 20~40 / 40~80 / >=80
+            var gaps = new List<string>();
+            for (var i = 1; i < times.Length; i++)
+            {
+                var gap = times[i] - times[i - 1];
+                if (gap < 20) buckets[0]++;
+                else if (gap < 40) buckets[1]++;
+                else if (gap < 80) buckets[2]++;
+                else buckets[3]++;
+                if (i <= 80)
+                    gaps.Add($"{times[i]:F0}ms(+{gap:F0})");
+            }
+            Console.WriteLine($"帧间隔分布: <20ms {buckets[0]} / 20~40 {buckets[1]} / 40~80 {buckets[2]} / >=80 {buckets[3]} (共 {Math.Max(0, times.Length - 1)} 个间隔)");
+            Console.WriteLine("前 80 帧到达时刻: " + string.Join(' ', gaps));
         }
 
         Console.WriteLine($"画面路径: {client.FramePath}");

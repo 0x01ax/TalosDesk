@@ -139,6 +139,14 @@ public static class RdpDiagnostics
     /// </summary>
     public static bool IdleHealDisabled { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_RDP_NO_HEAL"));
 
+    /// <summary>
+    /// A/B 对照开关:环境变量 TALOS_GFX_AVC=1 时,默认能力集重新请求 AVC444v2
+    /// (10.4 档置 AVC_THINCLIENT=0x40),回到 1.1.49~1.1.89 的旧行为。
+    /// 默认关:10.4 档置 AVC_DISABLED(0x20),服务端走 CA_PROGRESSIVE 位图。
+    /// 只用于 A/B 对照,产品路径不设它;见 <see cref="RdpGfxProbe.BuildCapsAdvertise"/>。
+    /// </summary>
+    public static bool GfxAvc444 { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_GFX_AVC"));
+
     // ---- 环境变量口径 ----
 
     /// <summary>

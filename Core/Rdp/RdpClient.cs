@@ -734,6 +734,14 @@ public sealed partial class RdpClient : IRemoteSession
     /// </summary>
     public long FramesReceived => Interlocked.Read(ref _framesReceived);
 
+    /// <summary>慢路径/快路径累计收到的 RDP 帧数(探针用:区分服务端来的是哪条路)。</summary>
+    public int SlowFrames => _reader.SlowPathFrames;
+    public int FastFrames => _reader.FastPathFrames;
+
+    /// <summary>诊断开关:环境变量 TALOS_RDP_READTRACE=1 时逐条打印收到的 RDP 帧头。</summary>
+    private static readonly bool ReadTrace =
+        Environment.GetEnvironmentVariable("TALOS_RDP_READTRACE") == "1";
+
     /// <summary>
     /// 画面走的是哪条路径:GFX(Graphics Pipeline)还是旧的 RDPEGDI 位图。
     ///
@@ -792,7 +800,11 @@ public sealed partial class RdpClient : IRemoteSession
                 }
 
                 Interlocked.Increment(ref _framesReceived);
-                _idleHeal.OnFrame(Environment.TickCount64);
+                if (ReadTrace)
+                {
+                    var head = frame.Payload.AsSpan(0, Math.Min(8, frame.Payload.Length));
+                    _log($"RDP 读 t={GfxClock.ElapsedMilliseconds}ms {(frame.IsFastPath ? "快" : "慢")} {frame.Payload.Length} 字节 首 {Convert.ToHexString(head)}");
+                }
                 HandleFrame(frame);
             }
         }

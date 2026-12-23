@@ -1,5 +1,8 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using TalosDesk.Platform;
 
 namespace TalosDesk.Rdp;
@@ -323,6 +326,79 @@ internal static class RdpAvc444Decoder
     }
 
     /// <summary>
+    /// 主视图 → YUV444 的 B1/B2/B3,只更新一个矩形区域。
+    ///
+    /// 【为什么要区域版】服务端大部分时间只发很小的更新区域(实测 2560×1440
+    /// 的一帧只有 1~4 个 regionRects,有时才一百多个像素)。原来的做法每帧
+    /// 都对整幅解码帧做 NV12→YUV444 再整幅转 BGRA —— 2560×1440 一帧两三毫秒,
+    /// 小更新也照付。区域版只拷矩形里的 Y 行、只铺与矩形相交的 2×2 色度块,
+    /// 结果与全帧版在矩形内逐字节一致。
+    /// </summary>
+    internal static void LumaToYuv444Region(
+        byte[] nv12, byte[] y444, byte[] u444, byte[] v444,
+        int width, int height, int rx, int ry, int rw, int rh)
+    {
+        var x0 = Math.Max(0, rx);
+        var y0 = Math.Max(0, ry);
+        var x1 = Math.Min(width, rx + rw);
+        var y1 = Math.Min(height, ry + rh);
+        if (x1 <= x0 || y1 <= y0)
+            return;
+
+        var halfWidth = (width + 1) / 2;
+        var uvOffset = width * height;
+
+        // B1:只拷矩形里的 Y 行。
+        var rowBytes = x1 - x0;
+        for (var y = y0; y < y1; y++)
+        {
+            var src = y * width + x0;
+            if (src + rowBytes > nv12.Length || src + rowBytes > y444.Length)
+                break;
+
+            Array.Copy(nv12, src, y444, src, rowBytes);
+        }
+
+        // B2/B3:色度按 2×2 块铺开,只铺与矩形相交的块(块边缘裁到矩形内)。
+        var cx0 = x0 >> 1;
+        var cx1 = (x1 + 1) >> 1;
+        var cy0 = y0 >> 1;
+        var cy1 = (y1 + 1) >> 1;
+        for (var cy = cy0; cy < cy1; cy++)
+        {
+            var srcUv = uvOffset + cy * halfWidth * 2;
+            for (var cx = cx0; cx < cx1; cx++)
+            {
+                var srcU = srcUv + cx * 2;
+                var srcV = srcU + 1;
+                if (srcV >= nv12.Length)
+                    break;
+
+                var u = nv12[srcU];
+                var v = nv12[srcV];
+
+                var px0 = Math.Max(x0, cx * 2);
+                var px1 = Math.Min(x1, cx * 2 + 2);
+                var py0 = Math.Max(y0, cy * 2);
+                var py1 = Math.Min(y1, cy * 2 + 2);
+                for (var py = py0; py < py1; py++)
+                {
+                    var row = py * width;
+                    for (var px = px0; px < px1; px++)
+                    {
+                        var i = row + px;
+                        if (i >= u444.Length || i >= v444.Length)
+                            break;
+
+                        u444[i] = u;
+                        v444[i] = v;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// 辅助视图 → YUV444 的 B4/B5/B6/B7(AVC444 v1)。
     ///
     /// 对应 FreeRDP 的 <c>general_ChromaV1ToYUV444</c>:
@@ -555,39 +631,181 @@ internal static class RdpAvc444Decoder
         if (bgra.Length < count * 4)
             throw new ArgumentException($"BGRA 缓冲不足 {bgra.Length} < {count * 4}", nameof(bgra));
 
-        var dst = bgra.AsSpan(0, count * 4);
-        var src = y.AsSpan(0, Math.Min(count, y.Length));
-        var srcU = u.AsSpan(0, Math.Min(count, u.Length));
-        var srcV = v.AsSpan(0, Math.Min(count, v.Length));
+        var limit = Math.Min(count, Math.Min(y.Length, Math.Min(u.Length, v.Length)));
 
-        var rTable = RTable;
-        var gTableU = GTableU;
-        var gTableV = GTableV;
-        var bTable = BTable;
-
-        var limit = Math.Min(count, Math.Min(src.Length, Math.Min(srcU.Length, srcV.Length)));
-
-        for (var i = 0; i < limit; i++)
-        {
-            var yy = src[i];
-            var uu = srcU[i];
-            var vv = srcV[i];
-
-            var o = i * 4;
-            dst[o] = ClampByte(yy + bTable[uu]);
-            dst[o + 1] = ClampByte(yy + gTableU[uu] + gTableV[vv]);
-            dst[o + 2] = ClampByte(yy + rTable[vv]);
-            dst[o + 3] = 0xFF;
-        }
+        if (limit > 0)
+            ConvertRange(y, u, v, bgra, 0, limit);
 
         // 源比目标短时,剩下的填不透明黑(避免上屏时是上一帧的残影)。
         for (var i = limit; i < count; i++)
         {
             var o = i * 4;
-            dst[o] = 0;
-            dst[o + 1] = 0;
-            dst[o + 2] = 0;
-            dst[o + 3] = 0xFF;
+            bgra[o] = 0;
+            bgra[o + 1] = 0;
+            bgra[o + 2] = 0;
+            bgra[o + 3] = 0xFF;
+        }
+    }
+
+    /// <summary>
+    /// 同 <see cref="Yuv444ToBgra(byte[], byte[], byte[], int, int, byte[])"/>,只转换一个矩形区域。
+    ///
+    /// 区域外的 BGRA 保持不动 —— 调用方只会把 regionRects 里的像素贴到桌面。
+    /// </summary>
+    internal static void Yuv444ToBgraRegion(
+        byte[] y, byte[] u, byte[] v, int width, int height,
+        int rx, int ry, int rw, int rh, byte[] bgra)
+    {
+        var count = width * height;
+        if (bgra.Length < count * 4)
+            throw new ArgumentException($"BGRA 缓冲不足 {bgra.Length} < {count * 4}", nameof(bgra));
+
+        var x0 = Math.Max(0, rx);
+        var y0 = Math.Max(0, ry);
+        var x1 = Math.Min(width, rx + rw);
+        var y1 = Math.Min(height, ry + rh);
+        if (x1 <= x0 || y1 <= y0)
+            return;
+
+        var limit = Math.Min(count, Math.Min(y.Length, Math.Min(u.Length, v.Length)));
+
+        for (var py = y0; py < y1; py++)
+        {
+            var row = py * width;
+            if (row + x0 >= limit)
+                break;
+
+            var rowEnd = Math.Min(x1, limit - row);
+            var start = row + x0;
+            var end = row + rowEnd;
+            if (end > start)
+                ConvertRange(y, u, v, bgra, start, end);
+        }
+    }
+
+    /// <summary>
+    /// 把一段连续的像素区间(<paramref name="start"/>..<paramref name="end"/>,按平面线性下标)
+    /// 从 YUV444 转成 BGRA。全帧版和区域版共用这一个内核。
+    ///
+    /// 【★ 为什么用定点乘法 + SSE2 而不是查表】
+    /// 原标量版每像素 3 次查表 + 3 次分支夹取,1.56M 像素实测 4.1ms ——
+    /// 占整条 AVC444 解码链(约 9.5ms)的四成,而且是跑在读包线程上的,
+    /// 一慢就停读 socket、被服务端反压。查表没法向量化,但表的每一项
+    /// 本来就是 <c>(coeff * (i - 128)) &gt;&gt; 16</c>,可以直接用 16 位有符号乘算出来:
+    ///   · 系数拆成 hi*65536 + lo(lo 落在 int16 内),有
+    ///     (coeff * d) &gt;&gt; 16 == hi*d + ((lo*d) &gt;&gt; 16)  —— 对负数也精确成立;
+    ///   · <c>pmulhw</c> 给的就是 (lo*d)&gt;&gt;16(与 C# int &gt;&gt; 16 同为向负无穷取整);
+    ///   · 通道值都是 int16 之内(packus 的有符号饱和就是 ClampByte:&lt;0→0,&gt;255→255)。
+    /// 结果与标量表逐字节一致,由 RdpH264PixelTests 的 ⑧ 钉住。
+    /// </summary>
+    private static void ConvertRange(byte[] y, byte[] u, byte[] v, byte[] bgra, int start, int end)
+    {
+        var i = start;
+        if (Sse2.IsSupported)
+        {
+            ref var yr = ref MemoryMarshal.GetArrayDataReference(y);
+            ref var ur = ref MemoryMarshal.GetArrayDataReference(u);
+            ref var vr = ref MemoryMarshal.GetArrayDataReference(v);
+            ref var dr = ref MemoryMarshal.GetArrayDataReference(bgra);
+            var zero = Vector128<byte>.Zero;
+
+            // 一次读 16 字节 y/u/v、写 8 个像素(32 字节)×2 块。
+            // 只有 i+16<=end 才用向量读 —— 避免越过区间末端读到别的行。
+            var vecEnd = end - 16;
+            for (; i <= vecEnd; i += 16)
+            {
+                var y16 = Vector128.LoadUnsafe(ref yr, (nuint)i);
+                var u16 = Vector128.LoadUnsafe(ref ur, (nuint)i);
+                var v16 = Vector128.LoadUnsafe(ref vr, (nuint)i);
+
+                var yLo = Sse2.UnpackLow(y16, zero).AsInt16();
+                var uLo = Sse2.UnpackLow(u16, zero).AsInt16();
+                var vLo = Sse2.UnpackLow(v16, zero).AsInt16();
+                Store8Pixels(yLo, uLo, vLo, ref dr, i);
+
+                var yHi = Sse2.UnpackHigh(y16, zero).AsInt16();
+                var uHi = Sse2.UnpackHigh(u16, zero).AsInt16();
+                var vHi = Sse2.UnpackHigh(v16, zero).AsInt16();
+                Store8Pixels(yHi, uHi, vHi, ref dr, i + 8);
+            }
+        }
+
+        if (i < end)
+            ConvertRangeScalar(y, u, v, bgra, i, end);
+    }
+
+    // 系数拆成 hi*65536 + lo(lo ∈ int16),使 (coeff*d)>>16 = hi*d + ((lo*d)>>16)。
+    // 数值由 YUV444ToBgra 的 16.16 定点常量 RV/GU/GV/BU 算出:
+    //   RV 103213 = 2*65536 - 27859;GU -12275 = 0 - 12275;
+    //   GV -30677 = 0 - 30677;BU 121624 = 2*65536 - 9448。
+    private const short RVHi = 2, RVLo = -27859;
+    private const short GUHi = 0, GULo = -12275;
+    private const short GVHi = 0, GVLo = -30677;
+    private const short BUHi = 2, BULo = -9448;
+
+    private static readonly Vector128<short> V128 = Vector128.Create((short)128);
+    private static readonly Vector128<short> VRVHi = Vector128.Create(RVHi);
+    private static readonly Vector128<short> VRVLo = Vector128.Create(RVLo);
+    private static readonly Vector128<short> VGUHi = Vector128.Create(GUHi);
+    private static readonly Vector128<short> VGULo = Vector128.Create(GULo);
+    private static readonly Vector128<short> VGVHi = Vector128.Create(GVHi);
+    private static readonly Vector128<short> VGVLo = Vector128.Create(GVLo);
+    private static readonly Vector128<short> VBUHi = Vector128.Create(BUHi);
+    private static readonly Vector128<short> VBULo = Vector128.Create(BULo);
+    private static readonly Vector128<byte> VAlpha = Vector128.Create((byte)0xFF);
+
+    /// <summary>8 个像素的 YUV444(int16 值 0~255)→ 32 字节 BGRA 写出。</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Store8Pixels(
+        Vector128<short> yy, Vector128<short> uu, Vector128<short> vv, ref byte dst, int pixelIndex)
+    {
+        var du = Sse2.Subtract(uu, V128);
+        var dv = Sse2.Subtract(vv, V128);
+
+        var bd = Sse2.Add(Sse2.MultiplyLow(du, VBUHi), Sse2.MultiplyHigh(du, VBULo));
+        var rd = Sse2.Add(Sse2.MultiplyLow(dv, VRVHi), Sse2.MultiplyHigh(dv, VRVLo));
+        var gd = Sse2.Add(
+            Sse2.Add(Sse2.MultiplyLow(du, VGUHi), Sse2.MultiplyHigh(du, VGULo)),
+            Sse2.Add(Sse2.MultiplyLow(dv, VGVHi), Sse2.MultiplyHigh(dv, VGVLo)));
+
+        // 通道值范围已验证落在 int16 内(packus 的有符号饱和等价于 ClampByte)。
+        var b = Sse2.Add(yy, bd);
+        var g = Sse2.Add(yy, gd);
+        var r = Sse2.Add(yy, rd);
+
+        var b8 = Sse2.PackUnsignedSaturate(b, b);
+        var g8 = Sse2.PackUnsignedSaturate(g, g);
+        var r8 = Sse2.PackUnsignedSaturate(r, r);
+
+        var bg = Sse2.UnpackLow(b8, g8);                       // B0 G0 B1 G1 … B7 G7
+        var ra = Sse2.UnpackLow(r8, VAlpha);                   // R0 A0 R1 A1 … R7 A7
+        var px03 = Sse2.UnpackLow(bg.AsUInt16(), ra.AsUInt16()).AsByte();
+        var px47 = Sse2.UnpackHigh(bg.AsUInt16(), ra.AsUInt16()).AsByte();
+
+        var o = pixelIndex * 4;
+        Vector128.StoreUnsafe(px03, ref dst, (nuint)o);
+        Vector128.StoreUnsafe(px47, ref dst, (nuint)(o + 16));
+    }
+
+    /// <summary>标量路径:无 SSE2 的平台以及区间尾部不足 16 像素时走这里(与原实现逐字节一致)。</summary>
+    private static void ConvertRangeScalar(byte[] y, byte[] u, byte[] v, byte[] bgra, int start, int end)
+    {
+        var rTable = RTable;
+        var gTableU = GTableU;
+        var gTableV = GTableV;
+        var bTable = BTable;
+
+        for (var i = start; i < end; i++)
+        {
+            var yy = y[i];
+            var uu = u[i];
+            var vv = v[i];
+
+            var o = i * 4;
+            bgra[o] = ClampByte(yy + bTable[uu]);
+            bgra[o + 1] = ClampByte(yy + gTableU[uu] + gTableV[vv]);
+            bgra[o + 2] = ClampByte(yy + rTable[vv]);
+            bgra[o + 3] = 0xFF;
         }
     }
 

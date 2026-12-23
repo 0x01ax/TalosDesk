@@ -35,6 +35,20 @@ internal static class RemoteDesk
 
     public static int Run(string host, int port, string user, string password, string[] actions)
     {
+        // 密码传 "-" 时从设备清单取(和主探针同一条路)。
+        if (password == "-")
+        {
+            if (!StoredCredential.TryGet(host, out var storedUser, out var storedPassword))
+            {
+                Console.Error.WriteLine($"设备清单里没有 {host} 的账号密码。");
+                return 2;
+            }
+
+            if (string.IsNullOrEmpty(user) || user == "-")
+                user = storedUser;
+            password = storedPassword;
+        }
+
         var clipLines = new List<string>();
         var clipTexts = new List<string>();
         var clipTextsGate = new object();
@@ -275,6 +289,7 @@ internal static class RemoteDesk
             // get-process任大炮clip),整条取证结论就跟着作废。留这一条把输入法按回英文。
             case "shift": client.SendKey(true, ShiftL); client.SendKey(false, ShiftL); break;
             case "win_space": Combo(client, SuperL, 0x20); break;
+            case "win_d": Combo(client, SuperL, 0x64); break;
             case "win_e": Combo(client, SuperL, 0x65); break;
             case "win_r": Combo(client, SuperL, 0x72); break;
             case "win_up": Combo(client, SuperL, UpKey); break;

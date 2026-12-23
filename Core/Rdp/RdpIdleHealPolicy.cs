@@ -13,20 +13,44 @@ namespace TalosDesk.Rdp;
 /// 而动画(最小化/最大化/窗口关闭)必然是短时间内一长串帧,然后突然安静 ——
 /// 这正好是出残影的形态,也把补刷新限制在这类场景。每轮「活动→静止」只补一次,
 /// 不会循环(刷新回来的那一帧是孤帧,成不了新的一波)。
+///
+/// 【判据必须收紧:误触发的代价是全屏重编 + 卡顿】
+/// 第一版阈值(帧间隔 120ms、10 帧、冷却 2 秒)太宽:打字、鼠标划选、拖动窗口、
+/// 播放视频都会被当成「动画」,静止半秒就补一次全屏重绘 —— 每次服务端都要
+/// 重编一整屏 H.264,画面周期性卡顿、端到端延迟被拖高。
+/// 真实使用日志(本机 desktop.log)里,三分钟内补了 15 次(约每 3~4 秒一次),
+/// 用户体感就是「延迟高、卡顿明显」。所以按「宁可放过一次残影,也不要乱刷全屏」
+/// 收紧:
+///   · 帧间隔收到 40ms:只有 25fps 以上的连续更新才算同一波(窗口最小化/
+///     最大化动画是 60fps、帧间隔 16ms;点按、悬停、打字远慢于它);
+///   · 至少 12 帧(约半秒动画),至多 45 帧(约 0.75 秒动画):再长是拖拽/
+///     滚动/视频,不是收尾漏一帧的动画;
+///   · 静止要等到 650ms 之后才认(读循环 500ms 一拍,实际要彻底安静一两拍);
+///   · 冷却拉到 60 秒:正常操作里反复出现的中等长度连续帧,最多一分钟补一次,
+///     避免周期性整屏刷新把交互拖卡。
 /// </summary>
 public sealed class RdpIdleHealPolicy
 {
-    /// <summary>相邻两帧间隔不超过它,算同一波连续帧。</summary>
-    public const int BurstGapMs = 120;
+    /// <summary>相邻两帧间隔不超过它,算同一波连续帧(动画帧间隔 16~33ms,25fps 以上)。</summary>
+    public const int BurstGapMs = 40;
 
-    /// <summary>最后一帧之后至少静这么久才补刷新(读超时 500ms 打一拍,所以实际至少一拍)。</summary>
-    public const int IdleDelayMs = 350;
+    /// <summary>最后一帧之后至少静这么久才补刷新(读超时 500ms 打一拍,所以实际要安静一到两拍)。</summary>
+    public const int IdleDelayMs = 650;
 
-    /// <summary>一波连续帧至少这么多帧,才认为「可能是动画」。</summary>
-    public const int MinBurstFrames = 10;
+    /// <summary>一波连续帧至少这么多帧(约半秒动画),才认为「可能是动画收尾」。</summary>
+    public const int MinBurstFrames = 12;
 
-    /// <summary>两次补刷新之间的最小间隔,防止频繁动画反复触发全屏重绘。</summary>
-    public const int MinIntervalMs = 2000;
+    /// <summary>
+    /// 一波连续帧的上限(约 0.75 秒动画)。超过它说明画面在持续更新(视频、拖拽/滚动),
+    /// 不是动画收尾漏发最终重绘的场景,不该再补全屏重绘。
+    /// </summary>
+    public const int MaxBurstFrames = 45;
+
+    /// <summary>
+    /// 两次补刷新之间的最小间隔。真实使用里连续帧成波很常见(拖动、滚动),
+    /// 没有这个长冷却就会每隔几秒整屏重编一次,周期性卡顿。
+    /// </summary>
+    public const int MinIntervalMs = 60_000;
 
     private long _lastFrameMs = -1;
     private long _lastHealMs = -1;
@@ -55,8 +79,15 @@ public sealed class RdpIdleHealPolicy
         frames = _burstFrames;
         if (_handled || _lastFrameMs < 0)
             return false;
-        if (nowMs - _lastFrameMs < IdleDelayMs || _burstFrames < MinBurstFrames)
+        if (nowMs - _lastFrameMs < IdleDelayMs)
             return false;
+
+        // 太短不是动画;太长是持续更新(视频/长拖拽),都不是「动画收尾漏发」的形态。
+        if (_burstFrames < MinBurstFrames || _burstFrames > MaxBurstFrames)
+        {
+            _handled = true;
+            return false;
+        }
 
         _handled = true;
         if (_lastHealMs >= 0 && nowMs - _lastHealMs < MinIntervalMs)

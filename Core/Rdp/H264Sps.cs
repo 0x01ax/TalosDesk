@@ -58,7 +58,7 @@ internal static class H264Sps
     {
         details = default;
 
-        var rbsp = Unescape(nal.Data, nal.HeaderOffset);
+        var rbsp = Unescape(nal.Data.AsSpan(nal.HeaderOffset));
         if (rbsp.Length < 4)
             return false;
 
@@ -166,19 +166,27 @@ internal static class H264Sps
     /// <param name="width">真实宽度(未按 16 对齐)。</param>
     /// <param name="height">真实高度(未按 16 对齐)。</param>
     /// <returns>找到并解析成功返回 true。</returns>
-    public static bool TryParse(byte[] annexB, out int width, out int height)
+    public static bool TryParse(byte[] annexB, out int width, out int height) =>
+        TryParse(annexB.AsSpan(), out width, out height);
+
+    /// <summary>
+    /// 从一段 Annex B 码流里找 SPS 并解析出宽高（不拷贝码流）。
+    /// </summary>
+    public static bool TryParse(ReadOnlySpan<byte> annexB, out int width, out int height)
     {
         width = 0;
         height = 0;
 
-        foreach (var nal in H264Bitstream.SplitAnnexB(annexB))
+        var search = annexB;
+        while (H264Bitstream.TryFindNal(search, 7, out _, out var end, out var header))
         {
-            // NAL 头位置随起始码长度变(3 字节或 4 字节),不能硬编码。
-            if (nal.Type != 7)
-                continue;
-
-            if (TryParseNal(nal, out width, out height))
+            if (TryParseNal(search[..end], header, out width, out height))
                 return true;
+
+            if (end >= search.Length)
+                break;
+
+            search = search[end..];
         }
 
         return false;
@@ -187,12 +195,13 @@ internal static class H264Sps
     /// <summary>
     /// 解析一个 SPS NAL(格式是 起始码 + NAL 头 + payload)。
     /// </summary>
-    private static bool TryParseNal(H264Nal nal, out int width, out int height)
+    private static bool TryParseNal(
+        ReadOnlySpan<byte> nal, int headerOffset, out int width, out int height)
     {
         width = 0;
         height = 0;
 
-        var rbsp = Unescape(nal.Data, nal.HeaderOffset);
+        var rbsp = Unescape(nal[headerOffset..]);
         if (rbsp.Length < 4)
             return false;
 
@@ -307,11 +316,11 @@ internal static class H264Sps
     /// 删了就改坏了数据。原来���个实现「只要前面有两个 0 就删 03」,
     /// 会把极少数码流解错 —— 现在按规范判断。
     /// </summary>
-    private static byte[] Unescape(byte[] data, int start)
+    private static byte[] Unescape(ReadOnlySpan<byte> data)
     {
         var result = new List<byte>(data.Length);
         var zeros = 0;
-        for (var i = start; i < data.Length; i++)
+        for (var i = 0; i < data.Length; i++)
         {
             if (zeros >= 2 && data[i] == 0x03)
             {

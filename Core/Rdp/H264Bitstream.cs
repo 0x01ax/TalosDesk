@@ -55,6 +55,153 @@ internal static class H264Bitstream
     }
 
     /// <summary>
+    /// 按 **AUD(NAL type 9)** 把 Annex B 码流切成访问单元区间(偏移 + 长度),
+    /// **不拷贝码流**。切分语义与按 AUD 分组的 byte[] 版本完全一致:
+    /// 第一个起始码到第一个 AUD 起点为第一段的前导区,之后每个 AUD 起一个新 AU。
+    ///
+    /// 返回 false 表示码流里没有 AUD,调用方应回退到按 VCL 切分的旧路径。
+    /// </summary>
+    internal static bool TrySplitAccessUnitsByAudRanges(
+        ReadOnlySpan<byte> data, List<(int Offset, int Length)> result)
+    {
+        result.Clear();
+
+        var auStart = -1;
+        var pendingOffset = -1;
+        var pendingHeader = -1;
+        var seenAud = false;
+        var hasAud = false;
+
+        var i = 0;
+        while (i + 3 <= data.Length)
+        {
+            if (data[i] == 0 && data[i + 1] == 0)
+            {
+                var startLen = 0;
+                if (data[i + 2] == 1)
+                    startLen = 3;
+                else if (i + 4 <= data.Length && data[i + 2] == 0 && data[i + 3] == 1)
+                    startLen = 4;
+
+                if (startLen != 0)
+                {
+                    FlushAudPending(
+                        data, i, ref auStart, ref pendingOffset, ref pendingHeader,
+                        ref seenAud, ref hasAud, result);
+                    pendingOffset = i;
+                    pendingHeader = i + startLen;
+                    i += startLen;
+                    continue;
+                }
+            }
+
+            i++;
+        }
+
+        FlushAudPending(
+            data, data.Length, ref auStart, ref pendingOffset, ref pendingHeader,
+            ref seenAud, ref hasAud, result);
+
+        if (!hasAud)
+        {
+            result.Clear();
+            return false;
+        }
+
+        if (auStart >= 0 && auStart < data.Length)
+            result.Add((auStart, data.Length - auStart));
+
+        return result.Count > 0;
+    }
+
+    private static void FlushAudPending(
+        ReadOnlySpan<byte> data, int end,
+        ref int auStart, ref int pendingOffset, ref int pendingHeader,
+        ref bool seenAud, ref bool hasAud,
+        List<(int Offset, int Length)> result)
+    {
+        if (pendingOffset < 0)
+            return;
+
+        if (auStart < 0)
+            auStart = pendingOffset;
+
+        if (pendingHeader < end && (data[pendingHeader] & 0x1F) == 9)
+        {
+            // 第一个 AUD 之前的前导 NAL 归入第一个 AU;
+            // 从第二个 AUD 起,每个 AUD 都是上一个 AU 的终点。
+            if (seenAud && pendingOffset > auStart)
+            {
+                result.Add((auStart, pendingOffset - auStart));
+                auStart = pendingOffset;
+            }
+
+            seenAud = true;
+            hasAud = true;
+        }
+
+        pendingOffset = -1;
+    }
+
+    /// <summary>
+    /// 在 Annex B 码流里找第一个指定类型的 NAL(不拷贝数据)。
+    /// </summary>
+    internal static bool TryFindNal(
+        ReadOnlySpan<byte> data, int type,
+        out int start, out int end, out int headerOffset)
+    {
+        start = 0;
+        end = 0;
+        headerOffset = 0;
+
+        var pendingOffset = -1;
+        var pendingHeader = -1;
+
+        var i = 0;
+        while (i + 3 <= data.Length)
+        {
+            if (data[i] == 0 && data[i + 1] == 0)
+            {
+                var startLen = 0;
+                if (data[i + 2] == 1)
+                    startLen = 3;
+                else if (i + 4 <= data.Length && data[i + 2] == 0 && data[i + 3] == 1)
+                    startLen = 4;
+
+                if (startLen != 0)
+                {
+                    if (pendingOffset >= 0 && pendingHeader < i &&
+                        (data[pendingHeader] & 0x1F) == type)
+                    {
+                        start = pendingOffset;
+                        end = i;
+                        headerOffset = pendingHeader;
+                        return true;
+                    }
+
+                    pendingOffset = i;
+                    pendingHeader = i + startLen;
+                    i += startLen;
+                    continue;
+                }
+            }
+
+            i++;
+        }
+
+        if (pendingOffset >= 0 && pendingHeader < data.Length &&
+            (data[pendingHeader] & 0x1F) == type)
+        {
+            start = pendingOffset;
+            end = data.Length;
+            headerOffset = pendingHeader;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// 把码流分组为「访问单元」(AU)。
     ///
     /// 【AU 是什么】一个 AU = 参数集(SPS=7 / PPS=8)+ 可选 SEI(6)+ 一个 VCL NAL(1 或 5)。

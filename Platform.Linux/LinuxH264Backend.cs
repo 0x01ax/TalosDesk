@@ -614,6 +614,7 @@ internal sealed class LinuxH264Session : IH264Session
     private readonly object _gate = new();
     private readonly LinuxH264Backend.DecoderCore _core;
     private byte[]? _last;
+    private bool _hasNewFrame;
     private int _width;
     private int _height;
     private int _decodedWidth;
@@ -665,12 +666,17 @@ internal sealed class LinuxH264Session : IH264Session
     {
         lock (_gate)
         {
-            _width = width > 0 ? (width + 15) & ~15 : 0;
-            _height = height > 0 ? (height + 15) & ~15 : 0;
+            var nextW = width > 0 ? (width + 15) & ~15 : 0;
+            var nextH = height > 0 ? (height + 15) & ~15 : 0;
+            // 尺寸变了,上一帧就不是这个画幅的画面了,不能当新帧交出去。
+            if (nextW != _width || nextH != _height)
+                _hasNewFrame = false;
+            _width = nextW;
+            _height = nextH;
         }
     }
 
-    public void Push(byte[] annexB)
+    public void Push(ReadOnlySpan<byte> annexB)
     {
         if (annexB.Length == 0)
             return;
@@ -680,13 +686,15 @@ internal sealed class LinuxH264Session : IH264Session
             if (_disposed)
                 return;
 
-            foreach (var au in LinuxH264Backend.SplitAccessUnitsByAud(annexB))
+            var data = annexB.ToArray();
+            foreach (var au in LinuxH264Backend.SplitAccessUnitsByAud(data))
             {
                 var frame = _core.Feed(au, 0, 0);
                 if (frame is null || frame.Length == 0)
                     continue;
 
                 _last = frame;
+                _hasNewFrame = true;
                 _decodedWidth = _core.FrameWidth;
                 _decodedHeight = _core.FrameHeight;
             }
@@ -697,12 +705,13 @@ internal sealed class LinuxH264Session : IH264Session
     {
         lock (_gate)
         {
-            if (_disposed || _last is null || _last.Length == 0)
+            if (_disposed || !_hasNewFrame || _last is null || _last.Length == 0)
             {
                 nv12 = [];
                 return false;
             }
 
+            _hasNewFrame = false;
             nv12 = _last;
             return true;
         }
@@ -717,6 +726,7 @@ internal sealed class LinuxH264Session : IH264Session
 
             _disposed = true;
             _last = null;
+            _hasNewFrame = false;
             _core.Dispose();
         }
     }

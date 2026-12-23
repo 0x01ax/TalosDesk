@@ -817,7 +817,8 @@ public sealed class RdpGfxRenderer
         }
 
         var v2 = codec == RdpGfxWire.CodecAvc444v2;
-        H264BlockReceived?.Invoke(codec, body.Slice(header, dataLength).ToArray());
+        if (H264BlockReceived is { } onH264)
+            onH264(codec, body.Slice(header, dataLength).ToArray());
 
         // AVC444 的码块是一条**连续的**码流(P 帧要引用前一帧),
         // 所以必须用一个跨块存活的解码会话,不能每块新开一个解码器。
@@ -832,6 +833,12 @@ public sealed class RdpGfxRenderer
         if (!session.TryDecode(
                 body.Slice(header, dataLength), width, height, out var bgra, out var regions))
         {
+            // 【异步解码器晚一拍出帧不算失败】MF 在后台线程解,刚建会话或画面刚恢复时
+            // 偶尔这一块还没吐帧。旧画面不能当新帧贴上去,也不该计成解码失败 ——
+            // 跳过这一块,下一块接着取。
+            if (session.AwaitingOutput)
+                return;
+
             Stats.AvcFailures++;
             Stats.AvcNote = $"{Name(v2)} {width}x{height}@{left},{top}: {session.LastStop}";
             return;

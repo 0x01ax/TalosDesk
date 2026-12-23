@@ -121,6 +121,84 @@ public class RdpAvcDecoderTests
         Assert.Equal(stream.Length, aus[0].Length);
     }
 
+    /// <summary>
+    /// 零拷贝的 AUD 区间切分必须和旧的「逐段拷贝」实现逐字节一致。
+    /// </summary>
+    [Fact]
+    public void 按AUD零拷贝切分与拷贝实现逐字节一致()
+    {
+        // 含前导 SEI、混合 3/4 字节起始码、三个 AUD 的码流。
+        var data = new byte[]
+        {
+            0x00, 0x00, 0x01, 0x06, 0xAA, 0xBB,                   // 前导 SEI(type 6)
+            0x00, 0x00, 0x01, 0x09, 0x10,                         // AUD1
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,       // SPS(4 字节起始码)
+            0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,             // PPS
+            0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0,       // IDR
+            0x00, 0x00, 0x01, 0x09, 0x10,                         // AUD2
+            0x00, 0x00, 0x01, 0x41, 0x9A, 0x11, 0x22,             // P
+            0x00, 0x00, 0x00, 0x01, 0x09, 0x10,                   // AUD3(4 字节起始码)
+            0x00, 0x00, 0x01, 0x41, 0x9A, 0x33,                   // P
+        };
+
+        var expected = SplitByAudReference(data);
+        var ranges = new List<(int Offset, int Length)>();
+
+        Assert.True(H264Bitstream.TrySplitAccessUnitsByAudRanges(data, ranges));
+        Assert.Equal(expected.Count, ranges.Count);
+
+        for (var i = 0; i < expected.Count; i++)
+        {
+            var slice = data.AsSpan(ranges[i].Offset, ranges[i].Length).ToArray();
+            Assert.Equal(expected[i], slice);
+        }
+    }
+
+    /// <summary>
+    /// 没有 AUD 的码流必须返回 false（让调用方回退旧路径），且不能留下半截区间。
+    /// </summary>
+    [Fact]
+    public void 没有AUD时零拷贝切分返回false()
+    {
+        var stream = LoadStream("testpic_idr.264");
+        var ranges = new List<(int Offset, int Length)>();
+
+        Assert.False(H264Bitstream.TrySplitAccessUnitsByAudRanges(stream, ranges));
+        Assert.Empty(ranges);
+    }
+
+    /// <summary>旧的拷贝版 AUD 切分（只在测试里作参考实现）。</summary>
+    private static List<byte[]> SplitByAudReference(byte[] data)
+    {
+        var nals = H264Bitstream.SplitAnnexB(data);
+        var result = new List<byte[]>();
+        var current = new List<byte>();
+        var seenAud = false;
+
+        foreach (var nal in nals)
+        {
+            if (nal.Type == 9)
+            {
+                if (seenAud && current.Count > 0)
+                {
+                    result.Add(current.ToArray());
+                    current.Clear();
+                }
+
+                current.AddRange(nal.Data);
+                seenAud = true;
+                continue;
+            }
+
+            current.AddRange(nal.Data);
+        }
+
+        if (current.Count > 0)
+            result.Add(current.ToArray());
+
+        return result;
+    }
+
     // ------------------------------------------------------------------
     // SPS 解析
     // ------------------------------------------------------------------
@@ -143,6 +221,22 @@ public class RdpAvcDecoderTests
 
         Assert.Equal(640, width);
         Assert.Equal(360, height);
+    }
+
+    /// <summary>
+    /// SPS 的 span 重载（零拷贝扫描）必须与 byte[] 重载得到同样的画幅。
+    /// </summary>
+    [Fact]
+    public void SPS零拷贝解析与数组重载一致()
+    {
+        foreach (var name in new[] { "testpic_idr.264", "black_idr.264" })
+        {
+            var stream = LoadStream(name);
+
+            Assert.True(H264Sps.TryParse(stream, out var w1, out var h1));
+            Assert.True(H264Sps.TryParse(stream.AsSpan(), out var w2, out var h2));
+            Assert.Equal((w1, h1), (w2, h2));
+        }
     }
 
     /// <summary>
