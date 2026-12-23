@@ -28,7 +28,14 @@ namespace TalosDesk.Rdp;
 ///   · 刷新回来的帧在 <see cref="EchoWindowMs"/> 内且与刷新区域相交,视为「回包」,
 ///     不开启新一波 —— 否则刷新回包会立刻又触发刷新,形成循环(1.1.81 的周期性卡顿根因);
 ///   · 冷却 <see cref="MinIntervalMs"/> 只延迟、不丢弃:冷却期内又出现的新动画会等到
-///     冷却结束立刻补发,不会像 1.1.90 那样被永久跳过。
+///     冷却结束立刻补发,不会像 1.1.90 那样被永久跳过;
+///   · 同一区域(新波并集 ≥75% 落在上次刷新区域内)走更长的 <see cref="SameRegionBackoffMs"/>:
+///     1.1.91 真机日志里,慢 H.264 下刷新回包要 1~3 秒才陆续到齐,300ms 回包窗口兜不住,
+///     回包尾帧被当成新一波 → 冷却一到又对同一区域补刷新 → 服务端反复全屏重编码,
+///     打开文件夹时每 3 秒一次、持续卡顿。同一区域退避把这条自激链拉长/打断;
+///   · <see cref="OnFrame"/> 的 <c>changed=false</c> 表示这一帧像素与画布完全一致
+///     (刷新回包把同样的画面重发一遍),这种帧不开启、不延续任何一波 ——
+///     它没有改变屏幕,也就不可能留下新的残影。
 /// </summary>
 public sealed class RdpIdleHealPolicy
 {
@@ -36,13 +43,23 @@ public sealed class RdpIdleHealPolicy
     public const int IdleDelayMs = 650;
 
     /// <summary>
-    /// 单帧脏区至少这么大(128×128)才算「可能留下残影的大改动」。
+    /// 单帧脏区至少这么大(256×256)才算「可能留下残影的大改动」。
     /// 光标/字符/时钟/悬停提示的脏区远小于它;窗口/动画帧通常整窗甚至整屏。
+    /// 【为什么从 128×128 提上来】真机空闲日志里托盘区 240×96(23040 ≥ 16384)反复触发,
+    /// 每 ~8 秒补一次刷新;256×256=65536 把这类系统托盘小更新挡在门外。
     /// </summary>
-    public const int MinChangedArea = 128 * 128;
+    public const int MinChangedArea = 256 * 256;
 
     /// <summary>两次补刷新之间的最小间隔;只延后不丢波。</summary>
-    public const int MinIntervalMs = 3_000;
+    public const int MinIntervalMs = 4_000;
+
+    /// <summary>
+    /// 「同一区域」的刷新退避:新一波的并集 ≥75% 落在上次补刷新区域内时,
+    /// 冷却拉长到这么久。防止刷新回包(慢 H.264 下分多帧、跨秒到达)被当成新活动,
+    /// 冷却一到又对同一块补刷新,形成「刷新→回包→再刷新」的自激循环。
+    /// 仍然只延后不丢波:退避期过后画面若还是静的,这一波照样补发。
+    /// </summary>
+    public const int SameRegionBackoffMs = 8_000;
 
     /// <summary>
     /// 补发刷新后,这段时间内与刷新区域相交的帧算「刷新回包」,不计入新一波。
@@ -60,6 +77,9 @@ public sealed class RdpIdleHealPolicy
     private bool _hasEcho;
     private int _echoLeft, _echoTop, _echoRight, _echoBottom;
 
+    /// <summary>上一次补刷新的矩形(判断新一波是不是同一区域的回包)。</summary>
+    private int _healLeft, _healTop, _healRight, _healBottom;
+
     private int _waveFrames;
     private int _waveLeft, _waveTop, _waveRight, _waveBottom;
     private long _waveMaxArea;
@@ -70,10 +90,11 @@ public sealed class RdpIdleHealPolicy
     /// <summary>
     /// 收到一次真正推像素上屏的帧时调用。
     /// 矩形是这一帧的脏区(已经裁到屏幕内),时钟是单调毫秒。
+    /// <param name="changed">这一帧是否真的改动了画布像素;false 表示重发了一模一样的画面。</param>
     /// </summary>
-    public void OnFrame(long nowMs, int x, int y, int width, int height)
+    public void OnFrame(long nowMs, int x, int y, int width, int height, bool changed = true)
     {
-        if (width <= 0 || height <= 0)
+        if (width <= 0 || height <= 0 || !changed)
             return;
 
         var right = x + width - 1;
@@ -137,8 +158,17 @@ public sealed class RdpIdleHealPolicy
         }
 
         // 冷却中:保留这一波不丢。等冷却过了,画面若仍是静的,下一次超时就会补发。
-        if (_lastHealMs >= 0 && nowMs - _lastHealMs < MinIntervalMs)
-            return false;
+        // 同一区域的波冷却更长(见 SameRegionBackoffMs),避免刷新回包自激。
+        if (_lastHealMs >= 0)
+        {
+            var cooldown = MinIntervalMs;
+            if (nowMs - _lastHealMs < SameRegionBackoffMs &&
+                MostlyInsideLastHeal(_waveLeft, _waveTop, _waveRight, _waveBottom))
+                cooldown = SameRegionBackoffMs;
+
+            if (nowMs - _lastHealMs < cooldown)
+                return false;
+        }
 
         frames = _waveFrames;
         rect = new GfxRect(
@@ -146,15 +176,34 @@ public sealed class RdpIdleHealPolicy
             _waveRight - _waveLeft + 1, _waveBottom - _waveTop + 1);
 
         _lastHealMs = nowMs;
+        _healLeft = rect.X;
+        _healTop = rect.Y;
+        _healRight = rect.X + rect.Width - 1;
+        _healBottom = rect.Y + rect.Height - 1;
         _hasEcho = true;
         _echoUntilMs = nowMs + EchoWindowMs;
-        _echoLeft = rect.X;
-        _echoTop = rect.Y;
-        _echoRight = rect.X + rect.Width - 1;
-        _echoBottom = rect.Y + rect.Height - 1;
+        _echoLeft = _healLeft;
+        _echoTop = _healTop;
+        _echoRight = _healRight;
+        _echoBottom = _healBottom;
 
         ResetWave();
         return true;
+    }
+
+    /// <summary>这一波的并集是否有 ≥75% 的面积落在上次补刷新的矩形内。</summary>
+    private bool MostlyInsideLastHeal(int left, int top, int right, int bottom)
+    {
+        var ix1 = Math.Max(left, _healLeft);
+        var iy1 = Math.Max(top, _healTop);
+        var ix2 = Math.Min(right, _healRight);
+        var iy2 = Math.Min(bottom, _healBottom);
+        if (ix2 < ix1 || iy2 < iy1)
+            return false;
+
+        var waveArea = (long)(right - left + 1) * (bottom - top + 1);
+        var overlap = (long)(ix2 - ix1 + 1) * (iy2 - iy1 + 1);
+        return overlap * 4 >= waveArea * 3;
     }
 
     private void ResetWave()

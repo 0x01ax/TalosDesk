@@ -115,8 +115,8 @@ public class RdpIdleHealPolicyTests
         var healAt = 10_000 + RdpIdleHealPolicy.IdleDelayMs + 100;
         Assert.True(p.TryTakeIdleRefresh(healAt, out _, out _));
 
-        // 回包窗口与冷却都过去之后,同区域的新动画应重新触发。
-        var later = healAt + RdpIdleHealPolicy.EchoWindowMs + RdpIdleHealPolicy.MinIntervalMs;
+        // 回包窗口与同区域退避都过去之后,同区域的新动画应重新触发。
+        var later = healAt + RdpIdleHealPolicy.SameRegionBackoffMs + 100;
         Feed(p, later, 5, 16, 0, 0, 640, 480);
         var last = later + 4 * 16;
         Assert.True(p.TryTakeIdleRefresh(last + RdpIdleHealPolicy.IdleDelayMs + 100,
@@ -194,7 +194,8 @@ public class RdpIdleHealPolicyTests
     public void RealAnimationRightAfterHealStillTriggers()
     {
         // 回包窗口只有几百毫秒:补发后不到一秒用户真的最小化/关窗,这一波动画
-        // 不能当成回包吞掉。
+        // 不能当成回包吞掉。它与上次补刷新同区域,所以要等同区域退避过去再补发 ——
+        // 只延后、不丢波。
         var p = new RdpIdleHealPolicy();
         p.OnFrame(10_000, 0, 0, 1280, 800);
         var healAt = 10_000 + RdpIdleHealPolicy.IdleDelayMs + 100;
@@ -204,7 +205,7 @@ public class RdpIdleHealPolicyTests
         Feed(p, animAt, 5, 16, 0, 0, 900, 700);
         var last = animAt + 4 * 16;
         var checkAt = Math.Max(last + RdpIdleHealPolicy.IdleDelayMs + 100,
-            healAt + RdpIdleHealPolicy.MinIntervalMs + 100);
+            healAt + RdpIdleHealPolicy.SameRegionBackoffMs + 100);
         Assert.True(p.TryTakeIdleRefresh(checkAt, out var frames, out var rect));
         Assert.Equal(5, frames);
         Assert.Equal(new GfxRect(0, 0, 900, 700), rect);
@@ -214,11 +215,85 @@ public class RdpIdleHealPolicyTests
     public void UnionRectCoversAllChangedRegions()
     {
         var p = new RdpIdleHealPolicy();
-        p.OnFrame(10_000, 100, 100, 200, 200);
-        p.OnFrame(10_016, 600, 400, 200, 200);
+        p.OnFrame(10_000, 100, 100, 300, 300);
+        p.OnFrame(10_016, 600, 400, 300, 300);
         Assert.True(p.TryTakeIdleRefresh(10_016 + RdpIdleHealPolicy.IdleDelayMs + 100,
             out var frames, out var rect));
         Assert.Equal(2, frames);
-        Assert.Equal(new GfxRect(100, 100, 700, 500), rect);
+        Assert.Equal(new GfxRect(100, 100, 800, 600), rect);
+    }
+
+    /// <summary>
+    /// 1.1.91 真机空闲日志:系统托盘区 240×96 的小更新反复触发补刷新(23040 ≥ 16384)。
+    /// 新阈值是 256×256,这类小块不得触发。
+    /// </summary>
+    [Fact]
+    public void TraySizedRepaintDoesNotTrigger()
+    {
+        var p = new RdpIdleHealPolicy();
+        for (var round = 0; round < 5; round++)
+        {
+            var t = 10_000 + round * 8_000;
+            Feed(p, t, 9, 16, 32, 672, 240, 96);
+            Assert.False(p.TryTakeIdleRefresh(t + 8 * 16 + RdpIdleHealPolicy.IdleDelayMs + 100,
+                out _, out _));
+        }
+    }
+
+    /// <summary>
+    /// 像素与画布完全一致的重绘(刷新回包重发同一张桌面)不能开新波,
+    /// 否则慢 H.264 下回包跨秒到齐 → 冷却一到又补刷新 → 自激循环。
+    /// </summary>
+    [Fact]
+    public void UnchangedFramesDoNotStartWave()
+    {
+        var p = new RdpIdleHealPolicy();
+        for (var i = 0; i < 30; i++)
+            p.OnFrame(10_000 + i * 16, 0, 0, 1710, 930, changed: false);
+
+        Assert.False(p.TryTakeIdleRefresh(10_000 + 30 * 16 + RdpIdleHealPolicy.IdleDelayMs + 100,
+            out _, out _));
+    }
+
+    /// <summary>unchanged 帧也不能推迟已在等待静止的大改动。</summary>
+    [Fact]
+    public void UnchangedFramesDoNotPostponePendingWave()
+    {
+        var p = new RdpIdleHealPolicy();
+        p.OnFrame(10_000, 0, 0, 1280, 800);
+        p.OnFrame(10_500, 0, 0, 1280, 800, changed: false);
+
+        // 10 750 距大帧只有 750ms,但距 unchanged 帧只有 250ms —— 照样算静够了。
+        Assert.True(p.TryTakeIdleRefresh(10_000 + RdpIdleHealPolicy.IdleDelayMs + 100,
+            out var frames, out var rect));
+        Assert.Equal(1, frames);
+        Assert.Equal(new GfxRect(0, 0, 1280, 800), rect);
+    }
+
+    /// <summary>
+    /// 刷新回包晚到(超过 300ms 回包窗口)且与刚补刷新的区域重合:冷却从
+    /// MinIntervalMs 拉长到 SameRegionBackoffMs —— 普通冷却到点不补发,
+    /// 退避过去后只延后不丢,仍照常补发一次。
+    /// </summary>
+    [Fact]
+    public void SameRegionWaveAfterHealWaitsForBackoff()
+    {
+        var p = new RdpIdleHealPolicy();
+        p.OnFrame(10_000, 0, 0, 1710, 930);
+        var healAt = 10_000 + RdpIdleHealPolicy.IdleDelayMs + 100;
+        Assert.True(p.TryTakeIdleRefresh(healAt, out _, out _));
+
+        var echoAt = healAt + RdpIdleHealPolicy.EchoWindowMs + 500;
+        Feed(p, echoAt, 6, 200, 0, 144, 1710, 752);
+        var last = echoAt + 5 * 200;
+
+        var early = healAt + RdpIdleHealPolicy.MinIntervalMs + 100;
+        Assert.True(early > last + RdpIdleHealPolicy.IdleDelayMs + 100);
+        Assert.False(p.TryTakeIdleRefresh(early, out _, out _));
+
+        var afterBackoff = healAt + RdpIdleHealPolicy.SameRegionBackoffMs + 100;
+        Assert.True(p.TryTakeIdleRefresh(afterBackoff, out var frames, out var rect));
+        Assert.Equal(6, frames);
+        Assert.Equal(new GfxRect(0, 144, 1710, 752), rect);
     }
 }

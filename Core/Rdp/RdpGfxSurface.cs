@@ -1173,8 +1173,13 @@ public sealed class RdpGfxSurface
         return true;
     }
 
-    /// <summary>把脏区抄到输出画布上并清空脏标记。</summary>
-    public void FlushTo(byte[] canvas, int canvasWidth, int canvasHeight, ref GfxRect output)
+    /// <summary>
+    /// 把脏区抄到输出画布上并清空脏标记。
+    /// <paramref name="changed"/> 记录本次是否真的改动了画布像素:与画布内容完全一致的重绘
+    /// (刷新回包把同样的画面重发一遍)不会置位,自愈判定据此不再把它们当成新活动。
+    /// </summary>
+    public void FlushTo(
+        byte[] canvas, int canvasWidth, int canvasHeight, ref GfxRect output, ref bool changed)
     {
         var area = Dirty;
         Dirty = GfxRect.Empty;
@@ -1190,6 +1195,7 @@ public sealed class RdpGfxSurface
         if (Math.Abs(scaleX - 1.0) > 0.001 || Math.Abs(scaleY - 1.0) > 0.001)
         {
             FlushScaled(canvas, canvasWidth, canvasHeight, area, scaleX, scaleY, ref output);
+            changed = true;     // 缩放路径少见,保守当作有改动
             return;
         }
 
@@ -1201,12 +1207,22 @@ public sealed class RdpGfxSurface
 
         var srcX = dst.X - OutputX;
         var srcY = dst.Y - OutputY;
+        var rowBytes = dst.Width * 4;
 
         for (var row = 0; row < dst.Height; row++)
-            Buffer.BlockCopy(
-                Pixels, ((srcY + row) * Width + srcX) * 4,
-                canvas, ((dst.Y + row) * canvasWidth + dst.X) * 4,
-                dst.Width * 4);
+        {
+            var srcOffset = ((srcY + row) * Width + srcX) * 4;
+            var dstOffset = ((dst.Y + row) * canvasWidth + dst.X) * 4;
+
+            // 还没发现改动时先比一下:像素一模一样就既不算改动、也不用再拷。
+            if (!changed &&
+                !new ReadOnlySpan<byte>(Pixels, srcOffset, rowBytes)
+                    .SequenceEqual(new ReadOnlySpan<byte>(canvas, dstOffset, rowBytes)))
+                changed = true;
+
+            if (changed)
+                Buffer.BlockCopy(Pixels, srcOffset, canvas, dstOffset, rowBytes);
+        }
 
         output = output.Union(dst);
     }

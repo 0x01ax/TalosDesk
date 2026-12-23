@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using TalosDesk.Platform;
@@ -48,6 +49,15 @@ internal sealed class MediaFoundationH264Session : IH264Session
     private byte[] _lastFrame = [];
 
     /// <summary>
+    /// 复用的输出样本/缓冲 —— 以前每次取输出(包括还没出帧的空转)都新建 ~3.2MB 缓冲,
+    /// 稳态每帧几次大对象堆分配,GC 停顿把读线程卡住就表现为画面一顿一顿。
+    /// </summary>
+    private readonly MfOutputSlot _outputSlot = new();
+
+    /// <summary>本会话是否拉高了系统定时器粒度(Dispose 时要还回去)。</summary>
+    private readonly bool _timerRaised;
+
+    /// <summary>
     /// 自上次 <see cref="TryTakeFrame"/> 之后有没有解出**新**的一帧。
     ///
     /// 【为什么必须有这个标记】MF 解码器在后台线程干活,喂完一段码流时
@@ -73,7 +83,18 @@ internal sealed class MediaFoundationH264Session : IH264Session
     private MediaFoundationH264Session(IMFTransform transform)
     {
         _transform = transform;
+
+        // 【为啥要提定时器粒度】进程默认时钟粒度 ~15.6ms:Thread.Sleep(1) 实际会睡 15.6ms,
+        // Push 末尾等异步解码器出帧的轮询最坏能卡读线程 ~60ms。拉到 1ms 后 Sleep(1)
+        // 真的一两毫秒就醒,解码流水线跟得上就不拖画面。
+        _timerRaised = TimeBeginPeriod(1) == 0;
     }
+
+    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+    private static extern uint TimeBeginPeriod(uint milliseconds);
+
+    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+    private static extern uint TimeEndPeriod(uint milliseconds);
 
     /// <summary>
     /// 喂一段 Annex B 码流。会按 AUD 切成访问单元,逐个喂给解码器,
@@ -94,11 +115,9 @@ internal sealed class MediaFoundationH264Session : IH264Session
         {
             foreach (var (offset, length) in _auRanges)
             {
-                if (!MediaFoundationH264.Feed(
-                        transform, annexB.Slice(offset, length), _time, FrameDuration, out _))
+                if (!FeedOne(transform, annexB.Slice(offset, length)))
                     break;
 
-                _time += FrameDuration;
                 fedAny = true;
 
                 // 流控:把这一帧解出来的画面取走,别让解码器的输入队列堆满。
@@ -111,10 +130,9 @@ internal sealed class MediaFoundationH264Session : IH264Session
             // 没有 AUD 的码流(old server 的 AVC420 等)退回按 VCL 切分的旧路径。
             foreach (var au in H264Bitstream.SplitAccessUnits(annexB.ToArray()))
             {
-                if (!MediaFoundationH264.Feed(transform, au, _time, FrameDuration, out _))
+                if (!FeedOne(transform, au))
                     break;
 
-                _time += FrameDuration;
                 fedAny = true;
                 produced |= DrainOutput();
             }
@@ -125,12 +143,40 @@ internal sealed class MediaFoundationH264Session : IH264Session
 
         // 【异步解码器的瞬时延迟】MF 在后台线程解,刚喂完马上取可能还没出帧。
         // 短暂等几拍再取,把这一帧拿回来;仍取不到就留空(不再拿上一帧顶替),
-        // 由上层按「解码器暂时没出画面」跳过这一块,下一块接着取。
-        for (var i = 0; i < 4 && !produced; i++)
+        // 由上层按「解码器暂时没出画面」跳过这一块。
+        //
+        // 【为什么有 Stopwatch 上限】以前固定 4 次 Thread.Sleep(1);进程没拉高定时器粒度时
+        // 一次就是一个 15.6ms 时钟拍,最坏卡读线程 ~60ms(双流翻倍)。现在定时器已拉到 1ms,
+        // 同时用 Stopwatch 把总等待封在 10ms 内,不再按固定次数睡。
+        var waited = Stopwatch.StartNew();
+        while (!produced && waited.Elapsed.TotalMilliseconds < 10.0)
         {
             Thread.Sleep(1);
             produced = DrainOutput();
         }
+    }
+
+    /// <summary>
+    /// 喂一个访问单元;遇到输入队列满(MF_E_NOTACCEPTING)先取空输出再重试一次。
+    /// 以前直接 break,这一块剩下的访问单元全丢,后面的 P 帧缺了参考就是花屏/卡死。
+    /// </summary>
+    private bool FeedOne(IMFTransform transform, ReadOnlySpan<byte> au)
+    {
+        if (MediaFoundationH264.Feed(transform, au, _time, FrameDuration, out _))
+        {
+            _time += FrameDuration;
+            return true;
+        }
+
+        if (MediaFoundationH264.LastInputHResult != MediaFoundationH264.HResultNotAccepting)
+            return false;
+
+        DrainOutput();
+        if (!MediaFoundationH264.Feed(transform, au, _time, FrameDuration, out _))
+            return false;
+
+        _time += FrameDuration;
+        return true;
     }
 
     /// <summary>按 AUD 切出来的 AU 区间(字段复用,避免每块分配)。</summary>
@@ -148,7 +194,7 @@ internal sealed class MediaFoundationH264Session : IH264Session
         {
             // 把上一帧的缓冲传进去复用:尺寸不变时原地写入,稳态零分配。
             if (!MediaFoundationH264.TryTakeOutput(
-                transform, _width, _height, _lastFrame, out var frame, out _))
+                transform, _width, _height, _lastFrame, _outputSlot, out var frame, out _))
                 break;
 
             _lastFrame = frame;
@@ -243,10 +289,15 @@ internal sealed class MediaFoundationH264Session : IH264Session
 
         _disposed = true;
 
+        _outputSlot.Dispose();
+
         if (_transform is not null)
         {
             _ = Marshal.ReleaseComObject(_transform);
             _transform = null;
         }
+
+        if (_timerRaised)
+            _ = TimeEndPeriod(1);
     }
 }

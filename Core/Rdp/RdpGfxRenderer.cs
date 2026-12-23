@@ -1226,12 +1226,23 @@ public sealed class RdpGfxRenderer
         }
     }
 
+    /// <summary>
+    /// 上一次刷进画布时像素是否真的变了。
+    ///
+    /// 【为什么要记】慢 H.264 下刷新回包的「重绘同一张干净桌面」也要跨越 1~3 秒才到齐,
+    /// 300ms 回包窗口兜不住;如果它们被当成新一波改动,就会冷却一到又补刷新,
+    /// 形成「刷新→回包→再刷」的自激循环(1.1.91 打开文件夹持续卡顿的根因)。
+    /// 像素与画布完全一致的重绘不会置位,上层据此直接忽略。
+    /// </summary>
+    public bool LastFlushChanged { get; private set; }
+
     /// <summary>把所有 surface 的脏区贴到画布,返回画布上动过的总区域。</summary>
     private GfxRect Flush()
     {
         // Pixels 是唯一真相源,渐进 tile 直接写 Pixels 并标脏,
         // 这里只管把脏区抄进画布,不做跨层提交。
         var result = GfxRect.Empty;
+        var changed = false;
         foreach (var surface in _surfaces.Values)
         {
             // 只有映射到输出的 surface 才该出现在画布上;没映射的中间 surface OutputX/Y 都是 0,
@@ -1239,9 +1250,10 @@ public sealed class RdpGfxRenderer
             if (!surface.MappedToOutput)
                 continue;
 
-            surface.FlushTo(_canvas, _canvasWidth, _canvasHeight, ref result);
+            surface.FlushTo(_canvas, _canvasWidth, _canvasHeight, ref result, ref changed);
         }
 
+        LastFlushChanged = changed;
         return result;
     }
 

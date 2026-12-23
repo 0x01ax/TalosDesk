@@ -379,7 +379,7 @@ public sealed partial class RdpClient : IRemoteSession
         }
     }
 
-    private void Emit(int x, int y, int width, int height, bool resized = false)
+    private void Emit(int x, int y, int width, int height, bool resized = false, bool changed = true)
     {
         var frame = _frame;
         var screenWidth = frame.Width;
@@ -396,13 +396,22 @@ public sealed partial class RdpClient : IRemoteSession
         // 【自愈节拍只跟真正的画面更新走】Pump 每读一条 RDP 报文(含输入事件确认、
         // 指针位置、通道数据)都算一帧的话,打字也会被误当成「画面在动」;
         // 只有这里真的要推像素上屏了,才把这块脏区记进自愈判定。
-        _idleHeal.OnFrame(Environment.TickCount64, x, y, width, height);
+        //
+        // changed=false:重绘出来的像素与画布一模一样(刷新回包把同一张桌面重发一遍)。
+        // 不算新活动 —— 否则慢 H.264 下回包要跨秒到齐,冷却一到又补刷新,打开文件夹
+        // 时就变成周期性的全屏重编码,持续卡顿。
+        _idleHeal.OnFrame(Environment.TickCount64, x, y, width, height, changed);
 
-        if (Interlocked.Exchange(ref _firstFrame, 1) == 0)
+        var first = Interlocked.Exchange(ref _firstFrame, 1) == 0;
+        if (first)
         {
             _log($"RDP 首帧已到({screenWidth}x{screenHeight})");
             Status?.Invoke($"已连上 {screenWidth}x{screenHeight}");
         }
+
+        // 像素没变、也不是换尺寸/首帧:窗格那边看到的还是同一张画面,不必再推一次。
+        if (!changed && !resized && !first)
+            return;
 
         // 【不再为每块脏矩形拷一份】:帧缓冲本来就是整幅的,窗格要的也就是这块矩形,
         // 按 SourceStride 直接读就行。以前这里 new byte[w*h*4] 再逐行 BlockCopy ——
