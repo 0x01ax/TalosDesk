@@ -60,7 +60,7 @@ public partial class MainWindow : Window
         // 语言切换后菜单/工具栏等代码构筑的入口重新按新语言生成(其余文本由 LocWalker 原地刷)。
         Loc.Changed += OnLocaleChanged;
 
-        Closed += (_, _) =>
+        Closed += async (_, _) =>
         {
             Loc.Changed -= OnLocaleChanged;
             CancelAllSftpProbes();
@@ -71,6 +71,8 @@ public partial class MainWindow : Window
             ShutdownRemote();
             _shellBridge?.Dispose();
             _shellBridge = null;
+            if (_vaultView is { } vault)
+                try { await vault.StopTalosLink(); } catch (Exception ex) { AppLog.Write($"停止局域网共享失败: {ex.Message}"); }
         };
 
         if (App.OpenSettings)

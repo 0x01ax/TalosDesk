@@ -19,7 +19,9 @@ param(
     [string]$BaseCommit = '',
     [int]$Parallel = 6,
     [switch]$CodeOnly,
-    [switch]$ReleaseOnly
+    [switch]$ReleaseOnly,
+    [switch]$CheckCi,
+    [switch]$WaitCi
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,8 +41,9 @@ foreach ($rid in @('linux-x64', 'linux-arm64')) {
     $linux = Join-Path $artifacts "TalosDesk-$Version-$rid.tar.gz"
     if (Test-Path $linux) { $assets += $linux }
 }
-if ($CodeOnly -and $ReleaseOnly) { throw 'CodeOnly 与 ReleaseOnly 不能同时使用' }
-if (-not $CodeOnly) {
+if (($CodeOnly -and ($ReleaseOnly -or $CheckCi)) -or ($CheckCi -and $ReleaseOnly)) { throw 'CodeOnly、ReleaseOnly 与 CheckCi 不能同时使用' }
+if ($WaitCi -and -not ($CheckCi -or $ReleaseOnly)) { throw 'WaitCi 仅用于 CheckCi 或 ReleaseOnly' }
+if (-not ($CodeOnly -or $CheckCi)) {
     foreach ($path in $assets) {
         if (-not (Test-Path $path)) { throw "缺少发布产物: $path(先跑 tools\build.ps1 -Setup -Version $Version)" }
     }
@@ -135,7 +138,7 @@ function Get-GitBlobBytes([string]$blobSha) {
 $pool = [runspacefactory]::CreateRunspacePool(1, [Math]::Max(1, $Parallel))
 $pool.Open()
 try {
-    if (-not $ReleaseOnly) {
+    if (-not ($ReleaseOnly -or $CheckCi)) {
     # 1) 远端 main 现状:基线校验比 tree(远端可能已是孪生提交)
     $ref = Invoke-Gh 'GET' "$api/git/ref/heads/main"
     $remoteSha = $ref.object.sha
@@ -221,11 +224,28 @@ try {
     }
     if ($CodeOnly) { Write-Host "DONE code-only main=$($newCommit.sha)"; return }
     # 发版必须针对同一提交的双平台 CI 全绿,不能用其它提交的结果代替。
-    $runs = Invoke-Gh 'GET' "$api/actions/runs?head_sha=$($newCommit.sha)&per_page=100"
-    $ci = @($runs.workflow_runs | Where-Object { $_.name -eq 'ci' }) | Select-Object -First 1
+    $deadline = [DateTime]::UtcNow.AddMinutes(20)
+    $previous = ''
+    do {
+        $runs = Invoke-Gh 'GET' "$api/actions/runs?head_sha=$($newCommit.sha)&per_page=100"
+        $ci = @($runs.workflow_runs | Where-Object { $_.name -eq 'ci' } | Sort-Object created_at -Descending) | Select-Object -First 1
+        $state = if ($ci) { "$($ci.id) $($ci.status) $($ci.conclusion)" } else { '等待 ci 工作流' }
+        if ($state -ne $previous) { Write-Host "CI $state"; $previous = $state }
+        if ($ci -and $ci.status -eq 'completed') { break }
+        if (-not $WaitCi -or [DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Seconds 20
+    } while ($true)
     if (-not $ci -or $ci.status -ne 'completed' -or $ci.conclusion -ne 'success') {
-        throw "当前提交的云端 CI 尚未全绿: $($newCommit.sha)"
+        throw "当前提交的云端 CI 尚未全绿: $($newCommit.sha) $($ci.html_url)"
     }
+    $jobs = Invoke-Gh 'GET' "$api/actions/runs/$($ci.id)/jobs?per_page=100"
+    foreach ($name in @('test', 'test-linux')) {
+        $job = @($jobs.jobs | Where-Object { $_.name -eq $name }) | Select-Object -First 1
+        if (-not $job -or $job.status -ne 'completed' -or $job.conclusion -ne 'success') { throw "双平台门禁未通过: $name" }
+        Write-Host "CI job=$name conclusion=$($job.conclusion) url=$($job.html_url)"
+    }
+    Write-Host "CI PASS commit=$($newCommit.sha) url=$($ci.html_url)"
+    if ($CheckCi) { return }
 
     # 6) 建发行版(幂等:已存在就复用,并用当前 NotesFile 刷新正文)
     $rel = $null

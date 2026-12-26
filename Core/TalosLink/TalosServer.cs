@@ -1,0 +1,310 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace TalosDesk.TalosLink;
+
+/// <summary>只在显式开启共享时存在的局域网监听器；一个连接，逐次审批，无无人值守入口。</summary>
+public sealed class TalosServer : IAsyncDisposable
+{
+    public const int DefaultPort = 36971;
+    private readonly TalosIdentity _identity;
+    private readonly ITalosDesktop _desktop;
+    private readonly string _monitor;
+    private readonly Func<TalosPeerRequest, CancellationToken, Task<bool>> _approve;
+    private readonly TcpListener _listener;
+    private readonly CancellationTokenSource _stop = new();
+    private readonly object _state = new();
+    private readonly Dictionary<IPAddress, (long Since, int Count)> _attempts = [];
+    private readonly TalosPermission _permission;
+    private readonly Task _acceptTask;
+    private Task _sessionTask = Task.CompletedTask;
+    private TalosWire? _wire;
+    private CancellationTokenSource? _sessionStop;
+    private int _busy, _revision, _refresh = 1;
+    private long _window;
+    private int _globalAttempts;
+    private (int W, int H, int NativeW, int NativeH) _size;
+    public string Password { get; }
+    public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+    public string Fingerprint => _identity.Fingerprint;
+    public bool Connected => Volatile.Read(ref _wire) is not null;
+    public bool HasPeer => Volatile.Read(ref _busy) != 0;
+    public TalosMode Mode => _permission.Snapshot.Mode;
+    public bool IsClipboardAuthorized(int epoch)
+    {
+        var permission = _permission.Snapshot;
+        return Connected && permission.Mode == TalosMode.Control && permission.Clipboard && permission.Epoch == epoch;
+    }
+    public event Action<string>? Status;
+    public event Action<TalosMode>? ModeChanged;
+    public Action<string, int>? SetClipboardText { get; set; }
+    public Func<string?>? GetClipboardText { get; set; }
+
+    public TalosServer(TalosIdentity identity, ITalosDesktop desktop, string monitorId,
+        Func<TalosPeerRequest, CancellationToken, Task<bool>> approve, int port = DefaultPort, IPAddress? bind = null)
+    {
+        if (!desktop.Monitors.Any(m => m.Id == monitorId)) throw new ArgumentException("共享显示器不存在", nameof(monitorId));
+        _identity = identity; _desktop = desktop; _monitor = monitorId; _approve = approve;
+        _permission = new(desktop);
+        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        Password = string.Concat(Enumerable.Range(0, 12).Select(_ => alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)]));
+        _listener = new TcpListener(bind ?? (Socket.OSSupportsIPv6 ? IPAddress.IPv6Any : IPAddress.Any), port);
+        if (bind is null && Socket.OSSupportsIPv6) _listener.Server.DualMode = true;
+        _listener.Start(4);
+        _acceptTask = AcceptLoop();
+    }
+    private bool AllowAttempt(IPAddress ip)
+    {
+        var now = Environment.TickCount64;
+        if (now - _window >= 60000) { _attempts.Clear(); _globalAttempts = 0; _window = now; }
+        if (++_globalAttempts > 30) return false;
+        var old = _attempts.GetValueOrDefault(ip);
+        var next = now - old.Since >= 60000 ? (now, 1) : (old.Since, old.Count + 1);
+        _attempts[ip] = next;
+        return next.Item2 <= 5;
+    }
+    private async Task AcceptLoop()
+    {
+        try
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                var tcp = await _listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false);
+                var ip = ((IPEndPoint)tcp.Client.RemoteEndPoint!).Address;
+                if (!TalosWire.IsLan(ip) || !AllowAttempt(ip) || Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
+                { tcp.Dispose(); continue; }
+                _sessionTask = Serve(tcp, ip);
+            }
+        }
+        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+        catch (SocketException) when (_stop.IsCancellationRequested) { }
+    }
+    private async Task<bool> Approve(string address, string fingerprint, TalosMode mode, CancellationToken token)
+    {
+        int revision;
+        lock (_state) revision = _revision;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(25));
+        var allowed = await _approve(new(address, fingerprint, mode), timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false);
+        lock (_state)
+        {
+            if (!allowed || revision != _revision || token.IsCancellationRequested) return false;
+            _permission.Set(mode);
+            return true;
+        }
+    }
+    private async Task Serve(TcpClient tcp, IPAddress ip)
+    {
+        using (tcp)
+        using (var sessionStop = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token))
+        {
+            var token = sessionStop.Token;
+            lock (_state) _sessionStop = sessionStop;
+            ModeChanged?.Invoke(TalosMode.View);
+            Task frames = Task.CompletedTask;
+            Task heartbeat = Task.CompletedTask;
+            try
+            {
+                tcp.NoDelay = true;
+                using var tls = new SslStream(tcp.GetStream(), false, (_, cert, _, _) => TalosIdentity.ValidCertificate(cert));
+                using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+                {
+                    timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                    await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _identity.Certificate, ClientCertificateRequired = true,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck
+                    }, timeout.Token).ConfigureAwait(false);
+                }
+                if (tls.RemoteCertificate is null) throw new AuthenticationException("对方没有设备身份");
+                var fingerprint = TalosIdentity.FingerprintOf(tls.RemoteCertificate);
+                using var wire = new TalosWire(tls);
+                var nonce = RandomNumberGenerator.GetBytes(32);
+                await wire.Send(TalosPacket.Challenge, nonce, token).ConfigureAwait(false);
+                var auth = await wire.Read(token).ConfigureAwait(false);
+                if (auth.Type != TalosPacket.Authenticate || auth.Data.Length != 33) throw new AuthenticationException("认证消息非法");
+                var mode = TalosWire.Mode(auth.Data[0]);
+                var expected = TalosWire.Proof(Password, nonce, mode, fingerprint, Fingerprint);
+                if (!CryptographicOperations.FixedTimeEquals(expected, auth.Data.AsSpan(1)))
+                    throw new AuthenticationException("临时密码错误");
+                if (!await Approve(ip.ToString(), fingerprint, mode, token).ConfigureAwait(false))
+                    throw new AuthenticationException("共享方未同意连接");
+                lock (_state) { _wire = wire; _sessionStop = sessionStop; _refresh = 1; }
+                await NotifyPermission(wire, token).ConfigureAwait(false);
+                Status?.Invoke(mode == TalosMode.View ? "已连接：仅观看" : "已连接：远程操作");
+                ModeChanged?.Invoke(mode);
+                frames = CaptureLoop(wire, sessionStop);
+                heartbeat = Heartbeat(wire, sessionStop);
+                var inputWindow = Environment.TickCount64;
+                var inputCount = 0;
+                var textBytes = 0;
+                var lastUpgrade = 0L;
+                while (!token.IsCancellationRequested)
+                {
+                    var packet = await wire.Read(token).ConfigureAwait(false);
+                    if (Environment.TickCount64 - inputWindow >= 1000)
+                    { inputWindow = Environment.TickCount64; inputCount = 0; textBytes = 0; }
+                    if (++inputCount > 2000) throw new InvalidDataException("输入频率超出限制");
+                    if (packet.Type == TalosPacket.Text && (textBytes += packet.Data.Length) > 4096)
+                        throw new InvalidDataException("文本输入频率超出限制");
+                    if (packet.Type == TalosPacket.Close) break;
+                    if (packet.Type == TalosPacket.Ping) { if (packet.Data.Length != 0) throw new InvalidDataException(); continue; }
+                    if (packet.Type == TalosPacket.Refresh) { if (packet.Data.Length != 0) throw new InvalidDataException(); Interlocked.Exchange(ref _refresh, 1); continue; }
+                    if (packet.Type == TalosPacket.ModeRequest)
+                    {
+                        if (packet.Data.Length != 1) throw new InvalidDataException();
+                        var requested = TalosWire.Mode(packet.Data[0]);
+                        if (requested == TalosMode.View)
+                            lock (_state) { ++_revision; _permission.Set(TalosMode.View); }
+                        else if (Mode == TalosMode.View && (lastUpgrade == 0 || Environment.TickCount64 - lastUpgrade >= 30000))
+                        {
+                            lastUpgrade = Environment.TickCount64;
+                            await Approve(ip.ToString(), fingerprint, requested, token).ConfigureAwait(false);
+                        }
+                        await NotifyPermission(wire, token).ConfigureAwait(false);
+                        ModeChanged?.Invoke(Mode);
+                        continue;
+                    }
+                    ProcessInput(packet.Type, packet.Data);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or AuthenticationException or OperationCanceledException or InvalidOperationException or DecoderFallbackException)
+            {
+                if (!_stop.IsCancellationRequested) Status?.Invoke("连接结束：" + ex.Message);
+            }
+            finally
+            {
+                sessionStop.Cancel();
+                lock (_state)
+                {
+                    _wire = null; _sessionStop = null; ++_revision;
+                    _permission.Set(TalosMode.View);
+                }
+                try { await Task.WhenAll(frames, heartbeat).ConfigureAwait(false); } catch (OperationCanceledException) { }
+                Volatile.Write(ref _busy, 0);
+                ModeChanged?.Invoke(TalosMode.View);
+                Status?.Invoke(_stop.IsCancellationRequested ? "共享已停止" : "共享已开启");
+            }
+        }
+    }
+    private void ProcessInput(TalosPacket type, byte[] data)
+    {
+        using var reader = TalosWire.Reader(data);
+        var epoch = reader.ReadInt32();
+        switch (type)
+        {
+            case TalosPacket.Key:
+                var down = reader.ReadBoolean(); var keysym = reader.ReadInt32();
+                TalosWire.End(reader);
+                _permission.Execute(epoch, () => _desktop.Key(down, keysym)); break;
+            case TalosPacket.Text:
+                var text = TalosWire.ReadText(reader, 8192); TalosWire.End(reader);
+                foreach (var rune in text.EnumerateRunes())
+                    if (!_permission.Execute(epoch, () => _desktop.Text(rune.ToString()))) break;
+                break;
+            case TalosPacket.Pointer:
+                var x = reader.ReadInt32(); var y = reader.ReadInt32(); var buttons = reader.ReadInt32(); TalosWire.End(reader);
+                (int W, int H, int NativeW, int NativeH) size;
+                lock (_state) size = _size;
+                if (x < 0 || y < 0 || x >= size.W || y >= size.H || buttons is < 0 or > 7) throw new InvalidDataException("指针数据非法");
+                _permission.Execute(epoch, () => _desktop.Pointer((int)((long)x * size.NativeW / size.W), (int)((long)y * size.NativeH / size.H), buttons)); break;
+            case TalosPacket.Wheel:
+                var delta = reader.ReadInt32(); var horizontal = reader.ReadBoolean(); TalosWire.End(reader);
+                if (delta is < -1200 or > 1200) throw new InvalidDataException("滚轮数据非法");
+                _permission.Execute(epoch, () => _desktop.Wheel(delta, horizontal)); break;
+            case TalosPacket.Clipboard:
+                var clip = TalosWire.ReadText(reader, 32768); TalosWire.End(reader);
+                _permission.Execute(epoch, () => SetClipboardText?.Invoke(clip, epoch), clipboard: true); break;
+            default: throw new InvalidDataException("客户端消息不允许");
+        }
+    }
+    private Task NotifyPermission(TalosWire wire, CancellationToken token)
+    {
+        var snapshot = _permission.Snapshot;
+        return wire.Send(TalosPacket.Permission, TalosWire.Pack(w =>
+        { w.Write((byte)snapshot.Mode); w.Write(snapshot.Epoch); w.Write(snapshot.Clipboard); }), token);
+    }
+    private async Task CaptureLoop(TalosWire wire, CancellationTokenSource stop)
+    {
+        var frames = new TalosFrames(); var reduced = false; var delay = 33; string? previousClipboard = null;
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                var clock = Stopwatch.StartNew();
+                var native = _desktop.Capture(_monitor);
+                var frame = TalosFrames.Scale(native, reduced);
+                lock (_state) _size = (frame.Width, frame.Height, native.Width, native.Height);
+                var bytes = frames.Encode(frame, Interlocked.Exchange(ref _refresh, 0) != 0);
+                if (bytes is not null) await wire.Send(TalosPacket.Frame, bytes, stop.Token).ConfigureAwait(false);
+                var permission = _permission.Snapshot;
+                if (permission.Mode == TalosMode.Control && permission.Clipboard)
+                {
+                    string? text = null;
+                    _permission.Execute(permission.Epoch, () => text = GetClipboardText?.Invoke(), clipboard: true);
+                    if (text is not null && text != previousClipboard && System.Text.Encoding.UTF8.GetByteCount(text) <= 32768)
+                    {
+                        previousClipboard = text;
+                        await wire.Send(TalosPacket.Clipboard, TalosWire.Pack(w => { w.Write(permission.Epoch); TalosWire.Text(w, text); }), stop.Token).ConfigureAwait(false);
+                    }
+                }
+                else previousClipboard = null;
+                var elapsed = clock.ElapsedMilliseconds;
+                if (elapsed > 100) { reduced = true; delay = Math.Min(250, (int)elapsed); }
+                else if (elapsed < 30) { reduced = false; delay = Math.Max(33, delay - 5); }
+                await Task.Delay(Math.Max(1, delay - (int)clock.ElapsedMilliseconds), stop.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        { if (!stop.IsCancellationRequested) Status?.Invoke("桌面共享中断：" + ex.Message); stop.Cancel(); }
+    }
+    internal static async Task Heartbeat(TalosWire wire, CancellationTokenSource stop)
+    {
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                await Task.Delay(5000, stop.Token).ConfigureAwait(false);
+                await wire.Send(TalosPacket.Ping, [], stop.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException) { stop.Cancel(); }
+    }
+    public void Downgrade()
+    {
+        lock (_state) { ++_revision; _permission.Set(TalosMode.View); }
+        ModeChanged?.Invoke(TalosMode.View);
+        NotifyCurrent();
+    }
+    public void SetClipboardEnabled(bool enabled)
+    {
+        _permission.EnableClipboard(enabled);
+        NotifyCurrent();
+    }
+    private void NotifyCurrent()
+    {
+        lock (_state)
+            if (_wire is { } wire && _sessionStop is { } stop) _ = SendNotification(wire, stop);
+    }
+    private async Task SendNotification(TalosWire wire, CancellationTokenSource stop)
+    {
+        try { await NotifyPermission(wire, stop.Token).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException) { stop.Cancel(); }
+    }
+    public void Disconnect()
+    {
+        lock (_state) { ++_revision; _permission.Set(TalosMode.View); _sessionStop?.Cancel(); }
+    }
+    public async ValueTask DisposeAsync()
+    {
+        _stop.Cancel(); _listener.Stop(); Disconnect();
+        try { await _acceptTask.ConfigureAwait(false); await _sessionTask.ConfigureAwait(false); }
+        finally { _desktop.Dispose(); _stop.Dispose(); }
+    }
+}

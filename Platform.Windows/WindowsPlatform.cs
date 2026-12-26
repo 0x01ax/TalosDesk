@@ -14,5 +14,6 @@ internal static class WindowsPlatform
         PlatformServices.H264 = new MediaFoundationH264Backend();
         PlatformServices.Paths = new WindowsAppPaths();
         PlatformServices.Audio = new WindowsAudioBackend();
+        PlatformServices.TalosDesktop = () => new WindowsTalosDesktop();
     }
 }

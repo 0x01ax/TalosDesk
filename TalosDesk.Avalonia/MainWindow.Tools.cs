@@ -41,6 +41,11 @@ public partial class MainWindow
             _vaultView.CloseRequested += ClosePage;
             _vaultView.HostsChanged += RefreshHosts;
             _vaultView.SendToTerminalRequested += SendSnippetToTerminal;
+            _vaultView.SharingChanged += sharing =>
+            {
+                StatusVersion.Text = "v" + AppInfo.Version + (sharing ? " · " + Loc.T("共享已开启") : "");
+                Title = sharing ? "Talos Desk · " + Loc.T("共享已开启") : "Talos Desk";
+            };
             VaultViewHost.Children.Add(_vaultView);
         }
 

@@ -28,4 +28,7 @@ public static class PlatformServices
 
     /// <summary>本机声音输出(RDP rdpsnd 声音重定向;Windows = winmm waveOut,Linux = paplay/aplay)。</summary>
     public static IAudioBackend? Audio { get; set; }
+
+    /// <summary>显式开启局域网共享时创建受控桌面；未注册的宿主不能共享。</summary>
+    public static Func<TalosLink.ITalosDesktop>? TalosDesktop { get; set; }
 }

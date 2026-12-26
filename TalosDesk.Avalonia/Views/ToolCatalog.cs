@@ -15,6 +15,7 @@ public enum ToolKind
     KnownHosts,
     Logs,
     Sftp,
+    TalosLink,
 }
 
 /// <summary>一个工具页的注册项:种类、工作区分区、标题、图标。</summary>
@@ -49,6 +50,7 @@ public static class ToolCatalog
         new ToolEntry(ToolKind.KnownHosts, VaultSection.KnownHosts, "主机指纹", "IconShield"),
         new ToolEntry(ToolKind.Logs, VaultSection.Logs, "运行日志", "IconLogs"),
         new ToolEntry(ToolKind.Sftp, null, "文件传输", "IconSftp"),
+        new ToolEntry(ToolKind.TalosLink, VaultSection.TalosLink, "局域网远控", "IconTalosLink")
     };
 
     /// <summary>工作区分区 → 工具种类(查不到回 Logs,与旧行为一致)。</summary>

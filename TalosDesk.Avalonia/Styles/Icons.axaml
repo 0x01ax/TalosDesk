@@ -7,6 +7,7 @@
   -->
   <StreamGeometry x:Key="IconHosts">M2,3.5 H14 V7 H2 Z M2,9 H14 V12.5 H2 Z</StreamGeometry>
   <StreamGeometry x:Key="IconMonitor">M2,13 A7,7 0 1 1 14,13 M8,13 L11,6.5 M8,13 L5.2,7.6</StreamGeometry>
+  <StreamGeometry x:Key="IconTalosLink">M1.5,2.5 H14.5 V10 H1.5 Z M5,13.5 H11 M8,10 V13.5 M5,5.5 H11 M8.5,4 L11,5.5 L8.5,7</StreamGeometry>
   <StreamGeometry x:Key="IconSystem">M2,3 H14 V10.5 H2 Z M5.5,13 H10.5 M8,10.5 V13</StreamGeometry>
   <StreamGeometry x:Key="IconKey">M5.5,8 A2.5,2.5 0 1 0 5.5,3 A2.5,2.5 0 1 0 5.5,8 M8,5.5 H14 M11.5,5.5 V8 M13.5,5.5 V7.4</StreamGeometry>
   <StreamGeometry x:Key="IconCad">M2,4.5 H14 V11.5 H2 Z M4.5,7 H5.5 M7.5,7 H8.5 M10.5,7 H11.5 M5,9.5 H11</StreamGeometry>

@@ -14,6 +14,7 @@ using TalosDesk.Rdp;
 using TalosDesk.Theming;
 using TalosDesk.Views;
 using TalosDesk.Vnc;
+using TalosDesk.TalosLink;
 
 namespace TalosDesk.Remote;
 
@@ -196,6 +197,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     public string Subtitle { get; }
 
     public bool IsAlive => !_disposed && _session is { IsAlive: true };
+    internal bool CanControl => _session is not TalosClient { Mode: TalosMode.View };
 
     /// <summary>远端桌面尺寸;还没连上时是 0×0。</summary>
     public (int Width, int Height) ScreenSize => (_width, _height);
@@ -360,7 +362,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             // 激活回调里可能重建了布局、把焦点清掉:已经没有焦点了就别再挂键盘托管。
             // 会话已断开也不挂:没有会话可转发键盘,挂上只会把本地击键吞掉,
             // 等重连成功由 AttachSession 在焦点仍在窗格上时补挂。
-            if (!ShouldGrabKeyboard(IsFocused, IsAlive))
+            if (!ShouldGrabKeyboard(IsFocused, IsAlive && CanControl))
                 return;
             KeyboardGrab.Attach(this);
         };
@@ -543,7 +545,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         // 断开时 OnSessionClosed 已经释放过键盘托管:重连成功后焦点还在窗格上就补挂回来,
         // 不然用户得再点一下窗格,键盘才重新交给远程。
-        if (ShouldGrabKeyboard(IsFocused, IsAlive))
+        if (ShouldGrabKeyboard(IsFocused, IsAlive && CanControl))
             KeyboardGrab.Attach(this);
     }
 
@@ -613,7 +615,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// </summary>
     private void ScheduleAutoReconnect(int code, uint? closeError = null)
     {
-        if (_disposed || !ShouldAutoReconnect(code, closeError) || _autoReconnectAttempts >= MaxAutoReconnect)
+        if (_disposed || Protocol == "taloslink" || !ShouldAutoReconnect(code, closeError) || _autoReconnectAttempts >= MaxAutoReconnect)
             return;
 
         var gen = ++_autoReconnectGen;
@@ -801,7 +803,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         // 【★ VNC 不进「等远端确认新尺寸」的锁】VNC 服务端不一定支持改分辨率,
         // 上锁就会死等 1.5 秒兜底,这期间画面按旧比例摆在新窗格里 =「缩放不对」。
-        if (_session is VncClient)
+        if (_session is VncClient or TalosClient)
         {
             _awaitingRemoteSize = false;
             _sizeLockTimer.Stop();
@@ -911,6 +913,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
             // 首屏覆盖图只服务于首屏闸门:放行之后就不必再每帧维护 405 个格子+计时,
             // 也不需要每帧取 Stopwatch —— 那都是白做在上屏热路径上的开销。
+            if (_session is TalosClient) _sawFrame = true;
             if (!_sawFrame)
             {
                 var tick = Stopwatch.GetTimestamp();
@@ -1530,7 +1533,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     {
         var keysym = KeyMap.ToKeysym(e);
         _textFromForwardedKey = false;
-        if (keysym == 0 || !IsAlive)
+        if (keysym == 0 || !IsAlive || !CanControl)
             return;
 
         // Windows 钩子返回 1 后不会生成框架事件。事件确实到这里就必须兜底,
@@ -1554,7 +1557,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private void OnKeyUp(object? sender, KeyEventArgs e)
     {
         var keysym = KeyMap.ToKeysym(e);
-        if (keysym == 0 || !IsAlive)
+        if (keysym == 0 || !IsAlive || !CanControl)
             return;
         if (OperatingSystem.IsLinux() && KeyboardGrab.IsAttached(this)
             && KeyboardGrab.HookAlive && KeyboardGrab.InScope())
@@ -1575,7 +1578,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     {
         var alreadyForwarded = _textFromForwardedKey;
         _textFromForwardedKey = false;
-        if (_session is null || !IsAlive || string.IsNullOrEmpty(e.Text))
+        if (_session is null || !IsAlive || !CanControl || string.IsNullOrEmpty(e.Text))
             return;
         if (!alreadyForwarded)
             _session.SendText(e.Text);

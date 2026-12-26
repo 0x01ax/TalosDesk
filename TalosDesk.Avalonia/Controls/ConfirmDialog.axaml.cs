@@ -11,10 +11,12 @@ public partial class ConfirmDialog : Window
         InitializeComponent();
     }
 
-    public static async Task<bool> AskAsync(Window owner, string title, string text)
+    public static async Task<bool> AskAsync(Window owner, string title, string text, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         var dialog = new ConfirmDialog { Title = title };
         dialog.BodyText.Text = text;
+        using var registration = token.Register(() => Avalonia.Threading.Dispatcher.UIThread.Post(() => dialog.Close(false)));
         return await dialog.ShowDialog<bool>(owner);
     }
 
