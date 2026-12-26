@@ -1,9 +1,12 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using TalosDesk.Hosts;
 using TalosDesk.Sessions;
 using TalosDesk.Ssh;
+using TalosDesk.Views;
 using Xunit;
 
 namespace TalosDesk.Tests;
@@ -22,9 +25,29 @@ namespace TalosDesk.Tests;
 /// 缺配置直接失败,避免真机门禁静默空转。
 /// </summary>
 [Collection("KnownHosts")]
-public class RealHostSftpTests
+public class RealHostSftpTests : IDisposable
 {
-    private static SshOptions Options() => RealHostIntegration.CreateSshOptions();
+    private readonly string _knownHosts = Path.Combine(Path.GetTempPath(), $"talos-real-keys-{Guid.NewGuid():N}.json");
+
+    public RealHostSftpTests()
+    {
+        KnownHosts.ResetForTests(_knownHosts);
+        var options = Options();
+        KnownHosts.Pin(options.Host, options.Port, options.KnownFingerprint!);
+    }
+
+    public void Dispose()
+    {
+        KnownHosts.ResetForTests(null);
+        if (File.Exists(_knownHosts))
+            File.Delete(_knownHosts);
+    }
+
+    private static SshOptions Options() => RealHostIntegration.CreateSshOptions() with
+    {
+        AutoAcceptHostKey = false,
+        HostKeyAcceptor = null,
+    };
 
     [RealHostFact]
     public void RealHostSupportsSftp()
@@ -145,6 +168,119 @@ public class RealHostSftpTests
                 File.Delete(local);
             if (File.Exists(back))
                 File.Delete(back);
+        }
+    }
+
+    [RealHostFact]
+    public void RealHostTextSavePreservesAttributesAndLeavesNoTemporaryFile()
+    {
+        WithTextFile((client, path, directory, _) =>
+        {
+            client.SetPermissions(path, 0x1A0);
+            var before = client.LStat(path)!;
+            var original = client.ReadText(path);
+            client.WriteText(path, "新版真机保存\n", original);
+            Assert.Equal("新版真机保存\n", client.ReadText(path).Text);
+            var after = client.LStat(path)!;
+            Assert.Equal(before.Permissions, after.Permissions);
+            Assert.Equal(before.UserId, after.UserId);
+            Assert.Equal(before.GroupId, after.GroupId);
+            Assert.DoesNotContain(client.ListDirectory(directory), e => e.Name.StartsWith(".talos-edit-", StringComparison.Ordinal));
+        });
+    }
+
+    [RealHostFact]
+    public void RealHostTextRejectsSameSizeAndTimestampConflict()
+    {
+        WithTextFile((client, path, directory, options) =>
+        {
+            var original = client.ReadText(path);
+            var before = client.LStat(path)!;
+            var reference = directory + "/reference.txt";
+            SshCommand.Run(options.ToConnectOptions(),
+                $"cp -p '{path}' '{reference}' && printf extern > '{path}' && touch -r '{reference}' '{path}'");
+            var changed = client.LStat(path)!;
+            Assert.Equal(before.Size, changed.Size);
+            Assert.Equal(before.Modified, changed.Modified);
+            Assert.Throws<IOException>(() => client.WriteText(path, "edited", original));
+            Assert.Equal("extern", client.ReadText(path).Text);
+            Assert.DoesNotContain(client.ListDirectory(directory), e => e.Name.StartsWith(".talos-edit-", StringComparison.Ordinal));
+        });
+    }
+
+    [RealHostFact]
+    public void RealHostCanceledTextSaveKeepsOriginal()
+    {
+        WithTextFile((client, path, directory, _) =>
+        {
+            var original = client.ReadText(path);
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            Assert.Throws<OperationCanceledException>(() => client.WriteText(path, "edited", original, cancellation.Token));
+            using var reconnected = SftpClient.Open(Options().ToConnectOptions());
+            Assert.Equal("before", reconnected.ReadText(path).Text);
+            Assert.Single(reconnected.ListDirectory(directory), e => e.Name is not "." and not "..");
+        });
+    }
+
+    [RealHostFact]
+    public async Task RealHostMonitorQueueCollectsMetricsAndDeduplicates()
+    {
+        var options = Options();
+        var devices = Enumerable.Range(0, 3).Select(i => new DeviceRecord
+        {
+            Id = $"real-{i}", Host = options.Host, Port = options.Port, User = options.User,
+            Protocol = HostProtocol.Ssh, MonitorEnabled = true,
+        }).ToArray();
+        var results = new ConcurrentBag<MonitorSample>();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await MonitorProbe.CollectQueueAsync(devices.Concat(devices.Take(1)),
+            (device, token) => Task.Run(() => MonitorProbe.Collect(device, options.Password, token: token), token),
+            results.Add, cancellation.Token);
+        Assert.Equal(3, results.Count);
+        foreach (var sample in results)
+        {
+            Assert.Equal("", sample.Note);
+            Assert.NotEqual("—", sample.Load);
+            Assert.NotEqual("—", sample.Memory);
+            Assert.NotEqual("—", sample.Disk);
+        }
+    }
+
+    [RealHostFact]
+    public async Task RealHostRunningSshCommandCancelsPromptly()
+    {
+        var options = Options().ToConnectOptions();
+        Assert.Contains("ready", SshCommand.Run(options, "printf ready"));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var watch = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Task.Run(() => SshCommand.Run(options, "sleep 20", 30000, cancellation.Token)));
+        Assert.InRange(watch.ElapsedMilliseconds, 0, 8000);
+    }
+
+    private static void WithTextFile(Action<SftpClient, string, string, SshOptions> verify)
+    {
+        var options = Options();
+        using var client = SftpClient.Open(options.ToConnectOptions());
+        var directory = client.Home.TrimEnd('/') + $"/talos-release-probe-{Guid.NewGuid():N}";
+        var local = Path.Combine(Path.GetTempPath(), $"talos-release-probe-{Guid.NewGuid():N}.txt");
+        client.CreateDirectory(directory);
+        try
+        {
+            var path = directory + "/edit.txt";
+            File.WriteAllText(local, "before");
+            client.Upload(local, path, null, CancellationToken.None);
+            verify(client, path, directory, options);
+        }
+        finally
+        {
+            using var cleanup = SftpClient.Open(options.ToConnectOptions());
+            foreach (var entry in cleanup.ListDirectory(directory).Where(e => e.Name is not "." and not ".."))
+                cleanup.DeleteFile(entry.FullPath);
+            cleanup.DeleteDirectory(directory);
+            if (File.Exists(local))
+                File.Delete(local);
         }
     }
 

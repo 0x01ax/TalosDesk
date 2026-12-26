@@ -13,6 +13,9 @@ namespace TalosDesk.Ssh;
 public sealed record SftpEntry(string Name, string FullPath, bool IsDirectory, long Size, DateTime Modified,
     bool IsSymbolicLink = false, uint Permissions = 0)
 {
+    public uint? UserId { get; init; }
+    public uint? GroupId { get; init; }
+
     public string SizeText => IsDirectory ? "" : HumanSize(Size);
 
     /// <summary>权限位文本(四位八进制,如 0644);服务端没给权限位时为空串。</summary>
@@ -28,7 +31,12 @@ public sealed record SftpEntry(string Name, string FullPath, bool IsDirectory, l
 }
 
 /// <summary>有界文本读取结果。BytesRead 是实际从远端读取的 UTF-8 字节数。</summary>
-public sealed record SftpTextContent(string Text, long BytesRead, long Length, bool Truncated);
+public sealed record SftpTextContent(string Text, long BytesRead, long Length, bool Truncated)
+{
+    internal SftpTextSnapshot? Snapshot { get; init; }
+}
+
+internal sealed record SftpTextSnapshot(SftpClient Client, SftpEntry Entry, string Sha256);
 
 /// <summary>视图持有的客户端上下文;generation 或 token 失效后必须丢弃 client。</summary>
 internal sealed record SftpClientContext(SftpClient Client, int Generation, CancellationToken Token);
@@ -126,6 +134,7 @@ public sealed class SftpClient : IDisposable
     private const uint OpenWrite = 0x02;
     private const uint OpenCreate = 0x08;
     private const uint OpenTruncate = 0x10;
+    private const uint OpenExclusive = 0x20;
 
     private readonly HostLink _link;
     private readonly SshTransport _transport;
@@ -638,7 +647,8 @@ public sealed class SftpClient : IDisposable
         var name = trimmed[(trimmed.LastIndexOf('/') + 1)..];
         var directory = attributes.Permissions is { } mode && (mode & 0xF000) == 0x4000;
         return new SftpEntry(name, path, directory, attributes.Size ?? 0, attributes.Modified ?? DateTime.MinValue,
-            false, attributes.Permissions ?? 0);
+            false, attributes.Permissions ?? 0)
+        { UserId = attributes.UserId, GroupId = attributes.GroupId };
     }
 
     /// <summary>
@@ -675,7 +685,8 @@ public sealed class SftpClient : IDisposable
         var directory = (mode & 0xF000) == 0x4000;
         var symlink = (mode & 0xF000) == 0xA000;
         return new SftpEntry(name, path, directory, attributes.Size ?? 0,
-            attributes.Modified ?? DateTime.MinValue, symlink, mode);
+            attributes.Modified ?? DateTime.MinValue, symlink, mode)
+        { UserId = attributes.UserId, GroupId = attributes.GroupId };
     }
 
     private SftpEntry? RequireRemoteRegularFile(string path, CancellationToken token)
@@ -713,6 +724,7 @@ public sealed class SftpClient : IDisposable
             throw new InvalidOperationException($"不能把目录当文本读取: {path}");
 
         var handle = OpenFile(path, OpenRead, "OPEN(读文本)", token);
+        using var hash = CreateSha256();
         var decoder = Encoding.UTF8.GetDecoder();
         var text = new StringBuilder();
         var buffer = new byte[8192];
@@ -738,6 +750,7 @@ public sealed class SftpClient : IDisposable
                 if (chunk.Length > count)
                     throw new SshException("服务端 READ 返回字节数超过请求上限");
 
+                hash.AppendData(chunk);
                 total += chunk.Length;
                 var written = decoder.GetChars(chunk, 0, chunk.Length, chars, 0, flush: false);
                 text.Append(chars, 0, written);
@@ -758,8 +771,11 @@ public sealed class SftpClient : IDisposable
         }
 
         var length = Math.Max(0, info.Size);
-        var truncated = total >= MaxTextReadBytes && length != total;
-        return new SftpTextContent(text.ToString(), total, length, truncated);
+        var truncated = length != total;
+        var current = LStatCore(path, token);
+        var snapshot = !truncated && SameTextMetadata(info, current)
+            ? new SftpTextSnapshot(this, info, Sha256Hex(hash.GetHashAndReset())) : null;
+        return new SftpTextContent(text.ToString(), total, length, truncated) { Snapshot = snapshot };
     }
 
     /// <summary>
@@ -795,24 +811,49 @@ public sealed class SftpClient : IDisposable
     public void WriteText(string path, string text) => WriteText(path, text, CancellationToken.None);
 
     public void WriteText(string path, string text, CancellationToken token) =>
-        RunSerialized(() => WriteTextCore(path, text, token), token);
+        RunSerialized(() => WriteTextCore(path, text, ReadTextSnapshotCore(path, token), token), token);
 
-    private void WriteTextCore(string path, string text, CancellationToken token)
+    public void WriteText(string path, string text, SftpTextContent original,
+        CancellationToken token = default) =>
+        RunSerialized(() => WriteTextCore(path, text, original, token), token);
+
+    private SftpTextContent ReadTextSnapshotCore(string path, CancellationToken token)
     {
-        ArgumentNullException.ThrowIfNull(text);
         var info = LStatCore(path, token) ?? throw new SftpException(2, $"文件不存在: {path}");
         if (info.IsSymbolicLink)
-            throw new IOException($"拒绝写入远端符号链接: {path}");
+            throw new IOException($"拒绝读取远端符号链接: {path}");
         if (info.IsDirectory)
-            throw new InvalidOperationException($"不能把目录当文本写入: {path}");
+            throw new InvalidOperationException($"不能把目录当文本读取: {path}");
+        var snapshot = new SftpTextSnapshot(this, info, ReadTextHash(path, info.Size, token));
+        return new SftpTextContent("", info.Size, info.Size, false) { Snapshot = snapshot };
+    }
 
+    private void WriteTextCore(string path, string text, SftpTextContent original, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        ArgumentNullException.ThrowIfNull(original);
+        var snapshot = original.Snapshot;
+        if (original.Truncated || snapshot is null || snapshot.Client != this ||
+            !string.Equals(SafePath.CanonicalRemotePath(path),
+                SafePath.CanonicalRemotePath(snapshot.Entry.FullPath), StringComparison.Ordinal))
+            throw new IOException("缺少完整的编辑快照,请重新读取文件后保存");
         var data = Encoding.UTF8.GetBytes(text);
         if (data.Length > MaxTextWriteBytes)
             throw new InvalidOperationException($"文本超过 {MaxTextWriteBytes / 1024} KiB 上限,不能写回远端");
+        RequireExtension(PosixRenameExtension);
+        VerifyTextSnapshot(path, snapshot, token);
+        if (snapshot.Entry.Permissions == 0)
+            throw new IOException("服务端未提供原文件权限,无法安全保存");
 
-        var handle = OpenFile(path, OpenWrite | OpenTruncate, "OPEN(写文本)", token);
+        var temp = SafePath.CombineRemote(RemoteParent(path), $".talos-edit-{Guid.NewGuid():N}.part");
+        byte[]? handle = null;
+        var created = false;
+        var published = false;
         try
         {
+            handle = OpenFile(temp, OpenWrite | OpenCreate | OpenExclusive,
+                "OPEN(文本临时文件)", token, permissions: 0x180);
+            created = true;
             var offset = 0;
             while (offset < data.Length)
             {
@@ -825,11 +866,75 @@ public sealed class SftpClient : IDisposable
                 Expect(id, writer.ToArray(), FxpStatus, "WRITE", token);
                 offset += count;
             }
+            var closing = handle;
+            handle = null;
+            CloseHandleStrict(closing, token);
+            var uploaded = RequireRemoteRegularFile(temp, token)
+                ?? throw new IOException("文本临时文件不存在");
+            if (uploaded.Size != data.Length ||
+                !HashesEqual(ReadTextHash(temp, data.Length, token), Sha256Hex(SHA256.HashData(data))))
+                throw new IOException("文本临时文件校验失败");
+            PreserveTextAttributes(temp, snapshot.Entry, uploaded, token);
+            VerifyTextSnapshot(path, snapshot, token);
+            // SFTP v3 无 compare-and-swap;这里只做乐观校验,随后原子替换。
+            token.ThrowIfCancellationRequested();
+            PosixRenameCore(temp, path, token);
+            published = true;
+        }
+        finally
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            if (handle is not null)
+                CloseHandle(handle, cleanup.Token);
+            if (created && !published)
+                TryDeleteRemote(temp, cleanup.Token);
+        }
+    }
+
+    private static bool SameTextMetadata(SftpEntry expected, SftpEntry? current) =>
+        current is not null && !current.IsSymbolicLink && !current.IsDirectory &&
+        expected.Size == current.Size && expected.Modified == current.Modified &&
+        expected.Permissions == current.Permissions && expected.UserId == current.UserId &&
+        expected.GroupId == current.GroupId;
+
+    private void VerifyTextSnapshot(string path, SftpTextSnapshot snapshot, CancellationToken token)
+    {
+        if (!SameTextMetadata(snapshot.Entry, LStatCore(path, token)) ||
+            !HashesEqual(snapshot.Sha256, ReadTextHash(path, snapshot.Entry.Size, token)) ||
+            !SameTextMetadata(snapshot.Entry, LStatCore(path, token)))
+            throw new IOException("远端文件已被修改,请重新读取后再保存");
+    }
+
+    private string ReadTextHash(string path, long length, CancellationToken token)
+    {
+        var handle = OpenFile(path, OpenRead, "OPEN(文本校验)", token);
+        try
+        {
+            var hash = HashRemoteRange(handle, 0, length, token);
+            EnsureRemoteEnd(handle, length, token);
+            return hash;
         }
         finally
         {
             CloseHandle(handle, token);
         }
+    }
+
+    private void PreserveTextAttributes(string temp, SftpEntry source, SftpEntry uploaded,
+        CancellationToken token)
+    {
+        var changeOwner = source.UserId is not null && source.GroupId is not null &&
+            (source.UserId != uploaded.UserId || source.GroupId != uploaded.GroupId);
+        var id = ++_id;
+        var writer = new SshWriter().Byte(FxpSetstat).UInt32(id).String(temp).UInt32(changeOwner ? 0x6u : 0x4u);
+        if (changeOwner)
+            writer.UInt32(source.UserId!.Value).UInt32(source.GroupId!.Value);
+        writer.UInt32(source.Permissions & 0xFFF);
+        Call(id, writer.ToArray(), token);
+        var saved = LStatCore(temp, token);
+        if (saved is null || (saved.Permissions & 0xFFF) != (source.Permissions & 0xFFF) ||
+            source.UserId != saved.UserId || source.GroupId != saved.GroupId)
+            throw new IOException("无法保留原文件权限或属主,已取消保存");
     }
 
     public void CreateDirectory(string path) => CreateDirectory(path, CancellationToken.None);
@@ -1565,11 +1670,15 @@ public sealed class SftpClient : IDisposable
         }
     }
 
-    private byte[] OpenFile(string path, uint flags, string what, CancellationToken token)
+    private byte[] OpenFile(string path, uint flags, string what, CancellationToken token,
+        uint? permissions = null)
     {
         var id = ++_id;
-        var packet = Expect(id, new SshWriter().Byte(FxpOpen).UInt32(id).String(path).UInt32(flags).UInt32(0).ToArray(),
-            FxpHandle, what, token);
+        var writer = new SshWriter().Byte(FxpOpen).UInt32(id).String(path).UInt32(flags)
+            .UInt32(permissions is null ? 0u : 0x4u);
+        if (permissions is { } mode)
+            writer.UInt32(mode);
+        var packet = Expect(id, writer.ToArray(), FxpHandle, what, token);
         return new SshReader(packet, 5).String();
     }
 
@@ -1582,6 +1691,12 @@ public sealed class SftpClient : IDisposable
 
         var packet = Expect(id, writer.ToArray(), FxpData, "READ", token);
         return new SshReader(packet, 5).String();
+    }
+
+    private void CloseHandleStrict(byte[] handle, CancellationToken token)
+    {
+        var id = ++_id;
+        Expect(id, new SshWriter().Byte(FxpClose).UInt32(id).String(handle).ToArray(), FxpStatus, "CLOSE", token);
     }
 
     private void CloseHandle(byte[] handle, CancellationToken token)
@@ -1692,23 +1807,27 @@ public sealed class SftpClient : IDisposable
             fullPath = "/" + fullPath;
 
         return new SftpEntry(name, fullPath, directory, attributes.Size ?? 0,
-            attributes.Modified ?? DateTime.MinValue, symlink, mode);
+            attributes.Modified ?? DateTime.MinValue, symlink, mode)
+        { UserId = attributes.UserId, GroupId = attributes.GroupId };
     }
 
-    private static (long? Size, uint? Permissions, DateTime? Modified) ReadAttributes(SshReader reader)
+    private static (long? Size, uint? Permissions, DateTime? Modified, uint? UserId, uint? GroupId)
+        ReadAttributes(SshReader reader)
     {
         var flags = reader.UInt32();
 
         long? size = null;
         uint? permissions = null;
         DateTime? modified = null;
+        uint? userId = null;
+        uint? groupId = null;
 
         if ((flags & 0x1) != 0)
             size = (long)reader.UInt64();
         if ((flags & 0x2) != 0)
         {
-            reader.UInt32();   // uid
-            reader.UInt32();   // gid
+            userId = reader.UInt32();
+            groupId = reader.UInt32();
         }
         if ((flags & 0x4) != 0)
             permissions = reader.UInt32();
@@ -1719,7 +1838,7 @@ public sealed class SftpClient : IDisposable
             modified = DateTimeOffset.FromUnixTimeSeconds(mtime).LocalDateTime;
         }
 
-        return (size, permissions, modified);
+        return (size, permissions, modified, userId, groupId);
     }
 
     private void Abort()

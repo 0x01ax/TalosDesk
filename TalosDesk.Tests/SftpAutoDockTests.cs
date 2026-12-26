@@ -246,6 +246,7 @@ internal sealed class StubSftp : IDisposable
         bool noLink = false, int? readFailureAfter = null, bool maliciousNames = false,
         bool fakeSymlink = false, bool noHash = false, int? writeFailureAfter = null,
         bool hashUnsupported = false, string? realpathHome = null, bool hardlinkOnly = false,
+        bool closeFailure = false, bool editMutation = false, bool trace = false,
         [CallerFilePath] string sourceFile = "")
     {
         ParamikoIntegration.EnsureAvailable();
@@ -319,6 +320,12 @@ internal sealed class StubSftp : IDisposable
             }
             if (hardlinkOnly)
                 startInfo.ArgumentList.Add("--hardlink-only");
+            if (closeFailure)
+                startInfo.ArgumentList.Add("--close-failure");
+            if (editMutation)
+                startInfo.ArgumentList.Add("--edit-mutation");
+            if (trace)
+                startInfo.ArgumentList.Add("--trace");
 
             process = Process.Start(startInfo)!;
         }

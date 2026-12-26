@@ -306,7 +306,8 @@ public class TerminalPaneReconnectTests
             }
         });
 
-        await task.WaitAsync(TimeSpan.FromSeconds(20));
+        AvaloniaUi.WaitUntil(() => task.IsCompleted, timeoutMs: 20000);
+        await task.WaitAsync(TimeSpan.FromSeconds(1));
     }
 
     /// <summary>标签层:断开标「已断开」,原地重连成功后撤掉,PaneRevived 报一次。</summary>

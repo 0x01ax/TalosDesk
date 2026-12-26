@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
@@ -55,6 +56,8 @@ public sealed partial class SftpView : UserControl, IDisposable
     private StackPanel _transferList = null!;
     private Button _uploadButton = null!;
     private Button _downloadButton = null!;
+    private Button _editButton = null!;
+    private Button _permissionsButton = null!;
 
     public SftpView()
     {
@@ -308,6 +311,21 @@ public sealed partial class SftpView : UserControl, IDisposable
         }
         else
         {
+            _editButton = SmallIconButton("IconEdit", 14, Loc.T("编辑文本"), showToolTip: false);
+            _editButton.Click += (_, _) =>
+            {
+                if (SelectedRemoteAction() is { IsDirectory: false, IsSymbolicLink: false } entry)
+                    _ = EditRemoteTextAsync(entry);
+            };
+            actions.Children.Add(_editButton);
+            _permissionsButton = SmallIconButton("IconKey", 14, Loc.T("修改权限"), showToolTip: false);
+            _permissionsButton.Click += (_, _) =>
+            {
+                if (SelectedRemoteAction() is { IsSymbolicLink: false } entry)
+                    _ = ChangePermissionsAsync(entry);
+            };
+            actions.Children.Add(_permissionsButton);
+
             var create = SmallChromeButton(Loc.T("新建目录"), 11.5);
             create.Margin = new Thickness(0, 0, 2, 0);
             create.Click += (_, _) => _ = NewRemoteFolderAsync();
@@ -479,7 +497,7 @@ public sealed partial class SftpView : UserControl, IDisposable
         };
     }
 
-    private static Button SmallIconButton(string iconKey, double size, string tip)
+    private static Button SmallIconButton(string iconKey, double size, string tip, bool showToolTip = true)
     {
         var button = new Button
         {
@@ -487,7 +505,9 @@ public sealed partial class SftpView : UserControl, IDisposable
             Content = Icon(iconKey, size, "TextDimBrush"),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        ToolTip.SetTip(button, tip);
+        if (showToolTip)
+            ToolTip.SetTip(button, tip);
+        AutomationProperties.SetName(button, tip);
         return button;
     }
 
@@ -498,8 +518,18 @@ public sealed partial class SftpView : UserControl, IDisposable
             _statusText.Text = text;
     }
 
+    private SftpEntry? SelectedRemoteAction() => !_disposed && CurrentContext is not null &&
+        _remoteSelection.Count == 1
+            ? _remoteItems.Where(item => _remoteSelection.Contains(item.Row)).Select(item => item.Entry).SingleOrDefault()
+            : null;
+
     private void UpdateButtons()
     {
+        var selected = SelectedRemoteAction();
+        if (_editButton is not null)
+            _editButton.IsEnabled = selected is { IsDirectory: false, IsSymbolicLink: false };
+        if (_permissionsButton is not null)
+            _permissionsButton.IsEnabled = selected is { IsSymbolicLink: false };
         if (_connectButton is not null)
             _connectButton.IsEnabled = !_disposed && _client is null && _connectionCts is null;
 

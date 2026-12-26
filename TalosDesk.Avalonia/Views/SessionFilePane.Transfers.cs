@@ -502,6 +502,7 @@ public sealed partial class SessionFilePane
         if (context is null || Owner is not { } owner)
             return;
 
+        var previousStatus = _status;
         SftpTextContent content;
         try
         {
@@ -520,16 +521,17 @@ public sealed partial class SessionFilePane
         if (!IsCurrent(context))
             return;
 
+        SetStatus(previousStatus);
         // 截断的文件只剩前半段,写回去会把后半段抹掉 —— 只给看,不给改。
         var edited = await MultilineEditorDialog.EditAsync(owner, entry.Name, content.Text,
             content.Truncated, content.Truncated ? Loc.T("文件超过 64 KiB,只能查看,不能编辑") : "");
-        if (edited is null || edited == content.Text)
+        if (!IsCurrent(context) || edited is null || edited == content.Text)
             return;
 
         try
         {
             SetStatus(Loc.T($"正在保存 {entry.Name}…"));
-            await Task.Run(() => context.Client.WriteText(entry.FullPath, edited, context.Token), context.Token);
+            await Task.Run(() => context.Client.WriteText(entry.FullPath, edited, content, context.Token), context.Token);
             if (!IsCurrent(context))
                 return;
             SetStatus(Loc.T($"已保存 {entry.Name}"));

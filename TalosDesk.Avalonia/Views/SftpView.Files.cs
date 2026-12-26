@@ -258,6 +258,7 @@ public sealed partial class SftpView
         var index = _remoteItems.FindIndex(t => ReferenceEquals(t.Row, row));
         ApplyClick(_remoteItems.Select(t => t.Row).ToList(), _remoteSelection, ref _remoteAnchor, index, mods);
         PaintSelection(_remoteItems.Select(t => t.Row), _remoteSelection);
+        UpdateButtons();
     }
 
     /// <summary>
@@ -396,6 +397,7 @@ public sealed partial class SftpView
         _remoteItems.Clear();
         _remoteSelection.Clear();
         _remoteAnchor = -1;
+        UpdateButtons();
         var gen = ++_remoteGen;
 
         IReadOnlyList<SftpEntry> entries;
@@ -501,11 +503,9 @@ public sealed partial class SftpView
                 {
                     (Loc.T("复制路径"), () => CopyPathToClipboard(entry.FullPath), true),
                     (Loc.T("重命名"), () => _ = RenameRemoteAsync(entry), true),
-                    (Loc.T("修改权限"), () => _ = ChangePermissionsAsync(entry), true),
                 };
                 // 符号链接与目录不提供文本编辑:前者不跟随,后者不是文本。
-                if (!entry.IsDirectory && !entry.IsSymbolicLink)
-                    menu.Add((Loc.T("编辑文本"), () => _ = EditRemoteTextAsync(entry), true));
+                // 文本与权限操作统一由远端工具栏按钮提供。
                 // 建在当前目录里,不是建在选中项里面 —— 选中的是文件时后者根本说不通。
                 menu.Add((Loc.T("在此新建目录"), () => _ = NewRemoteFolderAsync(), true));
                 menu.Add((Loc.T("下载到本机"),
@@ -658,6 +658,7 @@ public sealed partial class SftpView
         if (context is null || Owner is not { } owner)
             return;
 
+        var previousStatus = _status;
         SftpTextContent content;
         try
         {
@@ -676,16 +677,17 @@ public sealed partial class SftpView
         if (!IsCurrent(context))
             return;
 
+        SetStatus(previousStatus);
         // 截断的文件只剩前半段,写回去会把后半段抹掉 —— 只给看,不给改。
         var edited = await MultilineEditorDialog.EditAsync(owner, entry.Name, content.Text,
             content.Truncated, content.Truncated ? Loc.T("文件超过 64 KiB,只能查看,不能编辑") : "");
-        if (edited is null || edited == content.Text)
+        if (!IsCurrent(context) || edited is null || edited == content.Text)
             return;
 
         try
         {
             SetStatus(Loc.T($"正在保存 {entry.Name}…"));
-            await Task.Run(() => context.Client.WriteText(entry.FullPath, edited, context.Token), context.Token);
+            await Task.Run(() => context.Client.WriteText(entry.FullPath, edited, content, context.Token), context.Token);
             if (!IsCurrent(context))
                 return;
             SetStatus(Loc.T($"已保存 {entry.Name}"));
@@ -737,6 +739,11 @@ public sealed partial class SftpView
 
     private void RenderRemotePlaceholder(string message)
     {
+        _remoteItems.Clear();
+        _remoteSelection.Clear();
+        _remoteAnchor = -1;
+        _remoteGen++;
+        UpdateButtons();
         _remoteList.Children.Clear();
         AddEmptyRow(_remoteList, message);
     }

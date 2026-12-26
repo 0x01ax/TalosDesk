@@ -1,5 +1,6 @@
 using System.IO;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
@@ -78,6 +79,8 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
     private Button _uploadButton = null!;
     private Button _downloadButton = null!;
     private Button _cancelButton = null!;
+    private Button _editButton = null!;
+    private Button _permissionsButton = null!;
 
     // ---- 两栏的行与选中 ----
     private enum PaneSide
@@ -176,6 +179,19 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
 
         _downloadButton = SmallTextButton(Loc.T("下载"), Loc.T("把右边选中的拉到本机"), OnDownload);
         actions.Children.Add(_downloadButton);
+
+        _editButton = SmallIconButton("IconEdit", 12, Loc.T("编辑文本"), () =>
+        {
+            if (SelectedRemoteAction() is { IsDirectory: false, IsSymbolicLink: false } entry)
+                _ = EditRemoteTextAsync(entry);
+        }, showToolTip: false);
+        actions.Children.Add(_editButton);
+        _permissionsButton = SmallIconButton("IconKey", 12, Loc.T("修改权限"), () =>
+        {
+            if (SelectedRemoteAction() is { IsSymbolicLink: false } entry)
+                _ = ChangePermissionsAsync(entry);
+        }, showToolTip: false);
+        actions.Children.Add(_permissionsButton);
 
         _cancelButton = SmallTextButton(Loc.T("取消"), Loc.T("取消正在进行的连接或批量传输"), OnCancel);
         actions.Children.Add(_cancelButton);
@@ -470,13 +486,11 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
                 // 列表行按下即被捕获拿去拖拽,行内文字选不中 —— 远端路径从这里取。
                 (Loc.T("复制路径"), CopySelectedRemotePaths, true),
                 (Loc.T("重命名"), () => _ = RenameRemoteAsync(entry), true),
-                (Loc.T("修改权限"), () => _ = ChangePermissionsAsync(entry), true),
                 (Loc.T("删除"), () => _ = DeleteSelectedRemoteAsync(), true),
             };
 
             // 符号链接与目录不提供文本编辑:前者不跟随,后者不是文本。
-            if (!entry.IsDirectory && !entry.IsSymbolicLink)
-                entries.Insert(4, (Loc.T("编辑文本"), () => _ = EditRemoteTextAsync(entry), true));
+            // 文本与权限操作统一由标题行按钮提供。
 
             if (entry.IsDirectory)
             {
@@ -688,8 +702,16 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
     private static bool IsSelected(Dictionary<Border, int> index, SelectionModel selection, Border row) =>
         index.TryGetValue(row, out var i) && selection.Contains(i);
 
+    private SftpEntry? SelectedRemoteAction() =>
+        !_disposed && CurrentContext is not null && _lastSide == PaneSide.Remote ? SingleRemote() : null;
+
     private void UpdateSelectionUi()
     {
+        var selected = SelectedRemoteAction();
+        if (_editButton is not null)
+            _editButton.IsEnabled = selected is { IsDirectory: false, IsSymbolicLink: false };
+        if (_permissionsButton is not null)
+            _permissionsButton.IsEnabled = selected is { IsSymbolicLink: false };
         if (_uploadButton is not null)
             _uploadButton.IsEnabled = !_localSelection.IsEmpty;
 
@@ -716,6 +738,7 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
         _remoteItems.Clear();
         _remoteIndex.Clear();
         _remoteSelection.Reset();
+        UpdateSelectionUi();
     }
 
     // ---- 行与小件 ----
@@ -799,7 +822,7 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
         };
     }
 
-    private static Button SmallIconButton(string iconKey, double size, string tip, Action onClick)
+    private static Button SmallIconButton(string iconKey, double size, string tip, Action onClick, bool showToolTip = true)
     {
         var button = new Button
         {
@@ -807,7 +830,9 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
             Content = Icon(iconKey, size, "TextFaintBrush"),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        ToolTip.SetTip(button, tip);
+        if (showToolTip)
+            ToolTip.SetTip(button, tip);
+        AutomationProperties.SetName(button, tip);
         button.Click += (_, _) => onClick();
         return button;
     }
@@ -825,6 +850,7 @@ public sealed partial class SessionFilePane : UserControl, IDisposable
             VerticalAlignment = VerticalAlignment.Center,
         };
         ToolTip.SetTip(button, tip);
+        AutomationProperties.SetName(button, tip);
         button.Click += (_, _) => onClick();
         return button;
     }

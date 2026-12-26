@@ -20,11 +20,15 @@ public partial class VaultView
 {
     private readonly Dictionary<string, MonitorSample> _samples = new();
     private bool _monitorBusy;
+    private CancellationTokenSource? _monitorCts;
+    private int _monitorGeneration;
+    private readonly Dictionary<string, Action<MonitorSample?>> _monitorRows = new();
     private Popup? _batchPopup;
 
     private void RenderMonitorPage()
     {
         PageHost.Children.Clear();
+        _monitorRows.Clear();
 
         var all = DeviceStore.Instance.Devices;
         if (all.Count == 0)
@@ -133,6 +137,12 @@ public partial class VaultView
             status.Foreground = ThemeLookup.Brush(StatusBrush(device, sample));
         }
 
+        _monitorRows[device.Id] = next =>
+        {
+            sample = device.MonitorOn ? next : null;
+            Show(sample);
+            ShowStatus();
+        };
         Show(sample);
         ShowStatus();
 
@@ -147,6 +157,7 @@ public partial class VaultView
         AutomationProperties.SetName(toggle, Loc.T($"监控 {DisplayName(device)}"));
         toggle.IsCheckedChanged += (_, _) =>
         {
+            CancelMonitorCollection();
             device.MonitorEnabled = toggle.IsChecked == true;
             DeviceStore.Instance.Save();
 
@@ -307,6 +318,7 @@ public partial class VaultView
     /// <summary>按谓词重设能采设备的监控开关;采不动的协议一律不碰。</summary>
     private void SetMonitorOn(Func<DeviceRecord, bool> want)
     {
+        CancelMonitorCollection();
         foreach (var device in DeviceStore.Instance.Devices)
         {
             if (!device.Monitorable)
@@ -353,12 +365,68 @@ public partial class VaultView
 
     // ---- 采集 ----
 
+    private Button BuildMonitorCollectButton()
+    {
+        var button = BuildPrimaryButton(Loc.T(_monitorBusy ? "取消" : "采集全部"),
+            _monitorBusy ? "IconX" : "IconBolt", () =>
+            {
+                if (_monitorBusy)
+                    CancelMonitorCollection();
+                else
+                    _ = CollectAllAsync();
+            });
+        AutomationProperties.SetName(button, Loc.T(_monitorBusy ? "取消采集" : "采集全部"));
+        button.IsEnabled = !_monitorBusy || _monitorCts is { IsCancellationRequested: false };
+        return button;
+    }
+
+    private void CancelMonitorCollection()
+    {
+        _monitorGeneration++;
+        _monitorCts?.Cancel();
+        if (_monitorBusy && CurrentSection == VaultSection.Monitor)
+            BuildToolbar();
+    }
+
+    private CancellationTokenSource BeginMonitorCollection()
+    {
+        _monitorCts = new CancellationTokenSource();
+        _monitorBusy = true;
+        _monitorGeneration++;
+        BuildToolbar();
+        return _monitorCts;
+    }
+
+    private void FinishMonitorCollection(CancellationTokenSource source)
+    {
+        if (ReferenceEquals(source, _monitorCts))
+        {
+            _monitorCts = null;
+            _monitorBusy = false;
+            if (CurrentSection == VaultSection.Monitor)
+                BuildToolbar();
+        }
+        source.Dispose();
+    }
+
+    private void ApplyMonitorSample(MonitorSample sample, int generation)
+    {
+        if (generation != _monitorGeneration || CurrentSection != VaultSection.Monitor ||
+            !DeviceStore.Instance.Devices.Any(device => device.Id == sample.DeviceId && device.MonitorOn))
+            return;
+        _samples[sample.DeviceId] = sample;
+        if (_monitorRows.TryGetValue(sample.DeviceId, out var update))
+            update(sample);
+    }
+
     private async Task CollectOneAsync(DeviceRecord device)
     {
         if (_monitorBusy || !device.MonitorOn || device.MonitorScope == MonitorScope.None)
             return;
 
-        _monitorBusy = true;
+        var source = BeginMonitorCollection();
+        var token = source.Token;
+        var generation = _monitorGeneration;
         try
         {
             var hasKey = !string.IsNullOrWhiteSpace(device.KeyPath);
@@ -367,7 +435,7 @@ public partial class VaultView
             if (owner is not null &&
                 (string.IsNullOrWhiteSpace(device.User) || (!hasKey && string.IsNullOrEmpty(password))))
             {
-                var asked = await PasswordPrompt.TryAskAsync(owner, device);
+                var asked = await PasswordPrompt.TryAskAsync(owner, device, token);
                 if (asked is null)
                     return;
                 password = asked;
@@ -376,20 +444,27 @@ public partial class VaultView
             var keyPassphrase = DeviceStore.ReadKeyPassphrase(device);
             if (owner is not null && hasKey && string.IsNullOrEmpty(keyPassphrase))
             {
-                var asked = await PasswordPrompt.TryAskKeyPassphraseAsync(owner, device);
+                var asked = await PasswordPrompt.TryAskKeyPassphraseAsync(owner, device, token);
                 if (asked is null)
                     return;
                 keyPassphrase = asked;
             }
 
-            var sample = await Task.Run(() => MonitorProbe.Collect(device, password, keyPassphrase: keyPassphrase));
-            _samples[device.Id] = sample;
-            if (CurrentSection == VaultSection.Monitor)
-                RenderMonitorPage();
+            token.ThrowIfCancellationRequested();
+            var sample = await Task.Run(() => MonitorProbe.Collect(device, password,
+                keyPassphrase: keyPassphrase, token: token), token);
+            ApplyMonitorSample(sample, generation);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            ApplyMonitorSample(MonitorProbe.Unavailable(device, ex.Message), generation);
         }
         finally
         {
-            _monitorBusy = false;
+            FinishMonitorCollection(source);
         }
     }
 
@@ -401,31 +476,22 @@ public partial class VaultView
         // 只采勾了监控的:远程桌面/串口默认不在队列里。
         var queue = MonitorProbe.Queue(DeviceStore.Instance.Devices);
 
-        _monitorBusy = true;
+        var source = BeginMonitorCollection();
+        var token = source.Token;
+        var generation = _monitorGeneration;
         try
         {
-            // 串行采:同时连十几台设备对老交换机不友好,而且密码提示也没法并发。
-            foreach (var device in queue)
-            {
-                var password = DeviceStore.ReadPassword(device);
-                try
-                {
-                    _samples[device.Id] = await Task.Run(() => MonitorProbe.Collect(device, password,
-                        keyPassphrase: DeviceStore.ReadKeyPassphrase(device)));
-                }
-                catch (Exception ex)
-                {
-                    // 单台出事(配置怪、底层库抛东西)只算它自己失败,后面几台照采。
-                    _samples[device.Id] = MonitorProbe.Unavailable(device, ex.Message);
-                }
-            }
-
-            if (CurrentSection == VaultSection.Monitor)
-                RenderMonitorPage();
+            await MonitorProbe.CollectQueueAsync(queue,
+                (device, ct) => Task.Run(() => MonitorProbe.Collect(device, DeviceStore.ReadPassword(device),
+                    keyPassphrase: DeviceStore.ReadKeyPassphrase(device), token: ct), ct),
+                sample => ApplyMonitorSample(sample, generation), token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
         }
         finally
         {
-            _monitorBusy = false;
+            FinishMonitorCollection(source);
         }
     }
 }

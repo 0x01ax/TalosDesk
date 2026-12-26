@@ -58,6 +58,12 @@ class StubSftpInterface(paramiko.SFTPServerInterface):
         # 模拟 OpenSSH 的 sftp-server:对 REALPATH "." 回的是家目录绝对路径(如 /root)。
         # 留空则维持 paramiko 默认行为(回 "/")。
         self.realpath_home = realpath_home or ""
+        self.trace = False
+
+    def record(self, text):
+        if self.trace:
+            with open(os.path.join(self.root, "operations.log"), "a", encoding="utf-8") as log:
+                log.write(text + "\n")
 
     # ---- 路径 ----
 
@@ -144,6 +150,7 @@ class StubSftpInterface(paramiko.SFTPServerInterface):
 
     def open(self, path, flags, attr):
         real = self._real(path)
+        self.record(f"OPEN {path} {flags}")
 
         # 注意 os.O_RDONLY 是 0,拿它做位与永远为假 ——
         # 所以判断"能不能写"要靠 O_WRONLY/O_RDWR,而不是反过来。
@@ -151,13 +158,11 @@ class StubSftpInterface(paramiko.SFTPServerInterface):
 
         try:
             if writable:
-                if flags & os.O_CREAT and not os.path.exists(real):
+                if flags & os.O_CREAT:
                     os.makedirs(os.path.dirname(real), exist_ok=True)
-                    file = open(real, "w+b")
-                elif flags & os.O_TRUNC:
-                    file = open(real, "w+b")
-                else:
-                    file = open(real, "r+b")
+                fd = os.open(real, flags | getattr(os, "O_BINARY", 0),
+                             attr.st_mode if attr.st_mode is not None else 0o666)
+                file = os.fdopen(fd, "r+b")
 
                 handle = StubFileHandle(flags)
                 handle.filename = real
@@ -182,6 +187,7 @@ class StubSftpInterface(paramiko.SFTPServerInterface):
         return paramiko.SFTP_OK
 
     def rename(self, oldpath, newpath):
+        self.record(f"RENAME {oldpath} {newpath}")
         try:
             os.replace(self._real(oldpath), self._real(newpath))
         except OSError as exc:
@@ -214,6 +220,8 @@ class StubSftpInterface(paramiko.SFTPServerInterface):
 
     def chattr(self, path, attr):
         try:
+            if attr.st_uid is not None and attr.st_gid is not None and hasattr(os, "chown"):
+                os.chown(self._real(path), attr.st_uid, attr.st_gid)
             if attr.st_mode is not None:
                 os.chmod(self._real(path), attr.st_mode & 0o7777)
         except OSError as exc:
@@ -236,7 +244,11 @@ class StubSftpServer(paramiko.SFTPServer):
         self.write_failure_after = kwargs.pop("write_failure_after", None)
         self.no_hash = kwargs.pop("no_hash", False)
         self.hash_unsupported = kwargs.pop("hash_unsupported", False)
+        self.close_failure = kwargs.pop("close_failure", False)
+        self.edit_mutation = kwargs.pop("edit_mutation", False)
+        trace = kwargs.pop("trace", False)
         super().__init__(channel, name, server, *args, **kwargs)
+        self.server.trace = trace
 
     def _send_server_version(self):
         packet_type, data = self._read_packet()
@@ -261,6 +273,26 @@ class StubSftpServer(paramiko.SFTPServer):
         return version
 
     def _process(self, packet_type, request_number, message):
+        if packet_type in (paramiko.sftp.CMD_WRITE, paramiko.sftp.CMD_CLOSE):
+            saved = Message(message.get_remainder())
+            handle = saved.get_binary()
+            file = self.file_table.get(handle)
+            path = getattr(file, "filename", "")
+            operation = "WRITE" if packet_type == paramiko.sftp.CMD_WRITE else "CLOSE"
+            self.server.record(f"{operation} {os.path.basename(path)}")
+            if os.path.basename(path).startswith(".talos-edit-"):
+                if packet_type == paramiko.sftp.CMD_WRITE and self.edit_mutation:
+                    self.edit_mutation = False
+                    target = self.server._real("/edit.txt")
+                    previous = os.stat(target)
+                    with open(target, "wb") as changed:
+                        changed.write(b"other")
+                    os.utime(target, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                if packet_type == paramiko.sftp.CMD_CLOSE and self.close_failure:
+                    self.close_failure = False
+                    self.file_table.pop(handle).close()
+                    self._send_status(request_number, SFTP_FAILURE, "injected-close-failure")
+                    return
         if packet_type == paramiko.sftp.CMD_READ and self.read_failure_after is not None:
             if self.read_failure_after == 0:
                 self.read_failure_after = -1
@@ -400,7 +432,8 @@ def serve(host, port, root, no_sftp, ready, require_key=False,
           rename_failure=False, no_lstat=False, no_posix_rename=False,
           no_link=False, read_failure_after=None, malicious_names=False,
           fake_symlink=False, no_hash=False, write_failure_after=None,
-          hash_unsupported=False, realpath_home="", hardlink_only=False):
+          hash_unsupported=False, realpath_home="", hardlink_only=False,
+          close_failure=False, edit_mutation=False, trace=False):
     host_key = (paramiko.RSAKey.from_private_key_file(host_key_path)
                 if host_key_path else paramiko.RSAKey.generate(2048))
 
@@ -426,7 +459,7 @@ def serve(host, port, root, no_sftp, ready, require_key=False,
                   readdir_failure, rename_failure, no_lstat, no_posix_rename,
                   no_link, read_failure_after, malicious_names, fake_symlink,
                   no_hash, write_failure_after, hash_unsupported, realpath_home,
-                  hardlink_only),
+                  hardlink_only, close_failure, edit_mutation, trace),
             daemon=True,
         ).start()
 
@@ -436,7 +469,8 @@ def handle(client, host_key, root, no_sftp, require_key=False,
             no_lstat=False, no_posix_rename=False, no_link=False,
             read_failure_after=None, malicious_names=False, fake_symlink=False,
             no_hash=False, write_failure_after=None, hash_unsupported=False,
-            realpath_home="", hardlink_only=False):
+            realpath_home="", hardlink_only=False, close_failure=False,
+            edit_mutation=False, trace=False):
     try:
         transport = paramiko.Transport(client)
         transport.add_server_key(host_key)
@@ -453,6 +487,7 @@ def handle(client, host_key, root, no_sftp, require_key=False,
                 read_failure_after=read_failure_after,
                 write_failure_after=write_failure_after, no_hash=no_hash,
                 hash_unsupported=hash_unsupported, realpath_home=realpath_home,
+                close_failure=close_failure, edit_mutation=edit_mutation, trace=trace,
             )
 
         transport.start_server(server=StubServer(require_key))
@@ -502,6 +537,9 @@ def main():
     parser.add_argument("--hash-unsupported", action="store_true", help="声明 check-file 但实际返回不支持")
     parser.add_argument("--realpath-home", default="",
                         help="模拟 OpenSSH:REALPATH '.' 回这个家目录绝对路径(如 /root)")
+    parser.add_argument("--close-failure", action="store_true", help="文本临时文件关闭失败")
+    parser.add_argument("--edit-mutation", action="store_true", help="写文本临时文件时修改目标")
+    parser.add_argument("--trace", action="store_true", help="记录文件操作顺序")
     args = parser.parse_args()
 
     root = os.path.abspath(args.root)
@@ -513,7 +551,7 @@ def main():
         args.rename_failure, args.no_lstat, args.no_posix_rename, args.no_link,
         args.read_failure_after, args.malicious_names, args.fake_symlink,
         args.no_hash, args.write_failure_after, args.hash_unsupported,
-        args.realpath_home, args.hardlink_only,
+        args.realpath_home, args.hardlink_only, args.close_failure, args.edit_mutation, args.trace,
     )
 
 

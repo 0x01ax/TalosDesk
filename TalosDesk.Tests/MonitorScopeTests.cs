@@ -1,5 +1,10 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Collections.Concurrent;
+using System.Reflection;
+using Avalonia.Controls;
+using Avalonia.Automation;
+using TalosDesk.Ssh;
 using TalosDesk.Hosts;
 using TalosDesk.Views;
 using Xunit;
@@ -165,6 +170,139 @@ public class MonitorScopeTests
             listener.Stop();
         }
     }
+
+    [Fact]
+    public async Task QueueLimitsConcurrencyDeduplicatesAndPublishesBeforeSlowHostFinishes()
+    {
+        var devices = Enumerable.Range(0, 5).Select(i => new DeviceRecord { Name = i.ToString() }).ToArray();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fastRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fastDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completed = new ConcurrentBag<MonitorSample>();
+        var active = 0;
+        var peak = 0;
+        var calls = 0;
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var task = MonitorProbe.CollectQueueAsync(devices.Append(devices[0]), async (device, token) =>
+        {
+            var count = Interlocked.Increment(ref active);
+            Interlocked.Increment(ref calls);
+            Interlocked.Exchange(ref peak, Math.Max(peak, count));
+            if (count == 3)
+                started.TrySetResult();
+            try
+            {
+                await (device == devices[1] ? fastRelease.Task : release.Task).WaitAsync(token);
+                return MonitorProbe.Unavailable(device, "");
+            }
+            finally { Interlocked.Decrement(ref active); }
+        }, sample =>
+        {
+            completed.Add(sample);
+            if (sample.DeviceId == devices[1].Id)
+                fastDone.TrySetResult();
+        }, cancellation.Token);
+        try
+        {
+            await started.Task.WaitAsync(cancellation.Token);
+            Assert.Equal(3, Volatile.Read(ref active));
+            fastRelease.SetResult();
+            await fastDone.Task.WaitAsync(cancellation.Token);
+            Assert.False(task.IsCompleted);
+            Assert.DoesNotContain(completed, sample => sample.DeviceId == devices[0].Id);
+        }
+        finally
+        {
+            release.TrySetResult();
+            fastRelease.TrySetResult();
+            await task;
+        }
+        Assert.InRange(peak, 2, 3);
+        Assert.Equal(5, calls);
+        Assert.Equal(5, completed.Count);
+    }
+
+    [Fact]
+    public async Task QueueCancellationStopsWaitingHostsAndDropsLateResults()
+    {
+        var devices = new[] { new DeviceRecord(), new DeviceRecord() };
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var completed = 0;
+        using var cancellation = new CancellationTokenSource();
+        var task = MonitorProbe.CollectQueueAsync(devices, async (device, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            await release.Task;
+            return MonitorProbe.Unavailable(device, "");
+        }, _ => Interlocked.Increment(ref completed), cancellation.Token, concurrency: 1);
+        cancellation.Cancel();
+        release.SetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, calls);
+        Assert.Equal(0, completed);
+    }
+
+    [Fact]
+    public async Task QueueFailureDoesNotStopOtherHosts()
+    {
+        var devices = new[] { new DeviceRecord(), new DeviceRecord() };
+        var completed = new List<MonitorSample>();
+        await MonitorProbe.CollectQueueAsync(devices,
+            (device, _) => device == devices[0] ? throw new IOException("单台失败") :
+                Task.FromResult(MonitorProbe.Unavailable(device, "")), completed.Add, CancellationToken.None);
+        Assert.Equal(2, completed.Count);
+        Assert.Contains(completed, sample => sample.Note == "单台失败");
+    }
+
+    [Fact]
+    public async Task SshExecCancellationInterruptsSilentHandshake()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var cancellation = new CancellationTokenSource();
+        var options = new SshConnectOptions { Host = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port };
+        var command = Task.Run(() => SshCommand.Run(options, "echo x", token: cancellation.Token));
+        using var accepted = await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void AlreadyCancelledProbeDoesNotTouchNetwork()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => MonitorProbe.Ping("127.0.0.1", 22, token: cancellation.Token));
+        Assert.ThrowsAny<OperationCanceledException>(() => MonitorProbe.Collect(new DeviceRecord(), null, token: cancellation.Token));
+    }
+
+    [Fact]
+    public void MonitorRowUpdateKeepsControlsAndCancellationRejectsOldGeneration() => AvaloniaUi.Run(() =>
+    {
+        var view = new VaultView();
+        var device = new DeviceRecord { Name = "局部刷新" };
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var row = (Border)typeof(VaultView).GetMethod("BuildMonitorRow", flags)!.Invoke(view, [device])!;
+        var grid = (Grid)row.Child!;
+        var cell = grid.Children.OfType<TextBox>().First(box => Grid.GetColumn(box) == 1);
+        var rows = (Dictionary<string, Action<MonitorSample?>>)typeof(VaultView).GetField("_monitorRows", flags)!.GetValue(view)!;
+        rows[device.Id](new MonitorSample(device.Id, "42 ms", "1", "2", "3", DateTime.Now, ""));
+        Assert.Same(grid, row.Child);
+        Assert.Equal("42 ms", cell.Text);
+        var source = (CancellationTokenSource)typeof(VaultView).GetMethod("BeginMonitorCollection", flags)!.Invoke(view, null)!;
+        var generation = (int)typeof(VaultView).GetField("_monitorGeneration", flags)!.GetValue(view)!;
+        var button = (Button)typeof(VaultView).GetMethod("BuildMonitorCollectButton", flags)!.Invoke(view, null)!;
+        Assert.Equal(Loc.T("取消采集"), AutomationProperties.GetName(button));
+        view.ShowSection(VaultSection.Logs);
+        Assert.True(source.IsCancellationRequested);
+        typeof(VaultView).GetMethod("ApplyMonitorSample", flags)!.Invoke(view,
+            [MonitorProbe.Unavailable(device, "迟到"), generation]);
+        Assert.Equal("42 ms", cell.Text);
+        typeof(VaultView).GetMethod("FinishMonitorCollection", flags)!.Invoke(view, [source]);
+        Assert.False((bool)typeof(VaultView).GetField("_monitorBusy", flags)!.GetValue(view)!);
+    });
 
     [Fact]
     public void UnavailableKeepsLatencyUnknown()

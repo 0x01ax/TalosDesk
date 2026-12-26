@@ -36,6 +36,36 @@ public class DialogConstructionTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MultilineEditorFillsAvailableHeightAndStartsAtFirstLine(bool readOnly) => AvaloniaUi.Run(() =>
+    {
+        var initial = "第一行\n第二行\n第三行\n";
+        var dialog = (MultilineEditorDialog)Activator.CreateInstance(typeof(MultilineEditorDialog),
+            BindingFlags.Instance | BindingFlags.NonPublic, null,
+            ["edit.txt", initial, readOnly, ""], null)!;
+        try
+        {
+            dialog.Show();
+            PumpLayout(dialog);
+            var editor = Field<TextBox>(dialog, "_editor");
+            Assert.True(editor.Bounds.Height > 300, $"编辑区高度只有 {editor.Bounds.Height}");
+            Assert.Equal(initial, editor.Text);
+            Assert.Equal(0, editor.CaretIndex);
+            Assert.Equal(Avalonia.Layout.VerticalAlignment.Top, editor.VerticalContentAlignment);
+            Assert.Equal(readOnly, editor.IsReadOnly);
+            dialog.Width = 460;
+            dialog.Height = 320;
+            PumpLayout(dialog);
+            Assert.True(editor.Bounds.Height > 150, $"缩小后编辑区高度只有 {editor.Bounds.Height}");
+        }
+        finally
+        {
+            dialog.Close();
+        }
+    });
+
     [Fact]
     public void DeviceDialogStartsOnSshWithDefaultPort() => AvaloniaUi.Run(() =>
     {

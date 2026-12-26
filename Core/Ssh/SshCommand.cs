@@ -17,15 +17,35 @@ public static class SshCommand
     private const uint LocalWindowSize = 512 * 1024;
     private const uint LocalMaxPacket = 32 * 1024;
 
-    public static string Run(SshConnectOptions options, string command, int timeoutMs = 15000)
+    public static string Run(SshConnectOptions options, string command, int timeoutMs = 15000,
+        CancellationToken token = default)
     {
-        var (link, transport) = SshConnection.ConnectAuthenticated(options, _ => { }, line => AppLog.Write($"[exec] {line}"));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutMs);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(timeoutMs);
+        try
+        {
+            return RunCore(options, command, timeoutMs, budget.Token);
+        }
+        catch (Exception) when (budget.IsCancellationRequested)
+        {
+            token.ThrowIfCancellationRequested();
+            throw new SshException($"命令超时({timeoutMs / 1000} 秒)");
+        }
+    }
+
+    private static string RunCore(SshConnectOptions options, string command, int timeoutMs,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var (link, transport) = SshConnection.ConnectAuthenticated(options, _ => { },
+            line => AppLog.Write($"[exec] {line}"), token);
         try
         {
             // 超时挂在流上:直连是 NetworkStream,经跳板是隧道流,两边都认 ReadTimeout。
             link.Stream.ReadTimeout = timeoutMs;
 
-            var channel = new ExecChannel(transport);
+            var channel = new ExecChannel(transport, token);
             channel.Open(command);
             return channel.ReadToEnd(timeoutMs);
         }
@@ -39,6 +59,7 @@ public static class SshCommand
     private sealed class ExecChannel
     {
         private readonly SshTransport _transport;
+        private readonly CancellationToken _token;
         private readonly StringBuilder _output = new();
         private readonly StringBuilder _errors = new();
 
@@ -50,7 +71,11 @@ public static class SshCommand
         private int _exitCode = -1;
         private bool _closed;
 
-        public ExecChannel(SshTransport transport) => _transport = transport;
+        public ExecChannel(SshTransport transport, CancellationToken token)
+        {
+            _transport = transport;
+            _token = token;
+        }
 
         public void Open(string command)
         {
@@ -60,11 +85,11 @@ public static class SshCommand
                 .UInt32(ChannelId)
                 .UInt32(LocalWindowSize)
                 .UInt32(LocalMaxPacket)
-                .ToArray());
+                .ToArray(), _token);
 
             while (true)
             {
-                var message = _transport.ReadMessage();
+                var message = _transport.ReadMessage(_token);
                 if (message.Length == 0)
                     continue;
 
@@ -85,7 +110,7 @@ public static class SshCommand
                             .String("exec")
                             .Bool(true)
                             .String(command)
-                            .ToArray());
+                            .ToArray(), _token);
                         break;
                     }
 
@@ -123,7 +148,7 @@ public static class SshCommand
                 byte[] message;
                 try
                 {
-                    message = _transport.ReadMessage();
+                    message = _transport.ReadMessage(_token);
                 }
                 catch (IOException ex)
                 {
@@ -196,7 +221,7 @@ public static class SshCommand
                         _exitCode = (int)reader.UInt32();
 
                     if (wantReply)
-                        _transport.WriteMessage(new SshWriter().Byte(99).UInt32(_remoteChannel).ToArray());
+                        _transport.WriteMessage(new SshWriter().Byte(99).UInt32(_remoteChannel).ToArray(), _token);
                     break;
                 }
 
@@ -214,14 +239,14 @@ public static class SshCommand
             adjust = LocalWindowSize - _localWindowLeft;
             _localWindowLeft = LocalWindowSize;
 
-            _transport.WriteMessage(new SshWriter().Byte(93).UInt32(_remoteChannel).UInt32(adjust).ToArray());
+            _transport.WriteMessage(new SshWriter().Byte(93).UInt32(_remoteChannel).UInt32(adjust).ToArray(), _token);
         }
 
         private void SendClose()
         {
             try
             {
-                _transport.WriteMessage(new SshWriter().Byte(97).UInt32(_remoteChannel).ToArray());
+                _transport.WriteMessage(new SshWriter().Byte(97).UInt32(_remoteChannel).ToArray(), _token);
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or SshException)
             {

@@ -59,6 +59,9 @@ internal sealed class MultilineEditorDialog : Window
             Classes = { "field" },
             AcceptsReturn = true,
             AcceptsTab = true,
+            Height = double.NaN,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Top,
             TextWrapping = TextWrapping.Wrap,
             FontFamily = ThemeLookup.Font("MonoFont"),
             FontSize = 12,
@@ -107,13 +110,8 @@ internal sealed class MultilineEditorDialog : Window
 
         Opened += (_, _) =>
         {
-            if (readOnly)
-                _editor.Focus();
-            else
-            {
-                _editor.Focus();
-                _editor.CaretIndex = _editor.Text?.Length ?? 0;
-            }
+            _editor.Focus();
+            _editor.CaretIndex = 0;
         };
 
         AddHandler(KeyDownEvent, (_, e) =>

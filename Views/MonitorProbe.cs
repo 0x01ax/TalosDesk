@@ -39,13 +39,33 @@ public static class MonitorProbe
         devices.Where(d => d.MonitorOn).ToList();
 
     public static MonitorSample Collect(DeviceRecord device, string? password, int timeoutMs = 12000,
-        string? keyPassphrase = null)
+        string? keyPassphrase = null, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutMs);
+        budget.CancelAfter(timeoutMs);
+        try
+        {
+            var sample = CollectCore(device, password, timeoutMs, keyPassphrase, budget.Token);
+            budget.Token.ThrowIfCancellationRequested();
+            return sample;
+        }
+        catch (Exception) when (budget.IsCancellationRequested)
+        {
+            token.ThrowIfCancellationRequested();
+            return Unavailable(device, "采集超时");
+        }
+    }
+
+    private static MonitorSample CollectCore(DeviceRecord device, string? password, int timeoutMs,
+        string? keyPassphrase, CancellationToken token)
     {
         // 远程桌面/串口与没勾监控的设备,在碰网络之前就收手。
         if (!device.MonitorOn)
             return Unavailable(device, "不采集");
 
-        var latency = Ping(device.Host, device.Port);
+        var latency = Ping(device.Host, device.Port, token: token);
         var latencyText = latency is null ? "—" : $"{latency} ms";
 
         // Telnet 这类只有「通不通」可看:实测端口比尝试开 SSH 有意义,后者只会白等一轮超时。
@@ -68,14 +88,14 @@ public static class MonitorProbe
             KeyPassphrase = keyPassphrase ?? DeviceStore.ReadKeyPassphrase(device),
             VerifyHostKey = device.VerifyHostKey,
             KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
-            HostKeyAcceptor = HostKeyPrompt.Confirm,
+            HostKeyAcceptor = verification => HostKeyPrompt.Confirm(verification, token),
             Proxy = ProxyStore.Instance.Find(device.ProxyId),
         };
 
         string output;
         try
         {
-            output = SshCommand.Run(options, Command, timeoutMs);
+            output = SshCommand.Run(options, Command, timeoutMs, token);
         }
         catch (Exception ex) when (ex is SshException or IOException or SocketException or ObjectDisposedException)
         {
@@ -90,8 +110,9 @@ public static class MonitorProbe
     /// 端口越界(串口的 0)与空主机名直接返回 null:IPEndPoint 会抛 Argument*,
     /// 以前只有 SocketException 这一档,异常冒出去会把整轮采集打断。
     /// </summary>
-    public static long? Ping(string host, int port, int timeoutMs = 3000)
+    public static long? Ping(string host, int port, int timeoutMs = 3000, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(host) || port <= 0 || port > 65535)
             return null;
 
@@ -99,9 +120,16 @@ public static class MonitorProbe
         using var client = new TcpClient();
         try
         {
-            var task = client.ConnectAsync(host, port);
-            if (!task.Wait(timeoutMs))
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+            budget.CancelAfter(timeoutMs);
+            try
+            {
+                client.ConnectAsync(host, port, budget.Token).AsTask().GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
                 return null;
+            }
             return watch.ElapsedMilliseconds;
         }
         catch (Exception ex) when (ex is SocketException or AggregateException or ArgumentException)
@@ -116,6 +144,45 @@ public static class MonitorProbe
     /// </summary>
     public static MonitorSample Unavailable(DeviceRecord device, string note) =>
         Failed(device, "—", note);
+
+    internal static async Task CollectQueueAsync(IEnumerable<DeviceRecord> devices,
+        Func<DeviceRecord, CancellationToken, Task<MonitorSample>> collect,
+        Action<MonitorSample> completed, CancellationToken token, int concurrency = 3)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(concurrency);
+        using var slots = new SemaphoreSlim(concurrency, concurrency);
+        var tasks = Queue(devices).DistinctBy(device => device.Id).Select(async device =>
+        {
+            await slots.WaitAsync(token);
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                if (!device.MonitorOn)
+                    return;
+                MonitorSample sample;
+                try
+                {
+                    sample = await collect(device, token);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    sample = Unavailable(device, ex.Message);
+                }
+                token.ThrowIfCancellationRequested();
+                if (device.MonitorOn)
+                    completed(sample);
+            }
+            finally
+            {
+                slots.Release();
+            }
+        }).ToArray();
+        await Task.WhenAll(tasks);
+    }
 
     private static MonitorSample Parse(DeviceRecord device, string output, string latencyText)
     {

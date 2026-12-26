@@ -63,6 +63,7 @@ public partial class VaultView : UserControl
     public VaultView()
     {
         InitializeComponent();
+        DetachedFromVisualTree += (_, _) => CancelMonitorCollection();
 
         // 转发状态与订阅同步都在后台线程上变化,回来时可能正停在其他页;事件里自己切回 UI 线程。
         ForwardRunner.Instance.Changed += OnForwardStateChanged;
@@ -80,6 +81,8 @@ public partial class VaultView : UserControl
     {
         // 本机页开着 1 秒的采样表:切页先停,免得走了之后还在后台采、还在写已经摘掉的控件。
         StopLocalSampling();
+        CancelMonitorCollection();
+        _monitorRows.Clear();
         CloseMonitorBatchMenu();
         CloseSortMenu();
         HidePageFlash();
@@ -210,7 +213,7 @@ public partial class VaultView : UserControl
         if (CurrentSection == VaultSection.Monitor)
         {
             right.Children.Add(BuildMonitorBatchButton());
-            right.Children.Add(BuildPrimaryButton(Loc.T("采集全部"), "IconBolt", () => _ = CollectAllAsync()));
+            right.Children.Add(BuildMonitorCollectButton());
         }
         else if (CurrentSection == VaultSection.Keys)
         {
@@ -293,7 +296,11 @@ public partial class VaultView : UserControl
         };
         ToolTip.SetTip(button, Loc.T("关闭"));
         AutomationProperties.SetName(button, Loc.T("关闭"));
-        button.Click += (_, _) => CloseRequested?.Invoke();
+        button.Click += (_, _) =>
+        {
+            CancelMonitorCollection();
+            CloseRequested?.Invoke();
+        };
         return button;
     }
 

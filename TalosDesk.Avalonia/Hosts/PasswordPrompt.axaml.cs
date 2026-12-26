@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 
 namespace TalosDesk.Hosts;
 
@@ -81,10 +82,11 @@ public partial class PasswordPrompt : Window
     private void OnCancel(object? sender, RoutedEventArgs e) => Close(false);
 
     /// <summary>询问账户密码。返回值 null = 取消;空串是合法的密码输入。</summary>
-    public static async Task<string?> TryAskAsync(Window owner, DeviceRecord device)
+    public static async Task<string?> TryAskAsync(Window owner, DeviceRecord device,
+        CancellationToken token = default)
     {
         var prompt = new PasswordPrompt(device);
-        if (await prompt.ShowDialog<bool>(owner) != true)
+        if (await ShowCancellableAsync(prompt, owner, token) != true)
             return null;
 
         // 弹窗里补的用户名带回设备 record,本次连接立刻用上。
@@ -94,10 +96,11 @@ public partial class PasswordPrompt : Window
     }
 
     /// <summary>询问私钥口令。空口令允许用于未加密私钥,默认不持久化。返回值 null = 取消。</summary>
-    public static async Task<string?> TryAskKeyPassphraseAsync(Window owner, DeviceRecord device)
+    public static async Task<string?> TryAskKeyPassphraseAsync(Window owner, DeviceRecord device,
+        CancellationToken token = default)
     {
         var prompt = new PasswordPrompt(device, askKeyPassphrase: true);
-        if (await prompt.ShowDialog<bool>(owner) != true)
+        if (await ShowCancellableAsync(prompt, owner, token) != true)
             return null;
 
         var passphrase = prompt.Password;
@@ -109,5 +112,14 @@ public partial class PasswordPrompt : Window
         }
 
         return passphrase;
+    }
+
+    private static async Task<bool> ShowCancellableAsync(PasswordPrompt prompt, Window owner, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var registration = token.Register(() => Dispatcher.UIThread.Post(() => prompt.Close(false)));
+        var answer = await prompt.ShowDialog<bool>(owner);
+        token.ThrowIfCancellationRequested();
+        return answer;
     }
 }

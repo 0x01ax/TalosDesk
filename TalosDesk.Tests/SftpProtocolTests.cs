@@ -1,5 +1,10 @@
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Automation;
+using TalosDesk.Views;
 using TalosDesk.Agent;
 using TalosDesk.Hosts;
 using TalosDesk.Ssh;
@@ -19,6 +24,56 @@ public class SftpProtocolTests
         Password = StubSftp.Password,
         KnownFingerprint = TestHostKey.Fingerprint,
     };
+
+    [ParamikoTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CancelingTextEditorRestoresPreviousStatus(bool sessionPane)
+    {
+        using var stub = StubSftp.Start();
+        stub.WriteFile("edit.txt", "first\nsecond\n");
+        using var client = Open(stub);
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var state = AvaloniaUi.Run(() =>
+        {
+            Control view = sessionPane ? new SessionFilePane() : new SftpView();
+            var owner = new Window { Content = view, Width = 900, Height = 600 };
+            owner.Show();
+            var type = view.GetType();
+            type.GetField("_client", flags)!.SetValue(view, client);
+            type.GetField("_clientContext", flags)!.SetValue(view,
+                new SftpClientContext(client, 0, CancellationToken.None));
+            type.GetMethod("SetStatus", flags)!.Invoke(view, ["idle"]);
+            var task = (Task)type.GetMethod("EditRemoteTextAsync", flags)!.Invoke(view,
+                [new SftpEntry("edit.txt", "/edit.txt", false, 13, DateTime.Now)])!;
+            return (view, owner, task);
+        });
+        try
+        {
+            AvaloniaUi.WaitUntil(() => AvaloniaUi.Run(() => state.owner.OwnedWindows.Count > 0));
+            AvaloniaUi.Run(() =>
+            {
+                var dialog = Assert.Single(state.owner.OwnedWindows);
+                dialog.Close(false);
+            });
+            AvaloniaUi.WaitUntil(() => state.task.IsCompleted);
+            Assert.True(state.task.IsCompleted);
+            state.task.GetAwaiter().GetResult();
+            Assert.Equal("idle", AvaloniaUi.Run(() =>
+                (string)state.view.GetType().GetField("_status", flags)!.GetValue(state.view)!));
+            Assert.Equal("first\nsecond\n", File.ReadAllText(stub.RootPath("edit.txt")));
+        }
+        finally
+        {
+            AvaloniaUi.Run(() =>
+            {
+                foreach (var dialog in state.owner.OwnedWindows.ToArray())
+                    dialog.Close(false);
+                ((IDisposable)state.view).Dispose();
+                state.owner.Close();
+            });
+        }
+    }
 
     [ParamikoFact]
     public void VersionExtensionsAreParsed()
@@ -132,6 +187,195 @@ public class SftpProtocolTests
         Assert.Throws<InvalidOperationException>(
             () => client.WriteText("/edit.txt", new string('x', 1024 * 1024 + 1)));
         Assert.Equal(next, File.ReadAllText(stub.RootPath("edit.txt")));
+    }
+
+    [ParamikoFact]
+    public void WriteTextCanReplaceFileLargerThanPreviewLimit()
+    {
+        using var stub = StubSftp.Start();
+        stub.WriteFile("edit.txt", new string('x', 70000));
+        using var client = Open(stub);
+        Assert.True(client.ReadText("/edit.txt").Truncated);
+
+        client.WriteText("/edit.txt", "new");
+
+        Assert.Equal("new", File.ReadAllText(stub.RootPath("edit.txt")));
+        AssertNoRemoteTemp(stub);
+    }
+
+    [ParamikoFact]
+    public void TextSnapshotRejectsSameSizeAndTimestampConflict()
+    {
+        using var stub = StubSftp.Start();
+        stub.WriteFile("edit.txt", "first");
+        using var client = Open(stub);
+        var original = client.ReadText("/edit.txt");
+        var path = stub.RootPath("edit.txt");
+        var modified = File.GetLastWriteTimeUtc(path);
+        stub.WriteFile("edit.txt", "other");
+        File.SetLastWriteTimeUtc(path, modified);
+
+        Assert.Contains("已被修改", Assert.Throws<IOException>(() =>
+            client.WriteText("/edit.txt", "mine", original)).Message, StringComparison.Ordinal);
+        Assert.Equal("other", File.ReadAllText(path));
+        AssertNoRemoteTemp(stub);
+    }
+
+    [ParamikoFact]
+    public void TextSaveIsAtomicAndPreservesPermissionsAndOwner()
+    {
+        using var stub = StubSftp.Start(trace: true);
+        stub.WriteFile("edit.txt", "first");
+        using var client = Open(stub);
+        var original = client.ReadText("/edit.txt");
+        var before = client.LStat("/edit.txt")!;
+        client.WriteText("/edit.txt", "new", original);
+        var after = client.LStat("/edit.txt")!;
+
+        Assert.Equal(before.Permissions, after.Permissions);
+        Assert.Equal(before.UserId, after.UserId);
+        Assert.Equal(before.GroupId, after.GroupId);
+        Assert.Equal("new", File.ReadAllText(stub.RootPath("edit.txt")));
+        var operations = File.ReadAllLines(stub.RootPath("operations.log"));
+        Assert.DoesNotContain(operations, line => line.StartsWith("WRITE edit.txt", StringComparison.Ordinal));
+        var close = Array.FindIndex(operations, line => line.StartsWith("CLOSE .talos-edit-", StringComparison.Ordinal));
+        var rename = Array.FindIndex(operations, line => line.StartsWith("RENAME /.talos-edit-", StringComparison.Ordinal));
+        Assert.True(close >= 0 && rename > close);
+        AssertNoRemoteTemp(stub);
+    }
+
+    [ParamikoFact]
+    public void TextSaveWithoutAtomicRenameKeepsOriginal()
+    {
+        using var stub = StubSftp.Start(noPosixRename: true);
+        stub.WriteFile("edit.txt", "first");
+        using var client = Open(stub);
+        Assert.Throws<NotSupportedException>(() => client.WriteText("/edit.txt", "new"));
+        Assert.Equal("first", File.ReadAllText(stub.RootPath("edit.txt")));
+        AssertNoRemoteTemp(stub);
+    }
+
+    [ParamikoFact]
+    public void TextSaveWriteFailureKeepsOriginalAndCleansTemp()
+    {
+        using var stub = StubSftp.Start(writeFailureAfter: 1);
+        stub.WriteFile("edit.txt", "first");
+        using var client = Open(stub);
+        Assert.Throws<SftpException>(() => client.WriteText("/edit.txt", new string('汉', 24000)));
+        Assert.Equal("first", File.ReadAllText(stub.RootPath("edit.txt")));
+        AssertNoRemoteTemp(stub);
+    }
+
+    [ParamikoFact]
+    public void TextSaveCloseFailureKeepsOriginalAndCleansTemp()
+    {
+        using var stub = StubSftp.Start(closeFailure: true);
+        stub.WriteFile("edit.txt", "first");
+        using var client = Open(stub);
+        Assert.Throws<SftpException>(() => client.WriteText("/edit.txt", "new"));
+        Assert.Equal("first", File.ReadAllText(stub.RootPath("edit.txt")));
+        AssertNoRemoteTemp(stub);
+    }
+
+    [ParamikoFact]
+    public void TextSaveRenameFailureKeepsOriginalAndCleansTemp()
+    {
+        using var stub = StubSftp.Start(renameFailure: true);
+        stub.WriteFile("edit.txt", "first");
+        using var client = Open(stub);
+        Assert.Throws<SftpException>(() => client.WriteText("/edit.txt", "new"));
+        Assert.Equal("first", File.ReadAllText(stub.RootPath("edit.txt")));
+        AssertNoRemoteTemp(stub);
+    }
+
+    [ParamikoFact]
+    public void TextSaveRechecksTargetAfterWritingTemp()
+    {
+        using var stub = StubSftp.Start(editMutation: true);
+        stub.WriteFile("edit.txt", "first");
+        using var client = Open(stub);
+        Assert.Throws<IOException>(() => client.WriteText("/edit.txt", "mine"));
+        Assert.Equal("other", File.ReadAllText(stub.RootPath("edit.txt")));
+        AssertNoRemoteTemp(stub);
+    }
+
+    [ParamikoFact]
+    public void TextSaveRejectsTruncatedOrUnboundSnapshot()
+    {
+        using var stub = StubSftp.Start();
+        stub.WriteFile("large.txt", new string('x', 70000));
+        stub.WriteFile("edit.txt", "first");
+        using var client = Open(stub);
+        Assert.Throws<IOException>(() => client.WriteText("/large.txt", "new", client.ReadText("/large.txt")));
+        Assert.Throws<IOException>(() => client.WriteText("/edit.txt", "new", new SftpTextContent("first", 5, 5, false)));
+        Assert.Throws<IOException>(() => client.WriteText("/edit.txt", "new", client.ReadText("/large.txt")));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+            client.WriteText("/edit.txt", "new", cancelled.Token));
+        Assert.Equal("first", File.ReadAllText(stub.RootPath("edit.txt")));
+        Assert.Equal(70000, new FileInfo(stub.RootPath("large.txt")).Length);
+        AssertNoRemoteTemp(stub);
+    }
+
+    [ParamikoFact]
+    public void VisibleTextAndPermissionActionsFollowSingleRemoteSelection()
+    {
+        using var stub = StubSftp.Start();
+        using var client = Open(stub);
+        AvaloniaUi.Run(() =>
+        {
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            foreach (var view in new object[] { new SftpView(), new SessionFilePane() })
+            {
+                var type = view.GetType();
+                var edit = (Button)type.GetField("_editButton", flags)!.GetValue(view)!;
+                var permissions = (Button)type.GetField("_permissionsButton", flags)!.GetValue(view)!;
+                Assert.True(edit.IsVisible);
+                Assert.True(permissions.IsVisible);
+                Assert.Null(ToolTip.GetTip(edit));
+                Assert.Null(ToolTip.GetTip(permissions));
+                Assert.Equal(Loc.T("编辑文本"), AutomationProperties.GetName(edit));
+                Assert.Equal(Loc.T("修改权限"), AutomationProperties.GetName(permissions));
+                Assert.False(edit.IsEnabled);
+                Assert.False(permissions.IsEnabled);
+                type.GetField("_client", flags)!.SetValue(view, client);
+                type.GetField("_clientContext", flags)!.SetValue(view,
+                    new SftpClientContext(client, 0, CancellationToken.None));
+                var items = (List<(Border Row, SftpEntry Entry)>)type.GetField("_remoteItems", flags)!.GetValue(view)!;
+                var file = new Border();
+                var directory = new Border();
+                var link = new Border();
+                items.Add((file, new SftpEntry("a", "/a", false, 1, DateTime.Now)));
+                items.Add((directory, new SftpEntry("d", "/d", true, 0, DateTime.Now)));
+                items.Add((link, new SftpEntry("l", "/l", false, 0, DateTime.Now, true)));
+                if (type == typeof(SessionFilePane))
+                {
+                    var index = (Dictionary<Border, int>)type.GetField("_remoteIndex", flags)!.GetValue(view)!;
+                    for (var i = 0; i < items.Count; i++)
+                        index[items[i].Row] = i;
+                }
+                var select = type.GetMethod("SelectRemote", flags)!;
+                select.Invoke(view, [file, KeyModifiers.None]);
+                Assert.True(edit.IsEnabled);
+                Assert.True(permissions.IsEnabled);
+                select.Invoke(view, [directory, KeyModifiers.Control]);
+                Assert.False(edit.IsEnabled);
+                Assert.False(permissions.IsEnabled);
+                select.Invoke(view, [directory, KeyModifiers.None]);
+                Assert.False(edit.IsEnabled);
+                Assert.True(permissions.IsEnabled);
+                select.Invoke(view, [link, KeyModifiers.None]);
+                Assert.False(edit.IsEnabled);
+                Assert.False(permissions.IsEnabled);
+                type.GetField("_clientContext", flags)!.SetValue(view, null);
+                type.GetField("_client", flags)!.SetValue(view, null);
+                type.GetMethod(type == typeof(SftpView) ? "UpdateButtons" : "UpdateSelectionUi", flags)!.Invoke(view, null);
+                Assert.False(edit.IsEnabled);
+                Assert.False(permissions.IsEnabled);
+                ((IDisposable)view).Dispose();
+            }
+        });
     }
 
     [ParamikoFact]
@@ -645,6 +889,7 @@ public class SftpProtocolTests
 
     private static void AssertNoRemoteTemp(StubSftp stub)
     {
+        Assert.Empty(Directory.EnumerateFiles(stub.RootPath("."), ".talos-edit-*.part"));
         Assert.Empty(Directory.EnumerateFiles(stub.RootPath("."), ".talos-upload-*.part"));
         Assert.Empty(Directory.EnumerateFiles(stub.RootPath("."), ".talos-resume-*.part"));
     }

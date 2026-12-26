@@ -23,7 +23,7 @@ public static class Loc
     private const string PlaceholderPattern = @"\{\d+\}";
 
     private static readonly object Sync = new();
-    private static bool _loaded;
+    private static volatile bool _loaded;
 
     private static Dictionary<string, string> _forwardExact = new(StringComparer.Ordinal);
     private static Dictionary<string, string> _reverseExact = new(StringComparer.Ordinal);
@@ -210,7 +210,6 @@ public static class Loc
         {
             if (_loaded)
                 return;
-            _loaded = true;
             try
             {
                 var assembly = typeof(Loc).Assembly;
@@ -223,6 +222,10 @@ public static class Loc
             catch (Exception ex)
             {
                 AppLog.Write($"加载界面翻译失败: {ex.Message}");
+            }
+            finally
+            {
+                _loaded = true;
             }
         }
     }
