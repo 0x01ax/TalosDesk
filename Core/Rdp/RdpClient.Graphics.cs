@@ -240,7 +240,9 @@ public sealed partial class RdpClient : IRemoteSession
             maxY = Math.Max(maxY, rect.DestBottom + 1);
         }
 
-        CountDecode(rects, Stopwatch.GetTimestamp() - startedAt);
+        var elapsedTicks = Stopwatch.GetTimestamp() - startedAt;
+        Performance.Record(RenderStage.BitmapDecode, elapsedTicks, data.Length);
+        CountDecode(rects, elapsedTicks);
 
         if (maxX > minX && maxY > minY)
             Emit(minX, minY, maxX - minX, maxY - minY);

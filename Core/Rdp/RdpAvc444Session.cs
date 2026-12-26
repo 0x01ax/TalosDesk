@@ -73,6 +73,9 @@ internal sealed class RdpAvc444Session : IDisposable
     private readonly bool _v2Mode;
     private bool _disposed;
 
+    /// <summary>与所属 RDP 客户端共用账本,解码包含后端等待和 NV12 提取。</summary>
+    internal RenderPerformance? Performance { get; set; }
+
     /// <summary>最近一次失败的原因。</summary>
     public string LastStop { get; private set; } = "";
 
@@ -315,6 +318,7 @@ internal sealed class RdpAvc444Session : IDisposable
             // 【★ 缓冲复用】这三张平面各 2560×1440 = 3.5MB,每帧 new 三个就是
             // 每帧 10.5MB 的垃圾 —— 30fps 下是 315MB/s,GC 会一直 scavenge,
             // 停顿直接体现为「画面一顿一顿」。复用之后零分配。
+            var planesStarted = Performance?.Start() ?? 0;
             EnsurePlanes(width, height);
 
             // 【★ 只转换这一帧真正更新到的区域】服务端大多数帧只给 1~4 个很小的
@@ -359,6 +363,9 @@ internal sealed class RdpAvc444Session : IDisposable
                     RdpAvc444Decoder.ChromaV1ToYuv444(chroma, _u444!, _v444!, width, height);
             }
 
+            Performance?.Finish(RenderStage.AvcPlanes, planesStarted);
+            var colorStarted = Performance?.Start() ?? 0;
+
             // 【★ BGRA 也复用】全屏 BGRA 在 1710×930 约 6.4MB(2560×1440 约 14MB),
             // 每帧 new 一块会直接进大对象堆;整屏刷新 30fps 下几百 MB/s 的垃圾
             // 会触发 Gen2 GC 停顿,鼠标输入和上屏一起卡住。
@@ -383,6 +390,7 @@ internal sealed class RdpAvc444Session : IDisposable
                         region.X, region.Y, region.Width, region.Height, bgraBuf);
                 }
             }
+            Performance?.Finish(RenderStage.AvcColor, colorStarted);
             bgra = bgraBuf;
             LastFrame = bgra;
             _width = destWidth;
@@ -523,16 +531,24 @@ internal sealed class RdpAvc444Session : IDisposable
             session.SetSize((realW + 15) & ~15, (realH + 15) & ~15);
         }
 
-        session.Push(stream);
-
-        if (!session.TryTakeFrame(out nv12) || nv12.Length == 0)
+        var started = Performance?.Start() ?? 0;
+        try
         {
-            LastStop = "解码器暂时没有可用的画面";
-            noOutput = true;
-            return false;
-        }
+            session.Push(stream);
 
-        return true;
+            if (!session.TryTakeFrame(out nv12) || nv12.Length == 0)
+            {
+                LastStop = "解码器暂时没有可用的画面";
+                noOutput = true;
+                return false;
+            }
+
+            return true;
+        }
+        finally
+        {
+            Performance?.Finish(RenderStage.AvcDecode, started, stream.Length);
+        }
     }
     public void Dispose()
     {

@@ -70,6 +70,32 @@ public class RdpH264SessionReuseTests
         }
     }
 
+    [Fact]
+    public void AvcSessionRecordsBackendPlanesAndColorWithoutChangingFrames()
+    {
+        var stream = File.ReadAllBytes(FindStream());
+        byte[] substream = [.. new RdpWriter().UInt32(1).UInt16(0).UInt16(0).UInt16(640).UInt16(360)
+            .Byte(0).Byte(0).ToArray(), .. stream];
+        byte[] wire = [.. new RdpWriter().UInt32(0x40000000u | (uint)substream.Length).ToArray(), .. substream];
+        var performance = new RenderPerformance("AVC测试", enabled: true);
+        using var session = RdpAvc444Session.TryOpen(true, out var note);
+        Assert.NotNull(session);
+        session.Performance = performance;
+        var count = 0;
+        for (var i = 0; i < 4; i++)
+        {
+            if (session.TryDecode(wire, 640, 368, out var frame, out _))
+            {
+                count++;
+                Assert.False(IsFlat(frame), note);
+            }
+        }
+        Assert.True(count >= 2);
+        Assert.Equal(4, performance.Snapshot(RenderStage.AvcDecode).Count);
+        Assert.Equal(count, performance.Snapshot(RenderStage.AvcPlanes).Count);
+        Assert.Equal(count, performance.Snapshot(RenderStage.AvcColor).Count);
+    }
+
     /// <summary>整帧是否只有一个值(全黑/全绿这类空帧)。</summary>
     private static bool IsFlat(byte[] frame)
     {

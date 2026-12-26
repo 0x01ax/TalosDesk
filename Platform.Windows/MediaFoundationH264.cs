@@ -1133,7 +1133,7 @@ internal static class MediaFoundationH264
     /// <summary>
     /// 从输出样本里把像素抠出来,整理成**紧凑的 NV12**。
     ///
-    /// 【★★ 行距(stride)必须逐行处理,不能整块 memcpy】
+    /// 【★★ 带填充的行距(stride)必须逐行处理】
     /// MF 的 NV12 输出,每行的实际字节数是 **stride**,不一定等于画面宽度 ——
     /// 解码器常把每行补齐到 16/32 的倍数。
     ///
@@ -1211,26 +1211,8 @@ internal static class MediaFoundationH264
                         ? buf
                         : new byte[yLen + uvLen];
 
-                    // Y 平面:逐行拷,每行 width 字节。
-                    for (var y = 0; y < height; y++)
-                    {
-                        var src = (long)y * lumaStride;
-                        var dst = (long)y * width;
-                        new ReadOnlySpan<byte>(ptr + src, width)
-                            .CopyTo(new Span<byte>(nv12, (int)dst, width));
-                    }
-
-                    // UV 平面:紧跟 Y 平面之后,同样逐行拷。
-                    // NV12 里 UV 是交错的,一行 width 字节(= width/2 对 U/V)。
-                    var uvSrcBase = ySize;
-                    var uvDstBase = (long)yLen;
-                    for (var y = 0; y < height / 2; y++)
-                    {
-                        var src = uvSrcBase + (long)y * lumaStride;
-                        var dst = uvDstBase + (long)y * width;
-                        new ReadOnlySpan<byte>(ptr + src, width)
-                            .CopyTo(new Span<byte>(nv12, (int)dst, width));
-                    }
+                    CopyNv12Rows(new ReadOnlySpan<byte>(ptr, checked((int)need)), nv12,
+                        width, height, lumaStride);
                 }
                 finally
                 {
@@ -1244,6 +1226,25 @@ internal static class MediaFoundationH264
         {
             _ = Marshal.ReleaseComObject(buffer);
         }
+    }
+
+    /// <summary>整理 NV12 行距,按行去除 padding,保持 Y/UV 平面的紧凑布局。</summary>
+    internal static void CopyNv12Rows(ReadOnlySpan<byte> source, Span<byte> destination,
+        int width, int height, int stride)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+        if (stride < width)
+            throw new ArgumentOutOfRangeException(nameof(stride));
+
+        var rows = checked(height + height / 2);
+        var length = checked(width * rows);
+        // 先验证两端范围,数据不足时不留下半张输出。
+        source = source[..checked(stride * rows)];
+        destination = destination[..length];
+        // 整块复制实测在较大画幅反而更慢,保留逐行复制以免退化。
+        for (var row = 0; row < rows; row++)
+            source.Slice(row * stride, width).CopyTo(destination.Slice(row * width, width));
     }
 
     /// <summary>

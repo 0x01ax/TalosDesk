@@ -21,6 +21,10 @@ namespace TalosDesk.Tests;
 /// </summary>
 public class RdpH264PixelTests
 {
+#if TALOS_WINDOWS
+    private readonly Xunit.Abstractions.ITestOutputHelper _output;
+    public RdpH264PixelTests(Xunit.Abstractions.ITestOutputHelper output) => _output = output;
+#endif
     /// <summary>
     /// 造一段 NV12 数据:Y 是斜坡,U/V 是**平滑渐变**的。
     ///
@@ -188,6 +192,119 @@ public class RdpH264PixelTests
         Assert.Equal(0, surface.Pixels[outside]);
     }
 
+#if TALOS_WINDOWS
+    /// <summary>NV12 复制必须保持平面位置、行距和目标范围。</summary>
+    [Theory]
+    [InlineData(64, 32, 64)]
+    [InlineData(64, 32, 80)]
+    [InlineData(1460, 850, 1460)]
+    [InlineData(1460, 850, 1472)]
+    [InlineData(1280, 800, 1280)]
+    [InlineData(1280, 800, 1312)]
+    public void CopyNv12RowsMatchesPixelsAndPreservesGuards(int width, int height, int stride)
+    {
+        var rows = height + height / 2;
+        var source = new byte[stride * rows + 32];
+        Array.Fill(source, (byte)0xCC);
+        var expected = new byte[width * rows];
+        // 独立按像素生成判据,UV 行值与 Y 行不同,可发现平面起点错位。
+        for (var row = 0; row < rows; row++)
+            for (var column = 0; column < width; column++)
+                expected[row * width + column] = source[16 + row * stride + column]
+                    = (byte)((row * 31 + column * 7) % 251);
+        var destination = new byte[expected.Length + 32];
+        Array.Fill(destination, (byte)0xA5);
+        var sourceBefore = (byte[])source.Clone();
+
+        MediaFoundationH264.CopyNv12Rows(source.AsSpan(16, stride * rows),
+            destination.AsSpan(16, expected.Length), width, height, stride);
+
+        Assert.Equal(expected, destination.AsSpan(16, expected.Length).ToArray());
+        Assert.Equal(sourceBefore, source);
+        Assert.All(destination.Take(16).Concat(destination.TakeLast(16)), b => Assert.Equal(0xA5, b));
+    }
+
+    [Theory]
+    [InlineData(64)]
+    [InlineData(80)]
+    public void CopyNv12RowsRejectsShortBuffersBeforeWriting(int stride)
+    {
+        const int width = 64, height = 32;
+        var source = new byte[stride * height * 3 / 2];
+        var destination = new byte[width * height * 3 / 2];
+        Array.Fill(destination, (byte)0xA5);
+        Assert.Throws<ArgumentOutOfRangeException>(() => MediaFoundationH264.CopyNv12Rows(
+            source.AsSpan(0, source.Length - 1), destination, width, height, stride));
+        Assert.All(destination, b => Assert.Equal(0xA5, b));
+        Assert.Throws<ArgumentOutOfRangeException>(() => MediaFoundationH264.CopyNv12Rows(
+            source, destination.AsSpan(0, destination.Length - 1), width, height, stride));
+        Assert.All(destination, b => Assert.Equal(0xA5, b));
+    }
+
+    [Theory]
+    [InlineData(1280)]
+    [InlineData(1312)]
+    public void CopyNv12RowsReusesDestinationWithoutAllocating(int stride)
+    {
+        const int width = 1280, height = 800;
+        var source = new byte[stride * height * 3 / 2];
+        var destination = new byte[width * height * 3 / 2];
+        for (var i = 0; i < 100; i++)
+            MediaFoundationH264.CopyNv12Rows(source, destination, width, height, stride);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 100; i++)
+            MediaFoundationH264.CopyNv12Rows(source, destination, width, height, stride);
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+    }
+
+    [Theory]
+    [InlineData(1280, 800)]
+    [InlineData(1710, 930)]
+    public void Nv12WholeCopyCandidateBenchmarkAgainstPreviousLoops(int width, int height)
+    {
+        var source = MakeNv12(width, height);
+        var previous = new byte[source.Length];
+        var current = new byte[source.Length];
+        void CopyPrevious()
+        {
+            for (var row = 0; row < height; row++)
+                source.AsSpan(row * width, width).CopyTo(previous.AsSpan(row * width, width));
+            var ySize = width * height;
+            for (var row = 0; row < height / 2; row++)
+                source.AsSpan(ySize + row * width, width)
+                    .CopyTo(previous.AsSpan(ySize + row * width, width));
+        }
+        for (var i = 0; i < 200; i++)
+        {
+            CopyPrevious();
+            source.AsSpan().CopyTo(current);
+        }
+        var oldTimes = new double[7];
+        var newTimes = new double[7];
+        const int iterations = 1000;
+        for (var round = 0; round < oldTimes.Length; round++)
+        {
+            // 交替先后顺序,避免只给后一组热缓存优势;计时只输出,不作易抖动门禁。
+            for (var pass = 0; pass < 2; pass++)
+            {
+                var measureOld = (round + pass) % 2 == 0;
+                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                for (var i = 0; i < iterations; i++)
+                    if (measureOld) CopyPrevious();
+                    else source.AsSpan().CopyTo(current);
+                var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds / iterations;
+                if (measureOld) oldTimes[round] = elapsed;
+                else newTimes[round] = elapsed;
+            }
+        }
+        Array.Sort(oldTimes);
+        Array.Sort(newTimes);
+        _output.WriteLine($"NV12紧密复制 {width}x{height}: 旧循环中位={oldTimes[3]:F4}ms, " +
+            $"整块复制候选中位={newTimes[3]:F4}ms, 7轮×{iterations}次");
+        Assert.Equal(source, previous);
+        Assert.Equal(previous, current);
+    }
+
     /// <summary>
     /// ④ Media Foundation 的属性 GUID 必须是**SDK 里那个**。
     ///
@@ -204,7 +321,6 @@ public class RdpH264PixelTests
     ///   MF_MT_DEFAULT_STRIDE {644b4e48-1e02-4516-b0eb-c01ca9d49ac6}
     ///   MF_MT_FRAME_SIZE     {1652c33d-d6b2-4012-b834-72030849a37d}
     /// </summary>
-#if TALOS_WINDOWS
     [Fact]
     public void MediaFoundationAttributeGuidsMatchWindowsSdk()
     {

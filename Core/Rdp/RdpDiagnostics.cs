@@ -1,4 +1,7 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.Numerics;
+using System.Text;
 
 namespace TalosDesk.Rdp;
 
@@ -7,8 +10,9 @@ namespace TalosDesk.Rdp;
 /// <see cref="RdpClient"/> / <see cref="RdpMcs"/> / <see cref="RdpCapabilities"/> / <see cref="RdpInput"/>,
 /// 谁也不知道到底有几处、哪一处被谁开着。
 ///
-/// 这些开关会改变**发出去的字节**:能力集摆法、通道声明位、FastPath 长度字段口径。
-/// 产品路径必须全部取默认值,<c>RdpDiagnosticsTests</c> 把默认值钉住,改默认值就会红。
+/// 协议探针会改变**发出去的字节**:能力集摆法、通道声明位、FastPath 长度字段口径。
+/// 产品路径必须取默认值,<c>RdpDiagnosticsTests</c> 把默认值钉住,改默认值就会红。
+/// 分层性能统计仅计时并汇总日志,默认开启,不改变协议或刷新参数。
 ///
 /// 有意**没有**搬进来的:
 /// <list type="bullet">
@@ -147,6 +151,13 @@ public static class RdpDiagnostics
     /// </summary>
     public static bool GfxNoAvc { get; } = ParseSwitch(Environment.GetEnvironmentVariable("TALOS_GFX_NO_AVC"));
 
+    /// <summary>
+    /// 默认收集固定桶分层耗时,每 3 秒有活动才汇总一行,不输出逐帧日志。
+    /// TALOS_RENDER_PERF=0 可关闭以做开销 A/B;不改变协议能力和刷新参数。
+    /// </summary>
+    public static bool RenderPerformanceEnabled { get; } =
+        Environment.GetEnvironmentVariable("TALOS_RENDER_PERF") is not { } raw || ParseSwitch(raw);
+
     // ---- 环境变量口径 ----
 
     /// <summary>
@@ -209,4 +220,173 @@ public static class RdpDiagnostics
         (raw == "1" || raw.Equals("true", StringComparison.OrdinalIgnoreCase) ||
             raw.Equals("on", StringComparison.OrdinalIgnoreCase) ||
             raw.Equals("yes", StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>层级允许嵌套,总耗时不能与其内部 codec/Flush 耗时相加。</summary>
+internal enum RenderStage
+{
+    GfxUnwrap, GfxProcess, AvcCommands, ProgressiveCommands, OtherCommands, SurfaceFlush, BitmapDecode,
+    ReceiveLock, BackCopy, PresentLock, BitmapLock, BitmapCopy, BatchOldest, BatchLatest,
+    Avc420, Avc444, Avc444V2, AvcDecode, AvcPlanes, AvcColor,
+}
+
+internal readonly record struct RenderTimingSnapshot(
+    long Count, long TotalTicks, long MaxTicks, long P50Ticks, long P90Ticks, long P99Ticks,
+    long SlowCount, long Bytes);
+
+/// <summary>
+/// 固定内存直方图:热路径只取单调时钟和累加,不创建 Stopwatch/样本对象、不排序或写日志。
+/// 分位数是桶上界估计(每倍区间分 8 桶,通常误差不超过 12.5%);峰值为真实测量值。
+/// 每实例独立,小锁只保护统计账本,不持它执行解码、复制、日志回调或用户代码。
+/// </summary>
+internal sealed class RenderPerformance
+{
+    private const int BucketCount = 256;
+    internal static readonly long ReportIntervalTicks = Stopwatch.Frequency * 3;
+    private static readonly string[] Names =
+    [
+        "GFX拆包", "GFX总处理", "AVC解码转换贴图", "渐进解码贴图", "其它绘图命令", "surface刷新覆盖", "位图解码",
+        "收帧锁等待", "后备复制", "UI锁等待", "位图锁", "位图复制", "批次最早等待", "批次最新等待",
+        "AVC420", "AVC444", "AVC444v2", "AVC后端解码取帧", "AVC平面合成", "AVC颜色转换",
+    ];
+    private static int _nextId;
+    private readonly object _gate = new();
+    private readonly Timing[] _timings;
+    private readonly string _label;
+    private long _windowStart;
+
+    internal RenderPerformance(string label, bool? enabled = null, long? startedAtTicks = null)
+    {
+        Enabled = enabled ?? RdpDiagnostics.RenderPerformanceEnabled;
+        Id = Interlocked.Increment(ref _nextId);
+        _label = label;
+        _windowStart = startedAtTicks ?? Stopwatch.GetTimestamp();
+        _timings = Enabled ? Enumerable.Range(0, Names.Length).Select(_ => new Timing()).ToArray() : [];
+    }
+
+    internal bool Enabled { get; }
+    internal int Id { get; }
+    internal long Start() => Enabled ? Stopwatch.GetTimestamp() : 0;
+
+    internal void Finish(RenderStage stage, long startedAtTicks, long bytes = 0)
+    {
+        if (Enabled)
+            Record(stage, Stopwatch.GetTimestamp() - startedAtTicks, bytes);
+    }
+
+    internal void Record(RenderStage stage, long elapsedTicks, long bytes = 0)
+    {
+        if (!Enabled)
+            return;
+        elapsedTicks = Math.Max(0, elapsedTicks);
+        // 以微秒分桶,极端长样本进末桶,其分位数退回该窗口真实峰值。
+        var us = (uint)Math.Min(uint.MaxValue, Math.Ceiling(elapsedTicks * 1_000_000.0 / Stopwatch.Frequency));
+        var bucket = 0;
+        if (us > 0)
+        {
+            var exponent = BitOperations.Log2(us);
+            var basis = 1UL << exponent;
+            bucket = Math.Min(BucketCount - 1, 1 + exponent * 8 + (int)((us - basis) * 8 / basis));
+        }
+        lock (_gate)
+        {
+            var timing = _timings[(int)stage];
+            timing.Count++;
+            timing.Total += elapsedTicks;
+            timing.Max = Math.Max(timing.Max, elapsedTicks);
+            timing.Slow += elapsedTicks > Stopwatch.Frequency * 0.016 ? 1 : 0;
+            timing.Bytes += Math.Max(0, bytes);
+            timing.Buckets[bucket]++;
+        }
+    }
+
+    internal RenderTimingSnapshot Snapshot(RenderStage stage)
+    {
+        if (!Enabled)
+            return default;
+        lock (_gate)
+            return TakeSnapshot(_timings[(int)stage]);
+    }
+
+    /// <summary>只取走已到期且有活动的窗口,调用方在统计锁外写日志;静止/断开时可排空尾窗口。</summary>
+    internal string? TryReport(long nowTicks, bool force = false)
+    {
+        if (!Enabled)
+            return null;
+        if (!force && nowTicks - Volatile.Read(ref _windowStart) < ReportIntervalTicks)
+            return null;
+        RenderTimingSnapshot[] snapshots;
+        long elapsed;
+        lock (_gate)
+        {
+            elapsed = Math.Max(0, nowTicks - _windowStart);
+            if (!force && elapsed < ReportIntervalTicks)
+                return null;
+            var active = false;
+            foreach (var t in _timings)
+                active |= t.Count > 0;
+            _windowStart = nowTicks;
+            if (!active)
+                return null;
+            snapshots = new RenderTimingSnapshot[_timings.Length];
+            for (var i = 0; i < _timings.Length; i++)
+            {
+                var timing = _timings[i];
+                snapshots[i] = TakeSnapshot(timing);
+                timing.Count = timing.Total = timing.Max = timing.Slow = timing.Bytes = 0;
+                Array.Clear(timing.Buckets);
+            }
+        }
+        // 格式化和日志都不占账本锁;新的样本可以直接进入下一窗口。
+        var text = new StringBuilder();
+        text.Append(CultureInfo.InvariantCulture,
+            $"{_label}#{Id} {elapsed * 1.0 / Stopwatch.Frequency:F1}s 耗时ms(分位数≈桶上界,层级嵌套勿相加,等待至CPU位图提交):");
+        for (var i = 0; i < snapshots.Length; i++)
+        {
+            var s = snapshots[i];
+            if (s.Count == 0)
+                continue;
+            var ms = 1000.0 / Stopwatch.Frequency;
+            text.Append(CultureInfo.InvariantCulture,
+                $" {Names[i]}[n={s.Count} Σ={s.TotalTicks * ms:F1} p50/p90/p99≈{s.P50Ticks * ms:F2}/{s.P90Ticks * ms:F2}/{s.P99Ticks * ms:F2} max={s.MaxTicks * ms:F2} >16={s.SlowCount}");
+            if (i <= (int)RenderStage.OtherCommands || i == (int)RenderStage.BitmapDecode)
+                text.Append(CultureInfo.InvariantCulture, $" 入站B={s.Bytes}");
+            else if (i is (int)RenderStage.BackCopy or (int)RenderStage.BitmapCopy)
+                text.Append(CultureInfo.InvariantCulture, $" 复制B={s.Bytes}");
+            text.Append(']');
+        }
+        return text.ToString();
+    }
+
+    private static RenderTimingSnapshot TakeSnapshot(Timing t) =>
+        new(t.Count, t.Total, t.Max, Quantile(t, 50), Quantile(t, 90), Quantile(t, 99), t.Slow, t.Bytes);
+
+    private static long Quantile(Timing t, int percentile)
+    {
+        if (t.Count == 0)
+            return 0;
+        var target = (t.Count * percentile + 99) / 100;
+        long seen = 0;
+        for (var i = 0; i < t.Buckets.Length; i++)
+        {
+            seen += t.Buckets[i];
+            if (seen < target)
+                continue;
+            if (i == 0)
+                return 0;
+            if (i == BucketCount - 1)
+                return t.Max;
+            var exponent = (i - 1) / 8;
+            var fraction = (i - 1) % 8;
+            var upperUs = ((1L << exponent) * (9 + fraction) + 7) / 8;
+            return Math.Min(t.Max, (long)Math.Ceiling(upperUs * Stopwatch.Frequency / 1_000_000.0));
+        }
+        return t.Max;
+    }
+
+    private sealed class Timing
+    {
+        internal readonly long[] Buckets = new long[BucketCount];
+        internal long Count, Total, Max, Slow, Bytes;
+    }
 }

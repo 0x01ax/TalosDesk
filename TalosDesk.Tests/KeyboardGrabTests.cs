@@ -1,4 +1,9 @@
 using System.Collections.Generic;
+using System.Reflection;
+using Avalonia;
+using Avalonia.Input;
+using Avalonia.Input.Raw;
+using TalosDesk.Rdp;
 using TalosDesk.Remote;
 using Xunit;
 
@@ -238,6 +243,351 @@ public class KeyboardGrabTests
         Assert.True(KeyboardGrab.ProcessKey(state, VkA, 0x1E, false, up: false));
         Assert.True(KeyboardGrab.ProcessKey(state, 0x25, 0x4B, false, up: false));
         Assert.Equal([(true, KsShiftL), (true, 0xFF51)], log);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ImmediateModifiersReachRemoteBeforeAnyMainKey(bool x11)
+    {
+        var (state, log) = NewState();
+        state.DelayModifiers = false;
+        foreach (var (vk, ks) in new[] { (0xA2, KsCtrlL), (0xA4, 0xFFE9), (0xA0, KsShiftL), (VkLWin, KsWinL) })
+        {
+            Assert.True(x11 ? KeyboardGrab.ProcessKeysym(state, ks, false)
+                : KeyboardGrab.ProcessKey(state, vk, 0, false, false));
+            Assert.NotEmpty(log);
+            Assert.Equal((true, ks), log[^1]);
+            Assert.Empty(state.Pending);
+            Assert.True(x11 ? KeyboardGrab.ProcessKeysym(state, ks, true)
+                : KeyboardGrab.ProcessKey(state, vk, 0, false, true));
+            Assert.Equal((false, ks), log[^1]);
+        }
+        Assert.Equal(8, log.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ModifierRepeatDoesNotReenterPendingButPlainRepeatSurvives(bool x11)
+    {
+        var (state, log) = NewState();
+        bool Key(int vk, int ks, bool up) => x11 ? KeyboardGrab.ProcessKeysym(state, ks, up)
+            : KeyboardGrab.ProcessKey(state, vk, 0, false, up);
+        Key(VkLCtrlPhysical, KsCtrlL, false);
+        Key(VkC, 0x63, false);
+        Key(VkLCtrlPhysical, KsCtrlL, false);
+        Assert.Empty(state.Pending);
+        Key(VkC, 0x63, false);
+        Key(VkC, 0x63, true);
+        Key(VkLCtrlPhysical, KsCtrlL, true);
+        Assert.Equal([(true, KsCtrlL), (true, 0x63), (true, 0x63), (false, 0x63), (false, KsCtrlL)], log);
+    }
+
+    [Fact]
+    public void BothShiftSidesSyncWithoutDuplicateDownOrPrematureUp()
+    {
+        var (state, log) = NewState();
+        state.SyncShift = s => KeyboardGrab.SyncShift(s, _ => false);
+        KeyboardGrab.ProcessKey(state, 0xA0, 0x2A, false, false);
+        KeyboardGrab.ProcessKey(state, 0xA1, 0x36, false, false);
+        KeyboardGrab.ProcessKey(state, 0x25, 0x4B, true, false);
+        KeyboardGrab.ProcessKey(state, 0xA0, 0x2A, false, true);
+        Assert.True(state.IsForwarded(0xFFE2));
+        KeyboardGrab.ProcessKey(state, 0x25, 0x4B, true, true);
+        KeyboardGrab.ProcessKey(state, 0xA1, 0x36, false, true);
+        Assert.Equal([(true, KsShiftL), (true, 0xFFE2), (true, 0xFF51),
+            (false, KsShiftL), (false, 0xFF51), (false, 0xFFE2)], log);
+    }
+
+    [Fact]
+    public void UsedLocalShiftIsHeldUntilItsOwnUp()
+    {
+        var (state, log) = NewState();
+        state.UsedLocal.Add(0xFFE2);
+        KeyboardGrab.SyncShift(state, _ => false);
+        KeyboardGrab.SyncShift(state, _ => false);
+        KeyboardGrab.ProcessKey(state, 0xA1, 0x36, false, true);
+        Assert.Equal([(true, 0xFFE2), (false, 0xFFE2)], log);
+        Assert.Empty(state.UsedLocal);
+    }
+
+    [Fact]
+    public void NumPadEnterKeepsPhysicalIdentityAndSkipsBakedShiftSync()
+    {
+        Assert.Equal(0xFF0D, KeyboardGrab.KeysymFromHook(0x0D, 0x1C, false));
+        Assert.Equal(0xFF8D, KeyboardGrab.KeysymFromHook(0x0D, 0x1C, true));
+        Assert.Equal(0xFF8D, KeyMap.ToKeysym(new KeyEventArgs { Key = Key.Enter, PhysicalKey = PhysicalKey.NumPadEnter }));
+        Assert.True(RdpKeymap.TryMap(0xFF8D, out var scan, out var extended));
+        Assert.Equal((ushort)0x1C, scan);
+        Assert.True(extended);
+        var (state, log) = NewState();
+        state.UsedLocal.Add(KsShiftL);
+        state.SyncShift = _ => throw new InvalidOperationException("提交键不得补入烘进残留 Shift");
+        KeyboardGrab.ProcessKey(state, 0x0D, 0x1C, true, false);
+        KeyboardGrab.ProcessKey(state, 0x0D, 0x1C, true, true);
+        Assert.Equal([(true, 0xFF8D), (false, 0xFF8D)], log);
+    }
+
+    [Fact]
+    public void FrameworkFallbackUsesPendingModifiersEvenWithFreshHookHeartbeat()
+    {
+        WithPane((pane, session, state) =>
+        {
+            state.DelayModifiers = true;
+            state.Pending.Add(KsCtrlL);
+            Invoke(pane, "OnKeyDown", null!, new KeyEventArgs { Key = Key.C });
+            Invoke(pane, "OnKeyDown", null!, new KeyEventArgs { Key = Key.C });
+            Invoke(pane, "OnKeyUp", null!, new KeyEventArgs { Key = Key.C });
+            Invoke(pane, "OnKeyUp", null!, new KeyEventArgs { Key = Key.LeftCtrl });
+            Assert.Equal(["D:FFE3", "D:63", "D:63", "U:63", "U:FFE3"], session.Log);
+        });
+    }
+
+    [Theory]
+    [InlineData(KsCtrlL)]
+    [InlineData(0xFFE9)]
+    [InlineData(KsShiftL)]
+    public void PointerPressFlushesPendingModifiersBeforeSendingMouse(int modifier)
+    {
+        WithPane((pane, session, state) =>
+        {
+            state.Pending.Add(modifier);
+            Invoke(pane, "Press", 1, new Point(1, 1));
+            Invoke(pane, "Release", 1, new Point(1, 1));
+            Assert.Equal([$"D:{modifier:X}", "P:1", "P:0"], session.Log);
+            Assert.Empty(state.Pending);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReleaseClearsAllLocalInputEvenWithoutSessionOrAfterSendFailure(bool hasSession)
+    {
+        WithPane((pane, session, _) =>
+        {
+            var keys = (HashSet<int>)PaneField("_downKeys").GetValue(pane)!;
+            keys.UnionWith([KsCtrlL, 0x61]);
+            var baked = (Dictionary<int, int>)PaneField("_bakedDown").GetValue(pane)!;
+            baked.Add(VkA, 0x41);
+            PaneField("_buttons").SetValue(pane, 1);
+            if (hasSession)
+                session.ThrowOnKey = true;
+            else
+                PaneField("_session").SetValue(pane, null);
+            pane.ReleaseAllInput();
+            Assert.Empty(keys);
+            Assert.Empty(baked);
+            Assert.Equal(0, PaneField("_buttons").GetValue(pane));
+            if (hasSession)
+                Assert.Equal(["U:FFE3", "U:61", "P:0"], session.Log);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ClosedAndDisposedPaneReleaseBeforeDisposingAndIgnoreOldKeyUp(bool disconnect)
+    {
+        WithPane((pane, session, state) =>
+        {
+            pane.ForwardKey(true, KsCtrlL);
+            state.Pending.Add(0xFFE9);
+            if (disconnect)
+                Invoke(pane, "OnSessionClosed", session, 0);
+            else
+                pane.Dispose();
+            Assert.Equal(["D:FFE3", "U:FFE3", "Dispose"], session.Log);
+            Assert.Empty(state.Pending);
+            var next = new InputSession();
+            PaneField("_session").SetValue(pane, next);
+            pane.ForwardKey(false, KsCtrlL);
+            Assert.Empty(next.Log);
+        });
+    }
+
+    [Fact]
+    public void UnicodeFallbackDoesNotDependOnHookAndPlainTextIsNotDuplicated()
+    {
+        WithPane((pane, session, _) =>
+        {
+            Invoke(pane, "OnKeyDown", null!, new KeyEventArgs { Key = Key.A });
+            Invoke(pane, "OnTextInput", null!, new TextInputEventArgs { Text = "a" });
+            Invoke(pane, "OnKeyUp", null!, new KeyEventArgs { Key = Key.A });
+            GrabField("_target").SetValue(null, null);
+            Invoke(pane, "OnKeyDown", null!, new KeyEventArgs { Key = Key.None });
+            Invoke(pane, "OnTextInput", null!, new TextInputEventArgs { Text = "中é" });
+            Assert.Equal(["D:61", "U:61", "T:中é"], session.Log);
+        });
+    }
+
+    [Fact]
+    public void FrameworkKeyUpKeepsPreviouslyBakedIdentity()
+    {
+        WithPane((pane, session, state) =>
+        {
+            state.TryBake = (s, vk, _, _, up) =>
+            {
+                if (vk != VkA)
+                    return false;
+                s.Send(!up, 0x41);
+                return true;
+            };
+            KeyboardGrab.ProcessKey(state, VkA, 0x1E, false, false);
+            Invoke(pane, "OnKeyUp", null!, new KeyEventArgs { Key = Key.A });
+            Assert.Equal(["D:41", "U:41"], session.Log);
+        });
+    }
+
+    [Fact]
+    public void ReconnectReleasesOldInputBeforeOpeningReplacement()
+    {
+        WithPane((pane, session, state) =>
+        {
+            pane.ForwardKey(true, KsCtrlL);
+            state.Pending.Add(KsShiftL);
+            pane.Reconnect(); // _open 是纯抛错委托,不会建立连接。
+            Assert.Equal(["D:FFE3", "U:FFE3", "Dispose"], session.Log);
+            Assert.Empty(state.Pending);
+            Assert.False(KeyboardGrab.IsAttached(pane));
+        });
+    }
+
+    [Fact]
+    public void TopLevelDeactivationClearsInputEvenWhenLogicalFocusRemains()
+    {
+        WithPane((pane, session, state) =>
+        {
+            pane.ForwardKey(true, 0x61);
+            state.Pending.Add(KsCtrlL);
+            state.UsedLocal.Add(KsShiftL);
+            Assert.True((KeyboardGrab.HeldModifiers & KeyModifiers.Shift) != 0);
+            typeof(KeyboardGrab).GetMethod("OnWindowDeactivated", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, [null, EventArgs.Empty]);
+            Assert.Equal(["D:61", "U:61"], session.Log);
+            Assert.Empty(state.Pending);
+            Assert.Empty(state.UsedLocal);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WheelFlushesCtrlAndKeepsManagedShiftHorizontalGesture(bool shift)
+    {
+        WithPane((pane, session, state) =>
+        {
+            var mod = shift ? KsShiftL : KsCtrlL;
+            state.Pending.Add(mod);
+            var pointer = new Avalonia.Input.Pointer(1, PointerType.Mouse, true);
+            var args = new PointerWheelEventArgs(pane, pointer, pane, new Point(1, 1), 0,
+                new PointerPointProperties(), KeyModifiers.None, new Vector(0, 1));
+            Invoke(pane, "OnPointerWheelChanged", null!, args);
+            Assert.Equal([$"D:{mod:X}", shift ? "H:120" : "W:120"], session.Log);
+        });
+    }
+
+    [Fact]
+    public void LocalShiftRightMenuAndMiddlePanNeverSendRemoteMouse()
+    {
+        WithPane((pane, session, state) =>
+        {
+            state.Pending.Add(KsShiftL);
+            var pointer = new Avalonia.Input.Pointer(1, PointerType.Mouse, true);
+            var right = new PointerPressedEventArgs(pane, pointer, pane, new Point(1, 1), 0,
+                new PointerPointProperties(RawInputModifiers.RightMouseButton, PointerUpdateKind.RightButtonPressed),
+                KeyModifiers.None, 1);
+            Invoke(pane, "OnPointerPressed", null!, right);
+            var middle = new PointerPressedEventArgs(pane, pointer, pane, new Point(1, 1), 0,
+                new PointerPointProperties(RawInputModifiers.MiddleMouseButton, PointerUpdateKind.MiddleButtonPressed),
+                KeyModifiers.None, 1);
+            Invoke(pane, "OnPointerPressed", null!, middle);
+            Assert.Empty(session.Log);
+        });
+    }
+
+    private static FieldInfo PaneField(string name) => typeof(RemotePane).GetField(name,
+        BindingFlags.Instance | BindingFlags.NonPublic)!;
+    private static FieldInfo GrabField(string name) => typeof(KeyboardGrab).GetField(name,
+        BindingFlags.Static | BindingFlags.NonPublic)!;
+    private static void Invoke(RemotePane pane, string name, params object[] args) => typeof(RemotePane)
+        .GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)!.Invoke(pane, args);
+
+    private static void WithPane(Action<RemotePane, InputSession, GrabState> action) => AvaloniaUi.Run(() =>
+    {
+        using var pane = new RemotePane("输入回归", "", (_, _) => throw new InvalidOperationException("禁止建立网络连接"));
+        var session = new InputSession();
+        PaneField("_session").SetValue(pane, session);
+        PaneField("_started").SetValue(pane, true);
+        PaneField("_width").SetValue(pane, 4);
+        PaneField("_height").SetValue(pane, 4);
+        PaneField("_appliedScaleX").SetValue(pane, 1d);
+        PaneField("_appliedScaleY").SetValue(pane, 1d);
+        var state = (GrabState)GrabField("_state").GetValue(null)!;
+        var oldTarget = GrabField("_target").GetValue(null);
+        var oldTick = GrabField("_lastHookTick").GetValue(null);
+        var oldSend = state.Send;
+        var oldForwarded = state.IsForwarded;
+        var oldSync = state.SyncShift;
+        var oldBake = state.TryBake;
+        var oldDelay = state.DelayModifiers;
+        var oldPending = state.Pending.ToArray();
+        var oldLocal = state.UsedLocal.ToArray();
+        try
+        {
+            state.Pending.Clear();
+            state.UsedLocal.Clear();
+            state.Send = pane.ForwardKey;
+            state.IsForwarded = pane.IsKeyForwarded;
+            state.SyncShift = _ => { };
+            state.TryBake = (_, _, _, _, _) => false;
+            state.DelayModifiers = false;
+            GrabField("_target").SetValue(null, pane);
+            // 不安装真实 OS 钩子,只制造近期心跳验证兜底事件不能依此丢弃。
+            GrabField("_lastHookTick").SetValue(null, System.Diagnostics.Stopwatch.GetTimestamp());
+            action(pane, session, state);
+        }
+        finally
+        {
+            pane.ReleaseAllInput();
+            GrabField("_target").SetValue(null, oldTarget);
+            GrabField("_lastHookTick").SetValue(null, oldTick);
+            state.Send = oldSend;
+            state.IsForwarded = oldForwarded;
+            state.SyncShift = oldSync;
+            state.TryBake = oldBake;
+            state.DelayModifiers = oldDelay;
+            state.Pending.Clear();
+            state.Pending.AddRange(oldPending);
+            state.UsedLocal.Clear();
+            state.UsedLocal.UnionWith(oldLocal);
+        }
+    });
+
+    private sealed class InputSession : IRemoteSession
+    {
+        public List<string> Log { get; } = [];
+        public bool ThrowOnKey { get; set; }
+        public event Action<RemoteFrame>? Frame { add { } remove { } }
+        public event Action<string>? Status { add { } remove { } }
+        public event Action<int>? Closed { add { } remove { } }
+        public bool IsAlive => true;
+        public int Width => 4;
+        public int Height => 4;
+        public void Dispose() => Log.Add("Dispose");
+        public void RequestFullUpdate() { }
+        public void Resize(int width, int height) { }
+        public void SendKey(bool down, int keysym)
+        {
+            Log.Add($"{(down ? 'D' : 'U')}:{keysym:X}");
+            if (ThrowOnKey)
+                throw new InvalidOperationException("模拟会话发送失败");
+        }
+        public void SendPointer(int x, int y, int buttons) => Log.Add($"P:{buttons}");
+        public void SendWheel(int x, int y, int buttons, int delta) => Log.Add($"W:{delta}");
+        public void SendHWheel(int x, int y, int buttons, int delta) => Log.Add($"H:{delta}");
+        public void SendText(string text) => Log.Add($"T:{text}");
     }
 
     [Fact]

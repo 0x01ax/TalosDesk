@@ -124,6 +124,11 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private bool _drainScheduled;
     private long _lastPresentTicks;
 
+    // 仅 RDP 接入,共用协议层账本。时间终点是 CPU 位图提交,不是 GPU/屏幕呈现。
+    private RenderPerformance? _renderPerformance;
+    private long _batchOldestTicks;
+    private long _batchLatestTicks;
+
     private bool _started;
     private bool _closed;
     private bool _disposed;
@@ -165,6 +170,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
     /// <summary>本端自维护的 CapsLock 状态(VNC 专用)。</summary>
     private bool _vncCaps;
+    private bool _vncCapsDown;
 
     private int _buttons;
     private (int X, int Y)? _localPointer;
@@ -314,7 +320,12 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         // 上屏节流用的计时器。空闲时它是停的,只有真有脏区才走。
         _presentTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = FrameInterval };
-        _presentTimer.Tick += (_, _) => Present();
+        _presentTimer.Tick += (_, _) =>
+        {
+            // 每次排程只上屏一次,包括无脏区和异常分支;新帧到达后再按剩余间隔排程。
+            _presentTimer.Stop();
+            Present();
+        };
 
         // 首屏的守望者:周期性地问一句「画面静止了吗」。
         // 服务端铺完纯色块就停手的话,就没有「下一帧」来触发检查了。
@@ -474,6 +485,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }
 
         _session = session;
+        _renderPerformance = (session as RdpClient)?.Performance;
 
         // 旧会话迟到的帧/断开回调不能动到新会话:每个回调都认准自己属于哪一次会话。
         _session.Frame += frame => OnFrame(session, frame);
@@ -547,6 +559,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         // 趁会话还没清掉,把服务端 Set Error Info 给的原因记下来(遮罩文案、自动重连判断都要用)。
         var closeError = session.CloseErrorInfo;
         CloseErrorInfo = closeError;
+        KeyboardGrab.Detach(this);
+        ReleaseAllInput();
 
         try
         {
@@ -557,6 +571,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             // 旧会话关不掉没什么可做的,反正已经断了。
         }
 
+        CloseRenderPerformance(session);
         _session = null;
         _closed = true;
 
@@ -692,6 +707,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         // 会话还在(例如连着的时候按了重连快捷键):先把旧会话按规程断干净,
         // 不能直接建第二条 —— 同账户两条连接会互相顶,旧连接还一直占着。
         var previous = _session;
+        KeyboardGrab.Detach(this);
+        ReleaseAllInput();
         _session = null;
         if (previous is not null)
         {
@@ -704,6 +721,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 // 旧会话关不掉不影响新连接。
             }
         }
+
+        CloseRenderPerformance(previous);
 
         // 正在重连的时候别让人连点。
         if (_reconnectButton is not null)
@@ -818,15 +837,46 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
     // ---- 画面 ----
 
+    private void CloseRenderPerformance(IRemoteSession? session)
+    {
+        (session as RdpClient)?.ReportPerformance(force: true);
+        _renderPerformance = null;
+        lock (_gate)
+            _batchOldestTicks = _batchLatestTicks = 0;
+    }
+
     private void OnFrame(IRemoteSession source, RemoteFrame frame)
     {
         if (_disposed || _closed || !ReferenceEquals(_session, source))
             return;
 
+        var performance = _renderPerformance;
+        var receivedAt = performance?.Start() ?? 0;
+        long waitTicks = 0, copyTicks = 0, copiedBytes = 0;
+        try
+        {
+            OnFrameCore(source, frame, performance, receivedAt, out waitTicks, out copyTicks, out copiedBytes);
+        }
+        finally
+        {
+            // 账本不占画面锁;即使首屏闸门提前返回,复制样本也不丢。
+            performance?.Record(RenderStage.ReceiveLock, waitTicks);
+            performance?.Record(RenderStage.BackCopy, copyTicks, copiedBytes);
+        }
+    }
+
+    private void OnFrameCore(IRemoteSession source, RemoteFrame frame, RenderPerformance? performance,
+        long receivedAt, out long waitTicks, out long copyTicks, out long copiedBytes)
+    {
+        waitTicks = copyTicks = copiedBytes = 0;
         bool needPresent;
 
         lock (_gate)
         {
+            if (_disposed || _closed || !ReferenceEquals(_session, source))
+                return;
+            if (performance is { Enabled: true })
+                waitTicks = Stopwatch.GetTimestamp() - receivedAt;
             // 尺寸变了(或首帧):重建后备缓冲并整屏标脏,保证重画一遍。
             var rebuilt = _back is null || _backW != frame.ScreenWidth || _backH != frame.ScreenHeight;
             if (rebuilt)
@@ -841,8 +891,23 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             // 【刚重建的缓冲是全零的】改分辨率之后服务端常年只补变化的那几个矩形,
             // 只按脏矩形贴的话,剩下的区域就停在「零」上,而脏盒已经整屏标了、照样上屏 ——
             // 屏幕上就是一片片 64 对齐的黑块。帧里带着整幅缓冲时直接整屏抄一遍最省事。
-            if (!(rebuilt && BlitWhole(frame)))
-                Blit(frame);
+            var copyStarted = performance?.Start() ?? 0;
+            if (rebuilt && BlitWhole(frame))
+                copiedBytes = (long)_backW * _backH * 4;
+            else
+                copiedBytes = Blit(frame);
+            if (performance is { Enabled: true })
+            {
+                copyTicks = Stopwatch.GetTimestamp() - copyStarted;
+                if (rebuilt)
+                    _batchOldestTicks = _batchLatestTicks = 0;
+                if (copiedBytes > 0)
+                {
+                    if (_batchOldestTicks == 0)
+                        _batchOldestTicks = receivedAt;
+                    _batchLatestTicks = receivedAt;
+                }
+            }
 
             // 首屏覆盖图只服务于首屏闸门:放行之后就不必再每帧维护 405 个格子+计时,
             // 也不需要每帧取 Stopwatch —— 那都是白做在上屏热路径上的开销。
@@ -1058,15 +1123,55 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }
     }
 
+    private struct PresentTiming
+    {
+        internal bool Locked, Copied;
+        internal long Wait, BitmapWait, Copy, Bytes, Oldest, Latest;
+    }
+
     private void PresentCore()
+    {
+        var performance = _renderPerformance;
+        var timing = new PresentTiming();
+        try
+        {
+            PresentMeasured(performance, ref timing);
+        }
+        finally
+        {
+            if (performance is { Enabled: true })
+            {
+                if (timing.Locked)
+                    performance.Record(RenderStage.PresentLock, timing.Wait);
+                if (timing.Copied)
+                {
+                    performance.Record(RenderStage.BitmapLock, timing.BitmapWait);
+                    performance.Record(RenderStage.BitmapCopy, timing.Copy, timing.Bytes);
+                    if (timing.Oldest > 0)
+                    {
+                        performance.Record(RenderStage.BatchOldest, timing.Oldest);
+                        performance.Record(RenderStage.BatchLatest, timing.Latest);
+                    }
+                }
+            }
+        }
+    }
+
+    private void PresentMeasured(RenderPerformance? performance, ref PresentTiming timing)
     {
         if (_disposed || _closed)
             return;
 
         var rebuilt = false;
         var presented = false;
+        var waitStarted = performance?.Start() ?? 0;
         lock (_gate)
         {
+            if (performance is { Enabled: true })
+            {
+                timing.Wait = Stopwatch.GetTimestamp() - waitStarted;
+                timing.Locked = true;
+            }
             try
             {
                 if (_back is not { } back)
@@ -1097,14 +1202,33 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 if (_dirty.Count == 0)
                     return;
 
+                var bitmapStarted = performance?.Start() ?? 0;
+                long copyStarted = 0;
                 using (var fb = _bitmap!.Lock())
                 {
+                    if (performance is { Enabled: true })
+                    {
+                        copyStarted = Stopwatch.GetTimestamp();
+                        timing.BitmapWait = copyStarted - bitmapStarted;
+                    }
                     foreach (var (l, t, r, b) in _dirty)
-                        CopyRect(back, bw, bh, l, t, r, b, fb);
+                        timing.Bytes += CopyRect(back, bw, bh, l, t, r, b, fb);
                 }
 
                 _dirty.Clear();
                 _lastPresentTicks = Stopwatch.GetTimestamp();
+                if (performance is { Enabled: true })
+                {
+                    // 包含位图解锁提交,不包含 InvalidateVisual 后的 GPU/屏幕延迟。
+                    timing.Copy = _lastPresentTicks - copyStarted;
+                    timing.Copied = true;
+                    if (_batchOldestTicks > 0)
+                    {
+                        timing.Oldest = _lastPresentTicks - _batchOldestTicks;
+                        timing.Latest = _lastPresentTicks - _batchLatestTicks;
+                    }
+                }
+                _batchOldestTicks = _batchLatestTicks = 0;
                 Presents++;
                 presented = true;
             }
@@ -1139,7 +1263,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     }
 
     /// <summary>把后备缓冲的一块矩形拷进位图。</summary>
-    private static void CopyRect(byte[] back, int bw, int bh,
+    private static long CopyRect(byte[] back, int bw, int bh,
         int left, int top, int right, int bottom, ILockedFramebuffer fb)
     {
         var x0 = Math.Max(0, left);
@@ -1147,7 +1271,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         var x1 = Math.Min(bw - 1, right);
         var y1 = Math.Min(bh - 1, bottom);
         if (x1 < x0 || y1 < y0)
-            return;
+            return 0;
 
         var rowBytes = (x1 - x0 + 1) * 4;
 
@@ -1157,32 +1281,34 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         {
             var rows = y1 - y0 + 1;
             Marshal.Copy(back, y0 * bw * 4, fb.Address + (y0 * fb.RowBytes), rows * bw * 4);
-            return;
+            return (long)rows * bw * 4;
         }
 
         for (var y = y0; y <= y1; y++)
             Marshal.Copy(back, (y * bw + x0) * 4, fb.Address + (y * fb.RowBytes) + (x0 * 4), rowBytes);
+        return (long)(y1 - y0 + 1) * rowBytes;
     }
 
     /// <summary>把一帧并进后备缓冲,撑大脏包围盒。只在 _gate 内调用。</summary>
-    private void Blit(RemoteFrame frame)
+    private long Blit(RemoteFrame frame)
     {
         if (_back is not { } back)
-            return;
+            return 0;
 
         // 像素可能来自会话的整幅帧缓冲(RDP 直接递引用,零拷贝),也可能是脏块本身(VNC)。
         // 两者只差行跨距和首像素下标,取值口径收在 RemoteFrame 里。
         var source = frame.PixelSource;
         if (source.Length == 0)
-            return;
+            return 0;
 
         var x0 = Math.Max(0, frame.X);
         var y0 = Math.Max(0, frame.Y);
         var x1 = Math.Min(_backW, frame.X + frame.Width);
         var y1 = Math.Min(_backH, frame.Y + frame.Height);
         if (x1 <= x0 || y1 <= y0)
-            return;
+            return 0;
 
+        long copiedBytes = 0;
         var rowBytes = (x1 - x0) * 4;
         var srcStride = frame.PixelStride;
         var srcBase = frame.PixelOffset;
@@ -1194,7 +1320,10 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             var srcStart = srcBase + ((y0 - frame.Y) * srcStride);
             var len = (y1 - y0) * rowBytes;
             if (srcStart >= 0 && srcStart + len <= source.Length)
+            {
                 Buffer.BlockCopy(source, srcStart, back, y0 * _backW * 4, len);
+                copiedBytes = len;
+            }
             else
             {
                 // 边界外就不整块拷了,退回逐行(逐行有截断保护)。
@@ -1204,11 +1333,12 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                     if (srcRow < 0 || srcRow + rowBytes > source.Length)
                         break;
                     Buffer.BlockCopy(source, srcRow, back, y * _backW * 4, rowBytes);
+                    copiedBytes += rowBytes;
                 }
             }
 
             AddDirty(x0, y0, x1 - 1, y1 - 1);
-            return;
+            return copiedBytes;
         }
 
         for (var y = y0; y < y1; y++)
@@ -1218,9 +1348,11 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 break; // 帧数据被截断:画到这儿为止,别越界。
 
             Buffer.BlockCopy(source, srcRow, back, (y * _backW + x0) * 4, rowBytes);
+            copiedBytes += rowBytes;
         }
 
         AddDirty(x0, y0, x1 - 1, y1 - 1);
+        return copiedBytes;
     }
 
     /// <summary>
@@ -1392,77 +1524,65 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
     // ---- 输入 ----
 
+    private bool _textFromForwardedKey;
+
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
-        var keysym = KeyMap.ToKeysym(e.Key);
-        if (keysym == 0)
+        var keysym = KeyMap.ToKeysym(e);
+        _textFromForwardedKey = false;
+        if (keysym == 0 || !IsAlive)
             return;
 
-        // 钩子接管时击键只走钩子一条路:这里再转发一遍会给远端发双份。
-        if (KeyboardGrab.IsAttached(this))
+        // Windows 钩子返回 1 后不会生成框架事件。事件确实到这里就必须兜底,
+        // 最近一次心跳不能证明当前这一个键已经处理。X11 抓取路径保留去重闸门。
+        if (OperatingSystem.IsLinux() && KeyboardGrab.IsAttached(this)
+            && KeyboardGrab.HookAlive && KeyboardGrab.InScope())
         {
-            // 钩子活着且闸门成立:这一键已被钩子吞掉/处理,框架不碰。
-            // 闸门不成立(鼠标在窗外)时钩子只放行,键落到这里就得自己转发。
-            if (KeyboardGrab.HookAlive && KeyboardGrab.InScope())
-            {
-                e.Handled = true;
-                return;
-            }
-
-            // 钩子被 Windows 按超时静默摘了(句柄还在、回调不来):不能继续只吞不转发。
-            // 顺手重装钩子,这一键走框架兜底。
-            KeyboardGrab.ReviveIfDead();
-
-            // 钩子死前状态机可能正挂着修饰键没抬起,兜底不经过状态机,
-            // 先清掉远端的幽灵按住态(物理真按着的不放,组合键还得靠它)。
-            ReleaseHeldModifiers();
+            _textFromForwardedKey = true;
+            e.Handled = true;
+            return;
         }
 
-        _session?.SendKey(true, keysym);
-        _downKeys.Add(keysym);
+        if (KeyboardGrab.IsAttached(this))
+            KeyboardGrab.ReviveIfDead();
+        if (!KeyboardGrab.ForwardFrameworkKey(this, keysym, up: false))
+            ForwardKey(true, keysym);
+        _textFromForwardedKey = true;
         e.Handled = true;
     }
 
     private void OnKeyUp(object? sender, KeyEventArgs e)
     {
-        var keysym = KeyMap.ToKeysym(e.Key);
-        if (keysym == 0)
+        var keysym = KeyMap.ToKeysym(e);
+        if (keysym == 0 || !IsAlive)
             return;
-
-        if (KeyboardGrab.IsAttached(this))
+        if (OperatingSystem.IsLinux() && KeyboardGrab.IsAttached(this)
+            && KeyboardGrab.HookAlive && KeyboardGrab.InScope())
         {
-            if (KeyboardGrab.HookAlive && KeyboardGrab.InScope())
-            {
-                e.Handled = true;
-                return;
-            }
-
-            KeyboardGrab.ReviveIfDead();
-            ReleaseHeldModifiers();
+            e.Handled = true;
+            return;
         }
 
-        _session?.SendKey(false, keysym);
-        _downKeys.Remove(keysym);
+        if (KeyboardGrab.IsAttached(this))
+            KeyboardGrab.ReviveIfDead();
+        if (!KeyboardGrab.ForwardFrameworkKey(this, keysym, up: true))
+            ForwardKey(false, keysym);
         e.Handled = true;
     }
 
-    /// <summary>
-    /// 注入通道的文本上屏:远控软件(KEYEVENTF_UNICODE)、屏幕键盘、语音输入送来的
-    /// 字符在低层钩子里是 VK_PACKET,换不出键位 keysym;这里把整串字符交给远端。
-    ///
-    /// 【只补钩子放行的那一份】闸门成立时钩子把这一键放行 = 它没转发过,文本这条路
-    /// 必须补上;钩子死了或闸门不成立时击键已按 keysym 发过,这里再发就是双份。
-    /// </summary>
+    /// <summary>Unicode 注入/IME 文本不依赖钩子心跳;已走键位的文本不重复发送。</summary>
     private void OnTextInput(object? sender, TextInputEventArgs e)
     {
+        var alreadyForwarded = _textFromForwardedKey;
+        _textFromForwardedKey = false;
         if (_session is null || !IsAlive || string.IsNullOrEmpty(e.Text))
             return;
-        if (!KeyboardGrab.IsAttached(this) || !KeyboardGrab.HookAlive || !KeyboardGrab.InScope())
-            return;
-
-        _session.SendText(e.Text);
+        if (!alreadyForwarded)
+            _session.SendText(e.Text);
         e.Handled = true;
     }
+
+    internal bool DelayKeyboardModifiers => _session is VncClient;
 
     /// <summary>这个键当前在远端是按下状态吗(键盘托管的状态机查它决定要不要补发抬起)。</summary>
     internal bool IsKeyForwarded(int keysym) => _downKeys.Contains(keysym);
@@ -1483,8 +1603,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         if (vk == 0x14) // CapsLock
         {
-            if (!up)
+            if (!up && !_vncCapsDown)
                 _vncCaps = !_vncCaps;
+            _vncCapsDown = !up;
             return true;
         }
 
@@ -1493,7 +1614,12 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             if (!_bakedDown.Remove(vk, out var baked))
                 return false;
             ForwardKey(false, baked);
-            SyncShiftWithPhysical(s);
+            return true; // 字符抬起不补 Shift,只在下一次方向键或鼠标组合时同步。
+        }
+
+        if (_bakedDown.TryGetValue(vk, out var repeated))
+        {
+            ForwardKey(true, repeated); // 长按期间修饰键变化不能改变待抬起的字符身份。
             return true;
         }
 
@@ -1515,10 +1641,10 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         // 大小写已在字符里:远端 Shift 放掉、Pending 里的 Shift 取消,
         // 不让远端 IME 吞到单独一个 Shift 事件(吞一个就翻一次中英文)。
-        DropServerShift();
         foreach (var mod in new[] { 0xFFE1, 0xFFE2 })
-            if (s.Pending.Remove(mod))
+            if (s.Pending.Remove(mod) || s.IsForwarded(mod))
                 s.UsedLocal.Add(mod);
+        DropServerShift();
 
         _bakedDown[vk] = ch;
         ForwardKey(true, ch);
@@ -1529,12 +1655,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// Shift+方向键/Shift+点击的选择还得靠远端 Shift 按着。</summary>
     internal void SyncShiftWithPhysical(GrabState s)
     {
-        var held = ShiftSideHeld(s);
-        if (held != 0 && !_downKeys.Contains(held))
-            ForwardKey(true, held);
-        foreach (var mod in new[] { 0xFFE1, 0xFFE2 })
-            if (mod != held && _downKeys.Contains(mod))
-                ForwardKey(false, mod);
+        if (_session is VncClient)
+            KeyboardGrab.SyncShift(s, mod => Held(mod == 0xFFE1 ? 0xA0 : 0xA1));
     }
 
     /// <summary>
@@ -1544,9 +1666,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// </summary>
     private static int ShiftSideHeld(GrabState s)
     {
-        if (s.Pending.Contains(0xFFE1) || s.IsForwarded(0xFFE1))
+        if (s.Pending.Contains(0xFFE1) || s.UsedLocal.Contains(0xFFE1) || s.IsForwarded(0xFFE1))
             return 0xFFE1;
-        if (s.Pending.Contains(0xFFE2) || s.IsForwarded(0xFFE2))
+        if (s.Pending.Contains(0xFFE2) || s.UsedLocal.Contains(0xFFE2) || s.IsForwarded(0xFFE2))
             return 0xFFE2;
         if (Held(0xA0))
             return 0xFFE1;
@@ -1568,23 +1690,6 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 ForwardKey(false, mod);
     }
 
-    /// <summary>钩子失效兜底时清「幽灵修饰键」:远端记着按下、物理却已松开的。
-    /// 物理真按着的不放 —— 兜底模式下修饰键也走框架逐个转发,Ctrl+C 这类组合还得靠它按着。</summary>
-    private void ReleaseHeldModifiers()
-    {
-        foreach (var (mod, vk1, vk2) in new[]
-        {
-            (0xFFE1, 0xA0, 0xA1), (0xFFE2, 0xA0, 0xA1),
-            (0xFFE3, 0xA2, 0xA3), (0xFFE4, 0xA2, 0xA3),
-            (0xFFE9, 0xA4, 0xA5), (0xFFEA, 0xA4, 0xA5),
-            (0xFFEB, 0x5B, 0x5C), (0xFFEC, 0x5B, 0x5C),
-        })
-        {
-            if (_downKeys.Contains(mod) && !Held(vk1) && !Held(vk2))
-                ForwardKey(false, mod);
-        }
-    }
-
     private static bool Held(int vk) =>
         OperatingSystem.IsWindows()
             ? (GetAsyncKeyState(vk) & 0x8000) != 0
@@ -1596,8 +1701,13 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// </summary>
     internal void ForwardKey(bool down, int keysym)
     {
-        if (_session is null || !IsAlive)
+        if (_session is null || !IsAlive || keysym == 0)
             return;
+        if (!down && !_downKeys.Contains(keysym))
+            return; // 孤立抬起不能污染新会话。
+        if (down && keysym is (0xFFE1 or 0xFFE2 or 0xFFE3 or 0xFFE4 or 0xFFE9 or 0xFFEA or 0xFFEB or 0xFFEC)
+            && _downKeys.Contains(keysym))
+            return; // 普通键的重复 down 仍然保留。
 
         _session.SendKey(down, keysym);
         if (down)
@@ -1695,6 +1805,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         // 【没按键也要上报】只在按下时才发的话,远端悬停效果不出现、光标形状不跟着变。
         // 合并交给 RdpClient 的输入线程(FIFO 队列里连续的无按键移动只留最新位置),
         // 这里直接入队 —— UI 线程不再等节流计时器,也不会同步写网络阻住自己。
+        KeyboardGrab.PreparePointer(this);
         _session?.SendPointer(x, y, _buttons);
     }
 
@@ -1707,6 +1818,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _localPointer = (x, y);
         _serverPointer = null;
         UpdateCursorOverlay();
+        KeyboardGrab.PreparePointer(this);
         _session?.SendPointer(x, y, _buttons);
     }
 
@@ -1719,22 +1831,27 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _localPointer = (x, y);
         _serverPointer = null;
         UpdateCursorOverlay();
+        KeyboardGrab.PreparePointer(this);
         _session?.SendPointer(x, y, _buttons);
     }
 
-    /// <summary>
-    /// 把本端认为「还按着」的键和鼠标键全部向远端抬起。
-    ///
-    /// 只在失去焦点时调 —— 那一刻之后的 KeyUp 我们收不到,不发这一下,
-    /// 远端就会卡着一个按住的 Alt/Ctrl/Shift。
-    /// </summary>
-    private void ReleaseAllInput()
+    /// <summary>失焦、断线、重连和销毁统一释放;网络不可用也必须清空本地账本。</summary>
+    internal void ReleaseAllInput()
     {
         var session = _session;
+        var keys = _downKeys.ToArray();
+        var buttons = _buttons;
+        var at = _localPointer ?? (0, 0);
+        _downKeys.Clear();
+        _bakedDown.Clear();
+        _buttons = 0;
+        _panning = false;
+        _vncCapsDown = false;
+        _textFromForwardedKey = false;
         if (session is null)
             return;
 
-        foreach (var keysym in _downKeys)
+        foreach (var keysym in keys)
         {
             try
             {
@@ -1742,24 +1859,18 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             }
             catch (Exception ex)
             {
-                AppLog.Write($"远程失焦抬键失败({keysym:X}): {ex.Message}");
+                AppLog.Write($"远程释放抬键失败({keysym:X}): {ex.Message}");
             }
         }
-
-        _downKeys.Clear();
-
-        if (_buttons == 0)
+        if (buttons == 0)
             return;
-
-        var at = _localPointer ?? (0, 0);
-        _buttons = 0;
         try
         {
             session.SendPointer(at.X, at.Y, 0);
         }
         catch (Exception ex)
         {
-            AppLog.Write($"远程失焦抬鼠标键失败: {ex.Message}");
+            AppLog.Write($"远程释放抬鼠标键失败: {ex.Message}");
         }
     }
 
@@ -1772,7 +1883,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         // 横向优先用 X 分量(触控板/横向滚轮);按住 Shift 时竖向也转成横向(Windows 惯例)。
         var dx = e.Delta.X;
         var dy = e.Delta.Y;
-        if (dx == 0 && (e.KeyModifiers & KeyModifiers.Shift) != 0)
+        if (dx == 0 && ((e.KeyModifiers | KeyboardGrab.HeldModifiers) & KeyModifiers.Shift) != 0)
         {
             dx = dy;
             dy = 0;
@@ -1783,6 +1894,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         if (vertical == 0 && horizontal == 0)
             return;
 
+        KeyboardGrab.PreparePointer(this);
         if (vertical != 0)
             _session?.SendWheel(x, y, _buttons, vertical);
         if (horizontal != 0)
@@ -2317,11 +2429,13 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _connectCts?.Dispose();
         _connectCts = null;
         KeyboardGrab.Detach(this);
+        ReleaseAllInput();
         _resizeTimer.Stop();
         _sizeLockTimer.Stop();
         _presentTimer.Stop();
         _firstScreenTimer.Stop();
         _session?.Dispose();
+        CloseRenderPerformance(_session);
         _session = null;
         _bitmap?.Dispose();
         _bitmap = null;

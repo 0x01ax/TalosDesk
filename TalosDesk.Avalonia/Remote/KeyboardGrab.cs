@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Threading;
+using TalosDesk.Rdp;
 
 namespace TalosDesk.Remote;
 
@@ -17,20 +18,17 @@ namespace TalosDesk.Remote;
 /// (用户主诉的「RDP 里 Ctrl+C/V 没用、只能右键粘贴」就是被直通吞掉的)。
 /// 要用本地动作就点界面,或者把焦点移出远程窗格。
 ///
-/// 【修饰键延迟转发】修饰键按下时本地直接吞掉、只记进 Pending(壳看不到 Win 按下,
-/// 就不可能弹开始菜单),等第一个非修饰键落下才决定去向 —— 一律补发下去再发本键。
-/// 修饰键抬起时:已转发 → 发抬起;只被本地用过 → 丢弃;
-/// 谁都没用过(单按 Win)→ 补发按下+抬起,远端开始菜单照样能开。
+/// 【按协议处理修饰键】RDP 的按下及时转发;VNC 为字符烘进保留 Pending 延迟策略。
+/// 鼠标组合与普通键都先补发 Pending,抬起按各侧账本配对;单按仍送到远端。
 ///
 /// 【本地修饰键状态】物理修饰键按下被吞后框架看不到,窗口级快捷键与
 /// 右键菜单改查 <see cref="HeldModifiers"/> 补上,不依赖注入平衡。
 ///
 /// 【注入击键照样管】手机远控本机(同类远控产品)时,手机上的按键是
 /// SendInput 注进本机会话的,带 LLKHF_INJECTED 标志。这类键绝不能放行:
-/// 钩子放行、窗格又按「钩子活着 + 闸门成立」认定这一键已被钩子处理 ——
-/// 两头都不转发,远程桌面的键盘就整体失灵。排障要退回老口径就 TALOS_KBD_SKIP_INJECTED=1。
+/// 默认照常转发,框架只兜底实际收到的事件。排障放行可用 TALOS_KBD_SKIP_INJECTED=1。
 ///
-/// 【余额随时对账】只有闸门成立(本程序前台 + 鼠标在窗口内 + 焦点在窗格本身)才记账;
+/// 【余额随时对账】只有闸门成立(本程序前台 + 焦点在窗格本身)才记账;
 /// 闸门拒绝的击键原样放行,并按物理状态清一遍账本(见 ResyncModifiers) ——
 /// 不然用户在窗外按下的 Ctrl 会变成永久的幽灵修饰键,把普通字母误认成组合键。
 /// </summary>
@@ -76,6 +74,7 @@ internal static class KeyboardGrab
     private static IntPtr _hook;
     private static RemotePane? _target;
     private static IntPtr _targetHwnd;
+    private static Window? _targetWindow;
     private static readonly GrabState _state = new();
 
     // ---- Linux(X11) ----
@@ -90,10 +89,10 @@ internal static class KeyboardGrab
 
     // 钩子心跳:每次回调都刷新。低层钩子挂在 UI 线程消息循环上,UI 线程一旦被
     // 重活卡过超时阈值,Windows 会静默摘除钩子 —— 句柄还在、回调不再来。
-    // 超过 500ms 没心跳就认定钩子已死,RemotePane 据此走框架兜底,不再「只吞不转发」。
+    // 心跳只作为重装提示,空闲不证明钩子死亡,也不证明当前键已处理。
     private static long _lastHookTick;
 
-    /// <summary>钩子是否还活着(最近 500ms 内有过回调)。接管但钩子已死时返回 false。</summary>
+    /// <summary>Windows 最近 500ms 是否有回调;Linux 查询抓取状态。不可用于 Windows 逐键归属。</summary>
     internal static bool HookAlive
     {
         get
@@ -111,7 +110,7 @@ internal static class KeyboardGrab
         }
     }
 
-    /// <summary>钩子是否正接管这个窗格:接管时框架层的 KeyDown/KeyUp 不再转发,只走钩子。</summary>
+    /// <summary>钩子当前登记的目标窗格;Windows 框架收到的事件仍须兜底。</summary>
     internal static bool IsAttached(RemotePane pane) => ReferenceEquals(_target, pane);
 
     /// <summary>
@@ -207,6 +206,8 @@ internal static class KeyboardGrab
     {
         if (OperatingSystem.IsLinux())
         {
+            if (_target is { } pane)
+                Detach(pane);
             StopLinuxGateTimer();
             LinuxKeyboardGrab.SetGrab(false, IntPtr.Zero);
             LinuxKeyboardGrab.KeyHandler = null;
@@ -233,6 +234,11 @@ internal static class KeyboardGrab
         if (!pane.IsAlive)
             return;
 
+        if (ReferenceEquals(_target, pane))
+            return;
+        if (_target is { } previous)
+            Detach(previous);
+
         if (OperatingSystem.IsLinux())
         {
             AttachLinux(pane);
@@ -255,8 +261,10 @@ internal static class KeyboardGrab
         _leftScope = true;
         _state.IsForwarded = pane.IsKeyForwarded;
         _state.Send = pane.ForwardKey;
+        _state.DelayModifiers = pane.DelayKeyboardModifiers;
         _state.TryBake = pane.TryBakeKey;
         _state.SyncShift = pane.SyncShiftWithPhysical;
+        ObserveWindow(pane);
         SeedHeldModifiers();
         AppLog.Write($"键盘托管接管: {pane.Title}");
     }
@@ -271,12 +279,32 @@ internal static class KeyboardGrab
             LinuxKeyboardGrab.SetGrab(false, IntPtr.Zero);
         }
 
+        if (_targetWindow is { } window)
+            window.Deactivated -= OnWindowDeactivated;
+        _targetWindow = null;
+        pane.ReleaseAllInput();
         _target = null;
         _targetHwnd = IntPtr.Zero;
         _leftScope = true;
         _state.Pending.Clear();
         _state.UsedLocal.Clear();
         AppLog.Write($"键盘托管释放: {pane.Title}");
+    }
+
+    private static void ObserveWindow(RemotePane pane)
+    {
+        _targetWindow = TopLevel.GetTopLevel(pane) as Window;
+        if (_targetWindow is { } window)
+            window.Deactivated += OnWindowDeactivated;
+    }
+
+    private static void OnWindowDeactivated(object? sender, EventArgs e)
+    {
+        // 顶层失活未必触发逻辑 LostFocus,所有按住状态都需要及时归零。
+        _target?.ReleaseAllInput();
+        _state.Pending.Clear();
+        _state.UsedLocal.Clear();
+        _leftScope = true;
     }
 
     // ---- Linux(X11)接管 ----
@@ -333,8 +361,7 @@ internal static class KeyboardGrab
 
     private static void AttachLinux(RemotePane pane)
     {
-        // X11 抓取不可用:不登记 _target,保持框架层转发(否则 Linux 上 Held 查不到
-        // 物理修饰键,框架兜底的 ReleaseHeldModifiers 会把刚按下的 Ctrl 放掉)。
+        // X11 抓取不可用:不登记 _target,保持框架层按实际事件转发。
         if (!EnsureLinuxX11())
         {
             WarnLinuxUnavailable();
@@ -355,8 +382,10 @@ internal static class KeyboardGrab
         _state.UsedLocal.Clear();
         _state.IsForwarded = pane.IsKeyForwarded;
         _state.Send = pane.ForwardKey;
+        _state.DelayModifiers = pane.DelayKeyboardModifiers;
         _state.TryBake = pane.TryBakeKey;
         _state.SyncShift = pane.SyncShiftWithPhysical;
+        ObserveWindow(pane);
         SeedHeldModifiers();
         StartLinuxGateTimer();
         AppLog.Write($"键盘托管接管(X11): {pane.Title}");
@@ -450,9 +479,7 @@ internal static class KeyboardGrab
                 return false;
             }
 
-            if (!s.Pending.Contains(modKeysym))
-                s.Pending.Add(modKeysym);
-            return true;
+            return PressModifier(s, modKeysym);
         }
 
         if (up)
@@ -463,13 +490,9 @@ internal static class KeyboardGrab
             return true;
         }
 
-        s.SyncShift(s);
-        foreach (var pending in s.Pending.ToArray())
-        {
-            s.Send(true, pending);
-            s.UsedLocal.Remove(pending);
-        }
-        s.Pending.Clear();
+        if (keysym is not (0xFF0D or 0xFF8D or 0xFF1B))
+            s.SyncShift(s);
+        FlushPending(s);
         s.Send(true, keysym);
         return true;
     }
@@ -518,7 +541,7 @@ internal static class KeyboardGrab
             if ((GetAsyncKeyState(vk) & 0x8000) == 0)
                 continue;
             var keysym = KeysymFromHook(vk, 0, extended: false);
-            if (!_state.Pending.Contains(keysym))
+            if (!_state.IsForwarded(keysym) && !_state.Pending.Contains(keysym))
                 _state.Pending.Add(keysym);
         }
     }
@@ -528,8 +551,7 @@ internal static class KeyboardGrab
         if (nCode < 0 || _target is null)
             return CallNextHookEx(_hook, nCode, wParam, lParam);
 
-        // 回调来了就是活着 —— 心跳在闸门前刷:鼠标移出窗口时钩子只放行不吞,
-        // 若只在吞键时刷,静止 500ms 就会被误判成钩子已死。
+        // 所有回调都刷新心跳,不把闸门拒绝误当成钩子没有回调。
         _lastHookTick = Stopwatch.GetTimestamp();
 
         var info = Marshal.PtrToStructure<KbdLlHookStruct>(lParam);
@@ -539,10 +561,7 @@ internal static class KeyboardGrab
         var up = (info.flags & LlkhfUp) != 0;
         var injected = (info.flags & LlkhfInjected) != 0;
 
-        // 【注入击键也归托管】手机远控软件注进来的键一旦放行就两头落空:
-        // 钩子不转发,窗格那边看「钩子活着 + 闸门成立」又认定已被钩子处理,
-        // 于是既不进远端也不给本地 —— 手机远控本机时远程窗格键盘整体失灵。
-        // 默认对注入键一视同仁,只有在排障时开 TALOS_KBD_SKIP_INJECTED=1 才放行。
+        // 注入键默认同样托管;排障开关放行后由框架按实际事件兜底。
         if (injected && _skipInjected)
         {
             if (_trace)
@@ -553,7 +572,7 @@ internal static class KeyboardGrab
         // VK_PACKET(0xE7)的 Unicode 注入换不出 keysym(ProcessKey 会放行),
         // 由 RemotePane 的 TextInput 按字符发给远端 —— 中文/表情没有键位,只能走这条。
 
-        // 托管闸门:只有「本程序在前台 且 鼠标在窗口内 且 焦点在窗格上」才吞键。
+        // 托管闸门:只有「本程序在前台 且 焦点在窗格上」才吞键。
         // 框架的逻辑焦点在窗口失活后仍挂在远程窗格上,不闸的话切到别的应用打字会被全系统吞掉。
         if (!InGrabScope())
         {
@@ -581,9 +600,8 @@ internal static class KeyboardGrab
     }
 
     /// <summary>
-    /// 闸门的三个条件:前台窗口是托管窗格所在的窗;光标落在该窗口矩形内;
-    /// 键盘焦点在窗格本身。
-    /// 用户把鼠标移出程序去别处打字时必有条件不成立,击键原样放行。
+    /// 闸门条件:前台窗口是托管窗格所在的窗,键盘焦点在可见且在线的窗格本身。
+    /// 失活或焦点移到其他控件时击键原样放行,鼠标位置不决定键盘归属。
     ///
     /// 【焦点必须在窗格本身】窗格里的遮罩按钮(「重新连接」)或右键菜单拿到焦点时,
     /// 焦点仍在窗格之内 —— 只看 IsKeyboardFocusWithin 会把回车/空格也吞给远端,
@@ -607,14 +625,11 @@ internal static class KeyboardGrab
             return false;
         if (GetForegroundWindow() != _targetHwnd)
             return false;
-        if (!GetCursorPos(out var pt))
-            return false;
-        if (!GetWindowRect(_targetHwnd, out var rc))
-            return false;
-        return pt.X >= rc.Left && pt.X < rc.Right && pt.Y >= rc.Top && pt.Y < rc.Bottom;
+        // 键盘归属由前台窗口和焦点决定,鼠标移出窗口不会转移键盘焦点。
+        return true;
     }
 
-    /// <summary>闸门当前是否成立(前台窗口 + 光标在窗内 + 焦点在窗格)。不成立时钩子放行击键,
+    /// <summary>闸门当前是否成立(前台窗口 + 焦点在可见在线窗格)。不成立时钩子放行击键,
     /// 框架层看到键就得自己转发,不能按「钩子已吞」处理。</summary>
     internal static bool InScope() => _target is not null && InGrabScope();
 
@@ -651,7 +666,7 @@ internal static class KeyboardGrab
     /// <summary>
     /// 把托管账本和物理键盘对齐。
     ///
-    /// 【为什么必须对】闸门不成立(程序不在前台/鼠标在窗外)时钩子只放行、不记账 ——
+    /// 【为什么必须对】闸门不成立(程序不在前台/焦点不在窗格)时钩子只放行、不记账 ——
     /// 用户在这段时间里按下又松开 Ctrl/Alt/Win,状态里就留下幽灵修饰键:
     /// 回到窗内敲普通字母时,会把一直「按着」的 Ctrl 补发给远端(远端输入全变成组合键)。
     /// 这就是「键盘错乱接管」的来源。每次闸门拒绝都按物理状态清一遍。
@@ -706,11 +721,7 @@ internal static class KeyboardGrab
                 return false; // 没头没尾的抬起(接管前按下的不在 Pending 里):放行
             }
 
-            if (!s.Pending.Contains(modKeysym))
-                s.Pending.Add(modKeysym);
-            // 本地吞掉:壳看不到 Win 按下就不可能弹开始菜单;
-            // 框架那边缺的修饰键状态由 HeldModifiers 补。
-            return true;
+            return PressModifier(s, modKeysym);
         }
 
         var keysym = KeysymFromHook(vk, scan, extended);
@@ -739,17 +750,70 @@ internal static class KeyboardGrab
         // 变成被吞的组合键 —— 输完密码直接回车时 Shift 往往还没松干净。Pending 里没有 Shift
         // (烘进已消费)时远端就不该有 Shift;物理态查询在钩子吞键后不可靠,不能拿它当依据。
         // 先按住 Shift 再按回车(Pending 里有)照旧补发,远程编辑器换行不受影响。
-        if (keysym is not (0xFF0D or 0xFF1B))
+        if (keysym is not (0xFF0D or 0xFF8D or 0xFF1B))
             s.SyncShift(s);
 
-        foreach (var pending in s.Pending.ToArray())
+        FlushPending(s);
+        s.Send(true, keysym);
+        return true;
+    }
+
+    private static bool PressModifier(GrabState s, int keysym)
+    {
+        // 修饰键没有自动重复语义,已转发或已消费的 down 不得重新挂起。
+        if (s.IsForwarded(keysym) || s.UsedLocal.Contains(keysym))
+            return true;
+        if (s.DelayModifiers)
         {
-            s.Send(true, pending);
+            if (!s.Pending.Contains(keysym))
+                s.Pending.Add(keysym);
+        }
+        else
+        {
+            s.Pending.Remove(keysym);
+            s.Send(true, keysym);
+        }
+        return true;
+    }
+
+    internal static void FlushPending(GrabState s)
+    {
+        foreach (var pending in s.Pending)
+        {
+            if (!s.IsForwarded(pending))
+                s.Send(true, pending);
             s.UsedLocal.Remove(pending);
         }
         s.Pending.Clear();
-        s.Send(true, keysym);
-        return true;
+    }
+
+    /// <summary>鼠标组合也需要先发修饰键,不能等下一次普通键才补发。</summary>
+    internal static void PreparePointer(RemotePane pane)
+    {
+        if (!IsAttached(pane) || !pane.IsAlive)
+            return;
+        _state.SyncShift(_state);
+        FlushPending(_state);
+    }
+
+    /// <summary>到达框架的 Windows 事件未被钩子吞掉,须经同一账本兜底。</summary>
+    internal static bool ForwardFrameworkKey(RemotePane pane, int keysym, bool up)
+    {
+        if (!IsAttached(pane))
+            return false;
+        if (OperatingSystem.IsWindows() && KeyMap.ToVirtualKey(keysym) is var vk && vk != 0
+            && RdpKeymap.TryMap(keysym, out var scan, out var extended))
+            return ProcessKey(_state, vk, scan, extended, up);
+        return ProcessKeysym(_state, keysym, up);
+    }
+
+    /// <summary>逐侧同步 Shift,避免双侧同时按下时误释放另一侧。</summary>
+    internal static void SyncShift(GrabState s, Func<int, bool> physicalDown)
+    {
+        foreach (var mod in new[] { 0xFFE1, 0xFFE2 })
+            if (!s.IsForwarded(mod)
+                && (s.Pending.Contains(mod) || s.UsedLocal.Contains(mod) || physicalDown(mod)))
+                s.Send(true, mod);
     }
 
     /// <summary>Pending 里的修饰键 keysym 折成掩码。</summary>
@@ -777,7 +841,7 @@ internal static class KeyboardGrab
     /// </summary>
     private static byte EffectiveMods(GrabState s)
     {
-        var mods = ModsMask(s.Pending);
+        var mods = (byte)(ModsMask(s.Pending) | ModsMask(s.UsedLocal));
         foreach (var keysym in ModifierKeysyms)
         {
             if (s.IsForwarded(keysym))
@@ -798,6 +862,7 @@ internal static class KeyboardGrab
         VkShift => KeyMap.FromVirtualKey(scan == 0x36 ? VkRShift : VkLShift),
         VkControl => KeyMap.FromVirtualKey(extended ? VkRCtrl : VkLCtrl),
         VkMenu => KeyMap.FromVirtualKey(extended ? VkRAlt : VkLAlt),
+        0x0D when extended => 0xFF8D, // E0 1C:小键盘 Enter,不能折成主键盘 Return。
         _ => KeyMap.FromVirtualKey(vk),
     };
 
@@ -811,22 +876,6 @@ internal static class KeyboardGrab
         public uint flags;
         public uint time;
         public IntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Point
-    {
-        public int X;
-        public int Y;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Rect
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
     }
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -845,18 +894,14 @@ internal static class KeyboardGrab
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetCursorPos(out Point pt);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetWindowRect(IntPtr hWnd, out Rect rect);
 }
 
 /// <summary>托管状态机的小容器:Pending 是「按下但还没决定去向」的修饰键 keysym。</summary>
 internal sealed class GrabState
 {
+    /// <summary>VNC 延迟 Shift 以便字符烘进;RDP 修饰键及时送达远端。</summary>
+    public bool DelayModifiers { get; set; } = true;
+
     public List<int> Pending { get; } = [];
 
     /// <summary>只陪本地动作走过的修饰键:抬起时丢弃,不发给远端也不算单按。</summary>

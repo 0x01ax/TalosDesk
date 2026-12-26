@@ -38,6 +38,15 @@ public sealed partial class RdpClient : IRemoteSession
     private readonly Action<string> _log;
     private readonly object _sendLock = new();
 
+    // 解码线程和窗格共用同一窗口/编号,读超时也汇总,不为统计新增 UI 定时器。
+    internal RenderPerformance Performance { get; } = new("RDP分层性能");
+
+    internal void ReportPerformance(bool force = false)
+    {
+        if (Performance.Enabled && Performance.TryReport(Stopwatch.GetTimestamp(), force) is { } report)
+            _log(report);
+    }
+
     /// <summary>帧缓冲。改分辨率时整个换掉,所以不是 readonly。</summary>
     private RdpFramebuffer _frame;
 
@@ -791,6 +800,7 @@ public sealed partial class RdpClient : IRemoteSession
                     // 最终重绘(半透明窗口轮廓冻在画面上),靠这里对这一波改过的区域补一条
                     // Refresh Rect,让服务端按真实桌面合成重画那一块。
                     TryIdleHeal();
+                    ReportPerformance();
                     continue;
                 }
 
@@ -805,6 +815,7 @@ public sealed partial class RdpClient : IRemoteSession
                 // 服务端可能一直有零碎报文(指针/输入确认/通道数据)让读永不超时,
                 // 所以每过一帧也查一次:判定器自己看「距上次大改动有没有静够」。
                 TryIdleHeal();
+                ReportPerformance();
             }
         }
         catch (Exception ex)
@@ -819,6 +830,7 @@ public sealed partial class RdpClient : IRemoteSession
         {
             var wasAlive = _alive;
             _alive = false;
+            ReportPerformance(force: true);
             if (wasAlive)
                 Closed?.Invoke(1);
         }

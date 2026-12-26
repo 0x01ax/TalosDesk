@@ -74,7 +74,8 @@ internal static class RemoteDesk
                 Console.WriteLine($"  [{DateTime.Now:HH:mm:ss.fff}] {line}");
                 clipLines.Add(line);
             }
-        }, driveRedirection: true);   // 开磁盘重定向(只读):让远端能用 \\tsclient\c\... 直接跑我们写好的取证脚本
+        }, driveRedirection: Environment.GetEnvironmentVariable("TALOS_DESK_DRIVE") == "1");
+        // 默认不把本机磁盘暴露给远端;确需运行只读取证脚本时才显式打开。
 
         // 同上:把服务端落到 cliprdr 通道上的原始字节(攒分片之前)打出来。
         // 远端 Ctrl+C 之后到底有没有 FORMAT_LIST 落进来,看这一行才算数。
@@ -236,6 +237,14 @@ internal static class RemoteDesk
                     break;
                 }
 
+                case "resize":
+                {
+                    var (width, height) = Point(arg);
+                    client.Resize(width, height);
+                    Console.WriteLine($"请求远端尺寸 {width}x{height}");
+                    break;
+                }
+
                 case "sleep":
                     Thread.Sleep(int.Parse(arg));
                     break;
@@ -247,6 +256,11 @@ internal static class RemoteDesk
 
             Thread.Sleep(700);   // 每步之间留够远端反应时间,免得动作糊在一起
         }
+
+        client.ReportPerformance(force: true);
+        Console.WriteLine($"验证结束:会话存活={client.IsAlive} 画面={canvas.Width}x{canvas.Height}");
+        if (!client.IsAlive || canvas.Width == 0)
+            return 1;
 
         Console.WriteLine();
         Console.WriteLine(clipLines.Count == 0

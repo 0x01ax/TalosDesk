@@ -201,6 +201,59 @@ public class RdpGfxCanvasResizeTests
         Assert.Equal(600, renderer.OutputHeight);
     }
 
+    [Fact]
+    public void CompletedFrameKeepsCanvasUntilFollowingResizedFrameEnds()
+    {
+        var canvas = new byte[64 * 64 * 4];
+        var renderer = new RdpGfxRenderer(canvas, 64, 64)
+        {
+            CanvasResize = (w, h) => new byte[w * h * 4],
+        };
+
+        Assert.True(renderer.Process(Frame(
+            CreateSurface(1, 64, 64), MapToOutput(1, 0, 0), StartFrame(1), Fill(1, 64, 64), EndFrame(1),
+            ResetGraphics(), CreateSurface(2, 32, 32), MapToOutput(2, 0, 0), StartFrame(2), Fill(2, 32, 32)),
+            out var dirty, out var ack));
+
+        Assert.Equal(1u, ack);
+        Assert.Equal(new GfxRect(0, 0, 64, 64), dirty);
+        Assert.Same(canvas, renderer.Canvas);
+        Assert.False(renderer.TakeCanvasResized());
+        Assert.Equal((byte)0xFF, canvas[2]);
+
+        // 后续仍是半帧,不能因尺寸变化把上一完整画面换成空画布。
+        Assert.False(renderer.Process(Fill(2, 32, 32), out _, out _));
+        Assert.Same(canvas, renderer.Canvas);
+
+        Assert.True(renderer.Process(EndFrame(2), out dirty, out ack));
+        Assert.Equal(2u, ack);
+        Assert.Equal(new GfxRect(0, 0, 32, 32), dirty);
+        Assert.Equal(32, renderer.Width);
+        Assert.True(renderer.TakeCanvasResized());
+        Assert.Equal((byte)0xFF, renderer.Canvas[2]);
+    }
+
+    [Fact]
+    public void MultipleCompletedFramesWithResizeReturnOnlyNewCanvasDirty()
+    {
+        var canvas = new byte[64 * 64 * 4];
+        var renderer = new RdpGfxRenderer(canvas, 64, 64)
+        {
+            CanvasResize = (w, h) => new byte[w * h * 4],
+        };
+
+        Assert.True(renderer.Process(Frame(
+            CreateSurface(1, 64, 64), MapToOutput(1, 0, 0), StartFrame(1), Fill(1, 64, 64), EndFrame(1),
+            ResetGraphics(), CreateSurface(2, 32, 32), MapToOutput(2, 0, 0),
+            StartFrame(2), Fill(2, 32, 32), EndFrame(2)), out var dirty, out var ack));
+
+        Assert.Equal(2u, ack);
+        Assert.Equal(2, renderer.FramesDecoded);
+        Assert.Equal(new GfxRect(0, 0, 32, 32), dirty);
+        Assert.True(renderer.LastFlushChanged);
+        Assert.Equal((byte)0xFF, renderer.Canvas[2]);
+    }
+
     // ---- 报文拼装 ----
 
     private static byte[] Frame(params byte[][] parts)

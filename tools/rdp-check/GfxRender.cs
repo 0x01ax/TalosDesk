@@ -6,11 +6,9 @@ namespace RdpCheck;
 
 /// <summary>
 /// 把 gfxdump 里落盘的 GFX 明文报文按顺序喂给 <see cref="RdpGfxRenderer"/> ——
-/// 也就是产品上屏走的那条路径 —— 每成一帧存一张 PNG。
-///
-/// 这是 GFX 整链路的终检:图看着像桌面,链路就是对的;不像,就说明某一层的口径还差一点。
-/// 只解 CA_PROGRESSIVE 的 FIRST 遍;UPGRADE 遍(Simplified-RL)还没实现,
-/// 被精化过的 tile 会停在首遍清晰度,细节偏糊但位置正确。
+/// 也就是产品解码合成走的那条路径 —— 每条有提交的报文存一张 PNG。
+/// 同报文多帧只保存最后提交的画面,不包含 UI 呈现或显示器延迟。
+/// 使用当前渲染器支持的编码,画布尺寸跟随映射到输出的 surface。
 /// </summary>
 internal static class GfxRender
 {
@@ -25,6 +23,7 @@ internal static class GfxRender
 
         outputDirectory ??= Path.Combine(directory, "render");
         Directory.CreateDirectory(outputDirectory);
+        TalosDesk.AppLog.Redirect(Path.Combine(outputDirectory, "replay.log"));
 
         var files = Directory.GetFiles(directory, "msg-*.bin");
         Array.Sort(files, StringComparer.Ordinal);
@@ -40,26 +39,36 @@ internal static class GfxRender
         Console.WriteLine($"目标 {width}x{height},{files.Length} 条报文");
 
         var canvas = new byte[width * height * 4];
-        var renderer = new RdpGfxRenderer(canvas, width, height);
+        var renderer = new RdpGfxRenderer(canvas, width, height)
+        {
+            CanvasResize = (w, h) => new byte[checked(w * h * 4)],
+        };
         var rendered = 0;
         var timings = new System.Collections.Generic.List<double>();
+        using var metadata = new StreamWriter(Path.Combine(outputDirectory, "frames.txt"));
 
         foreach (var file in files)
         {
             var plain = File.ReadAllBytes(file);
             var name = Path.GetFileNameWithoutExtension(file);
 
-            // 只计解码本身，不含 PNG 落盘 —— 这才是上屏线程真实吃的时间。
+            // 只计本次离线解码合成,不含 PNG 落盘,不作为真机端到端延迟。
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var ok = renderer.Process(plain, out var dirty, out var ack);
+            // RESET_GRAPHICS 后必须读取新画布,不能继续保存最初的数组和尺寸。
+            canvas = renderer.Canvas;
+            width = renderer.Width;
+            height = renderer.Height;
             var elapsed = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0
                 / System.Diagnostics.Stopwatch.Frequency;
 
+            // 半帧也可能包含完整的 H.264 解码,不能只统计提交画面的报文。
+            timings.Add(elapsed);
+            metadata.WriteLine($"{name} {width}x{height} committed={ok} elapsedMs={elapsed.ToString("F3", System.Globalization.CultureInfo.InvariantCulture)} {FrameSummary(plain)}");
             if (!ok)
                 continue;
 
             rendered++;
-            timings.Add(elapsed);
             var png = $"gfx-{name}.png";
             RdpProbe.PngWriter.SaveBgra(Path.Combine(outputDirectory, png), width, height, canvas);
 
@@ -90,13 +99,34 @@ internal static class GfxRender
                 sum += t;
 
             Console.WriteLine(
-                $"解码耗时: 共 {timings.Count} 帧 合计 {sum:F0}ms 平均 {sum / timings.Count:F1}ms " +
+                $"报文处理耗时: 共 {timings.Count} 条 合计 {sum:F0}ms 平均 {sum / timings.Count:F1}ms " +
                 $"中位 {timings[timings.Count / 2]:F1}ms P90 {timings[(int)(timings.Count * 0.9)]:F1}ms " +
                 $"最大 {timings[^1]:F1}ms");
         }
 
-        Console.WriteLine($"渲染出 {rendered} 帧,PNG 在 {Path.GetFullPath(outputDirectory)}");
+        Console.WriteLine($"渲染出 {rendered} 条提交画面,最终 {width}x{height},PNG 在 {Path.GetFullPath(outputDirectory)}");
+        TalosDesk.AppLog.Shutdown();
         return rendered > 0 ? 0 : 1;
+    }
+
+    private static string FrameSummary(ReadOnlySpan<byte> plain)
+    {
+        var result = new System.Text.StringBuilder();
+        var offset = 0;
+        while (plain.Length - offset >= RdpGfxWire.HeaderSize)
+        {
+            var cmd = BitConverter.ToUInt16(plain.Slice(offset, 2));
+            var length = BitConverter.ToUInt32(plain.Slice(offset + 4, 4));
+            if (length < RdpGfxWire.HeaderSize || length > plain.Length - offset)
+                break;
+            if (cmd == RdpGfxWire.CmdStartFrame && length >= 16)
+                result.Append($"START id={BitConverter.ToUInt32(plain.Slice(offset + 12, 4))} " +
+                    $"serverMs={BitConverter.ToUInt32(plain.Slice(offset + 8, 4))} ");
+            else if (cmd == RdpGfxWire.CmdEndFrame && length >= 12)
+                result.Append($"END id={BitConverter.ToUInt32(plain.Slice(offset + 8, 4))} ");
+            offset += (int)length;
+        }
+        return result.ToString();
     }
 
     private static (int Width, int Height) FindSurface(string[] files)

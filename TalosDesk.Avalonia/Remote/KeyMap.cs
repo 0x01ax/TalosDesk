@@ -15,6 +15,10 @@ namespace TalosDesk.Remote;
 /// </summary>
 internal static class KeyMap
 {
+    /// <summary>保留框架提供的物理 Enter 身份,与低层钩子 E0 映射一致。</summary>
+    public static int ToKeysym(KeyEventArgs e) => e.PhysicalKey == PhysicalKey.NumPadEnter
+        ? 0xFF8D : ToKeysym(e.Key);
+
     /// <summary>返回 0 表示这个键没有对应 keysym,调用方跳过。</summary>
     public static int ToKeysym(Key key)
     {
@@ -169,6 +173,17 @@ internal static class KeyMap
             0x12 => 0xFFE9,
             _ => 0,
         };
+    }
+
+    /// <summary>框架兜底恢复虚拟键身份,使 VNC 烘进的两边沿仍走同一状态机。</summary>
+    internal static int ToVirtualKey(int keysym)
+    {
+        if (keysym == 0xFF8D)
+            return 0x0D;
+        for (var vk = 1; vk <= 0xFE; vk++)
+            if (FromVirtualKey(vk) == keysym)
+                return vk;
+        return 0;
     }
 
     /// <summary>

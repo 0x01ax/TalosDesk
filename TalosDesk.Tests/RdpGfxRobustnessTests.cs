@@ -16,6 +16,48 @@ namespace TalosDesk.Tests;
 /// </summary>
 public class RdpGfxRobustnessTests
 {
+    [Fact]
+    public void RenderPerformanceRecordsProcessingCommandsAndFlush()
+    {
+        var performance = new RenderPerformance("GFX测试", enabled: true);
+        var renderer = new RdpGfxRenderer(new byte[64 * 64 * 4], 64, 64) { Performance = performance };
+        var message = Concat(
+            GfxCommand(RdpGfxWire.CmdCreateSurface,
+                new RdpWriter().UInt16(0).UInt16(64).UInt16(64).Byte(0x21).ToArray()),
+            GfxCommand(RdpGfxWire.CmdMapSurfaceToOutput,
+                new RdpWriter().UInt16(0).UInt16(0).UInt32(0).UInt32(0).ToArray()),
+            GfxCommand(RdpGfxWire.CmdSolidFill,
+                new RdpWriter().UInt16(0).UInt32(0x00FF0000).UInt16(1)
+                    .UInt16(0).UInt16(0).UInt16(64).UInt16(64).ToArray()));
+        Assert.True(renderer.Process(message, out var dirty, out _));
+        Assert.False(dirty.IsEmpty);
+        Assert.Equal(1, performance.Snapshot(RenderStage.GfxProcess).Count);
+        Assert.Equal(message.Length, performance.Snapshot(RenderStage.GfxProcess).Bytes);
+        Assert.Equal(3, performance.Snapshot(RenderStage.OtherCommands).Count);
+        Assert.Equal(1, performance.Snapshot(RenderStage.SurfaceFlush).Count);
+        Assert.Equal(0, performance.Snapshot(RenderStage.AvcCommands).Count);
+    }
+
+    [Theory]
+    [InlineData(RdpGfxWire.CodecAvc420, true)]
+    [InlineData(RdpGfxWire.CodecAvc444, true)]
+    [InlineData(RdpGfxWire.CodecAvc444v2, true)]
+    [InlineData(RdpGfxWire.CodecProgressive, false)]
+    [InlineData(RdpGfxWire.CodecProgressiveV2, false)]
+    public void RenderPerformanceClassifiesBothWireCommandFormats(ushort codec, bool avc)
+    {
+        var performance = new RenderPerformance("GFX测试", enabled: true);
+        var renderer = new RdpGfxRenderer(new byte[64 * 64 * 4], 64, 64) { Performance = performance };
+        // 短正文会被安全拒绝,但尝试处理的命令仍须按 codec 计入对应层级。
+        var body = new RdpWriter().UInt16(0).UInt16(codec).ToArray();
+        renderer.Process(Concat(GfxCommand(RdpGfxWire.CmdWireToSurface1, body),
+            GfxCommand(RdpGfxWire.CmdWireToSurface2, body)), out _, out _);
+        var stage = avc ? RenderStage.AvcCommands : RenderStage.ProgressiveCommands;
+        Assert.Equal(2, performance.Snapshot(stage).Count);
+        Assert.Equal(8, performance.Snapshot(stage).Bytes);
+        Assert.Equal(2, renderer.Stats.BrokenMessages);
+    }
+
     // ---- P0:越界 tile 索引 ----
 
     /// <summary>
@@ -207,6 +249,219 @@ public class RdpGfxRobustnessTests
 
         Assert.True(renderer.ShouldAcknowledge);
         Assert.Equal(0u, ack);      // 帧号 0 也是要 ack 的
+    }
+
+    [Fact]
+    public void CompletedFrameDoesNotExposeFollowingPartialFrame()
+    {
+        var canvas = new byte[64 * 64 * 4];
+        var renderer = new RdpGfxRenderer(canvas, 64, 64);
+
+        Assert.True(renderer.Process(Concat(
+            CreateMappedSurface(), StartFrame(1), Fill(0x00FF0000, 0, 0, 64, 64), EndFrame(1),
+            StartFrame(2), Fill(0x000000FF, 0, 0, 32, 32)), out var dirty, out var ack));
+
+        Assert.Equal(new GfxRect(0, 0, 64, 64), dirty);
+        Assert.True(renderer.ShouldAcknowledge);
+        Assert.Equal(1u, ack);
+        AssertPixel(canvas, 0, 0, 0xFF, 0, 0);
+        Assert.True(renderer.LastFlushChanged);
+
+        // 下一帧还没结束:surface 可以继续写,已提交画布不能混入动画中间态。
+        Assert.False(renderer.Process(Fill(0x0000FF00, 32, 32, 64, 64), out dirty, out _));
+        Assert.True(dirty.IsEmpty);
+        Assert.False(renderer.ShouldAcknowledge);
+        Assert.False(renderer.LastFlushChanged);
+        AssertPixel(canvas, 0, 0, 0xFF, 0, 0);
+        AssertPixel(canvas, 40, 40, 0xFF, 0, 0);
+
+        Assert.True(renderer.Process(EndFrame(2), out dirty, out ack));
+        Assert.Equal(2u, ack);
+        Assert.Equal(2, renderer.FramesDecoded);
+        Assert.Equal(new GfxRect(0, 0, 64, 64), dirty);
+        AssertPixel(canvas, 0, 0, 0, 0, 0xFF);
+        AssertPixel(canvas, 40, 40, 0, 0xFF, 0);
+        AssertPixel(canvas, 40, 0, 0xFF, 0, 0);
+    }
+
+    [Fact]
+    public void MultipleEndFramesAreCountedAndAcknowledgeTheLastFrame()
+    {
+        var canvas = new byte[64 * 64 * 4];
+        var renderer = new RdpGfxRenderer(canvas, 64, 64);
+
+        Assert.True(renderer.Process(Concat(
+            CreateMappedSurface(),
+            StartFrame(0), Fill(0x00FF0000, 0, 0, 32, 32), EndFrame(0),
+            StartFrame(1), Fill(0x000000FF, 32, 32, 64, 64), EndFrame(1),
+            StartFrame(2), EndFrame(2)), out var dirty, out var ack));
+
+        Assert.Equal(3, renderer.FramesDecoded);
+        Assert.Equal(3, renderer.Frames);
+        Assert.True(renderer.ShouldAcknowledge);
+        Assert.Equal(2u, ack);
+        Assert.Equal(new GfxRect(0, 0, 64, 64), dirty);
+        Assert.True(renderer.LastFlushChanged);
+        AssertPixel(canvas, 0, 0, 0xFF, 0, 0);
+        AssertPixel(canvas, 40, 40, 0, 0, 0xFF);
+    }
+
+    [Fact]
+    public void CompletedFrameIsFlushedBeforeSurfaceDeletion()
+    {
+        var canvas = new byte[64 * 64 * 4];
+        var renderer = new RdpGfxRenderer(canvas, 64, 64);
+
+        Assert.True(renderer.Process(Concat(
+            CreateMappedSurface(), StartFrame(1), Fill(0x00FF0000, 0, 0, 64, 64), EndFrame(1),
+            GfxCommand(RdpGfxWire.CmdDeleteSurface, new RdpWriter().UInt16(0).ToArray())),
+            out var dirty, out var ack));
+
+        Assert.Equal(new GfxRect(0, 0, 64, 64), dirty);
+        Assert.Equal(1u, ack);
+        AssertPixel(canvas, 0, 0, 0xFF, 0, 0);
+    }
+
+    [Fact]
+    public void PartialFrameDoesNotReusePreviousChangedFlag()
+    {
+        var canvas = new byte[64 * 64 * 4];
+        var renderer = new RdpGfxRenderer(canvas, 64, 64);
+        renderer.Process(Concat(CreateMappedSurface(), StartFrame(1),
+            Fill(0x00FF0000, 0, 0, 64, 64), EndFrame(1)), out _, out _);
+        Assert.True(renderer.LastFlushChanged);
+
+        Assert.False(renderer.Process(Concat(StartFrame(2), Fill(0x000000FF, 0, 0, 32, 32)),
+            out _, out _));
+        Assert.False(renderer.LastFlushChanged);
+        AssertPixel(canvas, 0, 0, 0xFF, 0, 0);
+    }
+
+    [Fact]
+    public void UnchangedLastFrameDoesNotHideEarlierCommittedChanges()
+    {
+        var canvas = new byte[64 * 64 * 4];
+        var renderer = new RdpGfxRenderer(canvas, 64, 64);
+        renderer.Process(Concat(CreateMappedSurface(), StartFrame(1),
+            Fill(0x00FF0000, 0, 0, 64, 64), EndFrame(1)), out _, out _);
+
+        Assert.True(renderer.Process(Concat(
+            StartFrame(2), Fill(0x000000FF, 0, 0, 16, 16), EndFrame(2),
+            StartFrame(3), Fill(0x000000FF, 0, 0, 16, 16), EndFrame(3)), out var dirty, out var ack));
+
+        Assert.Equal(new GfxRect(0, 0, 16, 16), dirty);
+        Assert.Equal(3u, ack);
+        Assert.True(renderer.LastFlushChanged);
+        AssertPixel(canvas, 0, 0, 0, 0, 0xFF);
+    }
+
+    [Fact]
+    public void UnframedDrawingAfterEndFrameStillUpdatesCanvas()
+    {
+        var canvas = new byte[64 * 64 * 4];
+        var renderer = new RdpGfxRenderer(canvas, 64, 64);
+
+        Assert.True(renderer.Process(Concat(
+            CreateMappedSurface(), StartFrame(1), Fill(0x00FF0000, 0, 0, 64, 64), EndFrame(1),
+            Fill(0x000000FF, 0, 0, 16, 16)), out var dirty, out var ack));
+
+        Assert.Equal(new GfxRect(0, 0, 64, 64), dirty);
+        Assert.Equal(1u, ack);
+        Assert.Equal(1, renderer.FramesDecoded);
+        Assert.True(renderer.LastFlushChanged);
+        AssertPixel(canvas, 0, 0, 0, 0, 0xFF);
+        AssertPixel(canvas, 20, 20, 0xFF, 0, 0);
+    }
+
+    [Theory]
+    [InlineData(7u)]
+    [InlineData(16u)]
+    [InlineData(0x7FFFFFFFu)]
+    [InlineData(0xFFFFFFFFu)]
+    public void InvalidCommandLengthKeepsEarlierCompletedFrame(uint length)
+    {
+        var canvas = new byte[64 * 64 * 4];
+        var renderer = new RdpGfxRenderer(canvas, 64, 64);
+        var invalid = new RdpWriter().UInt16(RdpGfxWire.CmdEndFrame).UInt16(0)
+            .UInt32(length).ToArray();
+
+        // 后续命令长度溢出也不能把前面已完成的帧和 ACK 一并丢掉。
+        Assert.True(renderer.Process(Concat(CreateMappedSurface(), StartFrame(1),
+            Fill(0x00FF0000, 0, 0, 64, 64), EndFrame(1), invalid), out var dirty, out var ack));
+
+        Assert.Equal(new GfxRect(0, 0, 64, 64), dirty);
+        Assert.Equal(1u, ack);
+        Assert.True(renderer.ShouldAcknowledge);
+        Assert.Equal(1, renderer.FramesDecoded);
+        Assert.Equal(1, renderer.Stats.BrokenMessages);
+        Assert.True(renderer.LastFlushChanged);
+        AssertPixel(canvas, 0, 0, 0xFF, 0, 0);
+
+        // 下一条合法报文仍能更新,坏长度不能污染成帧状态。
+        Assert.True(renderer.Process(Concat(StartFrame(2), Fill(0x000000FF, 0, 0, 16, 16),
+            EndFrame(2)), out dirty, out ack));
+        Assert.Equal(2u, ack);
+        Assert.Equal(2, renderer.FramesDecoded);
+        Assert.Equal(new GfxRect(0, 0, 16, 16), dirty);
+        AssertPixel(canvas, 0, 0, 0, 0, 0xFF);
+    }
+
+    [Theory]
+    [InlineData(false, 1u)]
+    [InlineData(true, 1u)]
+    [InlineData(false, 0x7FFFFFFFu)]
+    [InlineData(true, 0x7FFFFFFFu)]
+    [InlineData(false, 0xFFFFFFFFu)]
+    [InlineData(true, 0xFFFFFFFFu)]
+    public void InvalidWirePayloadLengthDoesNotDropFollowingCommands(bool pdu2, uint length)
+    {
+        var canvas = new byte[64 * 64 * 4];
+        var renderer = new RdpGfxRenderer(canvas, 64, 64);
+        var writer = new RdpWriter().UInt16(0).UInt16(RdpGfxWire.CodecClearCodec);
+        if (pdu2)
+            writer.UInt32(0).Byte(0x20);
+        else
+            writer.Byte(0x20).UInt16(0).UInt16(0).UInt16(16).UInt16(16);
+        var invalid = GfxCommand(pdu2 ? RdpGfxWire.CmdWireToSurface2 : RdpGfxWire.CmdWireToSurface1,
+            writer.UInt32(length).ToArray());
+
+        Assert.True(renderer.Process(Concat(CreateMappedSurface(), StartFrame(1), invalid,
+            Fill(0x00FF0000, 0, 0, 64, 64), EndFrame(1)), out var dirty, out var ack));
+
+        Assert.Equal(1, renderer.Stats.BrokenMessages);
+        Assert.Equal(0, renderer.Stats.OtherCodecs);
+        Assert.Equal(0, renderer.Stats.ClearFailures);
+        Assert.Equal(1u, ack);
+        Assert.True(renderer.ShouldAcknowledge);
+        Assert.Equal(1, renderer.FramesDecoded);
+        Assert.Equal(new GfxRect(0, 0, 64, 64), dirty);
+        Assert.True(renderer.LastFlushChanged);
+        AssertPixel(canvas, 0, 0, 0xFF, 0, 0);
+    }
+
+    private static byte[] CreateMappedSurface() => Concat(
+        GfxCommand(RdpGfxWire.CmdCreateSurface,
+            new RdpWriter().UInt16(0).UInt16(64).UInt16(64).Byte(0x21).ToArray()),
+        GfxCommand(RdpGfxWire.CmdMapSurfaceToOutput,
+            new RdpWriter().UInt16(0).UInt16(0).UInt32(0).UInt32(0).ToArray()));
+
+    private static byte[] StartFrame(uint id) =>
+        GfxCommand(RdpGfxWire.CmdStartFrame, new RdpWriter().UInt32(0).UInt32(id).ToArray());
+
+    private static byte[] EndFrame(uint id) =>
+        GfxCommand(RdpGfxWire.CmdEndFrame, new RdpWriter().UInt32(id).ToArray());
+
+    private static byte[] Fill(uint color, ushort left, ushort top, ushort right, ushort bottom) =>
+        GfxCommand(RdpGfxWire.CmdSolidFill, new RdpWriter().UInt16(0).UInt32(color).UInt16(1)
+            .UInt16(left).UInt16(top).UInt16(right).UInt16(bottom).ToArray());
+
+    private static void AssertPixel(byte[] canvas, int x, int y, byte red, byte green, byte blue)
+    {
+        var offset = (y * 64 + x) * 4;
+        Assert.Equal(blue, canvas[offset]);
+        Assert.Equal(green, canvas[offset + 1]);
+        Assert.Equal(red, canvas[offset + 2]);
+        Assert.Equal((byte)0xFF, canvas[offset + 3]);
     }
 
     // ---- P3:UNCOMPRESSED(裸像素) ----

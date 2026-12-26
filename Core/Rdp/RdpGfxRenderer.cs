@@ -87,12 +87,12 @@ public sealed class RdpGfxRenderer
 
     private bool _frameOpen;
     private uint _frameId;
-    private bool _frameEnded;
-    private uint _endedFrameId;
 
     /// <summary><c>TALOS_S2S_TRACE=1</c> 时把 SURFACE_TO_SURFACE 的搬运参数写一行日志(Console.Error 在 GUI 进程里没有落点)。</summary>
     private static readonly bool _traceS2S =
         Environment.GetEnvironmentVariable("TALOS_S2S_TRACE") == "1";
+
+    internal RenderPerformance? Performance { get; init; }
 
     public RdpGfxRenderer(byte[] canvas, int width, int height)
     {
@@ -160,10 +160,10 @@ public sealed class RdpGfxRenderer
 
     public RdpGfxRenderStats Stats { get; } = new();
 
-    /// <summary>已经成帧(收到 END_FRAME 并贴进画布)的次数。</summary>
+    /// <summary>已提交的帧数,包括 END_FRAME 空帧和没有帧标记的绘图提交。</summary>
     public int Frames => Stats.Frames;
 
-    /// <summary>解出的帧数(END_FRAME 计数),比 <see cref="Frames"/> 多出那些没有绘图命令的空帧。</summary>
+    /// <summary>收到 END_FRAME 的累计次数,包括无绘图的空帧;不包含帧外绘图。</summary>
     public int FramesDecoded => Stats.FramesDecoded;
 
     /// <summary>
@@ -177,19 +177,33 @@ public sealed class RdpGfxRenderer
     /// <summary>
     /// 处理一条 GFX 通道报文(已拆信封、已解 RDP8 的内层明文,里面是若干条 RDPGFX 命令)。
     ///
-    /// 返回 true 表示这一报文让画面有动静(成帧,或者只是有绘图命令但还没收到 END_FRAME),
-    /// 调用方据此决定要不要把 <paramref name="dirty"/> 推上屏。
+    /// 返回 true 表示有已完成帧,或帧外绘图已经提交;未结束的帧继续留在 surface 中。
+    /// 调用方只需将本报文已提交画面的脏区合并后上屏一次。
     ///
-    /// <paramref name="ackFrameId"/> 是**该回的 FRAME_ACKNOWLEDGE 的帧号**,0 表示这一报文
-    /// 不该回 ack。判据是「这一报文里收到过 END_FRAME」—— 只有成帧才回,
-    /// 因为服务端是按帧号核对的,拿一个陈旧帧号去 ack 会让它的待确认窗口越跑越偏。
+    /// <paramref name="ackFrameId"/> 是本报文最后一个 END_FRAME 的帧号,包括合法的帧号 0。
+    /// 是否回 FRAME_ACKNOWLEDGE 由 <see cref="ShouldAcknowledge"/> 判断,
+    /// 累计解帧数按每个 END_FRAME 计数,不能按通道报文计数。
     /// </summary>
     public bool Process(ReadOnlySpan<byte> plain, out GfxRect dirty, out uint ackFrameId)
     {
+        var started = Performance?.Start() ?? 0;
+        try
+        {
+            return ProcessCore(plain, out dirty, out ackFrameId);
+        }
+        finally
+        {
+            Performance?.Finish(RenderStage.GfxProcess, started, plain.Length);
+        }
+    }
+
+    private bool ProcessCore(ReadOnlySpan<byte> plain, out GfxRect dirty, out uint ackFrameId)
+    {
         dirty = GfxRect.Empty;
         ackFrameId = 0;
-        _frameEnded = false;
         ShouldAcknowledge = false;
+        LastFlushChanged = false;
+        var changed = false;
 
         Stats.Messages++;
 
@@ -198,61 +212,106 @@ public sealed class RdpGfxRenderer
         {
             var cmd = ReadUInt16(plain, offset);
             var length = (int)ReadUInt32(plain, offset + 4);
-            if (length < RdpGfxWire.HeaderSize || offset + length > plain.Length)
+            if (length < RdpGfxWire.HeaderSize || length > plain.Length - offset)
             {
                 Stats.BrokenMessages++;
                 break;
             }
 
-            Handle(cmd, plain.Slice(offset + RdpGfxWire.HeaderSize, length - RdpGfxWire.HeaderSize));
+            var body = plain.Slice(offset + RdpGfxWire.HeaderSize, length - RdpGfxWire.HeaderSize);
+            if (Performance is { Enabled: true } performance)
+            {
+                var started = performance.Start();
+                try
+                {
+                    Handle(cmd, body);
+                }
+                finally
+                {
+                    var elapsed = performance.Start() - started;
+                    var stage = CommandStage(cmd, body);
+                    performance.Record(stage, elapsed, body.Length);
+                    if (stage == RenderStage.AvcCommands)
+                    {
+                        // 能力集只说明支持什么,以收到的 codecId 确认实际路径。
+                        var codecStage = ReadUInt16(body, 2) switch
+                        {
+                            RdpGfxWire.CodecAvc420 => RenderStage.Avc420,
+                            RdpGfxWire.CodecAvc444 => RenderStage.Avc444,
+                            _ => RenderStage.Avc444V2,
+                        };
+                        performance.Record(codecStage, elapsed, body.Length);
+                    }
+                }
+            }
+            else
+                Handle(cmd, body);
             offset += length;
+
+            if (cmd == RdpGfxWire.CmdEndFrame)
+            {
+                // 按命令边界提交:同报文下一帧的部分绘制、RESET 或 DELETE_SURFACE
+                // 都不能改写/丢掉这一帧。surface 继续解码,已提交画布留给上层同步复制。
+                FlushOutput(ref dirty, ref changed);
+                Stats.FramesDecoded++;
+                Stats.Frames++;
+                ackFrameId = body.Length >= 4 ? ReadUInt32(body, 0) : _frameId;
+                ShouldAcknowledge = true;
+            }
         }
 
-        // 【flush 之前先对齐画布尺寸】
-        //
-        // 服务端改分辨率(GFX 模式)只发 RESET_GRAPHICS + 新 CREATE_SURFACE,
-        // 不会重发 Demand Active —— 老代码里换帧缓冲只挂在 ConfirmActive 上,
-        // 于是画布一直停在老尺寸。flush 在后面,先换画布,surface 上刚解出来的
-        // 像素就直接落进新画布,一帧都不用浪费。
-        //
-        // 【放在半帧判断之前】CREATE_SURFACE / MAP_SURFACE_TO_OUTPUT 未必跟着 END_FRAME,
-        // 半帧时下面会直接返回、不 flush。尺寸得在这里就换掉 ——
-        // 换晚了,这一批像素就落进老画布,新画布左边留一条老帧的脏像素。
-        SyncCanvasToOutput();
-
-        // 半帧(收过 START_FRAME、还没等到 END_FRAME)不往外推,等下一报。
-        if (_frameOpen && !_frameEnded)
-            return false;
-
-        var flushed = Flush();
-
-        // END_FRAME 一到就必须成帧并回 ack —— 哪怕这一帧一条绘图命令都没有。
-        // 实测服务端在 RESET_GRAPHICS 之后会先发一帧空的 START/END;漏回它的 ack
-        // 会让服务端的待确认窗口停在原地,它发两条后就判定客户端异常、直接断链。
-        if (_frameEnded)
+        // 纯 SOLID_FILL 等帧外绘制仍及时提交,但不使用旧帧号回 ACK。
+        // 尾部若已开始下一帧,连尺寸也等到它结束时再切换,避免上一完整画面变成空画布。
+        if (!_frameOpen)
         {
-            Stats.FramesDecoded++;
-            Stats.Frames++;
-            dirty = flushed;
-            ackFrameId = _endedFrameId;
-            ShouldAcknowledge = true;
-            return true;
+            FlushOutput(ref dirty, ref changed);
+            if (!ShouldAcknowledge && !dirty.IsEmpty)
+                Stats.Frames++;
         }
 
-        // 没有 END_FRAME 的报文(例如纯 SOLID_FILL)也要把画面推出去,不然脏区会攒到下一帧才显。
-        //
-        // 【但它不该回 ack】ack 里的帧号必须是服务端认识的那个 —— 只有收到 END_FRAME
-        // 才知道这一帧的号。之前这里回的是 _frameId(上一次 START_FRAME 的号),
-        // 是个**陈旧帧号**:服务端收到后会以为那一帧还没确认,于是把同一个号反复记下来,
-        // totalFramesDecoded 越跑越偏。真机上确实存在这种报文
-        // (只有 SOLID_FILL、没有 END_FRAME 的那两条),所以这条路径是实打实会走到的。
-        if (flushed.IsEmpty)
-            return false;
+        LastFlushChanged = changed;
+        return ShouldAcknowledge || !dirty.IsEmpty;
+    }
 
-        Stats.Frames++;
-        dirty = flushed;
-        ackFrameId = 0;      // 没成帧,不回 ack
-        return true;
+    /// <summary>提交当前完整画面,合并同报文脏区;尺寸改变后旧画布的脏区不再有效。</summary>
+    private void FlushOutput(ref GfxRect dirty, ref bool changed)
+    {
+        var started = Performance?.Start() ?? 0;
+        try
+        {
+            FlushOutputCore(ref dirty, ref changed);
+        }
+        finally
+        {
+            Performance?.Finish(RenderStage.SurfaceFlush, started);
+        }
+    }
+
+    private void FlushOutputCore(ref GfxRect dirty, ref bool changed)
+    {
+        var previousCanvas = _canvas;
+        SyncCanvasToOutput();
+        if (!ReferenceEquals(previousCanvas, _canvas))
+        {
+            dirty = GfxRect.Empty;
+            changed = false;
+        }
+
+        dirty = dirty.Union(Flush());
+        // 后续空帧/相同像素重绘不能抹掉本报文先前已提交的变化。
+        changed |= LastFlushChanged;
+    }
+
+    private static RenderStage CommandStage(ushort cmd, ReadOnlySpan<byte> body)
+    {
+        if (cmd is not (RdpGfxWire.CmdWireToSurface1 or RdpGfxWire.CmdWireToSurface2) || body.Length < 4)
+            return RenderStage.OtherCommands;
+        return ReadUInt16(body, 2) switch
+        {
+            RdpGfxWire.CodecAvc420 or RdpGfxWire.CodecAvc444 or RdpGfxWire.CodecAvc444v2 => RenderStage.AvcCommands,
+            RdpGfxWire.CodecProgressive or RdpGfxWire.CodecProgressiveV2 => RenderStage.ProgressiveCommands,
+            _ => RenderStage.OtherCommands,
+        };
     }
 
     private void Handle(ushort cmd, ReadOnlySpan<byte> body)
@@ -365,8 +424,6 @@ public sealed class RdpGfxRenderer
 
             case RdpGfxWire.CmdEndFrame:
                 _frameOpen = false;
-                _frameEnded = true;
-                _endedFrameId = body.Length >= 4 ? ReadUInt32(body, 0) : _frameId;
                 return;
 
             case RdpGfxWire.CmdResetGraphics:
@@ -540,7 +597,7 @@ public sealed class RdpGfxRenderer
         var surfaceId = ReadUInt16(body, 0);
         var codec = ReadUInt16(body, 2);
         var dataLength = (int)ReadUInt32(body, header - 4);
-        if (dataLength <= 0 || header + dataLength > body.Length)
+        if (dataLength <= 0 || dataLength > body.Length - header)
         {
             Stats.BrokenMessages++;
             return;
@@ -946,6 +1003,8 @@ public sealed class RdpGfxRenderer
         _avcSession?.Dispose();
         _avcSession = RdpAvc444Session.TryOpen(v2, out var note);
         _avcSessionV2 = v2;
+        if (_avcSession is not null)
+            _avcSession.Performance = Performance;
         if (_avcSession is null)
             Stats.AvcNote = $"{Name(v2)}: 开不出解码会话({note})";
 

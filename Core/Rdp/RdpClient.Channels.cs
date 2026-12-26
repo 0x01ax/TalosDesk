@@ -231,7 +231,7 @@ public sealed partial class RdpClient : IRemoteSession
     {
         if (_gfx is null)
         {
-            _gfx = new RdpGfxRenderer(_frame.Pixels, _frame.Width, _frame.Height);
+            _gfx = new RdpGfxRenderer(_frame.Pixels, _frame.Width, _frame.Height) { Performance = Performance };
             // 没人订阅诊断事件就别挂委托:RdpGfxRenderer 每碰到一块 H.264
             // 都会 ToArray() 一份码流再回调,整屏刷新时这也是白扔的大对象垃圾。
             _gfx.H264BlockReceived = H264BlockReceived is null
@@ -248,7 +248,10 @@ public sealed partial class RdpClient : IRemoteSession
             _gfx.AttachCanvas(_frame.Pixels, _frame.Width, _frame.Height);
         }
 
-        if (!_gfxWire.TryUnwrap(message, out var plain, out var note))
+        var unwrapStarted = Performance.Start();
+        var unwrapped = _gfxWire.TryUnwrap(message, out var plain, out var note);
+        Performance.Finish(RenderStage.GfxUnwrap, unwrapStarted, message.Length);
+        if (!unwrapped)
         {
             _log($"RDP gfx 拆包失败({_gfxWire.LastError}) {message.Length} 字节: " +
                 Convert.ToHexString(message.AsSpan(0, Math.Min(24, message.Length))));

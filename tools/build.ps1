@@ -57,7 +57,10 @@ if ($running) {
 
 Write-Host "== 测试门禁" -ForegroundColor Cyan
 # 打包前必须全绿:发布包带着坏测试出去,比晚发一天代价大。
-& dotnet test (Join-Path $desk 'TalosDesk.Tests\TalosDesk.Tests.csproj') --nologo -v quiet
+# 发布门禁与发行物统一用 Release,独立输出避免开发构建和编译器占用文件。
+& dotnet test (Join-Path $desk 'TalosDesk.Tests\TalosDesk.Tests.csproj') -c Release `
+    --artifacts-path (Join-Path $artifacts 'release-check') -m:1 -p:UseSharedCompilation=false `
+    --logger "trx;LogFileName=release-$Version.trx" --nologo -v minimal
 if ($LASTEXITCODE -ne 0) { throw "dotnet test 失败(见上方输出),打包中止" }
 
 Write-Host "== 发布 $Version" -ForegroundColor Cyan
