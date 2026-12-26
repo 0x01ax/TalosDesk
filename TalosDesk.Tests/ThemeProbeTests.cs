@@ -21,7 +21,9 @@ public class ThemeProbeTests
     [Fact]
     public void CachedPaletteBrushesAreImmutable()
     {
-        // 色表可能被模型/设置探针先在非 UI 线程访问,共享渐变不能绑定该线程。
+        // 先建立 headless 平台,避免画刷构造提前把全局 Dispatcher 绑定到测试线程。
+        AvaloniaUi.Run(() => { });
+        // 初始化后仍在非 UI 线程检查共享画刷,不可变断言保护生产跨线程使用。
         var field = typeof(ThemePalette).GetField("_brushes",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         foreach (var palette in ThemePalette.All)
