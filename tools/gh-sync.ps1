@@ -17,7 +17,9 @@ param(
     [string]$Repo = 'TalosDesk',
     [string]$NotesFile = '',
     [string]$BaseCommit = '',
-    [int]$Parallel = 6
+    [int]$Parallel = 6,
+    [switch]$CodeOnly,
+    [switch]$ReleaseOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,10 +39,13 @@ foreach ($rid in @('linux-x64', 'linux-arm64')) {
     $linux = Join-Path $artifacts "TalosDesk-$Version-$rid.tar.gz"
     if (Test-Path $linux) { $assets += $linux }
 }
-foreach ($path in $assets) {
-    if (-not (Test-Path $path)) { throw "缺少发布产物: $path(先跑 tools\build.ps1 -Setup -Version $Version)" }
+if ($CodeOnly -and $ReleaseOnly) { throw 'CodeOnly 与 ReleaseOnly 不能同时使用' }
+if (-not $CodeOnly) {
+    foreach ($path in $assets) {
+        if (-not (Test-Path $path)) { throw "缺少发布产物: $path(先跑 tools\build.ps1 -Setup -Version $Version)" }
+    }
+    if (-not (Test-Path $NotesFile)) { throw "缺少发行说明: $NotesFile" }
 }
-if (-not (Test-Path $NotesFile)) { throw "缺少发行说明: $NotesFile" }
 
 $LocalCommit = (git -C $root rev-parse HEAD).Trim()
 if (-not $BaseCommit) { $BaseCommit = (git -C $root rev-parse HEAD~1).Trim() }
@@ -68,8 +73,7 @@ $headers = @{
 }
 $api = "https://api.github.com/repos/$Owner/$Repo"
 
-$work = Join-Path $artifacts "_gh-sync-$Version"
-if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+$work = Join-Path $artifacts ("_gh-sync-$Version-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 
 # NOTE: PowerShell 5.1 Invoke-RestMethod 以 byte[] 发大 Body 会被 GitHub 拒 400(如 ~90KB base64 的 blob),
@@ -131,6 +135,7 @@ function Get-GitBlobBytes([string]$blobSha) {
 $pool = [runspacefactory]::CreateRunspacePool(1, [Math]::Max(1, $Parallel))
 $pool.Open()
 try {
+    if (-not $ReleaseOnly) {
     # 1) 远端 main 现状:基线校验比 tree(远端可能已是孪生提交)
     $ref = Invoke-Gh 'GET' "$api/git/ref/heads/main"
     $remoteSha = $ref.object.sha
@@ -209,6 +214,18 @@ try {
     $upd = Invoke-Gh 'PATCH' "$api/git/refs/heads/main" @{ sha = $newCommit.sha; force = $false }
     Write-Host "main -> $($upd.object.sha)"
     if ($upd.object.sha -ne $newCommit.sha) { throw 'main 更新后 sha 不符' }
+    } else {
+        $ref = Invoke-Gh 'GET' "$api/git/ref/heads/main"
+        $newCommit = Invoke-Gh 'GET' "$api/git/commits/$($ref.object.sha)"
+        if ($newCommit.tree.sha -ne $LocalTree) { throw '待发布代码与远端 main 不一致' }
+    }
+    if ($CodeOnly) { Write-Host "DONE code-only main=$($newCommit.sha)"; return }
+    # 发版必须针对同一提交的双平台 CI 全绿,不能用其它提交的结果代替。
+    $runs = Invoke-Gh 'GET' "$api/actions/runs?head_sha=$($newCommit.sha)&per_page=100"
+    $ci = @($runs.workflow_runs | Where-Object { $_.name -eq 'ci' }) | Select-Object -First 1
+    if (-not $ci -or $ci.status -ne 'completed' -or $ci.conclusion -ne 'success') {
+        throw "当前提交的云端 CI 尚未全绿: $($newCommit.sha)"
+    }
 
     # 6) 建发行版(幂等:已存在就复用,并用当前 NotesFile 刷新正文)
     $rel = $null
@@ -272,5 +289,5 @@ try {
 } finally {
     $pool.Close()
     $pool.Dispose()
-    if (Test-Path $work) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host "同步工作文件: $work"
 }

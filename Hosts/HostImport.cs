@@ -484,7 +484,7 @@ public static class HostImport
 
         var record = new DeviceRecord
         {
-            Name = Path.GetFileNameWithoutExtension(origin),
+            Name = Path.GetFileNameWithoutExtension(origin.Replace('\\', '/')),
             Host = host,
             Port = port > 0 ? port : kind == HostProtocol.Ssh ? 22 : 23,
             User = kind == HostProtocol.Ssh ? user : "",

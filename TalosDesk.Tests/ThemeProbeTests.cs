@@ -19,6 +19,17 @@ namespace TalosDesk.Tests;
 public class ThemeProbeTests
 {
     [Fact]
+    public void CachedPaletteBrushesAreImmutable()
+    {
+        // 色表可能被模型/设置探针先在非 UI 线程访问,共享渐变不能绑定该线程。
+        var field = typeof(ThemePalette).GetField("_brushes",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        foreach (var palette in ThemePalette.All)
+            foreach (var brush in ((Dictionary<string, IBrush>)field.GetValue(palette)!).Values)
+                Assert.IsAssignableFrom<IImmutableBrush>(brush);
+    }
+
+    [Fact]
     public void PaletteSwapUpdatesResourcesAndLiveBindings() => AvaloniaUi.Run(() =>
     {
         Window? window = null;

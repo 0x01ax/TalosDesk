@@ -801,7 +801,8 @@ internal static class KeyboardGrab
     {
         if (!IsAttached(pane))
             return false;
-        if (OperatingSystem.IsWindows() && KeyMap.ToVirtualKey(keysym) is var vk && vk != 0
+        if ((OperatingSystem.IsWindows() || up && !pane.IsKeyForwarded(keysym))
+            && KeyMap.ToVirtualKey(keysym) is var vk && vk != 0
             && RdpKeymap.TryMap(keysym, out var scan, out var extended))
             return ProcessKey(_state, vk, scan, extended, up);
         return ProcessKeysym(_state, keysym, up);

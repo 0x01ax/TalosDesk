@@ -44,7 +44,7 @@ public sealed class SubscriptionSource
             {
                 _url = SecretProtector.Unprotect(value).Trim();
             }
-            catch (Exception ex) when (ex is FormatException or Win32Exception)
+            catch (Exception ex) when (ex is FormatException or Win32Exception or System.Security.Cryptography.CryptographicException)
             {
                 UrlUnreadable = true;
                 AppLog.Write($"订阅地址解密失败,需要重新填一次: {ex.Message}");

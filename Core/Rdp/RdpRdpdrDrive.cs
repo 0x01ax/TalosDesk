@@ -36,7 +36,7 @@ public sealed class RdpRdpdrDrive : IDisposable
     {
         _writable = writable;
         foreach (var (id, root) in deviceRoots)
-            _roots[id] = root.EndsWith('\\') || root.EndsWith('/') ? root : root + "\\";
+            _roots[id] = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
     }
 
     private sealed class Handle
@@ -901,7 +901,8 @@ public sealed class RdpRdpdrDrive : IDisposable
         if (!_roots.TryGetValue(deviceId, out var root))
             return null;
 
-        var rel = rdpPath.Replace('/', '\\').TrimStart('\\');
+        var rel = rdpPath.Replace('\\', Path.DirectorySeparatorChar)
+            .Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
         if (rel.Length == 0)
             return root;   // 开根目录
 
@@ -920,9 +921,10 @@ public sealed class RdpRdpdrDrive : IDisposable
             rootFull += Path.DirectorySeparatorChar;
 
         // 必须严格在根之内(或等于根);用带尾分隔符比较,挡掉 "C:\evil" 匹配前缀 "C:\e"。
-        if (!combined.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase)
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!combined.StartsWith(rootFull, comparison)
             && !string.Equals(combined.TrimEnd(Path.DirectorySeparatorChar),
-                rootFull.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+                rootFull.TrimEnd(Path.DirectorySeparatorChar), comparison))
             return null;
 
         return combined;

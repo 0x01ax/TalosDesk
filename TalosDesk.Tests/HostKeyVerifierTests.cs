@@ -179,13 +179,24 @@ public sealed class HostKeyVerifierTests : IDisposable
     public void FailedReplaceRestoresPreviousFingerprint()
     {
         KnownHosts.Pin("example.com", 22, TestHostKey.Fingerprint);
-        using var locked = new FileStream(_file, FileMode.Open, FileAccess.Read, FileShare.None);
-
-        var error = Record.Exception(() =>
-            KnownHosts.Replace("example.com", 22, TestHostKey.CreateDifferentHostKey().FingerprintSha256));
-
-        Assert.NotNull(error);
-        Assert.Equal(TestHostKey.Fingerprint, KnownHosts.Get("example.com", 22));
+        // Linux 允许替换仍被打开的文件;用目录阻挡发布,两平台都产生真实 I/O 失败。
+        var backup = _file + ".previous";
+        File.Move(_file, backup);
+        Directory.CreateDirectory(_file);
+        try
+        {
+            var error = Record.Exception(() =>
+                KnownHosts.Replace("example.com", 22, TestHostKey.CreateDifferentHostKey().FingerprintSha256));
+            Assert.NotNull(error);
+            Assert.Equal(TestHostKey.Fingerprint, KnownHosts.Get("example.com", 22));
+            Assert.Equal(TestHostKey.Fingerprint,
+                JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(backup))!["example.com:22"]);
+        }
+        finally
+        {
+            Directory.Delete(_file);
+            File.Move(backup, _file);
+        }
     }
 
     [Fact]

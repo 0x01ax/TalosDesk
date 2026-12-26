@@ -131,7 +131,7 @@ public sealed class SessionRecorder : IDisposable
         var invalid = Path.GetInvalidFileNameChars();
         var sb = new StringBuilder(title.Length);
         foreach (var c in title)
-            sb.Append(Array.IndexOf(invalid, c) >= 0 ? '_' : c);
+            sb.Append(c < ' ' || "<>:\"/\\|?*".Contains(c) || Array.IndexOf(invalid, c) >= 0 ? '_' : c);
         var name = sb.ToString().Trim();
         return name.Length == 0 ? "session" : name;
     }

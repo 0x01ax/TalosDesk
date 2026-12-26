@@ -122,7 +122,8 @@ public sealed class ThemePalette
         IsLight = id == ThemeCatalog.Paper;
         SchemeClass = $"scheme-{id}";
         _colors = colors;
-        _brushes = brushes;
+        // 配色表可能先在后台线程初始化,跨线程共享的画刷必须不可变。
+        _brushes = brushes.ToDictionary(pair => pair.Key, pair => (IBrush)pair.Value.ToImmutable());
     }
 
     /// <summary>主题列表。设置页按这个顺序排。</summary>

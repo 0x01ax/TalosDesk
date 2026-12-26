@@ -91,6 +91,9 @@ public sealed class SftpSubsystemUnavailableException : SshException
 /// </summary>
 public sealed class SftpClient : IDisposable
 {
+    // 发布故障注入只供测试程序集使用,生产默认仍走原子的 File.Move。
+    internal Action<string, string, bool> PublishLocalFile { get; set; } = File.Move;
+
     private const uint ChannelId = 1;
     private const uint LocalWindowSize = 2 * 1024 * 1024;
     private const uint LocalMaxPacket = 32 * 1024;
@@ -1157,7 +1160,7 @@ public sealed class SftpClient : IDisposable
             SafePath.EnsureLocalTarget(localRoot, target);
             if (!overwrite && File.Exists(target))
                 throw new IOException($"目标已存在,且未允许覆盖: {target}");
-            File.Move(temp, target, overwrite);
+            PublishLocalFile(temp, target, overwrite);
             published = true;
             _ticketStore.Remove(ticket);
             if (offset == startedAt)

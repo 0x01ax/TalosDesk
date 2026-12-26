@@ -36,9 +36,9 @@ internal static class VncCharBake
     /// </summary>
     internal static char ToChar(int vk, int scan, bool shift, bool caps)
     {
-        // 布局转换依赖 Win32 键盘布局;非 Windows 不做烘进,调用方用框架事件自带的字符。
+        // 非 Windows 的框架路径直接使用 keysym;显式虚拟键调用按 US 布局转换。
         if (!OperatingSystem.IsWindows())
-            return '\0';
+            return ToUsChar(vk, shift, caps);
 
         var state = new byte[256];
         if (shift)
@@ -66,6 +66,22 @@ internal static class VncCharBake
             AppLog.Write($"VNC 字符烘进失败(vk={vk} scan={scan}): {ex.Message}");
             return '\0';
         }
+    }
+
+    internal static char ToUsChar(int vk, bool shift, bool caps)
+    {
+        if (vk is >= 0x41 and <= 0x5A)
+            return (char)(vk + (shift ^ caps ? 0 : 32));
+        if (vk is >= 0x30 and <= 0x39)
+            return shift ? ")!@#$%^&*("[vk - 0x30] : (char)vk;
+        var pair = vk switch
+        {
+            0x20 => "  ", 0xBA => ";:", 0xBB => "=+", 0xBC => ",<",
+            0xBD => "-_", 0xBE => ".>", 0xBF => "/?", 0xC0 => "`~",
+            0xDB => "[{", 0xDC or 0xE2 => "\\|", 0xDD => "]}", 0xDE => "'\"",
+            _ => "",
+        };
+        return pair.Length == 0 ? '\0' : pair[shift ? 1 : 0];
     }
 
     [DllImport("user32.dll")]

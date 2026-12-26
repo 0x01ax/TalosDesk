@@ -734,7 +734,8 @@ public class SftpProtocolTests
         var directory = TempDirectory();
         var local = Path.Combine(directory, "target.txt");
         File.WriteAllText(local, "local-old");
-        using var locked = new FileStream(local, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        // 显式在原子发布边界注入失败,不依赖 Linux 不保证的 FileShare 锁定语义。
+        client.PublishLocalFile = (_, _, _) => throw new UnauthorizedAccessException("测试发布失败");
 
         try
         {
@@ -744,7 +745,6 @@ public class SftpProtocolTests
         }
         finally
         {
-            locked.Dispose();
             Assert.Equal("local-old", File.ReadAllText(local));
             TempClean.Delete(directory);
         }
