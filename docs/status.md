@@ -114,6 +114,71 @@
 - 终端:查找默认不分大小写的固定子串,查找条可切「正则」「跨行」(正则写错或超时按无命中处理,不崩界面)
 - 设置:界面外观(配色主题、界面语言、界面字号、终端配色与自定义前景/背景色、终端字体字号)、快捷键(逐项录制与恢复默认)、模型(厂商/接口/密钥/模型等)、连接与重试(转发重连次数、退避上限、终端探活间隔,保存后对新连接生效)已可配
 
+## TalosLink 局域网远控(视频流与 120Hz 现状)
+
+1.2.1 起 TalosLink 控制端画面升级为协议 v2(TLK2 固定帧头 + 能力协商), 视频链路现状:
+
+- 编码: 有运动时走 H.264, 静止或编码不可用时回落无损 BGRA; 静止画面跳过发送。
+  每帧带流世代与序号, 切编码、改分辨率、改码率都会进入新世代, 新世代必从完整 BGRA
+  或 IDR+SPS+PPS 开始; 接收端校验世代/序号/首帧参数, 不符即断开。
+  发送窗口最多 2 幅在途, 只有解码确认才释放信用(呈现确认单独计数)。
+- 自适应: TalosPacer 按分数截止时间限速; TalosRateController 档位 120/90/60/30,
+  连续 2 窗超预算或拥塞降档, 连续 3 窗低于 0.7 预算升档; 最低档仍拥塞时发送端每 2 窗
+  降码率 20%(下限 8 Mbps), 连续 3 窗有余量每次 +2 Mbps(上限 80 Mbps), 初始 24 Mbps。
+  MFT/FFmpeg 编码器不可用、编码失败或远端解码失败时回退无损链路并在状态里写明原因。
+- Windows: 受控端优先 DXGI Desktop Duplication, 不可用回退 GDI DIBSection;
+  非 RDP 会话下 DXGI 失败每 300 帧重试探测。持久 Media Foundation 编解码会话(异步 MFT);
+  NV12 转换(TalosYuv)走 SSE2/SSSE3 向量化, 直接写入 MFT 持久输入缓冲, 每帧省去一次
+  紧凑 NV12 中转复制(1080p 约 3.1 MB); 仍是 CPU 转换, 不是 GPU 零拷贝。宽度不足 8 的
+  尾列走标量, 有与标量参考逐字节一致的用例及非法输入后持久会话仍可使用的编解码回归。
+- Linux: 受控端 X11 共享内存捕获(XShmGetImage, 回退 XGetImage); 编码只用系统 FFmpeg 的
+  libavcodec(openh264), 解码用系统 libavcodec 软解, 不捆绑也不自动安装依赖; NV12 的 UV
+  拆分/交错走 SSE2。系统没有 FFmpeg 运行库时回到无损 BGRA。
+- 观看端呈现: TalosLink 走 RequestAnimationFrame + TalosPresentationClock 按 120Hz 限速, 不再走 RDP 的固定帧定时器。
+- 诊断: 有界阶段采样(capture / conversion / encoding / send / decoding / receive-copy 的
+  P50/P95/P99), 独立画面计数, 不把刷新请求或 InvalidateVisual 计成上屏帧。
+
+实测结论(如实, 1920x1080, 120s, Windows 192.168.176.59 受控 → Linux 192.168.180.50 观看,
+Windows 靶机经 RDP 会话操作):
+
+- **1080p120 未达标**(探针 sustained1080p120=false, 独立画面 fps 19.2, 窗口最小 17.3)。
+- 瓶颈是捕获: RDP 会话下 DXGI 不可用, 捕获后端为 GDI DIBSection, capture P50 32.6ms/
+  P95 63.1ms; 单帧 8.3ms 的 120Hz 预算在捕获一步就超了。
+- 编码 P50 14.5ms / P95 18.4ms(P99 23.5ms), encoderBackend 报告为 Media Foundation 硬件 MFT;
+  自适应帧率首窗 120 之后 90→60→30, 全程稳定在 30。服务端 Sent 3004 帧 / 121.1s(约 24.8fps),
+  96.2 MB(目标码率 8 Mbps); 客户端解码 P50 6.9ms / P95 10.0ms, 接收 25.0fps, 帧间隔 P50 33.4ms,
+  首帧 1.26s, 标记失效帧 689/2998(约 23%, 每个窗口的独立画面仍只认 32 位标记校验通过的帧),
+  duplicate 0; 服务端 CPU 64.7%(单核当量)、客户端 28.5%; noDisconnect / upgrade / downgrade /
+  pinnedTls 均通过, 无意外输入。
+- 本机(开发机 i5-12400F / GT 730 / 16GB)基准: NV12 转换向量化后 P50 从 3.04ms 降到约 1ms;
+  进程内 timeBeginPeriod(1) 后 1ms 轮询/定时真正落到 1ms(默认 15.6ms 粒度), 编码 P50 从约 27ms
+  降到 18~19.5ms; 跨机实测编码 P50 20.8→14.5ms, 解码 P50 7.9→6.9ms, 服务端 CPU 79.6%→64.7%。
+- 未验证/限制: 只在经 RDP 会话的 Windows 靶机上测过(没有物理控制台 DXGI 路径的真机数据);
+  没有支持硬件编码的显卡真机数据; 观看端上屏只在探针的像素读取层验证, 未验证真实显示器 120Hz 输出
+  (physical120HzVerified=false)。1080p120 仍为设计目标而非承诺。
+
+### PiuLink 技术研究与后续方向
+
+对照 [PiuLink GPLv3 串流引擎](https://github.com/ATIpiu/PiuLink-Community/tree/main/engines/rust)
+的公开实现进行技术研究, 没有复制、链接或分发其源码。该仓库并非统一宽松许可证:
+引擎为 GPLv3, 自有独立组件为带额外限制的 PolyForm Noncommercial; 不能直接并入本项目 Apache-2.0 代码。
+
+- 捕获与编码: `host/src/dxgi_sdr/capture.rs` 支持 DXGI/WGC 纹理捕获;
+  `gpu.rs` 用 GPU shader 色彩转换, `nvenc.rs` 注册编码纹理并设置 ultra-low-latency、
+  零 lookahead/零重排序。TalosLink 目前的 DXGI staging→CPU BGRA→NV12→MFT 路径仍有回读,
+  下一阶段重点应是 D3D11 纹理→GPU NV12→硬编, 而不是只把调度频率改成 120。
+- 观看端: `integration/windows-player/src/d3d_video.rs` 保留 NV12/P010 GPU 帧及生命周期令牌,
+  避免 CPU 回读并防止呈现时解码纹理被覆盖。TalosLink 目前使用 CPU 解码像素和 Avalonia
+  WriteableBitmap, GPU 呈现需要单独的平台接口及资源释放、重连、尺寸变化验证。
+- 丢帧: `host/src/capture_queue.rs` 在丢弃编码访问单元后等待关键帧, 不能直接跳过 P 帧后
+  继续解码。TalosLink 已在编码前替换旧采集帧, 已编码帧通过两幅信用窗口保序发送; 后续改为
+  异步硬编或媒体数据报时必须维持参考帧依赖, 不能直接对 H.264 码流套用 DropOldest。
+- 当前落地: MFT 输入缓冲直写已通过 28 项视频回归。开发机短时基准编码 P50 9.91→9.69ms,
+  P95 11.66→11.82ms, 差异很小且尾延迟未改善, 只确认复制消减, 不作为显著吞吐提升证据。
+  上述跨机 run8 数据采集在此项修改前; 修改后未重新进行跨机持续吞吐测试。
+- GPU 全链路、WGC 备用采集及真正 120Hz 上屏均未实现/未验收; 必须有物理控制台、支持硬编的
+  显卡和 120Hz 显示器才能验证, 不能以 RDP 会话下 GDI 的结果外推达标。
+
 ## 协议层明确不支持
 
 - RDP 的 RDSTLS / RDS-AAD 认证(纯 TLS 的 RDP 不受影响)

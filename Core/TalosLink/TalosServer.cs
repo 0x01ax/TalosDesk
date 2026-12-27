@@ -5,6 +5,8 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Channels;
+using TalosDesk.Platform;
 
 namespace TalosDesk.TalosLink;
 
@@ -28,6 +30,15 @@ public sealed class TalosServer : IAsyncDisposable
     private int _busy, _revision, _refresh = 1;
     private long _window;
     private int _globalAttempts;
+    private int _videoFallback;
+    private readonly TalosDiagnostics _diagnostics = new();
+    private int _targetRate = 120;
+    public TalosPerformance Performance => _diagnostics.Snapshot(target: Volatile.Read(ref _targetRate));
+    public string CodecFallbackReason { get; private set; } = "";
+    public TalosCodec ActiveCodec { get; private set; } = TalosCodec.Bgra;
+    public string EncoderBackend { get; private set; } = "无损";
+    public int TargetBitrate { get; private set; } = 24000000;
+    public event Action<TalosPerformance>? PerformanceUpdated;
     private (int W, int H, int NativeW, int NativeH) _size;
     public string Password { get; }
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -108,6 +119,7 @@ public sealed class TalosServer : IAsyncDisposable
             ModeChanged?.Invoke(TalosMode.View);
             Task frames = Task.CompletedTask;
             Task heartbeat = Task.CompletedTask;
+            using var window = new TalosFrameWindow();
             try
             {
                 tcp.NoDelay = true;
@@ -119,32 +131,55 @@ public sealed class TalosServer : IAsyncDisposable
                     {
                         ServerCertificate = _identity.Certificate, ClientCertificateRequired = true,
                         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        ApplicationProtocols = TalosWire.Protocols,
                         CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck
                     }, timeout.Token).ConfigureAwait(false);
                 }
                 if (tls.RemoteCertificate is null) throw new AuthenticationException("对方没有设备身份");
                 var fingerprint = TalosIdentity.FingerprintOf(tls.RemoteCertificate);
-                using var wire = new TalosWire(tls);
+                using var wire = new TalosWire(tls, TalosWire.NegotiatedVersion(tls.NegotiatedApplicationProtocol));
                 var nonce = RandomNumberGenerator.GetBytes(32);
                 await wire.Send(TalosPacket.Challenge, nonce, token).ConfigureAwait(false);
                 var auth = await wire.Read(token).ConfigureAwait(false);
                 if (auth.Type != TalosPacket.Authenticate || auth.Data.Length != 33) throw new AuthenticationException("认证消息非法");
                 var mode = TalosWire.Mode(auth.Data[0]);
-                var expected = TalosWire.Proof(Password, nonce, mode, fingerprint, Fingerprint);
+                var expected = TalosWire.Proof(Password, nonce, mode, fingerprint, Fingerprint, wire.Version);
                 if (!CryptographicOperations.FixedTimeEquals(expected, auth.Data.AsSpan(1)))
                     throw new AuthenticationException("临时密码错误");
                 if (!await Approve(ip.ToString(), fingerprint, mode, token).ConfigureAwait(false))
                     throw new AuthenticationException("共享方未同意连接");
                 lock (_state) { _wire = wire; _sessionStop = sessionStop; _refresh = 1; }
                 await NotifyPermission(wire, token).ConfigureAwait(false);
+                TalosCapabilities? peerCapabilities = null;
+                if (wire.Version == 2)
+                {
+                    var monitor = _desktop.Monitors.First(m => m.Id == _monitor);
+                    var ratio = Math.Min(1, Math.Min(1920d / monitor.Width, 1080d / monitor.Height));
+                    var w = Math.Max(1, (int)(monitor.Width * ratio)); var h = Math.Max(1, (int)(monitor.Height * ratio));
+                    ITalosVideoEncoder? candidate = null; var note = "编码器不可用";
+                    try { if (((w | h) & 1) == 0) candidate = PlatformServices.TalosVideo?.TryCreateEncoder(w, h, 120, 24000000, out note); }
+                    catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Runtime.InteropServices.COMException) { note = ex.Message; }
+                    using var encoder = candidate;
+                    CodecFallbackReason = encoder is null ? note : "";
+                    await wire.Send(TalosPacket.Capabilities, new TalosCapabilities((byte)(encoder is null ? 1 : 3), 1).Pack(), token).ConfigureAwait(false);
+                    using var capabilityTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    capabilityTimeout.CancelAfter(TimeSpan.FromSeconds(8));
+                    var capabilityPacket = await wire.Read(capabilityTimeout.Token).ConfigureAwait(false);
+                    if (capabilityPacket.Type != TalosPacket.Capabilities) throw new InvalidDataException("缺少 TalosLink 能力消息");
+                    peerCapabilities = TalosCapabilities.Parse(capabilityPacket.Data);
+                    if (peerCapabilities.Width < w || peerCapabilities.Height < h) throw new InvalidDataException("对方不支持共享画幅");
+                    if (encoder is null) peerCapabilities = peerCapabilities with { DecodeCodecs = 1 };
+                }
+                Interlocked.Exchange(ref _videoFallback, 0);
                 Status?.Invoke(mode == TalosMode.View ? "已连接：仅观看" : "已连接：远程操作");
                 ModeChanged?.Invoke(mode);
-                frames = CaptureLoop(wire, sessionStop);
+                frames = CaptureLoop(wire, sessionStop, peerCapabilities, window);
                 heartbeat = Heartbeat(wire, sessionStop);
                 var inputWindow = Environment.TickCount64;
                 var inputCount = 0;
                 var textBytes = 0;
                 var lastUpgrade = 0L;
+                var lastKeyFrameRequest = -1000L;
                 while (!token.IsCancellationRequested)
                 {
                     var packet = await wire.Read(token).ConfigureAwait(false);
@@ -156,6 +191,24 @@ public sealed class TalosServer : IAsyncDisposable
                     if (packet.Type == TalosPacket.Close) break;
                     if (packet.Type == TalosPacket.Ping) { if (packet.Data.Length != 0) throw new InvalidDataException(); continue; }
                     if (packet.Type == TalosPacket.Refresh) { if (packet.Data.Length != 0) throw new InvalidDataException(); Interlocked.Exchange(ref _refresh, 1); continue; }
+                    if (wire.Version == 2 && packet.Type == TalosPacket.Acknowledge)
+                    {
+                        var ack = TalosAck.Parse(packet.Data);
+                        if (window.Acknowledge(ack))
+                        {
+                            if (ack.Stage == 1) Interlocked.Increment(ref _diagnostics.Decoded);
+                            else if (ack.Stage == 2) Interlocked.Increment(ref _diagnostics.Submitted);
+                            else Interlocked.Exchange(ref _videoFallback, 1);
+                        }
+                        continue;
+                    }
+                    if (wire.Version == 2 && packet.Type == TalosPacket.KeyFrameRequest)
+                    {
+                        if (packet.Data.Length != 0) throw new InvalidDataException();
+                        var now = Environment.TickCount64;
+                        if (now - lastKeyFrameRequest >= 1000) { lastKeyFrameRequest = now; Interlocked.Exchange(ref _refresh, 1); }
+                        continue;
+                    }
                     if (packet.Type == TalosPacket.ModeRequest)
                     {
                         if (packet.Data.Length != 1) throw new InvalidDataException();
@@ -230,19 +283,66 @@ public sealed class TalosServer : IAsyncDisposable
         return wire.Send(TalosPacket.Permission, TalosWire.Pack(w =>
         { w.Write((byte)snapshot.Mode); w.Write(snapshot.Epoch); w.Write(snapshot.Clipboard); }), token);
     }
-    private async Task CaptureLoop(TalosWire wire, CancellationTokenSource stop)
+    private sealed record Captured(TalosCapture Native, long Timestamp);
+    private async Task CaptureLoop(TalosWire wire, CancellationTokenSource stop, TalosCapabilities? peer, TalosFrameWindow window)
     {
-        var frames = new TalosFrames(); var reduced = false; var delay = 33; string? previousClipboard = null;
+        var frames = new TalosFrames(); string? previousClipboard = null;
+        var rate = new TalosRateController(peer?.FramesPerSecond ?? 120);
+        using var video = new TalosVideoSender(PlatformServices.TalosVideo, peer?.CanDecode(TalosCodec.H264) == true, rate.Rate);
+        var latest = Channel.CreateBounded<Captured>(new BoundedChannelOptions(1)
+        { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.DropOldest }, item =>
+        { item.Native.Dispose(); Interlocked.Increment(ref _diagnostics.ReplacedCaptures); });
+        var producer = Task.Run(async () =>
+        {
+            var pacer = new TalosPacer(Stopwatch.Frequency, Stopwatch.GetTimestamp(), rate.Rate);
+            try
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    var started = Stopwatch.GetTimestamp();
+                    var native = _desktop.Capture(_monitor);
+                    _diagnostics.Measure("capture", started); Interlocked.Increment(ref _diagnostics.Captured);
+                    if (!latest.Writer.TryWrite(new(native, started))) native.Dispose();
+                    pacer.SetRate(rate.Rate, Stopwatch.GetTimestamp());
+                    await TalosPacer.Wait(pacer.Deadline, stop.Token).ConfigureAwait(false);
+                    pacer.Advance(Stopwatch.GetTimestamp());
+                }
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            { if (!stop.IsCancellationRequested) Status?.Invoke("桌面共享中断：" + ex.Message); stop.Cancel(); }
+            finally { latest.Writer.TryComplete(); }
+        });
+        var statisticsAt = Stopwatch.GetTimestamp(); var processingMax = 0d; var congested = false;
         try
         {
-            while (!stop.IsCancellationRequested)
+            while (await latest.Reader.WaitToReadAsync(stop.Token).ConfigureAwait(false))
             {
-                var clock = Stopwatch.StartNew();
-                var native = _desktop.Capture(_monitor);
-                var frame = TalosFrames.Scale(native, reduced);
+                var waitStarted = Stopwatch.GetTimestamp();
+                using var reservation = wire.Version == 2 ? await window.Acquire(stop.Token).ConfigureAwait(false) : null;
+                congested |= Stopwatch.GetElapsedTime(waitStarted).TotalMilliseconds > 1000d / rate.Rate;
+                if (!latest.Reader.TryRead(out var captured)) continue;
+                using var native = captured.Native;
+                var started = Stopwatch.GetTimestamp();
+                using var frame = TalosFrames.Scale(native, false);
+                _diagnostics.Measure("conversion", started);
                 lock (_state) _size = (frame.Width, frame.Height, native.Width, native.Height);
-                var bytes = frames.Encode(frame, Interlocked.Exchange(ref _refresh, 0) != 0);
-                if (bytes is not null) await wire.Send(TalosPacket.Frame, bytes, stop.Token).ConfigureAwait(false);
+                if (peer is not null && (frame.Width > peer.Width || frame.Height > peer.Height)) throw new InvalidDataException("对方不支持共享画幅");
+                started = Stopwatch.GetTimestamp();
+                var force = Interlocked.Exchange(ref _refresh, 0) != 0;
+                var encoded = wire.Version == 2 ? video.Encode(frame, (long)(captured.Timestamp * (1000000d / Stopwatch.Frequency)), force,
+                    Interlocked.Exchange(ref _videoFallback, 0) != 0) : null;
+                var bytes = wire.Version == 2 ? encoded?.Pack() : frames.Encode(frame, force);
+                _diagnostics.Measure("encoding", started);
+                if (video.FallbackReason.Length != 0) CodecFallbackReason = video.FallbackReason;
+                ActiveCodec = video.Codec; EncoderBackend = video.EncoderBackend; TargetBitrate = video.TargetBitrate;
+                if (bytes is not null)
+                {
+                    if (encoded is not null) reservation!.Commit(encoded.Generation, encoded.Sequence);
+                    started = Stopwatch.GetTimestamp();
+                    await wire.Send(TalosPacket.Frame, bytes, stop.Token).ConfigureAwait(false);
+                    _diagnostics.Measure("send", started);
+                    Interlocked.Increment(ref _diagnostics.Sent); Interlocked.Add(ref _diagnostics.Bytes, bytes.Length + 9);
+                }
                 var permission = _permission.Snapshot;
                 if (permission.Mode == TalosMode.Control && permission.Clipboard)
                 {
@@ -255,14 +355,24 @@ public sealed class TalosServer : IAsyncDisposable
                     }
                 }
                 else previousClipboard = null;
-                var elapsed = clock.ElapsedMilliseconds;
-                if (elapsed > 100) { reduced = true; delay = Math.Min(250, (int)elapsed); }
-                else if (elapsed < 30) { reduced = false; delay = Math.Max(33, delay - 5); }
-                await Task.Delay(Math.Max(1, delay - (int)clock.ElapsedMilliseconds), stop.Token).ConfigureAwait(false);
+                processingMax = Math.Max(processingMax, Stopwatch.GetElapsedTime(captured.Timestamp).TotalMilliseconds);
+                if (Stopwatch.GetElapsedTime(statisticsAt).TotalSeconds >= 1)
+                {
+                    rate.Observe(processingMax, congested);
+                    video.ObserveWindow(processingMax, congested, rate.Rate);
+                    Volatile.Write(ref _targetRate, rate.Rate);
+                    PerformanceUpdated?.Invoke(_diagnostics.Snapshot(window.Pending, rate.Rate));
+                    statisticsAt = Stopwatch.GetTimestamp(); processingMax = 0; congested = false;
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or System.ComponentModel.Win32Exception)
         { if (!stop.IsCancellationRequested) Status?.Invoke("桌面共享中断：" + ex.Message); stop.Cancel(); }
+        finally
+        {
+            stop.Cancel(); await producer.ConfigureAwait(false);
+            while (latest.Reader.TryRead(out var captured)) captured.Native.Dispose();
+        }
     }
     internal static async Task Heartbeat(TalosWire wire, CancellationTokenSource stop)
     {

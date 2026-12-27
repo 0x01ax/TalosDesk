@@ -1,14 +1,46 @@
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using TalosDesk.Platform;
 using TalosDesk.PlatformSupport;
 using TalosDesk.TalosLink;
+
+#if TALOS_WINDOWS
+PlatformServices.TalosVideo = new WindowsTalosVideo();
+#else
+PlatformServices.TalosVideo = new LinuxTalosVideo();
+#endif
+if (args is ["--video-check"])
+{
+    using var encoder = PlatformServices.TalosVideo.TryCreateEncoder(128, 96, 120, 24000000, out var note);
+    if (encoder is null) { Console.WriteLine("encoder-unavailable=" + note); return; }
+    using var decoder = PlatformServices.TalosVideo.TryCreateDecoder(128, 96, out note);
+    if (decoder is null) throw new InvalidOperationException("decoder-unavailable=" + note);
+    var pixels = new byte[128 * 96 * 4]; var last = -1;
+    for (var index = 0; index < 12; index++)
+    {
+        for (var at = 0; at < pixels.Length; at += 4)
+        { pixels[at] = pixels[at + 1] = pixels[at + 2] = (byte)(24 + index * 16); pixels[at + 3] = 255; }
+        var packet = encoder.Encode(pixels, index * 1000000L / 120, index == 0) ?? throw new InvalidOperationException("编码无输出");
+        if (index == 0 && !TalosVideoFrame.HasIdrAndParameters(packet.AnnexB)) throw new InvalidOperationException("首帧参数不完整");
+        var frame = decoder.Decode(packet.AnnexB, index * 1000000L / 120) ?? throw new InvalidOperationException("解码无输出");
+        if (frame.Length != pixels.Length || Math.Abs(frame[0] - pixels[0]) > 4 || frame[0] <= last) throw new InvalidOperationException("独立帧往返失败");
+        last = frame[0];
+    }
+    Console.WriteLine("persistent-codec-independent-frames=12 PASS throughput-120hz=NOT-TESTED"); return;
+}
+
+if (OperatingSystem.IsWindows() && args is ["--windows-live"])
+{
+    WindowsLiveCheck.Run();
+    return;
+}
 
 if (OperatingSystem.IsWindows() && args is ["--capture-only"])
 {
     using var windows = new WindowsTalosDesktop();
-    var captured = windows.Capture(windows.Monitors[0].Id);
-    var pixels = TalosFrames.Scale(captured, false);
+    using var captured = windows.Capture(windows.Monitors[0].Id);
+    using var pixels = TalosFrames.Scale(captured, false);
     var decoded = new TalosFrames().Decode(new TalosFrames().Encode(pixels, true)!);
     if (!decoded.PixelSource.AsSpan().SequenceEqual(pixels.Bgra)) throw new InvalidOperationException("Windows 原生画面协议往返失败");
     Console.WriteLine($"windows-native-capture={captured.Width}x{captured.Height} protocol-roundtrip=PASS input-injection=NOT-TESTED");

@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Net;
+using TalosDesk.Platform;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -14,7 +16,19 @@ public sealed class TalosClient : IRemoteSession
     private readonly TalosWire _wire;
     private readonly CancellationTokenSource _stop = new();
     private readonly Channel<(TalosPacket Type, byte[] Data)> _output = Channel.CreateBounded<(TalosPacket, byte[])>(64);
-    private readonly TalosFrames _frames = new();
+    private TalosFrames _frames = new();
+    private readonly TalosReceiveSequence _sequence = new();
+    private readonly TalosDiagnostics _diagnostics = new();
+    private ITalosVideoDecoder? _decoder;
+    private TalosCapabilities? _peerCapabilities;
+    private int _decoderGeneration, _failedGeneration;
+    private long _lastKeyFrameRequest = -1000, _lastSubmitted;
+    public int ProtocolVersion => _wire.Version;
+    public int StreamGeneration { get; private set; }
+    public long FrameSequence { get; private set; }
+    public TalosCodec ActiveCodec { get; private set; } = TalosCodec.Bgra;
+    public TalosPerformance Performance => _diagnostics.Snapshot();
+    public string CodecFallbackReason { get; private set; } = "";
     private readonly object _permissionGate = new();
     private TalosMode _mode, _requestedMode;
     private int _epoch;
@@ -56,8 +70,10 @@ public sealed class TalosClient : IRemoteSession
             {
                 TargetHost = "TalosLink", ClientCertificates = new X509CertificateCollection { identity.Certificate },
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                ApplicationProtocols = TalosWire.Protocols,
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck
             }, connectTimeout.Token).ConfigureAwait(false);
+            wire.Version = TalosWire.NegotiatedVersion(tls.NegotiatedApplicationProtocol);
             if (tls.RemoteCertificate is null) throw new AuthenticationException("共享方没有设备身份");
             var fingerprint = TalosIdentity.FingerprintOf(tls.RemoteCertificate);
             using var approvalTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -66,11 +82,29 @@ public sealed class TalosClient : IRemoteSession
                 throw new AuthenticationException("设备指纹未确认");
             var challenge = await wire.Read(token).ConfigureAwait(false);
             if (challenge.Type != TalosPacket.Challenge || challenge.Data.Length != 32) throw new AuthenticationException("认证挑战非法");
-            var proof = TalosWire.Proof(password, challenge.Data, mode, identity.Fingerprint, fingerprint);
+            var proof = TalosWire.Proof(password, challenge.Data, mode, identity.Fingerprint, fingerprint, wire.Version);
             await wire.Send(TalosPacket.Authenticate, [(byte)mode, ..proof], token).ConfigureAwait(false);
             var permission = await wire.Read(token).ConfigureAwait(false);
             if (permission.Type != TalosPacket.Permission) throw new AuthenticationException("共享方未授权");
-            return new(tcp, wire, fingerprint, mode, permission.Data);
+            TalosCapabilities? capabilities = null;
+            var fallback = "";
+            if (wire.Version == 2)
+            {
+                using var capabilityTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                capabilityTimeout.CancelAfter(TimeSpan.FromSeconds(8));
+                var packet = await wire.Read(capabilityTimeout.Token).ConfigureAwait(false);
+                if (packet.Type != TalosPacket.Capabilities) throw new InvalidDataException("缺少 TalosLink 能力消息");
+                capabilities = TalosCapabilities.Parse(packet.Data);
+                ITalosVideoDecoder? candidate = null; var note = "解码器不可用";
+                try { candidate = PlatformServices.TalosVideo?.TryCreateDecoder(1920, 1080, out note); }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Runtime.InteropServices.COMException) { note = ex.Message; }
+                using var decoder = candidate;
+                if (decoder is null) fallback = note;
+                var decodeCodecs = decoder is null ? (byte)1 : (byte)3;
+                await wire.Send(TalosPacket.Capabilities, new TalosCapabilities(1, decodeCodecs).Pack(), capabilityTimeout.Token).ConfigureAwait(false);
+                if (decoder is null) capabilities = capabilities with { EncodeCodecs = 1 };
+            }
+            return new(tcp, wire, fingerprint, mode, permission.Data) { _peerCapabilities = capabilities, CodecFallbackReason = fallback };
         }
         catch { wire?.Dispose(); tcp.Dispose(); throw; }
     }
@@ -106,8 +140,7 @@ public sealed class TalosClient : IRemoteSession
                 switch (packet.Type)
                 {
                     case TalosPacket.Frame:
-                        var frame = _frames.Decode(packet.Data); Width = frame.ScreenWidth; Height = frame.ScreenHeight;
-                        Frame?.Invoke(frame); break;
+                        await ReceiveFrame(packet.Data).ConfigureAwait(false); break;
                     case TalosPacket.Permission: ApplyPermission(packet.Data); break;
                     case TalosPacket.Clipboard:
                         using (var reader = TalosWire.Reader(packet.Data))
@@ -128,11 +161,73 @@ public sealed class TalosClient : IRemoteSession
         finally
         {
             Interlocked.Exchange(ref _closed, 1); _stop.Cancel(); _output.Writer.TryComplete();
+            _decoder?.Dispose(); _decoder = null;
             _wire.Dispose(); _tcp.Dispose();
             try { await Task.WhenAll(sender, heartbeat).ConfigureAwait(false); } catch (OperationCanceledException) { }
             Closed?.Invoke(code);
         }
     }
+    private async Task ReceiveFrame(byte[] data)
+    {
+        var started = Stopwatch.GetTimestamp();
+        TalosVideoFrame? video = null; RemoteFrame frame;
+        if (_wire.Version == 1) frame = _frames.Decode(data);
+        else
+        {
+            video = TalosVideoFrame.Parse(data);
+            if (_peerCapabilities?.CanEncode(video.Codec) != true) throw new InvalidDataException("未协商的视频编码");
+            if (!_sequence.Accept(video)) return;
+            var fresh = _decoderGeneration != video.Generation;
+            if (fresh)
+            {
+                _frames = new(); _decoder?.Dispose(); _decoder = null; _decoderGeneration = video.Generation;
+            }
+            if (video.Codec == TalosCodec.Bgra)
+            {
+                if (video.Payload.Length < 17 || video.KeyFrame != (video.Payload[8] == 1)) throw new InvalidDataException("无损帧基线标识非法");
+                frame = _frames.Decode(video.Payload);
+                if (frame.ScreenWidth != video.Width || frame.ScreenHeight != video.Height) throw new InvalidDataException("帧头与无损画幅不符");
+            }
+            else
+            {
+                byte[]? pixels = null;
+                try
+                {
+                    if (_failedGeneration != video.Generation)
+                    {
+                        if (fresh) _decoder = PlatformServices.TalosVideo?.TryCreateDecoder(video.Width, video.Height, out _);
+                        pixels = _decoder?.Decode(video.Payload, video.CapturedMicroseconds);
+                    }
+                    if (pixels is null || pixels.Length != video.Width * video.Height * 4) throw new InvalidOperationException("H.264 未输出完整画面");
+                }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+                {
+                    _failedGeneration = video.Generation; CodecFallbackReason = ex.Message;
+                    await _wire.Send(TalosPacket.Acknowledge, new TalosAck(video.Generation, video.Sequence, 4).Pack(), _stop.Token).ConfigureAwait(false);
+                    if (Environment.TickCount64 - _lastKeyFrameRequest >= 1000)
+                    { _lastKeyFrameRequest = Environment.TickCount64; Queue(TalosPacket.KeyFrameRequest, []); }
+                    return;
+                }
+                frame = new RemoteFrame { Width = video.Width, Height = video.Height, ScreenWidth = video.Width, ScreenHeight = video.Height,
+                    Source = pixels, SourceStride = video.Width * 4, Resized = fresh };
+            }
+            StreamGeneration = video.Generation; FrameSequence = video.Sequence; ActiveCodec = video.Codec;
+        }
+        _diagnostics.Measure("decoding", started); Interlocked.Increment(ref _diagnostics.Decoded);
+        Width = frame.ScreenWidth; Height = frame.ScreenHeight;
+        started = Stopwatch.GetTimestamp(); Frame?.Invoke(frame); _diagnostics.Measure("receive-copy", started);
+        if (video is not null) await _wire.Send(TalosPacket.Acknowledge, new TalosAck(video.Generation, video.Sequence, 1).Pack(), _stop.Token).ConfigureAwait(false);
+    }
+    /// <summary>由 bitmap 提交方确认，不代表物理屏幕刷新。合并画面只确认实际提交的最新序号。</summary>
+    public void FrameSubmitted(int generation, long sequence, long started)
+    {
+        if (!IsAlive || _wire.Version != 2 || generation < 1 || sequence < 1 || sequence > FrameSequence) return;
+        var previous = Interlocked.Read(ref _lastSubmitted);
+        if (sequence <= previous || Interlocked.CompareExchange(ref _lastSubmitted, sequence, previous) != previous) return;
+        Interlocked.Increment(ref _diagnostics.Submitted); _diagnostics.Measure("bitmap-submit", started);
+        Queue(TalosPacket.Acknowledge, new TalosAck(generation, sequence, 2).Pack());
+    }
+    public void RenderCallback() => Interlocked.Increment(ref _diagnostics.RenderCallbacks);
     private async Task SendLoop()
     {
         try

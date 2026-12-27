@@ -14,6 +14,9 @@ public static class PlatformServices
     /// <summary>H.264 解码后端(Windows = Media Foundation)。</summary>
     public static IH264Decoder? H264 { get; set; }
 
+    /// <summary>TalosLink 专用持久编解码会话；缺失时保持无损链路。</summary>
+    public static ITalosVideoBackend? TalosVideo { get; set; }
+
     /// <summary>JPEG 解码器(VNC Tight JPEG;Windows = WPF BitmapDecoder)。</summary>
     public static IJpegDecoder? Jpeg { get; set; }
 

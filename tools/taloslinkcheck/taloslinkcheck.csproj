@@ -2,6 +2,10 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
+    <_Windows Condition="'$(RuntimeIdentifier)' != 'linux-x64' and '$(TalosTargetRid)' != 'linux-x64' and $([MSBuild]::IsOSPlatform('Windows'))">true</_Windows>
+    <TargetFramework Condition="'$(_Windows)' == 'true'">net10.0-windows</TargetFramework>
+    <DefineConstants Condition="'$(_Windows)' == 'true'">$(DefineConstants);TALOS_WINDOWS</DefineConstants>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
@@ -11,6 +15,9 @@
   <ItemGroup>
     <ProjectReference Include="../../Core/TalosDesk.Core.csproj" />
     <Compile Include="../../Platform.Linux/LinuxTalosDesktop.cs" Link="LinuxTalosDesktop.cs" />
-    <Compile Include="../../Platform.Windows/WindowsTalosDesktop.cs" Link="WindowsTalosDesktop.cs" />
+    <Compile Include="../../Platform.Linux/X11SharedCapture.cs" Link="X11SharedCapture.cs" />
+    <Compile Include="../../Platform.Linux/LinuxTalosVideo.cs" Link="LinuxTalosVideo.cs" />
+    <ProjectReference Include="../../Platform.Windows/TalosDesk.Platform.Windows.csproj" Condition="'$(_Windows)' == 'true'" />
+    <Compile Include="../../Platform.Windows/WindowsTalosDesktop.cs" Link="WindowsTalosDesktop.cs" Condition="'$(_Windows)' != 'true'" />
   </ItemGroup>
 </Project>

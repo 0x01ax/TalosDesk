@@ -91,3 +91,33 @@ Windows.Win32.UI.WindowsAndMessaging.RegisterWindowMessage
 // 用本地键盘布局直接算出这一击的最终字符,把大小写烘进 keysym 发出去。
 Windows.Win32.UI.Input.KeyboardAndMouse.ToUnicodeEx
 Windows.Win32.UI.Input.KeyboardAndMouse.GetKeyboardLayout
+
+// ---- TalosLink Desktop Duplication 与独立低延迟视频会话 ----
+Windows.Win32.Graphics.Direct3D11.D3D11CreateDevice
+Windows.Win32.Graphics.Direct3D11.ID3D11Device
+Windows.Win32.Graphics.Direct3D11.ID3D11DeviceContext
+Windows.Win32.Graphics.Direct3D11.ID3D11Texture2D
+Windows.Win32.Graphics.Dxgi.IDXGIOutput1
+Windows.Win32.Graphics.Dxgi.IDXGIOutputDuplication
+Windows.Win32.Graphics.Dxgi.IDXGIDevice
+Windows.Win32.Graphics.Dxgi.CreateDXGIFactory1
+Windows.Win32.Graphics.Dxgi.IDXGIFactory1
+Windows.Win32.Media.MediaFoundation.MFVideoFormat_NV12
+Windows.Win32.Media.MediaFoundation.MF_MT_FRAME_RATE
+Windows.Win32.Media.MediaFoundation.MF_MT_PIXEL_ASPECT_RATIO
+Windows.Win32.Media.MediaFoundation.MF_MT_AVG_BITRATE
+Windows.Win32.Media.MediaFoundation.MF_MT_INTERLACE_MODE
+Windows.Win32.Media.MediaFoundation.MF_MT_MPEG2_PROFILE
+Windows.Win32.Media.MediaFoundation.MF_MT_VIDEO_NOMINAL_RANGE
+Windows.Win32.Media.MediaFoundation.MF_MT_YUV_MATRIX
+Windows.Win32.Media.MediaFoundation.MF_LOW_LATENCY
+Windows.Win32.Media.MediaFoundation.MF_TRANSFORM_ASYNC
+Windows.Win32.Media.MediaFoundation.MF_TRANSFORM_ASYNC_UNLOCK
+Windows.Win32.Media.MediaFoundation.ICodecAPI
+Windows.Win32.Media.MediaFoundation.IMFMediaEventGenerator
+Windows.Win32.Media.MediaFoundation.CODECAPI_AVLowLatencyMode
+Windows.Win32.Media.MediaFoundation.CODECAPI_AVEncMPVDefaultBPictureCount
+Windows.Win32.Media.MediaFoundation.CODECAPI_AVEncMPVGOPSize
+Windows.Win32.Media.MediaFoundation.CODECAPI_AVEncVideoForceKeyFrame
+Windows.Win32.Media.MediaFoundation.MF_MT_MPEG_SEQUENCE_HEADER
+Windows.Win32.Media.MediaFoundation.MF_MT_DEFAULT_STRIDE

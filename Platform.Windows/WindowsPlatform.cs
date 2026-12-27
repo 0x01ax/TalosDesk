@@ -15,5 +15,6 @@ internal static class WindowsPlatform
         PlatformServices.Paths = new WindowsAppPaths();
         PlatformServices.Audio = new WindowsAudioBackend();
         PlatformServices.TalosDesktop = () => new WindowsTalosDesktop();
+        PlatformServices.TalosVideo = new WindowsTalosVideo();
     }
 }

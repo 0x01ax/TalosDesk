@@ -2,7 +2,45 @@ namespace TalosDesk.TalosLink;
 
 public enum TalosMode : byte { View = 0, Control = 1 }
 public sealed record TalosMonitor(string Id, string Name, int Width, int Height);
-public sealed record TalosCapture(byte[] Bgra, int Width, int Height);
+/// <summary>捕获像素仅在归还前有效；调用方负责 Dispose，不能保留可写数组作为增量基线。</summary>
+public sealed record TalosCapture : IDisposable
+{
+    private readonly byte[] _pixels;
+    private Action<byte[]>? _return;
+    private int _disposed;
+    public byte[] Bgra { get { ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this); return _pixels; } }
+    public int Width { get; }
+    public int Height { get; }
+    public TalosCapture(byte[] Bgra, int Width, int Height) : this(Bgra, Width, Height, null) { }
+    internal TalosCapture(byte[] pixels, int width, int height, Action<byte[]>? release)
+    { _pixels = pixels; Width = width; Height = height; _return = release; }
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0) Interlocked.Exchange(ref _return, null)?.Invoke(_pixels);
+    }
+}
+
+/// <summary>会话内精确长度缓冲池；最多保留三幅已归还画面，不与当前捕获共享可写存储。</summary>
+internal sealed class TalosCapturePool : IDisposable
+{
+    private readonly object _gate = new();
+    private readonly Stack<byte[]> _free = new();
+    private int _length;
+    private bool _disposed;
+    public TalosCapture Rent(int width, int height)
+    {
+        var length = checked(width * height * 4);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_length != length) { _free.Clear(); _length = length; }
+            return new(_free.TryPop(out var pixels) ? pixels : new byte[length], width, height, Return);
+        }
+    }
+    private void Return(byte[] pixels)
+    { lock (_gate) if (!_disposed && pixels.Length == _length && _free.Count < 3) _free.Push(pixels); }
+    public void Dispose() { lock (_gate) { _disposed = true; _free.Clear(); } }
+}
 public sealed record TalosPeerRequest(string Address, string Fingerprint, TalosMode Mode);
 
 /// <summary>仅共享已登录桌面；平台实现必须在锁屏或安全桌面切换时拒绝捕屏及输入。</summary>

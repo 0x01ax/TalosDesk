@@ -18,6 +18,11 @@ internal sealed class LinuxTalosDesktop : ITalosDesktop
     private int _buttons;
     private int _spare, _mapWidth;
     private nuint[]? _originalMap;
+    private readonly TalosCapturePool _captures = new();
+    private X11SharedCapture? _shared;
+    private (int W, int H) _captureSize;
+    private byte[] _raw = [];
+    internal string CaptureBackend => _shared is null ? "XGetImage" : "MIT-SHM";
     public IReadOnlyList<TalosMonitor> Monitors { get; }
     // 仅测试探针指定嵌套 X11 显示；仍核验当前已登录会话，生产工厂不传此参数。
     internal LinuxTalosDesktop(string? isolatedDisplay = null)
@@ -110,28 +115,50 @@ internal sealed class LinuxTalosDesktop : ITalosDesktop
             if (!_monitors.TryGetValue(monitorId, out var m)) throw new InvalidOperationException("显示器不存在");
             _selected = m;
             if (m.W < 1 || m.H < 1 || (long)m.W * m.H > 16777216) throw new InvalidOperationException("显示器尺寸超出捕获限制");
-            var image = XGetImage(_display, _root, m.X, m.Y, (uint)m.W, (uint)m.H, nuint.MaxValue, 2);
+            if (_captureSize != (m.W, m.H))
+            {
+                _shared?.Dispose(); _shared = X11SharedCapture.TryCreate(_display, m.W, m.H);
+                _captureSize = (m.W, m.H);
+            }
+            if (_shared is not null && !_shared.Capture(_root, m.X, m.Y))
+            { _shared.Dispose(); _shared = null; }
+            var shared = _shared is not null;
+            var image = _shared?.Image ?? XGetImage(_display, _root, m.X, m.Y, (uint)m.W, (uint)m.H, nuint.MaxValue, 2);
             if (image == 0) throw new InvalidOperationException("X11 捕屏失败");
+            var capture = _captures.Rent(m.W, m.H);
             try
             {
                 var info = Marshal.PtrToStructure<ImageInfo>(image);
                 if (info.BitsPerPixel is not (24 or 32) || info.BytesPerLine < m.W * (info.BitsPerPixel / 8)
                     || info.BytesPerLine > m.W * 8) throw new InvalidOperationException("X11 像素格式不支持");
-                var raw = new byte[checked(info.BytesPerLine * m.H)]; Marshal.Copy(info.Data, raw, 0, raw.Length);
-                var pixels = new byte[m.W * m.H * 4]; var bytes = info.BitsPerPixel / 8;
-                for (var y = 0; y < m.H; y++)
-                    for (var x = 0; x < m.W; x++)
-                    {
-                        var at = y * info.BytesPerLine + x * bytes; uint value = 0;
-                        for (var c = 0; c < bytes; c++) value |= (uint)raw[at + c] << ((info.ByteOrder == 0 ? c : bytes - 1 - c) * 8);
-                        var target = (y * m.W + x) * 4;
-                        pixels[target] = Channel(value, info.BlueMask); pixels[target + 1] = Channel(value, info.GreenMask);
-                        pixels[target + 2] = Channel(value, info.RedMask); pixels[target + 3] = 255;
-                    }
-                BurnCursor(pixels, m);
-                return new(pixels, m.W, m.H);
+                var pixels = capture.Bgra;
+                if (BitConverter.IsLittleEndian && info.ByteOrder == 0 && info.BitsPerPixel == 32
+                    && info.RedMask == 0xff0000 && info.GreenMask == 0xff00 && info.BlueMask == 0xff)
+                {
+                    for (var y = 0; y < m.H; y++) Marshal.Copy(info.Data + y * info.BytesPerLine, pixels, y * m.W * 4, m.W * 4);
+                    TalosFrames.NormalizePixels(pixels);
+                }
+                else
+                {
+                    var length = checked(info.BytesPerLine * m.H);
+                    if (_raw.Length != length) _raw = new byte[length];
+                    Marshal.Copy(info.Data, _raw, 0, length);
+                    var bytes = info.BitsPerPixel / 8;
+                    for (var y = 0; y < m.H; y++)
+                        for (var x = 0; x < m.W; x++)
+                        {
+                            var at = y * info.BytesPerLine + x * bytes; uint value = 0;
+                            for (var c = 0; c < bytes; c++) value |= (uint)_raw[at + c] << ((info.ByteOrder == 0 ? c : bytes - 1 - c) * 8);
+                            var target = (y * m.W + x) * 4;
+                            pixels[target] = Channel(value, info.BlueMask); pixels[target + 1] = Channel(value, info.GreenMask);
+                            pixels[target + 2] = Channel(value, info.RedMask); pixels[target + 3] = 255;
+                        }
+                }
+                BurnCursor(pixels, m); EnsureUnlocked();
+                return capture;
             }
-            finally { XDestroyImage(image); }
+            catch { capture.Dispose(); throw; }
+            finally { if (!shared) XDestroyImage(image); }
         }
     }
     private static byte Channel(uint value, nuint mask)
@@ -257,7 +284,7 @@ internal sealed class LinuxTalosDesktop : ITalosDesktop
             }
         }
     }
-    public void Dispose() { lock (_gate) { if (_display == 0) return; ReleaseAll(); XCloseDisplay(_display); sd_bus_unref(_bus); _display = _bus = 0; } }
+    public void Dispose() { lock (_gate) { if (_display == 0) return; ReleaseAll(); _shared?.Dispose(); _shared = null; _captures.Dispose(); _raw = []; XCloseDisplay(_display); sd_bus_unref(_bus); _display = _bus = 0; } }
 
     [StructLayout(LayoutKind.Sequential)] private struct MonitorInfo
     { public nuint Name; public int Primary, Automatic, OutputsCount, X, Y, Width, Height, WidthMm, HeightMm; public nint Outputs; }

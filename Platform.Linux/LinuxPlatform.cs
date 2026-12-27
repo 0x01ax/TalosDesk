@@ -16,5 +16,6 @@ internal static class LinuxPlatform
         PlatformServices.H264 = new LinuxH264Backend();
         PlatformServices.Audio = new LinuxAudioBackend();
         PlatformServices.TalosDesktop = () => new LinuxTalosDesktop();
+        PlatformServices.TalosVideo = new LinuxTalosVideo();
     }
 }

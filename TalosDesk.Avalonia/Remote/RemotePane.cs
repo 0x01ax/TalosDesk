@@ -124,6 +124,21 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private DateTime _firstFrameSince;
     private bool _drainScheduled;
     private long _lastPresentTicks;
+    private byte[]? _talosSnapshot;
+    private readonly List<(int L, int T, int R, int B)> _talosDirty = [];
+    private int _talosGeneration;
+    private long _talosSequence;
+    private bool _talosShown;
+    private int _animationGeneration;
+    private bool _animationPending;
+    private readonly TalosPresentationClock _talosClock = new(Stopwatch.Frequency);
+
+    private void ResetTalosPresentation()
+    {
+        ++_animationGeneration; _animationPending = false; _talosClock.Reset();
+        _talosShown = false; _talosSnapshot = null; _talosDirty.Clear();
+        _lastPresentTicks = 0;
+    }
 
     // 仅 RDP 接入,共用协议层账本。时间终点是 CPU 位图提交,不是 GPU/屏幕呈现。
     private RenderPerformance? _renderPerformance;
@@ -583,6 +598,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         // 断开后别再有排队中的上屏把遮罩收掉 —— 用户看到的应该是明确的断开提示。
         _presentTimer.Stop();
         _firstScreenTimer.Stop();
+        ResetTalosPresentation();
         lock (_gate)
         {
             _drainScheduled = false;
@@ -737,6 +753,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _closed = false;
         _sawFrame = false;
         CloseErrorInfo = null;
+        _presentTimer.Stop();
+        ResetTalosPresentation();
 
         // 首屏覆盖图也要重置:新会话的画面得重新攒齐才能整屏呈现,
         // 不然会拿旧会话的覆盖进度直接放行,首屏只出半张。
@@ -744,6 +762,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         {
             _coverage = null;
             _drainScheduled = false;
+            _back = null; _dirty.Clear(); _talosGeneration = 0; _talosSequence = 0;
         }
 
         _firstScreenTimer.Stop();
@@ -964,6 +983,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 Dispatcher.UIThread.Post(_firstScreenTimer.Stop, DispatcherPriority.Render);
             }
 
+            if (source is TalosClient talos)
+            { _talosGeneration = talos.StreamGeneration; _talosSequence = talos.FrameSequence; }
             // 一轮爆发里(服务端一块一块发)只排一次上屏,后面的贴片直接并进后备缓冲。
             needPresent = !_drainScheduled;
             if (needPresent)
@@ -1066,10 +1087,31 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private void SchedulePresent(string source)
     {
         _ = source;
+        if (_disposed || _closed) return;
         _presentTimer.Stop();
+        if (_session is TalosClient talos && TopLevel.GetTopLevel(this) is { } topLevel)
+        {
+            if (_animationPending) return;
+            var generation = _animationGeneration;
+            _animationPending = true;
+            try
+            {
+                topLevel.RequestAnimationFrame(_ =>
+                {
+                    if (generation != _animationGeneration) return;
+                    _animationPending = false;
+                    if (_disposed || _closed || !ReferenceEquals(_session, talos)) return;
+                    talos.RenderCallback();
+                    if (_talosClock.TryPresent(Stopwatch.GetTimestamp())) Present();
+                    else SchedulePresent("talos-rate-limit");
+                });
+                return;
+            }
+            catch (InvalidOperationException) { _animationPending = false; }
+        }
 
         var now = Stopwatch.GetTimestamp();
-        var intervalTicks = (long)(FrameInterval.TotalSeconds * Stopwatch.Frequency);
+        var intervalTicks = (long)((_session is TalosClient ? 1d / 120 : FrameInterval.TotalSeconds) * Stopwatch.Frequency);
         var due = _lastPresentTicks + intervalTicks;
         if (due < now)
             due = now;
@@ -1106,7 +1148,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     {
         try
         {
-            PresentCore();
+            if (_session is TalosClient talos) PresentTalos(talos);
+            else PresentCore();
         }
         catch (Exception ex)
         {
@@ -1119,10 +1162,64 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             }
 
             AppLog.Write($"上屏异常(已兜底,下一帧重试): {ex.Message} | {state} | {ex.StackTrace}");
+            // TalosLink 已在 finally 中安排唯一重试；不能再次清掉它的排程标记。
+            if (_session is not TalosClient)
+                lock (_gate) _drainScheduled = false;
+        }
+    }
+
+    private void PresentTalos(TalosClient client)
+    {
+        if (_disposed || _closed || !ReferenceEquals(_session, client)) return;
+        var started = Stopwatch.GetTimestamp();
+        int width, height, generation; long sequence;
+        try
+        {
             lock (_gate)
             {
-                _drainScheduled = false;
+                if (_back is null || _dirty.Count == 0) { _drainScheduled = false; return; }
+                width = _backW; height = _backH; generation = _talosGeneration; sequence = _talosSequence;
+                var fresh = _talosSnapshot is null || _talosSnapshot.Length != _back.Length;
+                if (fresh) _talosSnapshot = new byte[_back.Length];
+                _talosDirty.Clear();
+                if (fresh || _bitmap is null || _bitmap.PixelSize != new PixelSize(width, height))
+                    _talosDirty.Add((0, 0, width - 1, height - 1));
+                else _talosDirty.AddRange(_dirty);
+                // 快照只在 UI 线程使用；接收方的后备像素不在位图锁定期间被阻塞。
+                foreach (var (l, t, r, b) in _talosDirty)
+                {
+                    var bytes = (r - l + 1) * 4;
+                    if (l == 0 && r == width - 1) Buffer.BlockCopy(_back, t * width * 4, _talosSnapshot!, t * width * 4, (b - t + 1) * bytes);
+                    else for (var row = t; row <= b; row++)
+                        Buffer.BlockCopy(_back, (row * width + l) * 4, _talosSnapshot!, (row * width + l) * 4, bytes);
+                }
+                _dirty.Clear();
             }
+            var rebuilt = _bitmap is null || _bitmap.PixelSize != new PixelSize(width, height);
+            if (rebuilt)
+            {
+                _bitmap?.Dispose();
+                _bitmap = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
+                _view.Source = _bitmap; _view.Width = _width = width; _view.Height = _height = height;
+            }
+            using (var fb = _bitmap!.Lock())
+                foreach (var (l, t, r, b) in _talosDirty) CopyRect(_talosSnapshot!, width, height, l, t, r, b, fb);
+            _lastPresentTicks = Stopwatch.GetTimestamp(); Presents++;
+            client.FrameSubmitted(generation, sequence, started);
+            _view.InvalidateVisual();
+            if (rebuilt) { GridChanged?.Invoke(this); UpdateViewTransform(); }
+            if (!_talosShown) { _talosShown = true; HideOverlay(); Restored?.Invoke(this); }
+        }
+        catch
+        {
+            lock (_gate) { _dirty.Clear(); _dirty.Add((0, 0, _backW - 1, _backH - 1)); }
+            throw;
+        }
+        finally
+        {
+            bool again;
+            lock (_gate) { again = _dirty.Count > 0 && !_disposed && !_closed; _drainScheduled = again; }
+            if (again) Dispatcher.UIThread.Post(() => SchedulePresent("talos-pending"), DispatcherPriority.Render);
         }
     }
 
@@ -2425,6 +2522,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             return;
 
         _disposed = true;
+        ResetTalosPresentation();
+        lock (_gate) { _back = null; _dirty.Clear(); _drainScheduled = false; }
         _autoReconnectGen++;
         // 取消还在路上的建连,后台线程不必等到超时才退。
         _connectGen++;

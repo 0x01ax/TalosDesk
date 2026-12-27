@@ -13,6 +13,13 @@ Talos Desk 以 Apache-2.0 发布(见 [LICENSE](LICENSE))。下列第三方组件
 | PdfPig | 0.1.9 | Apache-2.0 | 知识库 PDF 文本提取 |
 | .NET Runtime / WPF | 10.0 | MIT | 自包含发布时随包携带的运行时 |
 
+## 系统运行时依赖(不随产品分发)
+
+- Windows 的 TalosLink 采集使用系统 DXGI/D3D11；H.264 编解码使用系统 Media Foundation MFT，遵循 Windows 系统组件许可。
+- Linux 的 X11 采集可使用 MIT-SHM 扩展。视频后端按需加载系统 `libavcodec.so.58–62` 与 `libavutil.so.56–60`；FFmpeg 的实际许可取决于系统安装版本及构建选项，参见该发行版的版权和许可文件。
+- Linux 软件编码仅选择系统 FFmpeg 的 `libopenh264` 编码器。OpenH264 源码采用 BSD-2-Clause；系统组件的版权、许可及适用的专利条款由其供应方提供。
+- 不下载、捆绑或分发上述视频库，不选择 GPL `libx264` 编码器。缺少可用系统组件时回退无损画面，不自动安装依赖。
+
 ## 仅测试工程(TalosDesk.Tests，不随产品分发)
 
 | 组件 | 版本 | 许可 |

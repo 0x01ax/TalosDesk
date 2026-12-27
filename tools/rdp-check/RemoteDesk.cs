@@ -71,8 +71,9 @@ internal static class RemoteDesk
                 line.Contains("RDP 首帧") ||
                 line.Contains("异常"))
             {
-                Console.WriteLine($"  [{DateTime.Now:HH:mm:ss.fff}] {line}");
-                clipLines.Add(line);
+                var summary = line.Length > 500 ? line[..500] + "（后续报文数据省略）" : line;
+                Console.WriteLine($"  [{DateTime.Now:HH:mm:ss.fff}] {summary}");
+                clipLines.Add(summary);
             }
         }, driveRedirection: Environment.GetEnvironmentVariable("TALOS_DESK_DRIVE") == "1");
         // 默认不把本机磁盘暴露给远端;确需运行只读取证脚本时才显式打开。
@@ -145,6 +146,16 @@ internal static class RemoteDesk
                     Console.WriteLine($"打字 {arg}");
                     break;
 
+                case "unicode":
+                    // 保留大小写与字符，避免编码命令被扫描码打字路径改写。
+                    foreach (var character in arg)
+                    {
+                        client.SendText(character.ToString());
+                        Thread.Sleep(15);
+                    }
+                    Console.WriteLine($"Unicode 输入 {arg.Length} 字符");
+                    break;
+
                 case "burst":
                 {
                     // 往 cliprdr 通道灌 N 条能力集报文,只为了让服务端 rdpclip 进程的 I/O 读计数动起来。
@@ -176,6 +187,12 @@ internal static class RemoteDesk
                     break;
                 }
 
+                case "offer64":
+                    // PowerShell 5.1 的原生命令参数会改写内嵌引号，编码传递再还原原文。
+                    client.OfferClipboard(System.Text.Encoding.Unicode.GetString(Convert.FromBase64String(arg)), null);
+                    Console.WriteLine("已提供编码部署命令");
+                    break;
+
                 case "offer":
                     // 把一段文本当成本机剪贴板内容报给远端(走正式那条 OfferClipboard,
                     // 会在 cliprdr 通道上发一张非空的 FORMAT_LIST)。紧接着远端 Ctrl+V 就应该
@@ -185,6 +202,19 @@ internal static class RemoteDesk
                     //   一个入站报文都没有  = 它连我们的格式表都没读到。
                     client.OfferClipboard(arg, null);
                     Console.WriteLine($"已向远端报本机文本格式表:{arg}");
+                    break;
+
+                case "offerfile":
+                case "offerfiles":
+                    var transfers = (verb == "offerfiles" ? arg.Split('|') : [arg]).Select(Path.GetFullPath).ToArray();
+                    foreach (var transfer in transfers)
+                        if (!File.Exists(transfer)) throw new FileNotFoundException("部署文件不存在", transfer);
+                    client.OfferClipboard("", transfers);
+                    Console.WriteLine($"已提供部署文件 {string.Join(", ", transfers.Select(Path.GetFileName))}");
+                    break;
+
+                case "clipclear":
+                    lock (clipTextsGate) clipTexts.Clear();
                     break;
 
                 case "prnt":
@@ -199,6 +229,23 @@ internal static class RemoteDesk
                     canvas.Save(arg);
                     Console.WriteLine($"截图已存 {arg}");
                     break;
+
+                case "talosreport":
+                {
+                    string? report = null;
+                    var deadline = DateTime.UtcNow.AddSeconds(10);
+                    while (report is null && DateTime.UtcNow < deadline && client.IsAlive)
+                    {
+                        lock (clipTextsGate) report = clipTexts.LastOrDefault(t => t.StartsWith("taloslink-live59-report", StringComparison.Ordinal));
+                        if (report is null) Thread.Sleep(100);
+                    }
+                    if (report is null) throw new InvalidOperationException("未收到 TalosLink 实测报告");
+                    File.WriteAllText(arg, report, System.Text.Encoding.UTF8);
+                    Console.WriteLine(report);
+                    if (!report.Contains("windows-native-live=PASS", StringComparison.Ordinal) || !report.Contains("probe-exit=0", StringComparison.Ordinal))
+                        throw new InvalidOperationException("TalosLink 实测未通过，查看已保存报告");
+                    break;
+                }
 
                 case "clipwait":
                 {

@@ -14,7 +14,23 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop
     private int _buttons;
     private Rect _selected;
     private bool _disposed;
+    private readonly TalosCapturePool _captures = new();
+    private nint _screen, _memory, _bitmap, _previous, _bits;
+    private int _captureWidth, _captureHeight;
+#if TALOS_WINDOWS_PLATFORM
+    private WindowsDxgiCapture? _dxgi;
+    private string? _dxgiMonitor;
+    private int _dxgiRetry;
+    internal string CaptureBackend => _dxgi is null ? "GDI DIBSection" : "DXGI Desktop Duplication";
+#else
+    internal string CaptureBackend => "GDI DIBSection";
+#endif
     public IReadOnlyList<TalosMonitor> Monitors { get; }
+    /// <summary>提升进程时钟粒度到 1ms：默认 15.6ms 会让节拍等待与 1ms 轮询一次睡满整帧。</summary>
+    static WindowsTalosDesktop()
+    {
+        try { TimeBeginPeriod(1); } catch (DllNotFoundException) { }
+    }
     public WindowsTalosDesktop()
     {
         EnsureDesktop();
@@ -56,38 +72,70 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop
             _selected = rect;
             var width = rect.Right - rect.Left; var height = rect.Bottom - rect.Top;
             if (width < 1 || height < 1 || (long)width * height > 16777216) throw new InvalidOperationException("显示器尺寸超出捕获限制");
-            var screen = GetDC(0); var memory = CreateCompatibleDC(screen); var bitmap = CreateCompatibleBitmap(screen, width, height);
-            nint previous = 0;
+            EnsureCapture(width, height);
+            var capture = _captures.Rent(width, height);
             try
             {
-                if (screen == 0 || memory == 0 || bitmap == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
-                previous = SelectObject(memory, bitmap);
-                if (!BitBlt(memory, 0, 0, width, height, screen, rect.Left, rect.Top, 0x40cc0020)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                var duplicated = false; var drawCursor = true;
+#if TALOS_WINDOWS_PLATFORM
+                if (_dxgiMonitor != monitorId)
+                {
+                    _dxgi?.Dispose(); _dxgi = WindowsDxgiCapture.TryCreate(nint.Parse(monitorId)); _dxgiMonitor = monitorId; _dxgiRetry = 0;
+                }
+                else if (_dxgi is null && ++_dxgiRetry >= 300)
+                {
+                    // RDP 会话下 Desktop Duplication 不可用，回到控制台会话后周期性重试。
+                    _dxgiRetry = 0; _dxgi = WindowsDxgiCapture.TryCreate(nint.Parse(monitorId));
+                }
+                if (_dxgi is not null) duplicated = _dxgi.Capture(capture.Bgra, width, height, out drawCursor);
+                if (duplicated && drawCursor) Marshal.Copy(capture.Bgra, 0, _bits, capture.Bgra.Length);
+#endif
+                if (!duplicated && !BitBlt(_memory, 0, 0, width, height, _screen, rect.Left, rect.Top, 0x40cc0020)) throw new Win32Exception(Marshal.GetLastWin32Error());
                 var cursor = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
-                if (GetCursorInfo(ref cursor) && (cursor.Flags & 1) != 0)
+                if ((!duplicated || drawCursor) && GetCursorInfo(ref cursor) && (cursor.Flags & 1) != 0)
                 {
                     var icon = new IconInfo();
                     if (GetIconInfo(cursor.Cursor, out icon))
                     {
-                        try { DrawIconEx(memory, cursor.X - rect.Left - (int)icon.XHotspot, cursor.Y - rect.Top - (int)icon.YHotspot, cursor.Cursor, 0, 0, 0, 0, 3); }
+                        try { DrawIconEx(_memory, cursor.X - rect.Left - (int)icon.XHotspot, cursor.Y - rect.Top - (int)icon.YHotspot, cursor.Cursor, 0, 0, 0, 0, 3); }
                         finally { if (icon.Mask != 0) DeleteObject(icon.Mask); if (icon.Color != 0) DeleteObject(icon.Color); }
                     }
                 }
-                // GetDIBits 要求位图不再选进 DC。
-                SelectObject(memory, previous); previous = 0;
-                var info = new BitmapInfo { Size = 40, Width = width, Height = -height, Planes = 1, BitCount = 32 };
-                var pixels = new byte[width * height * 4];
-                if (GetDIBits(memory, bitmap, 0, (uint)height, pixels, ref info, 0) != height) throw new Win32Exception(Marshal.GetLastWin32Error());
-                return new(pixels, width, height);
+                if (!GdiFlush()) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (!duplicated || drawCursor) Marshal.Copy(_bits, capture.Bgra, 0, capture.Bgra.Length);
+                TalosFrames.NormalizePixels(capture.Bgra);
+                EnsureDesktop();
+                return capture;
             }
-            finally
-            {
-                if (previous != 0) SelectObject(memory, previous);
-                if (bitmap != 0) DeleteObject(bitmap);
-                if (memory != 0) DeleteDC(memory);
-                if (screen != 0) ReleaseDC(0, screen);
-            }
+            catch { capture.Dispose(); ResetCapture(); throw; }
         }
+    }
+    private void EnsureCapture(int width, int height)
+    {
+        if (_bitmap != 0 && width == _captureWidth && height == _captureHeight) return;
+        ResetCapture();
+        try
+        {
+            _screen = GetDC(0); _memory = CreateCompatibleDC(_screen);
+            var info = new BitmapInfo { Size = 40, Width = width, Height = -height, Planes = 1, BitCount = 32 };
+            _bitmap = CreateDIBSection(_screen, ref info, 0, out _bits, 0, 0);
+            if (_screen == 0 || _memory == 0 || _bitmap == 0 || _bits == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            _previous = SelectObject(_memory, _bitmap);
+            if (_previous == 0 || _previous == -1) throw new Win32Exception(Marshal.GetLastWin32Error());
+            _captureWidth = width; _captureHeight = height;
+        }
+        catch { ResetCapture(); throw; }
+    }
+    private void ResetCapture()
+    {
+        if (_previous != 0 && _previous != -1) SelectObject(_memory, _previous);
+        if (_bitmap != 0) DeleteObject(_bitmap);
+        if (_memory != 0) DeleteDC(_memory);
+        if (_screen != 0) ReleaseDC(0, _screen);
+        _screen = _memory = _bitmap = _previous = _bits = 0;
+#if TALOS_WINDOWS_PLATFORM
+        _dxgi?.Dispose(); _dxgi = null; _dxgiMonitor = null; _dxgiRetry = 0;
+#endif
     }
     private static void Send(Input input)
     {
@@ -157,7 +205,7 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop
             finally { _keys.Clear(); _buttons = 0; }
         }
     }
-    public void Dispose() { lock (_gate) { if (_disposed) return; ReleaseAll(); _disposed = true; } }
+    public void Dispose() { lock (_gate) { if (_disposed) return; ReleaseAll(); ResetCapture(); _captures.Dispose(); _disposed = true; } }
 
     [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }
     private delegate bool MonitorProc(nint monitor, nint dc, ref Rect rect, nint data);
@@ -179,11 +227,13 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop
     [DllImport("user32.dll")] private static extern nint GetDC(nint window);
     [DllImport("user32.dll")] private static extern int ReleaseDC(nint window, nint dc);
     [DllImport("gdi32.dll")] private static extern nint CreateCompatibleDC(nint dc);
-    [DllImport("gdi32.dll")] private static extern nint CreateCompatibleBitmap(nint dc, int width, int height);
+    [DllImport("gdi32.dll", SetLastError = true)] private static extern nint CreateDIBSection(nint dc, ref BitmapInfo info, uint usage, out nint bits, nint section, uint offset);
+    [DllImport("gdi32.dll", SetLastError = true)] private static extern bool GdiFlush();
     [DllImport("gdi32.dll")] private static extern nint SelectObject(nint dc, nint obj);
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint obj);
     [DllImport("gdi32.dll")] private static extern bool DeleteDC(nint dc);
     [DllImport("gdi32.dll", SetLastError = true)] private static extern bool BitBlt(nint dest, int x, int y, int width, int height, nint source, int sx, int sy, uint operation);
+    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")] private static extern uint TimeBeginPeriod(uint milliseconds);
     [DllImport("gdi32.dll", SetLastError = true)] private static extern int GetDIBits(nint dc, nint bitmap, uint start, uint lines, [Out] byte[] bits, ref BitmapInfo info, uint usage);
     [DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CursorInfo info);
     [DllImport("user32.dll")] private static extern bool GetIconInfo(nint icon, out IconInfo info);

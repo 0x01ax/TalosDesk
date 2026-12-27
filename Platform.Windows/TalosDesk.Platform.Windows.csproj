@@ -11,6 +11,7 @@
     <!-- Windows 专有实现(DPAPI / Media Foundation),不引用 WPF 或 Avalonia。 -->
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);TALOS_WINDOWS_PLATFORM</DefineConstants>
     <CsWin32Enabled>true</CsWin32Enabled>
     <CsWin32UseWindowsSdk>true</CsWin32UseWindowsSdk>
     <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
@@ -33,6 +34,7 @@
     <InternalsVisibleTo Include="TalosDesk.Avalonia" />
     <InternalsVisibleTo Include="TalosDesk.Tests" />
     <InternalsVisibleTo Include="rdpcheck" />
+    <InternalsVisibleTo Include="taloslinkcheck" />
     <!-- 独立探针只取 WindowsPlatform.RegisterCoreServices() 注册 DPAPI/Media Foundation/路径 -->
     <InternalsVisibleTo Include="sshprobe" />
     <InternalsVisibleTo Include="subprobe" />

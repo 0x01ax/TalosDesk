@@ -1,0 +1,112 @@
+using System.Diagnostics;
+
+namespace TalosDesk.TalosLink;
+
+/// <summary>分数截止时间；落后时跳过旧节拍，不补发历史帧，不改变系统计时器。</summary>
+internal sealed class TalosPacer(long frequency, long now, int fps = 120)
+{
+    private long _origin = now, _index = 1;
+    public int FramesPerSecond { get; private set; } = fps;
+    public long Deadline => _origin + _index * frequency / FramesPerSecond;
+    public void Advance(long timestamp)
+    {
+        _index++;
+        if (Deadline <= timestamp) _index = (timestamp - _origin) * FramesPerSecond / frequency + 1;
+        while (Deadline <= timestamp) _index++;
+    }
+    public void SetRate(int rate, long timestamp)
+    {
+        if (rate is < 1 or > 120) throw new ArgumentOutOfRangeException(nameof(rate));
+        if (FramesPerSecond == rate) return;
+        FramesPerSecond = rate; _origin = timestamp; _index = 1;
+    }
+    public static async Task Wait(long deadline, CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var remaining = (deadline - Stopwatch.GetTimestamp()) * 1000d / Stopwatch.Frequency;
+            if (remaining <= 0) return;
+            // 短等待仍使用异步定时，不在 UI 或线程池忙等。
+            await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(0.1, remaining > 2 ? remaining - 1 : remaining)), token).ConfigureAwait(false);
+        }
+    }
+}
+
+/// <summary>渲染回调可能高于 120Hz；按分数截止点限速，空闲后不追补旧提交。</summary>
+internal sealed class TalosPresentationClock(long frequency)
+{
+    private TalosPacer? _pacer;
+    public bool TryPresent(long timestamp)
+    {
+        if (_pacer is null) { _pacer = new(frequency, timestamp); return true; }
+        if (timestamp < _pacer.Deadline) return false;
+        _pacer.Advance(timestamp); return true;
+    }
+    public void Reset() => _pacer = null;
+}
+
+internal sealed class TalosRateController(int maximum = 120)
+{
+    private static readonly int[] Rates = [120, 90, 60, 30];
+    private int _rate = Rates.FirstOrDefault(r => r <= maximum, maximum), _bad, _good;
+    public int Rate => Volatile.Read(ref _rate);
+    public void Observe(double processingMilliseconds, bool congested)
+    {
+        var budget = 1000d / Rate;
+        var bad = congested || processingMilliseconds > budget;
+        var good = !congested && processingMilliseconds < budget * 0.7;
+        _bad = bad ? _bad + 1 : 0; _good = good ? _good + 1 : 0;
+        var index = Array.IndexOf(Rates, Rate);
+        if (_bad >= 2 && index >= 0 && index < Rates.Length - 1) { Volatile.Write(ref _rate, Rates[index + 1]); _bad = _good = 0; }
+        else if (_good >= 3 && index > 0 && Rates[index - 1] <= maximum) { Volatile.Write(ref _rate, Rates[index - 1]); _bad = _good = 0; }
+    }
+}
+
+/// <summary>最多两幅已编码未确认画面。只有解码确认释放信用，呈现确认单独计数。</summary>
+internal sealed class TalosFrameWindow : IDisposable
+{
+    private readonly object _gate = new();
+    private readonly SemaphoreSlim _slots = new(2, 2);
+    private readonly Dictionary<long, int> _pending = [];
+    private readonly Dictionary<long, int> _history = [];
+    private readonly HashSet<long> _submitted = [];
+    private long _last;
+    public int Pending { get { lock (_gate) return _pending.Count; } }
+    public async Task<Reservation> Acquire(CancellationToken token)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        await _slots.WaitAsync(timeout.Token).ConfigureAwait(false);
+        return new(this);
+    }
+    private void Commit(int generation, long sequence)
+    {
+        lock (_gate)
+        {
+            if (sequence != _last + 1 || generation < 1) throw new InvalidOperationException("发送帧序号非法");
+            _pending.Add(sequence, generation); _history.Add(sequence, generation); _last = sequence;
+            if (_history.Count > 64)
+            { var oldest = _history.Keys.Min(); _history.Remove(oldest); _submitted.Remove(oldest); }
+        }
+    }
+    public bool Acknowledge(TalosAck ack)
+    {
+        lock (_gate)
+        {
+            if (ack.Sequence > _last) throw new InvalidDataException("ACK 指向未发送帧");
+            if (!_history.TryGetValue(ack.Sequence, out var generation)) return false;
+            if (generation != ack.Generation) throw new InvalidDataException("ACK 世代不符");
+            if (ack.Stage == 2) return _submitted.Add(ack.Sequence);
+            if (!_pending.Remove(ack.Sequence)) return false;
+            _slots.Release(); return true;
+        }
+    }
+    public sealed class Reservation(TalosFrameWindow owner) : IDisposable
+    {
+        private bool _committed, _disposed;
+        public void Commit(int generation, long sequence) { owner.Commit(generation, sequence); _committed = true; }
+        public void Dispose() { if (!_disposed && !_committed) owner._slots.Release(); _disposed = true; }
+    }
+    public void Dispose() => _slots.Dispose();
+}

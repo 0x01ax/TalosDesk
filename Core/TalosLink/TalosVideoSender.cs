@@ -1,0 +1,127 @@
+using System.Diagnostics;
+using TalosDesk.Platform;
+
+namespace TalosDesk.TalosLink;
+
+internal sealed class TalosMotion
+{
+    private int _moving;
+    private long _lastChange, _lastSwitch = -1000000;
+    public bool Video { get; private set; }
+    public bool Observe(double coverage, long microseconds, bool available)
+    {
+        if (coverage > 0) _lastChange = microseconds;
+        _moving = coverage >= 0.1 ? _moving + 1 : 0;
+        if (microseconds - _lastSwitch < 1000000) return Video;
+        if (!Video && available && _moving >= 3 || Video && microseconds - _lastChange >= 300000)
+        { Video = !Video; _lastSwitch = microseconds; _moving = 0; }
+        return Video;
+    }
+    public void Reset(long microseconds) { Video = false; _moving = 0; _lastSwitch = microseconds; }
+}
+
+/// <summary>切换只发生在编码之前。每次新流从完整 BGRA 或 IDR/SPS/PPS 开始。</summary>
+internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled, int fps) : IDisposable
+{
+    private TalosFrames _lossless = new();
+    private readonly TalosMotion _motion = new();
+    private ITalosVideoEncoder? _encoder;
+    private byte[] _previous = [];
+    private int _width, _height, _generation = 1;
+    private long _sequence;
+    private TalosCodec _codec = TalosCodec.Bgra;
+    private bool _failed, _reconfigure;
+    private int _bitrate = 24000000, _badBudget, _goodBudget;
+    public int TargetBitrate => _bitrate;
+    public TalosCodec Codec => _codec;
+    public string EncoderBackend { get; private set; } = "无损";
+    // 先调低帧率；最低帧率仍拥塞时才降低码率。余量持续三个窗口再提高质量。
+    public void ObserveWindow(double milliseconds, bool congested, int rate)
+    {
+        var changedRate = fps != rate; fps = rate;
+        _reconfigure |= changedRate;
+        var bad = !changedRate && (congested || milliseconds > 1000d / rate) && rate <= 30;
+        var good = !changedRate && !congested && milliseconds < 700d / rate;
+        _badBudget = bad ? _badBudget + 1 : 0; _goodBudget = good ? _goodBudget + 1 : 0;
+        var next = _bitrate;
+        if (_badBudget >= 2) next = Math.Max(8000000, _bitrate * 4 / 5);
+        else if (_goodBudget >= 3) next = Math.Min(80000000, _bitrate + 2000000);
+        if (next != _bitrate) { _bitrate = next; _reconfigure = true; _badBudget = _goodBudget = 0; }
+    }
+    public string FallbackReason { get; private set; } = "";
+    public TalosVideoFrame? Encode(TalosCapture capture, long timestamp, bool force, bool fallback)
+    {
+        var resized = _width != capture.Width || _height != capture.Height;
+        var coverage = Coverage(capture);
+        var useVideo = _motion.Observe(coverage, timestamp, enabled && !_failed && ((capture.Width | capture.Height) & 1) == 0);
+        if (fallback) { _failed = true; _motion.Reset(timestamp); useVideo = false; FallbackReason = "远端解码失败"; }
+        if (resized || fallback) force = true;
+        var reconfigured = useVideo && _reconfigure && _encoder is not null;
+        if (useVideo && (resized || _encoder is null || _reconfigure))
+        {
+            _encoder?.Dispose();
+            var note = "编码器不可用";
+            _encoder = null;
+            try { _encoder = backend?.TryCreateEncoder(capture.Width, capture.Height, fps, _bitrate, out note); }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Runtime.InteropServices.COMException)
+            { note = ex.Message; _encoder = null; }
+            if (_encoder is null) { useVideo = false; _failed = true; FallbackReason = note; _motion.Reset(timestamp); }
+            else EncoderBackend = note;
+            _reconfigure = false;
+        }
+        var next = useVideo ? TalosCodec.H264 : TalosCodec.Bgra;
+        var switched = next != _codec || (resized || reconfigured) && _sequence > 0;
+        if (switched)
+        {
+            _generation++; force = true; _codec = next; _lossless = new();
+            if (!useVideo) { _encoder?.Dispose(); _encoder = null; }
+        }
+        byte[]? payload; var key = force || _sequence == 0;
+        if (_codec == TalosCodec.H264)
+        {
+            if (coverage == 0 && !key) return null;
+            var start = Stopwatch.GetTimestamp();
+            try
+            {
+                var packet = _encoder!.Encode(capture.Bgra, timestamp, key);
+                if (packet is null || Stopwatch.GetElapsedTime(start).TotalMilliseconds > 200
+                    || key && (!packet.KeyFrame || !TalosVideoFrame.HasIdrAndParameters(packet.AnnexB)))
+                    throw new InvalidOperationException("H.264 编码未及时输出完整访问单元");
+                payload = packet.AnnexB; key = packet.KeyFrame;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Runtime.InteropServices.COMException)
+            {
+                FallbackReason = ex.Message; _failed = true; _motion.Reset(timestamp);
+                _encoder?.Dispose(); _encoder = null;
+                // 尚未发送的新世代可以直接改为完整无损；不能制造空的中间世代。
+                if (!switched) _generation++;
+                _codec = TalosCodec.Bgra; _lossless = new(); key = true;
+                payload = _lossless.Encode(capture, true);
+            }
+        }
+        else payload = _lossless.Encode(capture, key);
+        if (payload is null) return null;
+        return new(_codec, _generation, ++_sequence, timestamp, capture.Width, capture.Height, key, payload);
+    }
+    private double Coverage(TalosCapture capture)
+    {
+        var pixels = capture.Bgra;
+        if (_width != capture.Width || _height != capture.Height)
+        { _previous = new byte[pixels.Length]; _width = capture.Width; _height = capture.Height; pixels.CopyTo(_previous, 0); return 1; }
+        long dirty = 0;
+        for (var y = 0; y < _height; y += 64)
+            for (var x = 0; x < _width; x += 64)
+            {
+                var w = Math.Min(64, _width - x); var h = Math.Min(64, _height - y); var changed = false;
+                for (var row = 0; row < h && !changed; row++)
+                {
+                    var at = ((y + row) * _width + x) * 4;
+                    changed = !pixels.AsSpan(at, w * 4).SequenceEqual(_previous.AsSpan(at, w * 4));
+                }
+                if (changed) dirty += w * h;
+            }
+        pixels.CopyTo(_previous, 0);
+        return dirty / (double)(_width * _height);
+    }
+    public void Dispose() { _encoder?.Dispose(); _encoder = null; _previous = []; }
+}

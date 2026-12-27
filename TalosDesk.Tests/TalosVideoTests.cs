@@ -1,0 +1,310 @@
+using System.Buffers.Binary;
+using TalosDesk.Platform;
+using TalosDesk.PlatformSupport;
+using TalosDesk.TalosLink;
+using Xunit;
+
+namespace TalosDesk.Tests;
+
+public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
+{
+    [Fact]
+    public void NativePersistentCodecProducesDistinctFrames()
+    {
+#if TALOS_WINDOWS
+        ITalosVideoBackend backend = new WindowsTalosVideo();
+#else
+        ITalosVideoBackend backend = new LinuxTalosVideo();
+#endif
+        using var encoder = backend.TryCreateEncoder(128, 96, 120, 24000000, out var encodingNote);
+        output.WriteLine("encoder: " + encodingNote);
+        // 没有系统组件的环境只验证明确的不可用结果，不能算编解码吞吐通过。
+        if (encoder is null) { Assert.NotEmpty(encodingNote); return; }
+        using var decoder = backend.TryCreateDecoder(128, 96, out var decodingNote);
+        output.WriteLine("decoder: " + decodingNote); Assert.NotNull(decoder);
+#if TALOS_WINDOWS
+        // 错误画幅必须在输入 MFT 前拒绝，随后仍可正常使用同一持久会话。
+        Assert.Throws<InvalidDataException>(() => encoder.Encode([], 0, false));
+        Assert.Throws<InvalidDataException>(() => encoder.Encode(new byte[128 * 96 * 4 - 4], 0, false));
+        Assert.Throws<InvalidDataException>(() => encoder.Encode(new byte[128 * 96 * 4 + 4], 0, false));
+#endif
+        var pixels = new byte[128 * 96 * 4]; var previous = -1;
+        for (var frame = 0; frame < 12; frame++)
+        {
+            for (var at = 0; at < pixels.Length; at += 4)
+            { pixels[at] = pixels[at + 1] = pixels[at + 2] = (byte)(24 + frame * 16); pixels[at + 3] = 255; }
+            var packet = encoder.Encode(pixels, frame * 1000000L / 120, frame == 0);
+            Assert.NotNull(packet);
+            if (frame == 0) { Assert.True(packet.KeyFrame); Assert.True(TalosVideoFrame.HasIdrAndParameters(packet.AnnexB)); }
+            var decoded = decoder.Decode(packet.AnnexB, frame * 1000000L / 120);
+            Assert.NotNull(decoded); Assert.Equal(pixels.Length, decoded.Length);
+            Assert.InRange((int)decoded[0], 20 + frame * 16, 28 + frame * 16);
+            Assert.True(decoded[0] > previous); previous = decoded[0]; Assert.Equal(255, decoded[3]);
+        }
+        output.WriteLine("12 独立访问单元常驻编解码通过；不是 1080p/120Hz 吞吐验收");
+    }
+
+    [Fact]
+    public void VersionTwoProofCannotBeReplayedAsVersionOne()
+    {
+        var nonce = new byte[32];
+        Assert.NotEqual(TalosWire.Proof("test", nonce, TalosMode.View, "a", "b"),
+            TalosWire.Proof("test", nonce, TalosMode.View, "a", "b", 2));
+    }
+
+    [Fact]
+    public void WireValidatesFrameBeforeDecode()
+    {
+        var original = new TalosVideoFrame(TalosCodec.Bgra, 1, 1, 9, 2, 2, true, [1]);
+        var packed = original.Pack(); Assert.Equal(TalosVideoFrame.HeaderLength + 1, packed.Length);
+        var parsed = TalosVideoFrame.Parse(packed); Assert.Equal(original.Sequence, parsed.Sequence); Assert.Equal(original.Payload, parsed.Payload);
+        foreach (var at in new[] { 0, 29, 30, 31, 32 })
+        { var broken = (byte[])packed.Clone(); broken[at] = 255; Assert.Throws<InvalidDataException>(() => TalosVideoFrame.Parse(broken)); }
+        BinaryPrimitives.WriteInt32LittleEndian(packed.AsSpan(21), int.MaxValue);
+        Assert.Throws<InvalidDataException>(() => TalosVideoFrame.Parse(packed));
+        Assert.Throws<InvalidDataException>(() => TalosCapabilities.Parse(new TalosCapabilities(1, 1, FramesPerSecond: 121).Pack()));
+    }
+
+    [Fact]
+    public void SequenceRejectsMissingDependenciesAndSkippedGenerations()
+    {
+        var sequence = new TalosReceiveSequence();
+        var first = new TalosVideoFrame(TalosCodec.Bgra, 1, 1, 0, 2, 2, true, [1]);
+        Assert.True(sequence.Accept(first)); Assert.True(sequence.Accept(first with { Sequence = 2, KeyFrame = false }));
+        Assert.Throws<InvalidDataException>(() => sequence.Accept(first with { Sequence = 4, KeyFrame = false }));
+        Assert.Throws<InvalidDataException>(() => sequence.Accept(first with { Generation = 3, Sequence = 3 }));
+        Assert.Throws<InvalidDataException>(() => sequence.Accept(first with { Generation = 2, Sequence = 3, Codec = TalosCodec.H264 }));
+        Assert.True(sequence.Accept(first with { Generation = 2, Sequence = 3 }));
+        Assert.False(sequence.Accept(first));
+    }
+
+    [Fact]
+    public async Task WindowBoundsPendingAndIgnoresRepeatedAcknowledgements()
+    {
+        using var window = new TalosFrameWindow();
+        using var one = await window.Acquire(CancellationToken.None); one.Commit(1, 1);
+        using var two = await window.Acquire(CancellationToken.None); two.Commit(1, 2);
+        Assert.Equal(2, window.Pending);
+        using var stop = new CancellationTokenSource(); var waiting = window.Acquire(stop.Token);
+        Assert.False(waiting.IsCompleted); stop.Cancel(); await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        Assert.True(window.Acknowledge(new(1, 1, 1))); Assert.False(window.Acknowledge(new(1, 1, 1)));
+        Assert.True(window.Acknowledge(new(1, 1, 2))); Assert.False(window.Acknowledge(new(1, 1, 2)));
+        Assert.Throws<InvalidDataException>(() => window.Acknowledge(new(2, 2, 1)));
+        Assert.Throws<InvalidDataException>(() => window.Acknowledge(new(1, 3, 1)));
+        using var three = await window.Acquire(CancellationToken.None); Assert.Equal(1, window.Pending);
+    }
+
+    [Fact]
+    public void FractionalPacerNeverAccumulatesIntegerMillisecondDrift()
+    {
+        var pacer = new TalosPacer(10000000, 0);
+        for (var index = 1; index <= 12000; index++)
+        { Assert.Equal(index * 10000000L / 120, pacer.Deadline); pacer.Advance(pacer.Deadline); }
+        pacer.Advance(10000000000); Assert.True(pacer.Deadline > 10000000000);
+        pacer.SetRate(60, 10000000000); Assert.Equal(10000000000 + 10000000L / 60, pacer.Deadline);
+    }
+
+    [Fact]
+    public void RateNeedsTwoBadAndThreeGoodWindows()
+    {
+        var rate = new TalosRateController(); rate.Observe(10, false); Assert.Equal(120, rate.Rate);
+        rate.Observe(10, false); Assert.Equal(90, rate.Rate);
+        rate.Observe(1, false); rate.Observe(1, false); Assert.Equal(90, rate.Rate);
+        rate.Observe(1, false); Assert.Equal(120, rate.Rate);
+    }
+
+    [Fact]
+    public void CaptureReturnIsIdempotentAndBaselineDoesNotAliasPool()
+    {
+        using var pool = new TalosCapturePool(); var capture = pool.Rent(64, 64); var bytes = capture.Bgra;
+        Array.Fill(bytes, (byte)8); var encode = new TalosFrames(); var decode = new TalosFrames();
+        decode.Decode(encode.Encode(capture, true)!); capture.Dispose(); capture.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => capture.Bgra);
+        using var next = pool.Rent(64, 64); Assert.Same(bytes, next.Bgra); next.Bgra[0] = 12;
+        Assert.Equal(12, decode.Decode(encode.Encode(next, false)!).Source![0]);
+    }
+
+    [Fact]
+    public void LosslessStreamingReusesBuffersWithoutFullFrameAllocations()
+    {
+        using var capture = new TalosCapture(new byte[640 * 360 * 4], 640, 360);
+        var encoder = new TalosFrames(); var decoder = new TalosFrames();
+        decoder.Decode(encoder.Encode(capture, true)!);
+        long encodingBytes = 0, decodingBytes = 0;
+        for (var i = 1; i <= 20; i++)
+        {
+            Array.Fill(capture.Bgra, (byte)i);
+            var before = GC.GetAllocatedBytesForCurrentThread(); var packet = encoder.Encode(capture, true)!;
+            encodingBytes += GC.GetAllocatedBytesForCurrentThread() - before;
+            before = GC.GetAllocatedBytesForCurrentThread(); var decoded = decoder.Decode(packet);
+            decodingBytes += GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.Equal(capture.Bgra, decoded.Source);
+        }
+        output.WriteLine($"20 帧编码分配 {encodingBytes} 字节，解码分配 {decodingBytes} 字节");
+        Assert.InRange(encodingBytes, 0, 20L * 256 * 1024);
+        Assert.InRange(decodingBytes, 0, 20L * 128 * 1024);
+        // 大原始缓冲之后的小增量仍按声明长度解析，不能读取上帧残留字节。
+        capture.Bgra[0] = 99;
+        Assert.Equal(capture.Bgra, decoder.Decode(encoder.Encode(capture, false)!).Source);
+        Assert.Null(encoder.Encode(capture, false));
+        using var smaller = new TalosCapture(new byte[65 * 67 * 4], 65, 67);
+        Assert.Equal(smaller.Bgra, decoder.Decode(encoder.Encode(smaller, false)!).Source);
+    }
+
+    [Fact]
+    public void DuplicateFailureAckDoesNotCreateAnEmptyGeneration()
+    {
+        using var sender = new TalosVideoSender(null, false, 120); var capture = new TalosCapture(new byte[16], 2, 2);
+        var first = sender.Encode(capture, 0, false, false)!; Assert.Equal(1, first.Generation);
+        var second = sender.Encode(capture, 1, false, true)!; Assert.Equal(1, second.Generation);
+        var third = sender.Encode(capture, 2, false, true)!; Assert.Equal(1, third.Generation);
+    }
+
+    [Theory]
+    [InlineData(60)]
+    [InlineData(120)]
+    [InlineData(144)]
+    [InlineData(240)]
+    public void PresentationFollowsDisplayButNeverExceeds120(int refresh)
+    {
+        var clock = new TalosPresentationClock(720000); var submitted = 0;
+        for (var frame = 0; frame < refresh * 10; frame++)
+            if (clock.TryPresent(frame * 720000L / refresh)) submitted++;
+        Assert.Equal(Math.Min(refresh, 120) * 10, submitted);
+        Assert.True(clock.TryPresent(72000000)); Assert.False(clock.TryPresent(72000000));
+        clock.Reset(); Assert.True(clock.TryPresent(0));
+    }
+
+    [Fact]
+    public void BitrateAdjustsAfterFrameRateAndStaysBounded()
+    {
+        using var sender = new TalosVideoSender(null, false, 120);
+        sender.ObserveWindow(100, true, 90); sender.ObserveWindow(100, true, 60);
+        sender.ObserveWindow(100, true, 30); Assert.Equal(24000000, sender.TargetBitrate);
+        sender.ObserveWindow(100, true, 30); Assert.Equal(24000000, sender.TargetBitrate);
+        sender.ObserveWindow(100, true, 30); Assert.Equal(19200000, sender.TargetBitrate);
+        for (var i = 0; i < 100; i++) sender.ObserveWindow(100, true, 30);
+        Assert.Equal(8000000, sender.TargetBitrate);
+        for (var i = 0; i < 200; i++) sender.ObserveWindow(1, false, 120);
+        Assert.Equal(80000000, sender.TargetBitrate);
+    }
+
+    [Fact]
+    public void CodecFailureAndReconfigurationKeepGenerationsContiguous()
+    {
+        var backend = new FakeVideoBackend(); using var sender = new TalosVideoSender(backend, true, 120);
+        using var capture = new TalosCapture(new byte[16], 2, 2); var receiver = new TalosReceiveSequence();
+        for (var i = 0; i < 3; i++)
+        {
+            Array.Fill(capture.Bgra, (byte)i); var packet = sender.Encode(capture, i * 9000, false, false)!;
+            Assert.True(receiver.Accept(packet));
+        }
+        Assert.Equal(TalosCodec.H264, sender.Codec); Assert.Equal(1, backend.Created);
+        sender.ObserveWindow(10, false, 90); Array.Fill(capture.Bgra, (byte)4);
+        var reconfigured = sender.Encode(capture, 27000, false, false)!;
+        Assert.True(receiver.Accept(reconfigured)); Assert.True(reconfigured.KeyFrame); Assert.Equal(2, backend.Created);
+        Assert.Equal(1, backend.Disposed);
+        backend.Fail = true; Array.Fill(capture.Bgra, (byte)5);
+        var fallback = sender.Encode(capture, 36000, false, false)!;
+        Assert.True(receiver.Accept(fallback)); Assert.Equal(TalosCodec.Bgra, fallback.Codec); Assert.True(fallback.KeyFrame);
+        Assert.Equal(2, backend.Disposed); Assert.NotEmpty(sender.FallbackReason);
+        var repeated = sender.Encode(capture, 45000, false, true)!;
+        Assert.True(receiver.Accept(repeated)); Assert.Equal(fallback.Generation, repeated.Generation);
+        Assert.Null(sender.Encode(capture, 54000, false, false));
+    }
+
+    private sealed class FakeVideoBackend : ITalosVideoBackend
+    {
+        public int Created, Disposed; public bool Fail;
+        public ITalosVideoEncoder? TryCreateEncoder(int width, int height, int framesPerSecond, int bitrate, out string note)
+        { Created++; note = "fake"; return new Encoder(this); }
+        public ITalosVideoDecoder? TryCreateDecoder(int width, int height, out string note) { note = "fake"; return null; }
+        private sealed class Encoder(FakeVideoBackend owner) : ITalosVideoEncoder
+        {
+            public TalosVideoPacket? Encode(ReadOnlySpan<byte> bgra, long timestampMicroseconds, bool requestKeyFrame)
+            {
+                if (owner.Fail) throw new InvalidOperationException("模拟编码失败");
+                return new([0, 0, 1, 7, 1, 0, 0, 1, 8, 1, 0, 0, 1, 5, 1], true);
+            }
+            public void Dispose() => owner.Disposed++;
+        }
+    }
+
+#if TALOS_WINDOWS
+    [Theory]
+    [InlineData(1, 3, 2, new uint[] { 1, 2, 3, 4, 5, 6 })]
+    [InlineData(2, 2, 3, new uint[] { 4, 1, 5, 2, 6, 3 })]
+    [InlineData(3, 3, 2, new uint[] { 6, 5, 4, 3, 2, 1 })]
+    [InlineData(4, 2, 3, new uint[] { 3, 6, 2, 5, 1, 4 })]
+    public void DxgiRotatesNonSquarePixelsAndRejectsChangedSize(int rotation, int width, int height, uint[] expected)
+    {
+        var pixels = new byte[24]; var destination = new byte[24];
+        for (var i = 0; i < 6; i++) BinaryPrimitives.WriteUInt32LittleEndian(pixels.AsSpan(i * 4), (uint)i + 1);
+        WindowsDxgiCapture.CopyPixels(pixels, destination, 3, 2, width, height, (Windows.Win32.Graphics.Dxgi.Common.DXGI_MODE_ROTATION)rotation);
+        Assert.Equal(expected, System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(destination).ToArray());
+        Assert.Throws<InvalidOperationException>(() => WindowsDxgiCapture.CopyPixels(pixels, destination, 2, 2, width, height,
+            (Windows.Win32.Graphics.Dxgi.Common.DXGI_MODE_ROTATION)rotation));
+    }
+#endif
+
+    [Theory]
+    [InlineData(0, 16)]
+    [InlineData(255, 235)]
+    [InlineData(128, 126)]
+    public void Bt709LimitedNeutralRoundTrip(int gray, int luma)
+    {
+        var pixels = new byte[16]; for (var at = 0; at < 16; at += 4)
+        { pixels[at] = pixels[at + 1] = pixels[at + 2] = (byte)gray; pixels[at + 3] = 255; }
+        var nv12 = new byte[6]; TalosYuv.ToNv12(pixels, nv12, 2, 2);
+        Assert.InRange((int)nv12[0], luma - 1, luma + 1); Assert.Equal(128, nv12[4]); Assert.Equal(128, nv12[5]);
+        var decoded = new byte[16]; TalosYuv.ToBgra(nv12, decoded, 2, 2);
+        Assert.InRange((int)decoded[0], Math.Max(0, gray - 1), Math.Min(255, gray + 1)); Assert.Equal(255, decoded[3]);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(16)]
+    [InlineData(48)]
+    [InlineData(50)]
+    [InlineData(64)]
+    public void VectorYuvMatchesScalarReferenceAcrossFullWidth(int width)
+    {
+        const int height = 4;
+        var random = new Random(7);
+        var nv12 = new byte[width * height * 3 / 2]; random.NextBytes(nv12);
+        var decoded = new byte[width * height * 4]; TalosYuv.ToBgra(nv12, decoded, width, height);
+        for (var y = 0; y < height; y++)
+            for (var x = 0; x < width; x++)
+            {
+                var chroma = width * height + (y / 2) * width + (x & ~1);
+                var u = nv12[chroma] - 128; var v = nv12[chroma + 1] - 128;
+                var luma = Math.Max(0, nv12[y * width + x] - 16) * 298;
+                var at = (y * width + x) * 4;
+                Assert.Equal((byte)Math.Clamp((luma + 541 * u + 128) >> 8, 0, 255), decoded[at]);
+                Assert.Equal((byte)Math.Clamp((luma - 55 * u - 136 * v + 128) >> 8, 0, 255), decoded[at + 1]);
+                Assert.Equal((byte)Math.Clamp((luma + 459 * v + 128) >> 8, 0, 255), decoded[at + 2]);
+                Assert.Equal(255, decoded[at + 3]);
+            }
+        var bgra = new byte[width * height * 4]; random.NextBytes(bgra);
+        for (var i = 3; i < bgra.Length; i += 4) bgra[i] = 255;
+        var reference = new byte[width * height * 3 / 2];
+        for (var y = 0; y < height; y += 2)
+            for (var x = 0; x < width; x += 2)
+            {
+                int red = 0, green = 0, blue = 0;
+                for (var dy = 0; dy < 2; dy++)
+                    for (var dx = 0; dx < 2; dx++)
+                    {
+                        var pixel = ((y + dy) * width + x + dx) * 4;
+                        var b = bgra[pixel]; var g = bgra[pixel + 1]; var r = bgra[pixel + 2];
+                        reference[(y + dy) * width + x + dx] = (byte)Math.Clamp(16 + ((47 * r + 157 * g + 16 * b + 128) >> 8), 0, 255);
+                        red += r; green += g; blue += b;
+                    }
+                var chroma = width * height + (y / 2) * width + x;
+                reference[chroma] = (byte)Math.Clamp(128 + ((-26 * red - 86 * green + 112 * blue + 512) >> 10), 0, 255);
+                reference[chroma + 1] = (byte)Math.Clamp(128 + ((112 * red - 102 * green - 10 * blue + 512) >> 10), 0, 255);
+            }
+        var encoded = new byte[width * height * 3 / 2]; TalosYuv.ToNv12(bgra, encoded, width, height);
+        Assert.Equal(reference, encoded);
+    }
+}

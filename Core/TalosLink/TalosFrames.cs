@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using TalosDesk.Remote;
 
 namespace TalosDesk.TalosLink;
@@ -7,7 +10,7 @@ namespace TalosDesk.TalosLink;
 internal sealed class TalosFrames
 {
     private const int Tile = 64;
-    private byte[]? _previous;
+    private byte[]? _previous, _tileBuffer, _rawBuffer;
     private int _width, _height;
     public static void ValidateSize(int width, int height)
     {
@@ -22,17 +25,44 @@ internal sealed class TalosFrames
         var ratio = Math.Min(1, Math.Min(1920d / capture.Width, 1080d / capture.Height));
         var width = Math.Max(1, (int)(capture.Width * ratio));
         var height = Math.Max(1, (int)(capture.Height * ratio));
+        if (width == capture.Width && height == capture.Height && !reduced) return capture;
         var pixels = new byte[width * height * 4];
-        for (var y = 0; y < height; y++)
-            for (var x = 0; x < width; x++)
+        if (width == capture.Width && height == capture.Height) capture.Bgra.CopyTo(pixels, 0);
+        else
+        {
+            var columns = new int[width];
+            for (var x = 0; x < width; x++) columns[x] = (int)((long)x * capture.Width / width);
+            var source = MemoryMarshal.Cast<byte, uint>(capture.Bgra.AsSpan());
+            var target = MemoryMarshal.Cast<byte, uint>(pixels.AsSpan());
+            for (var y = 0; y < height; y++)
             {
-                var from = ((int)((long)y * capture.Height / height) * capture.Width + (int)((long)x * capture.Width / width)) * 4;
-                var to = (y * width + x) * 4;
-                for (var c = 0; c < 3; c++) pixels[to + c] = reduced ? (byte)(capture.Bgra[from + c] & 0xfc) : capture.Bgra[from + c];
-                pixels[to + 3] = 255;
+                var row = (int)((long)y * capture.Height / height) * capture.Width;
+                for (var x = 0; x < width; x++) target[y * width + x] = source[row + columns[x]];
             }
+        }
+        NormalizePixels(pixels, reduced);
         return new(pixels, width, height);
     }
+    internal static void NormalizePixels(Span<byte> pixels, bool reduced = false)
+    {
+        if (!BitConverter.IsLittleEndian)
+        {
+            for (var at = 0; at < pixels.Length; at += 4)
+            { if (reduced) { pixels[at] &= 0xfc; pixels[at + 1] &= 0xfc; pixels[at + 2] &= 0xfc; } pixels[at + 3] = 255; }
+            return;
+        }
+        var words = MemoryMarshal.Cast<byte, uint>(pixels);
+        var mask = reduced ? 0x00fcfcfcu : 0x00ffffffu;
+        var i = 0;
+        if (Vector.IsHardwareAccelerated && BitConverter.IsLittleEndian)
+        {
+            var keep = new Vector<uint>(mask); var alpha = new Vector<uint>(0xff000000u);
+            for (; i <= words.Length - Vector<uint>.Count; i += Vector<uint>.Count)
+                ((new Vector<uint>(words.Slice(i, Vector<uint>.Count)) & keep) | alpha).CopyTo(words.Slice(i));
+        }
+        for (; i < words.Length; i++) words[i] = (words[i] & mask) | 0xff000000u;
+    }
+    public double DirtyCoverage { get; private set; }
     public byte[]? Encode(TalosCapture frame, bool force)
     {
         ValidateSize(frame.Width, frame.Height);
@@ -52,22 +82,29 @@ internal sealed class TalosFrames
                 }
                 if (changed) tiles.Add((x, y, w, h));
             }
+        DirtyCoverage = tiles.Sum(t => (long)t.W * t.H) / (double)(frame.Width * frame.Height);
         if (tiles.Count == 0) return null;
-        var raw = TalosWire.Pack(writer =>
-        {
-            foreach (var (x, y, w, h) in tiles)
-            {
-                writer.Write(x); writer.Write(y); writer.Write(w); writer.Write(h);
-                for (var row = 0; row < h; row++) writer.Write(frame.Bgra, ((y + row) * frame.Width + x) * 4, w * 4);
-            }
-        });
+        var rawLength = tiles.Sum(t => 16 + t.W * t.H * 4);
+        _tileBuffer ??= new byte[16 + Tile * Tile * 4];
         var packet = TalosWire.Pack(writer =>
         {
-            writer.Write(frame.Width); writer.Write(frame.Height); writer.Write(force); writer.Write(tiles.Count); writer.Write(raw.Length);
+            writer.Write(frame.Width); writer.Write(frame.Height); writer.Write(force); writer.Write(tiles.Count); writer.Write(rawLength);
             using var compressed = new BrotliStream(writer.BaseStream, CompressionLevel.Fastest, true);
-            compressed.Write(raw);
+            // 直接流式压缩瓦片，保持原有字节格式，不生成整屏原始包及其扩容副本。
+            foreach (var (x, y, w, h) in tiles)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(_tileBuffer, x);
+                BinaryPrimitives.WriteInt32LittleEndian(_tileBuffer.AsSpan(4), y);
+                BinaryPrimitives.WriteInt32LittleEndian(_tileBuffer.AsSpan(8), w);
+                BinaryPrimitives.WriteInt32LittleEndian(_tileBuffer.AsSpan(12), h);
+                for (var row = 0; row < h; row++)
+                    frame.Bgra.AsSpan(((y + row) * frame.Width + x) * 4, w * 4).CopyTo(_tileBuffer.AsSpan(16 + row * w * 4));
+                compressed.Write(_tileBuffer, 0, 16 + w * h * 4);
+            }
         });
-        _previous = frame.Bgra; _width = frame.Width; _height = frame.Height;
+        // 编码基线独占存储，捕获帧可以立即归还并被下一次采集改写。
+        if (_previous is null || _previous.Length != frame.Bgra.Length) _previous = new byte[frame.Bgra.Length];
+        frame.Bgra.CopyTo(_previous, 0); _width = frame.Width; _height = frame.Height;
         return packet;
     }
     public RemoteFrame Decode(byte[] data)
@@ -81,26 +118,29 @@ internal sealed class TalosFrames
             throw new InvalidDataException("TalosLink 瓦片数据超出限制");
         var resized = _previous is null || _width != width || _height != height;
         if (resized && !full || full && count != maxTiles) throw new InvalidDataException("TalosLink 缺少完整首帧");
-        var raw = new byte[rawLength];
+        if (_rawBuffer is null || _rawBuffer.Length < rawLength) _rawBuffer = new byte[rawLength];
         using (var compressed = new BrotliStream(reader.BaseStream, CompressionMode.Decompress, true))
         {
-            compressed.ReadExactly(raw);
+            compressed.ReadExactly(_rawBuffer.AsSpan(0, rawLength));
             if (compressed.ReadByte() != -1) throw new InvalidDataException("TalosLink 解压数据过长");
         }
         var pixels = resized ? new byte[width * height * 4] : _previous!;
-        using var tiles = TalosWire.Reader(raw);
+        using var rawStream = new MemoryStream(_rawBuffer, 0, rawLength, false);
+        using var tiles = new BinaryReader(rawStream);
         var visited = new HashSet<int>();
+        var left = width; var top = height; var right = 0; var bottom = 0;
         for (var i = 0; i < count; i++)
         {
             var x = tiles.ReadInt32(); var y = tiles.ReadInt32(); var w = tiles.ReadInt32(); var h = tiles.ReadInt32();
             if (x < 0 || x >= width || y < 0 || y >= height || x % Tile != 0 || y % Tile != 0
                 || w != Math.Min(Tile, width - x) || h != Math.Min(Tile, height - y) || !visited.Add(y * width + x))
                 throw new InvalidDataException("TalosLink 瓦片坐标非法");
+            left = Math.Min(left, x); top = Math.Min(top, y); right = Math.Max(right, x + w); bottom = Math.Max(bottom, y + h);
             for (var row = 0; row < h; row++) tiles.BaseStream.ReadExactly(pixels.AsSpan(((y + row) * width + x) * 4, w * 4));
         }
         TalosWire.End(tiles);
         _previous = pixels; _width = width; _height = height;
-        return new RemoteFrame { Width = width, Height = height, ScreenWidth = width, ScreenHeight = height,
+        return new RemoteFrame { X = left, Y = top, Width = right - left, Height = bottom - top, ScreenWidth = width, ScreenHeight = height,
             Source = pixels, SourceStride = width * 4, Resized = resized };
     }
 }
