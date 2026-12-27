@@ -7,7 +7,9 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using TalosDesk.Controls;
+using TalosDesk.TalosLink;
 using TalosDesk.Theming;
+using TalosDesk.Views;
 
 namespace TalosDesk.Hosts;
 
@@ -17,6 +19,7 @@ public partial class DeviceDialog : Window
     private HostProtocol _protocol;
     private ProxyRecord? _proxy;
     private Popup? _popup;
+    private bool _talosViewOnly, _splittingTalos;
 
     public DeviceRecord Record { get; }
 
@@ -68,7 +71,17 @@ public partial class DeviceDialog : Window
 
         var password = DeviceStore.ReadPassword(Record);
         if (!string.IsNullOrEmpty(password))
-            PasswordBox.Text = password;
+        {
+            // TalosLink 的加密凭据是协助码,回填到协助码框,不当成账户明文密码。
+            if (Record.Protocol == HostProtocol.TalosLink)
+                TalosCodeBox.Text = TalosAssistCode.Format(TalosLinkView.ReadCode(password));
+            else
+                PasswordBox.Text = password;
+        }
+        if (Record.Protocol == HostProtocol.TalosLink)
+            TalosAddressBox.Text = Record.Host;
+        _talosViewOnly = Record.Protocol == HostProtocol.TalosLink && Record.TalosViewOnly;
+        RefreshTalosPermission();
         var keyPassphrase = DeviceStore.ReadKeyPassphrase(Record);
         if (!string.IsNullOrEmpty(keyPassphrase))
             KeyPassphraseBox.Text = keyPassphrase;
@@ -80,7 +93,9 @@ public partial class DeviceDialog : Window
 
         Opened += (_, _) =>
         {
-            if (string.IsNullOrEmpty(HostBox.Text) || !SecretPanel.IsVisible)
+            if (_protocol == HostProtocol.TalosLink)
+                TalosCodeBox.Focus();
+            else if (string.IsNullOrEmpty(HostBox.Text) || !SecretPanel.IsVisible)
                 HostBox.Focus();
             else
                 PasswordBox.Focus();
@@ -97,6 +112,26 @@ public partial class DeviceDialog : Window
 
     private void OnPickRdp(object? sender, RoutedEventArgs e) => Pick(HostProtocol.Rdp);
 
+    private void OnPickTalosLink(object? sender, RoutedEventArgs e) => Pick(HostProtocol.TalosLink);
+
+    private void OnPickTalosControl(object? sender, RoutedEventArgs e)
+    {
+        _talosViewOnly = false;
+        RefreshTalosPermission();
+    }
+
+    private void OnPickTalosView(object? sender, RoutedEventArgs e)
+    {
+        _talosViewOnly = true;
+        RefreshTalosPermission();
+    }
+
+    private void RefreshTalosPermission()
+    {
+        TalosControlButton.Tag = _talosViewOnly ? null : "active";
+        TalosViewButton.Tag = _talosViewOnly ? "active" : null;
+    }
+
     private void Pick(HostProtocol protocol)
     {
         if (_protocol == protocol)
@@ -104,6 +139,22 @@ public partial class DeviceDialog : Window
 
         _protocol = protocol;
         ApplyProtocol();
+    }
+
+    /// <summary>整段粘贴共享信息时自动拆成地址与协助码。</summary>
+    private void OnTalosInputChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (_splittingTalos) return;
+        var text = sender == TalosCodeBox ? TalosCodeBox.Text : TalosAddressBox.Text;
+        if (string.IsNullOrEmpty(text) || !TalosLinkView.TryParseSharedInfo(text, out var address, out var code)) return;
+        _splittingTalos = true;
+        try
+        {
+            if (!string.Equals(TalosAddressBox.Text, address)) TalosAddressBox.Text = address;
+            var formatted = TalosAssistCode.Format(code);
+            if (!string.Equals(TalosCodeBox.Text, formatted)) TalosCodeBox.Text = formatted;
+        }
+        finally { _splittingTalos = false; }
     }
 
     /// <summary>
@@ -117,21 +168,25 @@ public partial class DeviceDialog : Window
         ProtoSerial.Tag = _protocol == HostProtocol.Serial ? "active" : null;
         ProtoVnc.Tag = _protocol == HostProtocol.Vnc ? "active" : null;
         ProtoRdp.Tag = _protocol == HostProtocol.Rdp ? "active" : null;
+        ProtoTalosLink.Tag = _protocol == HostProtocol.TalosLink ? "active" : null;
 
         var serial = _protocol == HostProtocol.Serial;
         var ssh = _protocol == HostProtocol.Ssh;
         var vnc = _protocol == HostProtocol.Vnc;
         var rdp = _protocol == HostProtocol.Rdp;
+        var talos = _protocol == HostProtocol.TalosLink;
 
         HostLabel.Text = serial ? Loc.T("串口") : Loc.T("主机");
-        PortPanel.IsVisible = !serial;
+        HostGrid.IsVisible = !talos;
+        PortPanel.IsVisible = !serial && !talos;
         BaudPanel.IsVisible = serial;
         SerialListPanel.IsVisible = serial;
-        // VNC 只有密码,没有用户名与密钥。
-        UserPanel.IsVisible = !(serial || vnc);
-        SecretPanel.IsVisible = !serial;
+        // VNC 只有密码,没有用户名与密钥;TalosLink 只用协助码。
+        UserPanel.IsVisible = !(serial || vnc || talos);
+        SecretPanel.IsVisible = !(serial || talos);
         VerifyPanel.IsVisible = ssh;
         RdpPanel.IsVisible = rdp;
+        TalosLinkPanel.IsVisible = talos;
 
         if (serial)
             RefreshSerialPorts();
@@ -141,12 +196,13 @@ public partial class DeviceDialog : Window
         SecretLabel.Text = Loc.T("密码");
 
         var text = (PortBox.Text ?? "").Trim();
-        if (text.Length == 0 || text is "22" or "23" or "5900" or "3389")
+        if (text.Length == 0 || text is "22" or "23" or "5900" or "3389" or "36971")
             PortBox.Text = _protocol switch
             {
                 HostProtocol.Telnet => "23",
                 HostProtocol.Vnc => "5900",
                 HostProtocol.Rdp => "3389",
+                HostProtocol.TalosLink => "36971",
                 _ => "22",
             };
     }
@@ -306,6 +362,10 @@ public partial class DeviceDialog : Window
     /// <summary>校验并把表单写进 Record。不通过返回 false,调用方不关窗。</summary>
     private async Task<bool> CommitAsync()
     {
+        if (_protocol == HostProtocol.TalosLink)
+            return await CommitTalosLinkAsync();
+
+        var previousProtocol = Record.Protocol;
         var host = (HostBox.Text ?? "").Trim();
         if (host.Length == 0)
         {
@@ -365,6 +425,7 @@ public partial class DeviceDialog : Window
         Record.VerifyHostKey = _protocol == HostProtocol.Ssh;
         // 代理目前只接在 SSH 的建连路径上;换成别的协议就把这条引用清掉。
         Record.ProxyId = _protocol == HostProtocol.Ssh ? _proxy?.Id ?? "" : "";
+        Record.TalosViewOnly = false;
 
         // RDP 会话选项:非 RDP 协议归回默认,免得以后换回 RDP 时带着上一次的勾。
         var isRdp = _protocol == HostProtocol.Rdp;
@@ -380,8 +441,9 @@ public partial class DeviceDialog : Window
         Record.RdpTimeoutSeconds = isRdp ? rdpTimeout : 15;
 
         // 编辑时密码框永远不回填明文。空着保存等于"密码没改",不能把已存的那份抹掉。
+        // 从 TalosLink 改过来时,旧加密凭据是协助码,不能当密码沿用。
         var password = PasswordBox.Text ?? "";
-        if (_protocol == HostProtocol.Serial)
+        if (_protocol == HostProtocol.Serial || (previousProtocol == HostProtocol.TalosLink && password.Length == 0))
             Record.PasswordCipher = null;
         else if (password.Length > 0)
             DeviceStore.WritePassword(Record, password);
@@ -396,6 +458,55 @@ public partial class DeviceDialog : Window
         else if (!Record.RememberKeyPassphrase)
             Record.KeyPassphraseCipher = null;
 
+        return true;
+    }
+
+    /// <summary>TalosLink 只存协助码(DPAPI)、可选地址与权限;其余字段归回协议无关的默认值。</summary>
+    private async Task<bool> CommitTalosLinkAsync()
+    {
+        var code = TalosLinkView.ReadCode(TalosCodeBox.Text);
+        if (code.Length == 0)
+        {
+            await WarnAsync(Loc.T("请输入协助码"));
+            TalosCodeBox.Focus();
+            return false;
+        }
+
+        var address = (TalosAddressBox.Text ?? "").Trim();
+        var port = TalosServer.DefaultPort;
+        if (address.Length > 0 && !TalosAddress.TryParse(address, out _, out port))
+        {
+            await WarnAsync(Loc.T("请输入有效的地址"));
+            TalosAddressBox.Focus();
+            return false;
+        }
+
+        Record.Name = (NameBox.Text ?? "").Trim();
+        if (Record.Host != address || Record.Protocol != _protocol)
+            DeviceFingerprint.Reset(Record);
+        Record.Host = address;
+        Record.Protocol = _protocol;
+        Record.Port = port;
+        Record.BaudRate = 9600;
+        Record.User = "";
+        Record.KeyPath = "";
+        Record.RememberPassword = true;
+        Record.RememberKeyPassphrase = false;
+        Record.VerifyHostKey = false;
+        Record.ProxyId = "";
+        Record.RdpClipboard = true;
+        Record.RdpDriveRedirect = false;
+        Record.RdpDriveWritable = false;
+        Record.RdpAudio = false;
+        Record.RdpSkipNla = false;
+        Record.RdpUdpTransport = false;
+        Record.RdpMultiMonitor = false;
+        Record.RdpBandwidthSaving = false;
+        Record.RdpSerialPort = "";
+        Record.RdpTimeoutSeconds = 15;
+        Record.TalosViewOnly = _talosViewOnly;
+        DeviceStore.WritePassword(Record, code);
+        Record.KeyPassphraseCipher = null;
         return true;
     }
 

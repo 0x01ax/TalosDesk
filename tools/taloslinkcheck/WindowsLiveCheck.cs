@@ -105,6 +105,20 @@ internal static class WindowsLiveCheck
         await Wait(() => !server.HasPeer && !Down(0x11), token);
         if (approvals != 3) throw new InvalidOperationException("重连没有重新审批");
         Console.WriteLine("disconnect-key-release=PASS reconnect-approval=PASS windows-native-live=PASS");
+        foreach (var quality in Enum.GetValues<TalosQuality>())
+        {
+            using var qualityDesktop = new GuardedDesktop();
+            await using var qualityServer = new TalosServer(host, qualityDesktop, qualityDesktop.Monitors[0].Id,
+                (_, _) => Task.FromResult(true), 0, IPAddress.Loopback, quality);
+            using var client = await TalosClient.Connect(IPAddress.Loopback, qualityServer.Port, qualityServer.Password,
+                TalosMode.View, identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), token);
+            var received = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            client.Frame += frame => received.TrySetResult(frame.PixelSource.Length == frame.ScreenWidth * frame.ScreenHeight * 4);
+            client.RequestFullUpdate();
+            if (!await received.Task.WaitAsync(token) || qualityServer.Performance.TargetFramesPerSecond > TalosQualityLimits.For(quality).FramesPerSecond)
+                throw new InvalidOperationException("v2 质量档位原生画面验证失败");
+            Console.WriteLine($"windows-native-v2-quality={quality} frame=PASS fps-limit={qualityServer.Performance.TargetFramesPerSecond}");
+        }
     }
     private static bool Down(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
     private static async Task Wait(Func<bool> check, CancellationToken token)

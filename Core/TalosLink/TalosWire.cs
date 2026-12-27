@@ -23,6 +23,8 @@ internal sealed class TalosWire(Stream stream, int version = 1) : IDisposable
     private TalosPacket LastPacket => Version == 2 ? TalosPacket.KeyFrameRequest : TalosPacket.Close;
     internal const int MaxPayload = 10 * 1024 * 1024;
     private readonly SemaphoreSlim _write = new(1, 1);
+    private const int SmallPayload = 4096;
+    private readonly byte[] _writeBuffer = new byte[9 + SmallPayload];
     public async Task Send(TalosPacket type, byte[] payload, CancellationToken token)
     {
         if (Version is not (1 or 2) || type < TalosPacket.Challenge || type > LastPacket
@@ -33,10 +35,21 @@ internal sealed class TalosWire(Stream stream, int version = 1) : IDisposable
         await _write.WaitAsync(timeout.Token).ConfigureAwait(false);
         try
         {
-            byte[] header = [0x54, 0x4c, 0x4b, (byte)Version, (byte)type, 0, 0, 0, 0];
-            BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(5), payload.Length);
-            await stream.WriteAsync(header, timeout.Token).ConfigureAwait(false);
-            await stream.WriteAsync(payload, timeout.Token).ConfigureAwait(false);
+            _writeBuffer[0] = 0x54; _writeBuffer[1] = 0x4c; _writeBuffer[2] = 0x4b;
+            _writeBuffer[3] = (byte)Version; _writeBuffer[4] = (byte)type;
+            BinaryPrimitives.WriteInt32BigEndian(_writeBuffer.AsSpan(5, 4), payload.Length);
+            if (payload.Length <= SmallPayload)
+            {
+                // 键鼠、ACK、心跳合并为一次 TLS 写入；锁内复用缓冲，不改变线上字节。
+                payload.CopyTo(_writeBuffer, 9);
+                await stream.WriteAsync(_writeBuffer.AsMemory(0, 9 + payload.Length), timeout.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                // 大帧不为合并报文再复制一次完整负载。
+                await stream.WriteAsync(_writeBuffer.AsMemory(0, 9), timeout.Token).ConfigureAwait(false);
+                await stream.WriteAsync(payload, timeout.Token).ConfigureAwait(false);
+            }
         }
         finally { _write.Release(); }
     }
@@ -46,7 +59,7 @@ internal sealed class TalosWire(Stream stream, int version = 1) : IDisposable
         timeout.CancelAfter(TimeSpan.FromSeconds(35));
         var header = new byte[9];
         await stream.ReadExactlyAsync(header, timeout.Token).ConfigureAwait(false);
-        if (Version is not (1 or 2) || !header.AsSpan(0, 4).SequenceEqual(new byte[] { 0x54, 0x4c, 0x4b, (byte)Version })
+        if (Version is not (1 or 2) || header[0] != 0x54 || header[1] != 0x4c || header[2] != 0x4b || header[3] != Version
             || header[4] < 1 || header[4] > (byte)LastPacket)
             throw new InvalidDataException("TalosLink 版本或消息类型不支持");
         var count = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(5));

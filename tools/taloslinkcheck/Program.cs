@@ -99,6 +99,21 @@ window.Drain(); client.SendText("late"); client.SendKey(true, 66);
 await Task.Delay(100, token);
 if (window.InputCount() != 0) throw new InvalidOperationException("降权后发生输入");
 Console.WriteLine("downgraded-input=0 native-isolation=PASS");
+client.Dispose();
+foreach (var quality in Enum.GetValues<TalosQuality>())
+{
+    using var qualityDesktop = new LinuxTalosDesktop(args[0]);
+    await using var qualityServer = new TalosServer(host, qualityDesktop, qualityDesktop.Monitors[0].Id,
+        (_, _) => Task.FromResult(true), 0, IPAddress.Loopback, quality);
+    using var qualityClient = await TalosClient.Connect(IPAddress.Loopback, qualityServer.Port, qualityServer.Password,
+        TalosMode.View, identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), token);
+    var received = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    qualityClient.Frame += f => received.TrySetResult(f.PixelSource.Length == f.ScreenWidth * f.ScreenHeight * 4);
+    qualityClient.RequestFullUpdate();
+    if (!await received.Task.WaitAsync(token) || qualityServer.Performance.TargetFramesPerSecond > TalosQualityLimits.For(quality).FramesPerSecond)
+        throw new InvalidOperationException("Linux 质量档位原生画面验证失败");
+    Console.WriteLine($"linux-native-v2-quality={quality} frame=PASS fps-limit={qualityServer.Performance.TargetFramesPerSecond}");
+}
 
 sealed class ProbeWindow : IDisposable
 {

@@ -120,6 +120,51 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         await Assert.ThrowsAsync<InvalidDataException>(() => writer.Send(TalosPacket.Key, new byte[65537], CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(1, 0, 1)]
+    [InlineData(1, 4096, 1)]
+    [InlineData(2, 4096, 1)]
+    [InlineData(2, 4097, 2)]
+    public async Task WireCoalescesSmallPayloadWithoutChangingBytes(int version, int size, int writes)
+    {
+        using var memory = new DelayedWriteStream(); using var wire = new TalosWire(memory, version);
+        var payload = Enumerable.Range(0, size).Select(i => (byte)i).ToArray();
+        await wire.Send(TalosPacket.Frame, payload, CancellationToken.None);
+        Assert.Equal(writes, memory.Writes); Assert.Equal(size + 9, memory.Length);
+        memory.Position = 0;
+        var packet = await wire.Read(CancellationToken.None);
+        Assert.Equal(TalosPacket.Frame, packet.Type); Assert.Equal(payload, packet.Data);
+        using var canceled = new CancellationTokenSource(); canceled.Cancel();
+        var length = memory.Length;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wire.Send(TalosPacket.Key, [1], canceled.Token));
+        Assert.Equal(length, memory.Length);
+    }
+
+    [Fact]
+    public async Task ConcurrentWireWritesDoNotAliasReusableBuffer()
+    {
+        using var memory = new DelayedWriteStream(); using var wire = new TalosWire(memory, 2);
+        await Task.WhenAll(Enumerable.Range(0, 50).Select(i => wire.Send(TalosPacket.Key, [(byte)i], CancellationToken.None)));
+        Assert.Equal(50, memory.Writes); memory.Position = 0;
+        var values = new HashSet<byte>();
+        for (var i = 0; i < 50; i++)
+        {
+            var packet = await wire.Read(CancellationToken.None);
+            Assert.Equal(TalosPacket.Key, packet.Type); Assert.Single(packet.Data); Assert.True(values.Add(packet.Data[0]));
+        }
+        Assert.Equal(50, values.Count);
+    }
+
+    private sealed class DelayedWriteStream : MemoryStream
+    {
+        public int Writes;
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Yield(); cancellationToken.ThrowIfCancellationRequested(); Writes++;
+            await base.WriteAsync(buffer, cancellationToken);
+        }
+    }
+
     [Fact]
     public async Task RealTlsViewHardRejectsAllWritesAndRequiresUpgradeApproval()
     {
@@ -168,11 +213,16 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.False(server.IsClipboardAuthorized(allowed));
     }
 
-    [Fact]
-    public async Task ClientGetsFramesAndNeverLocallyUpgradesWithoutApproval()
+    [Theory]
+    [InlineData(TalosQuality.Auto)]
+    [InlineData(TalosQuality.Responsive)]
+    [InlineData(TalosQuality.Detail)]
+    public async Task ClientGetsFramesAndNeverLocallyUpgradesWithoutApproval(TalosQuality quality)
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        await using var server = new TalosServer(host, desktop, "test", (r, _) => Task.FromResult(r.Mode == TalosMode.View), 0, IPAddress.Loopback);
+        await using var server = new TalosServer(host, desktop, "test", (r, _) => Task.FromResult(r.Mode == TalosMode.View), 0, IPAddress.Loopback, quality);
+        Assert.Equal(quality, server.Quality);
+        Assert.Equal(TalosQualityLimits.For(quality).InitialBitrate, server.TargetBitrate);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.Password, TalosMode.View, identity,
             (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
@@ -223,15 +273,42 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
-    public void PageDefaultsToViewAndClipboardOffWithoutStartingListener() => AvaloniaUi.Run(() =>
+    public void PageDefaultsToShareCardWithoutConnectFormOrFingerprint() => AvaloniaUi.Run(() =>
     {
         var page = new TalosLinkView();
         Assert.False(page.Sharing);
+        Assert.True(page.HomeVisible);
+        Assert.False(page.ShareDetailsVisible);
+        Assert.Equal("—", page.ShareCodeDisplay);
+        Assert.False(page.CopyShareEnabled);
+        Assert.Equal("开启共享", page.ShareButtonText);
         var controls = page.GetLogicalDescendants().OfType<Control>().ToArray();
-        Assert.Equal(0, controls.OfType<ComboBox>().First().SelectedIndex);
-        Assert.All(controls.OfType<CheckBox>(), c => { Assert.False(c.IsChecked == true); Assert.False(c.IsEnabled); });
+        var exitIp = Assert.Single(controls.OfType<ComboBox>());
+        Assert.Equal(0, exitIp.SelectedIndex);
+        var addresses = Assert.IsAssignableFrom<IList<string>>(exitIp.ItemsSource);
+        Assert.NotEmpty(addresses);
+        Assert.All(addresses, a => Assert.True(IPAddress.TryParse(a, out _)));
+        var checks = controls.OfType<CheckBox>().ToArray();
+        Assert.All(checks, c => Assert.False(c.IsChecked == true));
+        var allowPublic = Assert.Single(checks, c => c.IsVisible);
+        Assert.Equal("允许外网连接", allowPublic.Content);
         Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "开启共享"));
+        Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "复制") && !b.IsEnabled);
+        Assert.DoesNotContain(controls.OfType<Button>(), b => Equals(b.Content, "连接") || Equals(b.Content, "控制远程") || Equals(b.Content, "共享本机"));
+        Assert.DoesNotContain(controls.OfType<ComboBox>(), c => c.ItemsSource is string[] choices && choices.Contains("高清"));
+        Assert.DoesNotContain(controls.OfType<TextBlock>(), t => Equals(t.Text, "设备指纹") || Equals(t.Text, "请与共享方核对 SHA-256 指纹"));
+        Assert.Equal(1, controls.OfType<Border>().Count(b => b.Classes.Contains("card")));
         page.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    });
+
+    [Fact]
+    public void SessionViewStartsConnectingWithDisconnectAction() => AvaloniaUi.Run(() =>
+    {
+        var view = new TalosLinkSessionView("ABCD2345EFGH", "192.168.1.5", TalosMode.Control);
+        Assert.Equal("正在连接…", view.StatusDisplay);
+        Assert.False(view.RetryVisible);
+        Assert.Equal("断开", view.ExitText);
+        view.DisposeAsync().AsTask().GetAwaiter().GetResult();
     });
 
     [Theory]
@@ -239,6 +316,119 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     [InlineData("192.168.1.5:12345", 12345)]
     [InlineData("[fd00::1]:36971", 36971)]
     public void ManualEndpoint(string address, int port) => Assert.Equal(port, TalosLinkView.ParseEndpoint(address).Port);
+
+    [Fact]
+    public void EndpointFormatBracketsIpv6()
+    {
+        Assert.Equal("192.168.1.5:36971", TalosLinkView.FormatEndpoint(IPAddress.Parse("192.168.1.5"), 36971));
+        Assert.Equal("[fd00::1]:36971", TalosLinkView.FormatEndpoint(IPAddress.Parse("fd00::1"), 36971));
+        Assert.Equal(36971, TalosLinkView.ParseEndpoint(TalosLinkView.FormatEndpoint(IPAddress.Parse("fd00::1"), 36971)).Port);
+    }
+
+    [Theory]
+    [InlineData("TalosLink\n192.168.180.50:36971\n协助码: ABCD-2345-EFGH\nSHA-256: 00112233 44556677", "192.168.180.50:36971", "ABCD2345EFGH")]
+    [InlineData("TalosLink\nhome.example.com:36971\n协助码: ABCD-2345-EFGH", "home.example.com:36971", "ABCD2345EFGH")]
+    [InlineData("TalosLink\n8.8.8.8\n协助码: ABCD-2345-EFGH", "8.8.8.8", "ABCD2345EFGH")]
+    [InlineData("Temporary password: abcd2345efgh\n192.168.1.9", "192.168.1.9", "ABCD2345EFGH")]
+    [InlineData("Assist code: abcd-2345-efgh\n来自 192.168.1.8", "192.168.1.8", "ABCD2345EFGH")]
+    [InlineData("来自 192.168.1.7\n远程操作\n临时密码 ABCD2345EFGH", "192.168.1.7", "ABCD2345EFGH")]
+    public void ParsesSharedConnectionCard(string text, string address, string code)
+    {
+        Assert.True(TalosLinkView.TryParseSharedInfo(text, out var parsedAddress, out var parsedCode));
+        Assert.Equal(address, parsedAddress);
+        Assert.Equal(code, parsedCode);
+    }
+
+    [Fact]
+    public void IgnoresIncompleteOrInvalidSharedText()
+    {
+        Assert.False(TalosLinkView.TryParseSharedInfo("192.168.1.5:36971", out _, out _));
+        Assert.False(TalosLinkView.TryParseSharedInfo("临时密码: ABCD2345EFGH", out _, out _));
+        Assert.False(TalosLinkView.TryParseSharedInfo("256.1.1.1 临时密码: ABCD2345EFGH", out _, out _));
+        Assert.False(TalosLinkView.TryParseSharedInfo("192.168.1.5 临时密码: 12", out _, out _));
+    }
+
+    [Theory]
+    [InlineData("192.168.1.5", "192.168.1.5", 36971)]
+    [InlineData("192.168.1.5:12345", "192.168.1.5", 12345)]
+    [InlineData("home.example.com", "home.example.com", 36971)]
+    [InlineData("home.example.com:36971", "home.example.com", 36971)]
+    [InlineData("[fd00::1]:36971", "fd00::1", 36971)]
+    [InlineData("fd00::1", "fd00::1", 36971)]
+    public void AddressParsesHostAndPort(string text, string host, int port)
+    {
+        Assert.True(TalosAddress.TryParse(text, out var parsedHost, out var parsedPort));
+        Assert.Equal(host, parsedHost);
+        Assert.Equal(port, parsedPort);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("0.0.0.0")]
+    [InlineData("[::]:36971")]
+    [InlineData("256.1.1.1")]
+    [InlineData("192.168.1.5:0")]
+    [InlineData("192.168.1.5:65536")]
+    [InlineData("192.168.1.5:abc")]
+    [InlineData("bad host:36971")]
+    [InlineData("-bad.example.com")]
+    public void AddressRejectsInvalidInput(string text) => Assert.False(TalosAddress.TryParse(text, out _, out _));
+
+    [Fact]
+    public void AddressFormatsIpv6WithBrackets()
+    {
+        Assert.Equal("home.example.com:36971", TalosAddress.FormatHost("home.example.com", 36971));
+        Assert.Equal("[fd00::1]:36971", TalosAddress.FormatHost("fd00::1", 36971));
+    }
+
+    [Fact]
+    public void AssistCodeNormalizesAndGroupsByFour()
+    {
+        Assert.Equal("ABCD2345EFGH", TalosAssistCode.Normalize(" abcd-2345 efgh "));
+        Assert.Equal("ABCD-2345-EFGH", TalosAssistCode.Format("abcd2345efgh"));
+        Assert.Equal("ABCD-2345-EFGH", TalosAssistCode.Format("abcd-2345-efgh"));
+        Assert.Equal("AB", TalosAssistCode.Format("ab"));
+        Assert.Equal("ABCD", TalosAssistCode.Format("abcd"));
+        Assert.Equal(TalosAssistCode.Hash("abcd-2345-efgh"), TalosAssistCode.Hash("ABCD2345EFGH"));
+    }
+
+    [Theory]
+    [InlineData("ABCD-2345-EFGH", "ABCD2345EFGH")]
+    [InlineData("abcd 2345 efgh", "ABCD2345EFGH")]
+    [InlineData("协助码: ABCD-2345-EFGH", "ABCD2345EFGH")]
+    [InlineData("", "")]
+    [InlineData("AB", "")]
+    [InlineData("ABCD2345!@#", "")]
+    public void ReadsAssistCodeFromInput(string input, string expected) => Assert.Equal(expected, TalosLinkView.ReadCode(input));
+
+    [Fact]
+    public async Task DiscoveryAnswersOnlyMatchingCodeAndTracksAdvertise()
+    {
+        await using var discovery = new TalosDiscovery(36971, "test-host", "ABCD-2345-EFGH", IPAddress.Parse("192.168.1.20"), 0);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var found = await TalosDiscovery.Resolve("abcd-2345-efgh", timeout.Token, discovery.Port, [IPAddress.Loopback], TimeSpan.FromSeconds(3));
+        Assert.NotNull(found);
+        Assert.Equal("test-host", found!.Name);
+        Assert.Equal(36971, found.Port);
+        Assert.Equal(IPAddress.Parse("192.168.1.20"), found.Address);
+        discovery.Advertise = IPAddress.Parse("192.168.1.21");
+        var updated = await TalosDiscovery.Resolve("ABCD2345EFGH", timeout.Token, discovery.Port, [IPAddress.Loopback], TimeSpan.FromSeconds(3));
+        Assert.NotNull(updated);
+        Assert.Equal(IPAddress.Parse("192.168.1.21"), updated!.Address);
+        var unknown = await TalosDiscovery.Resolve("ZZZZ-9999-ZZZZ", timeout.Token, discovery.Port, [IPAddress.Loopback], TimeSpan.FromMilliseconds(300));
+        Assert.Null(unknown);
+    }
+
+    [Fact]
+    public async Task DiscoveryFallsBackToResponseAddressWhenAdvertiseIsNotLan()
+    {
+        await using var discovery = new TalosDiscovery(36971, "test-host", "ABCD2345EFGH", IPAddress.Parse("8.8.8.8"), 0);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var found = await TalosDiscovery.Resolve("ABCD2345EFGH", timeout.Token, discovery.Port, [IPAddress.Loopback], TimeSpan.FromSeconds(3));
+        Assert.NotNull(found);
+        Assert.Equal(IPAddress.Loopback, found!.Address);
+    }
 
     [Fact]
     public async Task SingleConnectionAndReplayAreRejected()

@@ -113,6 +113,62 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         rate.Observe(1, false); Assert.Equal(120, rate.Rate);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(24)]
+    [InlineData(55)]
+    [InlineData(75)]
+    [InlineData(100)]
+    [InlineData(120)]
+    public void RateHonoursNonStandardPeerLimitAndRecovers(int maximum)
+    {
+        var rate = new TalosRateController(maximum);
+        Assert.Equal(maximum, rate.Rate);
+        for (var i = 0; i < 20; i++) rate.Observe(2000, true);
+        Assert.InRange(rate.Rate, 1, maximum);
+        for (var i = 0; i < 20; i++) rate.Observe(0, false);
+        Assert.Equal(maximum, rate.Rate);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new TalosRateController(0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new TalosRateController(121));
+    }
+
+    [Theory]
+    [InlineData(TalosQuality.Auto, 120, 24000000, 80000000)]
+    [InlineData(TalosQuality.Responsive, 60, 12000000, 24000000)]
+    [InlineData(TalosQuality.Detail, 60, 32000000, 80000000)]
+    public void QualityBoundsAdaptiveBitrate(TalosQuality quality, int fps, int initial, int maximum)
+    {
+        Assert.Equal(fps, TalosQualityLimits.For(quality).FramesPerSecond);
+        using var sender = new TalosVideoSender(null, false, fps, quality);
+        Assert.Equal(initial, sender.TargetBitrate);
+        for (var i = 0; i < 200; i++) sender.ObserveWindow(0, false, fps);
+        Assert.Equal(maximum, sender.TargetBitrate);
+        for (var i = 0; i < 200; i++) sender.ObserveWindow(100, true, 30);
+        Assert.Equal(8000000, sender.TargetBitrate);
+        Assert.Throws<ArgumentOutOfRangeException>(() => TalosQualityLimits.For((TalosQuality)99));
+    }
+
+    [Fact]
+    public void SparseTilesStaticFramesAndRefreshKeepIndependentBaseline()
+    {
+        using var sender = new TalosVideoSender(null, false, 60);
+        using var capture = new TalosCapture(new byte[130 * 70 * 4], 130, 70);
+        var receiver = new TalosReceiveSequence(); var decoder = new TalosFrames();
+        var first = sender.Encode(capture, 0, false, false)!;
+        Assert.True(receiver.Accept(first)); decoder.Decode(first.Payload);
+        foreach (var at in new[] { 0, 64 * 4, (64 * 130 + 129) * 4, capture.Bgra.Length - 4, 0 })
+        {
+            capture.Bgra[at]++;
+            var delta = sender.Encode(capture, first.Sequence * 10000, false, false)!;
+            Assert.True(receiver.Accept(delta)); Assert.False(delta.KeyFrame);
+            Assert.Equal(capture.Bgra, decoder.Decode(delta.Payload).Source);
+            Assert.Null(sender.Encode(capture, 100000, false, false));
+        }
+        var refresh = sender.Encode(capture, 200000, true, false)!;
+        Assert.True(refresh.KeyFrame); Assert.True(receiver.Accept(refresh));
+        Assert.Equal(capture.Bgra, decoder.Decode(refresh.Payload).Source);
+    }
+
     [Fact]
     public void CaptureReturnIsIdempotentAndBaselineDoesNotAliasPool()
     {

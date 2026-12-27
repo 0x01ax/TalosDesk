@@ -36,6 +36,14 @@ public class ToolCatalogTests
     }
 
     [Fact]
+    public void TalosLinkIsNotAToolOrVaultSection()
+    {
+        Assert.DoesNotContain("TalosLink", Enum.GetNames<ToolKind>());
+        Assert.DoesNotContain("TalosLink", Enum.GetNames<VaultSection>());
+        Assert.DoesNotContain(ToolCatalog.All, e => e.Label.Contains("远控", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void LabelsAndIconsAreUniquePerKind()
     {
         // 每个工具种类只注册一次;图标键不重复(重复说明复制错了行)。

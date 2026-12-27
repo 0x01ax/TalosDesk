@@ -919,6 +919,15 @@
 
   <!-- ================= 边框 / 形状 ================= -->
 
+  <!-- 页面信息卡片:共享连接信息等只读块。 -->
+  <Style Selector="Border.card">
+    <Setter Property="Background" Value="{DynamicResource CardBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource CardLineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Padding" Value="14,12" />
+  </Style>
+
   <Style Selector="Border.toast">
     <Setter Property="Background" Value="{DynamicResource BgElevBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />

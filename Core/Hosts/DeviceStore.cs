@@ -15,6 +15,7 @@ public enum HostProtocol
     Serial,
     Vnc,
     Rdp,
+    TalosLink,
 }
 
 /// <summary>
@@ -62,6 +63,7 @@ public sealed class DeviceRecord
         HostProtocol.Telnet => Loc.T("密码"),
         HostProtocol.Vnc => Loc.T("密码"),
         HostProtocol.Rdp => Loc.T("账号 + 密码"),
+        HostProtocol.TalosLink => Loc.T("协助码"),
         _ => string.IsNullOrWhiteSpace(KeyPath) ? Loc.T("密码") : Loc.T("公钥 + 密码"),
     };
 
@@ -77,6 +79,9 @@ public sealed class DeviceRecord
 
     /// <summary>兼容旧 JSON;主机指纹始终校验,变化指纹只能人工确认后替换。</summary>
     public bool VerifyHostKey { get; set; } = true;
+
+    /// <summary>TalosLink 连接权限:true = 仅观看,false = 远程操作。其他协议忽略。</summary>
+    public bool TalosViewOnly { get; set; }
 
     /// <summary>分组名。空串就归默认分组,树形视图据此建层级。</summary>
     public string Group { get; set; } = "";
@@ -119,7 +124,9 @@ public sealed class DeviceRecord
     public DateTime? LastConnectedAt { get; set; }
 
     [JsonIgnore]
-    public string Target => string.IsNullOrWhiteSpace(User) ? Host : $"{User}@{Host}";
+    public string Target => Protocol == HostProtocol.TalosLink && string.IsNullOrWhiteSpace(Host)
+        ? Loc.T("局域网发现")
+        : string.IsNullOrWhiteSpace(User) ? Host : $"{User}@{Host}";
 
     /// <summary>界面上显示协议名用的短标签。</summary>
     [JsonIgnore]
@@ -129,6 +136,7 @@ public sealed class DeviceRecord
         HostProtocol.Serial => Loc.T("串口"),
         HostProtocol.Vnc => "VNC",
         HostProtocol.Rdp => "RDP",
+        HostProtocol.TalosLink => "TalosLink",
         _ => "SSH",
     };
 
@@ -140,12 +148,13 @@ public sealed class DeviceRecord
         HostProtocol.Serial => 0,
         HostProtocol.Vnc => 5900,
         HostProtocol.Rdp => 3389,
+        HostProtocol.TalosLink => 36971,
         _ => 22,
     };
 
-    /// <summary>密码与指纹校验只对网络协议有意义;串口就是一根线。</summary>
+    /// <summary>密码与指纹校验只对网络协议有意义;串口就是一根线,TalosLink 用协助码认证。</summary>
     [JsonIgnore]
-    public bool UsesPassword => Protocol != HostProtocol.Serial;
+    public bool UsesPassword => Protocol is not (HostProtocol.Serial or HostProtocol.TalosLink);
 
     /// <summary>
     /// 监控采样的深度。远程桌面没有 exec 通道,上去读负载本来就不可能;
@@ -231,6 +240,8 @@ public sealed class DeviceRecord
                 return FirstChar(Name);
 
             var host = Host?.Trim() ?? "";
+            if (host.Length == 0 && Protocol == HostProtocol.TalosLink)
+                return FirstChar(ProtocolName);
             if (IPAddress.TryParse(host, out var address)
                 && address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
                 return address.GetAddressBytes()[3].ToString(CultureInfo.InvariantCulture);

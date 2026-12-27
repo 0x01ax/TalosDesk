@@ -30,15 +30,16 @@
 
       <TextBlock Text="{loc:T '协议'}" Foreground="{DynamicResource TextDimBrush}"
                  FontSize="10.5" Margin="0,14,0,6" />
-      <StackPanel Orientation="Horizontal">
+      <WrapPanel>
         <Button x:Name="ProtoSsh" Classes="viewTab" Content="SSH" Click="OnPickSsh" Tag="active" />
         <Button x:Name="ProtoTelnet" Classes="viewTab" Content="Telnet" Click="OnPickTelnet" />
         <Button x:Name="ProtoSerial" Classes="viewTab" Content="{loc:T '串口'}" Click="OnPickSerial" />
         <Button x:Name="ProtoVnc" Classes="viewTab" Content="VNC" Click="OnPickVnc" />
         <Button x:Name="ProtoRdp" Classes="viewTab" Content="RDP" Click="OnPickRdp" />
-      </StackPanel>
+        <Button x:Name="ProtoTalosLink" Classes="viewTab" Content="TalosLink" Click="OnPickTalosLink" />
+      </WrapPanel>
 
-      <Grid Margin="0,14,0,0">
+      <Grid x:Name="HostGrid" Margin="0,14,0,0">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="*" />
           <ColumnDefinition Width="96" />
@@ -62,6 +63,28 @@
           <TextBox x:Name="BaudBox" Classes="field" Text="9600" />
         </StackPanel>
       </Grid>
+
+      <!-- TalosLink:协助码 + 可选地址(IP / 域名) + 权限。 -->
+      <StackPanel x:Name="TalosLinkPanel" IsVisible="False" Margin="0,14,0,0">
+        <TextBlock Text="{loc:T '协助码'}" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,0,0,6" />
+        <TextBox x:Name="TalosCodeBox" Classes="field" TextChanged="OnTalosInputChanged" />
+
+        <TextBlock Text="{loc:T '地址（可选：IP / 域名）'}" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,12,0,6" />
+        <TextBox x:Name="TalosAddressBox" Classes="field"
+                 PlaceholderText="{loc:T '例如 home.example.com:36971'}"
+                 TextChanged="OnTalosInputChanged" />
+
+        <TextBlock Text="{loc:T '权限'}" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,12,0,6" />
+        <WrapPanel>
+          <Button x:Name="TalosControlButton" Classes="viewTab" Content="{loc:T '远程操作'}"
+                  Click="OnPickTalosControl" Tag="active" />
+          <Button x:Name="TalosViewButton" Classes="viewTab" Content="{loc:T '仅观看'}"
+                  Click="OnPickTalosView" />
+        </WrapPanel>
+      </StackPanel>
 
       <!-- 串口模式下把本机能看到的口列出来,点一下填进口名。 -->
       <WrapPanel x:Name="SerialListPanel" Margin="0,8,0,0" IsVisible="False" />

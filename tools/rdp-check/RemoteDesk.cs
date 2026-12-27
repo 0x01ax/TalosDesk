@@ -146,6 +146,11 @@ internal static class RemoteDesk
                     Console.WriteLine($"打字 {arg}");
                     break;
 
+                case "unicode64":
+                    // 原生命令行会拆开内嵌引号，先编码参数再还原完整输入。
+                    arg = System.Text.Encoding.Unicode.GetString(Convert.FromBase64String(arg));
+                    goto case "unicode";
+
                 case "unicode":
                     // 保留大小写与字符，避免编码命令被扫描码打字路径改写。
                     foreach (var character in arg)

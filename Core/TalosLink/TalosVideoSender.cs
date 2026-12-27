@@ -21,7 +21,8 @@ internal sealed class TalosMotion
 }
 
 /// <summary>切换只发生在编码之前。每次新流从完整 BGRA 或 IDR/SPS/PPS 开始。</summary>
-internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled, int fps) : IDisposable
+internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled, int fps,
+    TalosQuality quality = TalosQuality.Auto) : IDisposable
 {
     private TalosFrames _lossless = new();
     private readonly TalosMotion _motion = new();
@@ -31,7 +32,8 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
     private long _sequence;
     private TalosCodec _codec = TalosCodec.Bgra;
     private bool _failed, _reconfigure;
-    private int _bitrate = 24000000, _badBudget, _goodBudget;
+    private readonly TalosQualityLimits _limits = TalosQualityLimits.For(quality);
+    private int _bitrate = TalosQualityLimits.For(quality).InitialBitrate, _badBudget, _goodBudget;
     public int TargetBitrate => _bitrate;
     public TalosCodec Codec => _codec;
     public string EncoderBackend { get; private set; } = "无损";
@@ -45,7 +47,7 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
         _badBudget = bad ? _badBudget + 1 : 0; _goodBudget = good ? _goodBudget + 1 : 0;
         var next = _bitrate;
         if (_badBudget >= 2) next = Math.Max(8000000, _bitrate * 4 / 5);
-        else if (_goodBudget >= 3) next = Math.Min(80000000, _bitrate + 2000000);
+        else if (_goodBudget >= 3) next = Math.Min(_limits.MaximumBitrate, _bitrate + 2000000);
         if (next != _bitrate) { _bitrate = next; _reconfigure = true; _badBudget = _goodBudget = 0; }
     }
     public string FallbackReason { get; private set; } = "";
@@ -118,9 +120,15 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
                     var at = ((y + row) * _width + x) * 4;
                     changed = !pixels.AsSpan(at, w * 4).SequenceEqual(_previous.AsSpan(at, w * 4));
                 }
-                if (changed) dirty += w * h;
+                if (!changed) continue;
+                dirty += w * h;
+                // 只更新变化瓦片，静态桌面不再复制整幅基线。
+                for (var row = 0; row < h; row++)
+                {
+                    var at = ((y + row) * _width + x) * 4;
+                    pixels.AsSpan(at, w * 4).CopyTo(_previous.AsSpan(at, w * 4));
+                }
             }
-        pixels.CopyTo(_previous, 0);
         return dirty / (double)(_width * _height);
     }
     public void Dispose() { _encoder?.Dispose(); _encoder = null; _previous = []; }

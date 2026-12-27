@@ -12,7 +12,7 @@ namespace TalosDesk.Sessions;
 /// 标签是「工作区」而不是「会话」:一格画面 + 一串状态(标题、活着没、断开没)。
 /// 分屏由工作区级别管理(多组并排),标签内部不再自己分屏。
 /// 画面有两种:终端窗格(SSH/Telnet/串口/本机 shell)和远程图形窗格(VNC/RDP),
-/// 一个标签只装其中一个。
+/// 一个标签只装其中一个;TalosLink 这类整页工具直接装自定义内容。
 /// </summary>
 public sealed class SessionTab
 {
@@ -21,6 +21,7 @@ public sealed class SessionTab
     private readonly List<TerminalPane> _panes = new();
     private readonly TerminalPane? _terminal;
     private readonly RemotePane? _remote;
+    private Control? _content;
 
     /// <summary>文件面板。SSH 连上之后自动出现(见 SessionFilePane)。</summary>
     private Control? _filePane;
@@ -89,10 +90,13 @@ public sealed class SessionTab
     /// <summary>远程图形窗格(VNC/RDP)。终端标签为 null。</summary>
     public RemotePane? Remote => _remote;
 
+    /// <summary>自定义整页内容(TalosLink)。其余标签为 null。</summary>
+    public Control? Content => _content;
+
     /// <summary>这个会话是不是「被分屏隔开了」(界面标记)。</summary>
     public bool IsSplit { get; internal set; }
 
-    public bool IsAlive => _panes.Exists(p => p.IsAlive) || _remote is { IsAlive: true };
+    public bool IsAlive => _panes.Exists(p => p.IsAlive) || _remote is { IsAlive: true } || _content is not null;
 
     /// <summary>会话是不是「断开过」。断开的标签要在标签条上显出来(红点)。</summary>
     public bool IsDisconnected { get; private set; }
@@ -195,6 +199,16 @@ public sealed class SessionTab
         };
         remote.GridChanged += pane => RemoteGridChanged?.Invoke(this, pane);
         remote.Activated += pane => RemoteActivated?.Invoke(this, pane);
+    }
+
+    /// <param name="content">整页内容(TalosLink 等)。生命周期随标签,关闭标签时释放。</param>
+    public SessionTab(string title, Control content)
+    {
+        Title = title;
+        _content = content;
+
+        InitRoot();
+        _paneHost.Children.Add(content);
     }
 
     private void InitRoot()
@@ -309,6 +323,7 @@ public sealed class SessionTab
     {
         _terminal?.FocusTerminal();
         _remote?.FocusTerminal();
+        _content?.Focus();
     }
 
     /// <summary>远程会话原地重连(画面还挂在原标签里)。</summary>
@@ -325,5 +340,28 @@ public sealed class SessionTab
 
         // 远程窗格自己带着会话与计时器,一样要连 lifetime 一起释放。
         _remote?.Dispose();
+
+        // 整页内容可能异步释放(如 TalosLink 停止共享)。
+        if (_content is { } content)
+        {
+            _content = null;
+            try
+            {
+                if (content is IAsyncDisposable asyncDisposable)
+                {
+                    _ = asyncDisposable.DisposeAsync().AsTask().ContinueWith(
+                        t => AppLog.Write($"关闭标签内容失败: {t.Exception?.GetBaseException().Message}"),
+                        TaskContinuationOptions.OnlyOnFaulted);
+                }
+                else
+                {
+                    (content as IDisposable)?.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write($"关闭标签内容失败: {ex.Message}");
+            }
+        }
     }
 }

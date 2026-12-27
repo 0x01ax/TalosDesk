@@ -17,6 +17,8 @@ public sealed class TalosServer : IAsyncDisposable
     private readonly TalosIdentity _identity;
     private readonly ITalosDesktop _desktop;
     private readonly string _monitor;
+    private readonly TalosQualityLimits _qualityLimits;
+    public TalosQuality Quality { get; }
     private readonly Func<TalosPeerRequest, CancellationToken, Task<bool>> _approve;
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _stop = new();
@@ -27,7 +29,7 @@ public sealed class TalosServer : IAsyncDisposable
     private Task _sessionTask = Task.CompletedTask;
     private TalosWire? _wire;
     private CancellationTokenSource? _sessionStop;
-    private int _busy, _revision, _refresh = 1;
+    private int _busy, _revision, _refresh = 1, _allowPublic;
     private long _window;
     private int _globalAttempts;
     private int _videoFallback;
@@ -45,6 +47,12 @@ public sealed class TalosServer : IAsyncDisposable
     public string Fingerprint => _identity.Fingerprint;
     public bool Connected => Volatile.Read(ref _wire) is not null;
     public bool HasPeer => Volatile.Read(ref _busy) != 0;
+    /// <summary>是否允许非局域网来源连接(显式开启;逐次审批与限速仍然生效)。</summary>
+    public bool AllowPublic
+    {
+        get => Volatile.Read(ref _allowPublic) != 0;
+        set => Volatile.Write(ref _allowPublic, value ? 1 : 0);
+    }
     public TalosMode Mode => _permission.Snapshot.Mode;
     public bool IsClipboardAuthorized(int epoch)
     {
@@ -57,10 +65,14 @@ public sealed class TalosServer : IAsyncDisposable
     public Func<string?>? GetClipboardText { get; set; }
 
     public TalosServer(TalosIdentity identity, ITalosDesktop desktop, string monitorId,
-        Func<TalosPeerRequest, CancellationToken, Task<bool>> approve, int port = DefaultPort, IPAddress? bind = null)
+        Func<TalosPeerRequest, CancellationToken, Task<bool>> approve, int port = DefaultPort, IPAddress? bind = null,
+        TalosQuality quality = TalosQuality.Auto, bool allowPublic = false)
     {
+        _qualityLimits = TalosQualityLimits.For(quality); Quality = quality;
+        _targetRate = _qualityLimits.FramesPerSecond; TargetBitrate = _qualityLimits.InitialBitrate;
         if (!desktop.Monitors.Any(m => m.Id == monitorId)) throw new ArgumentException("共享显示器不存在", nameof(monitorId));
         _identity = identity; _desktop = desktop; _monitor = monitorId; _approve = approve;
+        _allowPublic = allowPublic ? 1 : 0;
         _permission = new(desktop);
         const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         Password = string.Concat(Enumerable.Range(0, 12).Select(_ => alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)]));
@@ -87,7 +99,7 @@ public sealed class TalosServer : IAsyncDisposable
             {
                 var tcp = await _listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false);
                 var ip = ((IPEndPoint)tcp.Client.RemoteEndPoint!).Address;
-                if (!TalosWire.IsLan(ip) || !AllowAttempt(ip) || Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
+                if ((!AllowPublic && !TalosWire.IsLan(ip)) || !AllowAttempt(ip) || Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
                 { tcp.Dispose(); continue; }
                 _sessionTask = Serve(tcp, ip);
             }
@@ -157,11 +169,11 @@ public sealed class TalosServer : IAsyncDisposable
                     var ratio = Math.Min(1, Math.Min(1920d / monitor.Width, 1080d / monitor.Height));
                     var w = Math.Max(1, (int)(monitor.Width * ratio)); var h = Math.Max(1, (int)(monitor.Height * ratio));
                     ITalosVideoEncoder? candidate = null; var note = "编码器不可用";
-                    try { if (((w | h) & 1) == 0) candidate = PlatformServices.TalosVideo?.TryCreateEncoder(w, h, 120, 24000000, out note); }
+                    try { if (((w | h) & 1) == 0) candidate = PlatformServices.TalosVideo?.TryCreateEncoder(w, h, _qualityLimits.FramesPerSecond, _qualityLimits.InitialBitrate, out note); }
                     catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Runtime.InteropServices.COMException) { note = ex.Message; }
                     using var encoder = candidate;
                     CodecFallbackReason = encoder is null ? note : "";
-                    await wire.Send(TalosPacket.Capabilities, new TalosCapabilities((byte)(encoder is null ? 1 : 3), 1).Pack(), token).ConfigureAwait(false);
+                    await wire.Send(TalosPacket.Capabilities, new TalosCapabilities((byte)(encoder is null ? 1 : 3), 1, FramesPerSecond: _qualityLimits.FramesPerSecond).Pack(), token).ConfigureAwait(false);
                     using var capabilityTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                     capabilityTimeout.CancelAfter(TimeSpan.FromSeconds(8));
                     var capabilityPacket = await wire.Read(capabilityTimeout.Token).ConfigureAwait(false);
@@ -287,8 +299,9 @@ public sealed class TalosServer : IAsyncDisposable
     private async Task CaptureLoop(TalosWire wire, CancellationTokenSource stop, TalosCapabilities? peer, TalosFrameWindow window)
     {
         var frames = new TalosFrames(); string? previousClipboard = null;
-        var rate = new TalosRateController(peer?.FramesPerSecond ?? 120);
-        using var video = new TalosVideoSender(PlatformServices.TalosVideo, peer?.CanDecode(TalosCodec.H264) == true, rate.Rate);
+        var rate = new TalosRateController(Math.Min(peer?.FramesPerSecond ?? 120, _qualityLimits.FramesPerSecond));
+        Volatile.Write(ref _targetRate, rate.Rate);
+        using var video = new TalosVideoSender(PlatformServices.TalosVideo, peer?.CanDecode(TalosCodec.H264) == true, rate.Rate, Quality);
         var latest = Channel.CreateBounded<Captured>(new BoundedChannelOptions(1)
         { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.DropOldest }, item =>
         { item.Native.Dispose(); Interlocked.Increment(ref _diagnostics.ReplacedCaptures); });

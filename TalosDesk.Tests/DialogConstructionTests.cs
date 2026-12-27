@@ -83,6 +83,29 @@ public class DialogConstructionTests
     });
 
     [Fact]
+    public void TalosLinkIsInlineInDeviceDialog() => AvaloniaUi.Run(() =>
+    {
+        var create = new DeviceDialog(null);
+        var edit = new DeviceDialog(new DeviceRecord { Name = "test", Host = "10.0.0.1" });
+        var copy = new DeviceDialog(new DeviceRecord { Name = "test", Host = "10.0.0.1" }, asNew: true);
+        try
+        {
+            Assert.Same(create.ProtoSsh.Parent, create.ProtoTalosLink.Parent);
+            Assert.True(create.ProtoTalosLink.IsVisible);
+            Assert.True(edit.ProtoTalosLink.IsVisible);
+            Assert.True(copy.ProtoTalosLink.IsVisible);
+            create.ProtoTalosLink.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("active", create.ProtoTalosLink.Tag);
+            Assert.True(create.TalosLinkPanel.IsVisible);
+            Assert.False(create.HostGrid.IsVisible);
+            Assert.False(create.UserPanel.IsVisible);
+            Assert.False(create.SecretPanel.IsVisible);
+            Assert.Equal("", create.Record.Host);
+        }
+        finally { create.Close(); edit.Close(); copy.Close(); }
+    });
+
+    [Fact]
     public void DeviceDialogAsNewKeepsFieldsButRelabelsTitle() => AvaloniaUi.Run(() =>
     {
         var dialog = new DeviceDialog(new DeviceRecord { Name = "旧名字", Host = "10.0.0.9" }, asNew: true);

@@ -47,14 +47,15 @@ public sealed class TalosClient : IRemoteSession
     public event Action<string, int>? ClipboardFromRemote;
     public event Action<TalosMode>? ModeChanged;
     public string Fingerprint { get; }
+    /// <summary>最近一次异常断线的说明;正常关闭时为空。仅存内存,供界面遮罩显示。</summary>
+    public string CloseReason { get; private set; } = "";
     private TalosClient(TcpClient tcp, TalosWire wire, string fingerprint, TalosMode requestedMode, byte[] permission)
     { _tcp = tcp; _wire = wire; Fingerprint = fingerprint; _requestedMode = requestedMode; ApplyPermission(permission); }
 
-    /// <summary>先核验 TLS 设备指纹，再发送临时密码证明；发现消息从不替代信任核验。</summary>
+    /// <summary>先核验 TLS 设备指纹，再发送临时密码证明；调用方可直接放行指纹回调。</summary>
     public static async Task<TalosClient> Connect(IPAddress address, int port, string password, TalosMode mode,
         TalosIdentity identity, Func<string, CancellationToken, Task<bool>> verifyFingerprint, CancellationToken token)
     {
-        if (!TalosWire.IsLan(address)) throw new ArgumentException("TalosLink 仅允许局域网地址");
         if (mode is not (TalosMode.View or TalosMode.Control)) throw new ArgumentException("连接模式非法");
         if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
         var tcp = new TcpClient(address.AddressFamily) { NoDelay = true };
@@ -156,8 +157,20 @@ public sealed class TalosClient : IRemoteSession
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException or InvalidOperationException or System.Text.DecoderFallbackException)
-        { if (!_stop.IsCancellationRequested) { code = -1; Status?.Invoke("连接结束：" + ex.Message); } }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException or InvalidOperationException or InvalidDataException or System.Text.DecoderFallbackException)
+        {
+            if (!_stop.IsCancellationRequested)
+            {
+                // 对端关闭连接(FIN)按正常结束处理;协议/解码错误保留中文原因,其它网络异常只给通用中断文案,不把运行时英文消息抛给界面。
+                if (ex is EndOfStreamException) code = 0;
+                else
+                {
+                    code = -1;
+                    if (ex is InvalidDataException or System.Text.DecoderFallbackException)
+                    { CloseReason = "连接结束：" + ex.Message; Status?.Invoke(CloseReason); }
+                }
+            }
+        }
         finally
         {
             Interlocked.Exchange(ref _closed, 1); _stop.Cancel(); _output.Writer.TryComplete();

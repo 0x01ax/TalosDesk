@@ -13,6 +13,7 @@ using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using TalosDesk.Hosts;
 using TalosDesk.Sessions;
+using TalosDesk.TalosLink;
 using TalosDesk.Terminal;
 using TalosDesk.Theming;
 using TalosDesk.Views;
@@ -288,8 +289,18 @@ public partial class MainWindow
 
         var index = _tabs.IndexOf(tab);
 
+        var talosLink = ReferenceEquals(tab, _talosLinkTab);
+        if (talosLink)
+        {
+            _talosLinkTab = null;
+            _talosLinkView = null;
+        }
+
         tab.Close();
         group.Remove(tab);
+
+        if (talosLink)
+            ApplyTalosLinkSharing(false);
 
         // 组里一个标签都不剩了,就把这块屏收掉;只剩一组时不能拆。
         if (group.Tabs.Count == 0 && _workspace.Groups.Count > 1)
@@ -774,6 +785,26 @@ public partial class MainWindow
     {
         var title = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
 
+        // TalosLink:协助码存在密码槽(DPAPI),有地址走地址(IP/域名),没有地址走局域网发现。
+        if (device.Protocol == HostProtocol.TalosLink)
+        {
+            var code = TalosLinkView.ReadCode(FirstNonEmpty(passwordOverride, DeviceStore.ReadPassword(device)) ?? "");
+            if (code.Length == 0)
+            {
+                Notify(Loc.T("请输入协助码"), null, ToastKind.Info);
+                return false;
+            }
+
+            var linkTitle = !string.IsNullOrWhiteSpace(device.Name) ? device.Name
+                : !string.IsNullOrWhiteSpace(device.Host) ? device.Host : device.ProtocolName;
+            var view = new TalosLinkSessionView(code, device.Host, device.TalosViewOnly ? TalosMode.View : TalosMode.Control);
+            var linkTab = new SessionTab(linkTitle, view);
+            view.CloseRequested += () => { if (_tabs.Contains(linkTab)) CloseTab(linkTab); };
+            AddTab(linkTab);
+            DeviceStore.Instance.Touch(device);
+            return true;
+        }
+
         // 串口和 Telnet 没有认证环节,也不碰密码存储,拿参数直接开。
         if (device.Protocol == HostProtocol.Serial)
         {
@@ -981,7 +1012,19 @@ public partial class MainWindow
 
         if (_view != AppViewKind.Terminal)
         {
-            StatusSession.Text = _view == AppViewKind.Vault ? ToolCatalog.PageName(_tool) : Loc.T("文件传输");
+            StatusSession.Text = _view switch
+            {
+                AppViewKind.Vault => ToolCatalog.PageName(_tool),
+                _ => Loc.T("文件传输"),
+            };
+            StatusSize.Text = "— × —";
+            return;
+        }
+
+        // 自定义整页会话(TalosLink):尺寸不适用,状态只显示标签名。
+        if (_active?.Content is not null)
+        {
+            StatusSession.Text = _active.Title;
             StatusSize.Text = "— × —";
             return;
         }

@@ -46,10 +46,30 @@ internal sealed class TalosPresentationClock(long frequency)
     public void Reset() => _pacer = null;
 }
 
-internal sealed class TalosRateController(int maximum = 120)
+/// <summary>共享方选择的本地质量上限，不改变 v1/v2 报文或观看方权限。</summary>
+public enum TalosQuality { Auto, Responsive, Detail }
+
+internal sealed record TalosQualityLimits(int FramesPerSecond, int InitialBitrate, int MaximumBitrate)
 {
-    private static readonly int[] Rates = [120, 90, 60, 30];
-    private int _rate = Rates.FirstOrDefault(r => r <= maximum, maximum), _bad, _good;
+    public static TalosQualityLimits For(TalosQuality quality) => quality switch
+    {
+        TalosQuality.Auto => new(120, 24000000, 80000000),
+        TalosQuality.Responsive => new(60, 12000000, 24000000),
+        TalosQuality.Detail => new(60, 32000000, 80000000),
+        _ => throw new ArgumentOutOfRangeException(nameof(quality))
+    };
+}
+
+internal sealed class TalosRateController
+{
+    private readonly int[] _rates;
+    private int _rate, _bad, _good;
+    public TalosRateController(int maximum = 120)
+    {
+        if (maximum is < 1 or > 120) throw new ArgumentOutOfRangeException(nameof(maximum));
+        _rates = new[] { maximum, 90, 60, 30 }.Where(r => r <= maximum).Distinct().ToArray();
+        _rate = maximum;
+    }
     public int Rate => Volatile.Read(ref _rate);
     public void Observe(double processingMilliseconds, bool congested)
     {
@@ -57,9 +77,9 @@ internal sealed class TalosRateController(int maximum = 120)
         var bad = congested || processingMilliseconds > budget;
         var good = !congested && processingMilliseconds < budget * 0.7;
         _bad = bad ? _bad + 1 : 0; _good = good ? _good + 1 : 0;
-        var index = Array.IndexOf(Rates, Rate);
-        if (_bad >= 2 && index >= 0 && index < Rates.Length - 1) { Volatile.Write(ref _rate, Rates[index + 1]); _bad = _good = 0; }
-        else if (_good >= 3 && index > 0 && Rates[index - 1] <= maximum) { Volatile.Write(ref _rate, Rates[index - 1]); _bad = _good = 0; }
+        var index = Array.IndexOf(_rates, Rate);
+        if (_bad >= 2 && index < _rates.Length - 1) { Volatile.Write(ref _rate, _rates[index + 1]); _bad = _good = 0; }
+        else if (_good >= 3 && index > 0) { Volatile.Write(ref _rate, _rates[index - 1]); _bad = _good = 0; }
     }
 }
 

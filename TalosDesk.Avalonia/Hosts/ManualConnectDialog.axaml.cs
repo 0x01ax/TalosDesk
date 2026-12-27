@@ -7,7 +7,9 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using TalosDesk.Net;
+using TalosDesk.TalosLink;
 using TalosDesk.Theming;
+using TalosDesk.Views;
 using Path = Avalonia.Controls.Shapes.Path;
 
 namespace TalosDesk.Hosts;
@@ -30,6 +32,7 @@ public partial class ManualConnectDialog : Window
     private HostProtocol _protocol = HostProtocol.Ssh;
     private CancellationTokenSource? _probeCts;
     private bool _probeRunning;
+    private bool _talosViewOnly, _splittingTalos;
 
     public string Host => (HostBox.Text ?? "").Trim();
     public int Port { get; private set; } = 22;
@@ -70,6 +73,8 @@ public partial class ManualConnectDialog : Window
             FilterPicker(string.Empty);
             if (_protocol == HostProtocol.Ssh)
                 PickBox.Focus();
+            else if (_protocol == HostProtocol.TalosLink)
+                TalosCodeBox.Focus();
             else
                 HostBox.Focus();
         };
@@ -84,6 +89,42 @@ public partial class ManualConnectDialog : Window
     private void OnPickVnc(object? sender, RoutedEventArgs e) => Pick(HostProtocol.Vnc);
 
     private void OnPickRdp(object? sender, RoutedEventArgs e) => Pick(HostProtocol.Rdp);
+
+    private void OnPickTalosLink(object? sender, RoutedEventArgs e) => Pick(HostProtocol.TalosLink);
+
+    private void OnPickTalosControl(object? sender, RoutedEventArgs e)
+    {
+        _talosViewOnly = false;
+        RefreshTalosPermission();
+    }
+
+    private void OnPickTalosView(object? sender, RoutedEventArgs e)
+    {
+        _talosViewOnly = true;
+        RefreshTalosPermission();
+    }
+
+    private void RefreshTalosPermission()
+    {
+        TalosControlButton.Tag = _talosViewOnly ? null : "active";
+        TalosViewButton.Tag = _talosViewOnly ? "active" : null;
+    }
+
+    /// <summary>整段粘贴共享信息时自动拆成地址与协助码。</summary>
+    private void OnTalosInputChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (_splittingTalos) return;
+        var text = sender == TalosCodeBox ? TalosCodeBox.Text : TalosAddressBox.Text;
+        if (string.IsNullOrEmpty(text) || !TalosLinkView.TryParseSharedInfo(text, out var address, out var code)) return;
+        _splittingTalos = true;
+        try
+        {
+            if (!string.Equals(TalosAddressBox.Text, address)) TalosAddressBox.Text = address;
+            var formatted = TalosAssistCode.Format(code);
+            if (!string.Equals(TalosCodeBox.Text, formatted)) TalosCodeBox.Text = formatted;
+        }
+        finally { _splittingTalos = false; }
+    }
 
     private void Pick(HostProtocol protocol)
     {
@@ -102,20 +143,24 @@ public partial class ManualConnectDialog : Window
         ProtoSerial.Tag = _protocol == HostProtocol.Serial ? "active" : null;
         ProtoVnc.Tag = _protocol == HostProtocol.Vnc ? "active" : null;
         ProtoRdp.Tag = _protocol == HostProtocol.Rdp ? "active" : null;
+        ProtoTalosLink.Tag = _protocol == HostProtocol.TalosLink ? "active" : null;
 
         var serial = _protocol == HostProtocol.Serial;
-        // VNC 只有密码,RDP 要「账号 + 密码」。
+        // VNC 只有密码,RDP 要「账号 + 密码」;TalosLink 只用协助码。
         var vnc = _protocol == HostProtocol.Vnc;
+        var talos = _protocol == HostProtocol.TalosLink;
 
         HostLabel.Text = serial ? Loc.T("串口") : Loc.T("主机 / IP");
-        PortPanel.IsVisible = !serial;
-        ProbePanel.IsVisible = !serial;
+        HostGrid.IsVisible = !talos;
+        PortPanel.IsVisible = !serial && !talos;
+        ProbePanel.IsVisible = !serial && !talos;
         BaudPanel.IsVisible = serial;
         SerialListPanel.IsVisible = serial;
-        UserPanel.IsVisible = !(serial || vnc);
-        SecretPanel.IsVisible = !serial;
+        UserPanel.IsVisible = !(serial || vnc || talos);
+        SecretPanel.IsVisible = !(serial || talos);
         KeyPanel.IsVisible = _protocol == HostProtocol.Ssh;
         KeyPassphrasePanel.IsVisible = _protocol == HostProtocol.Ssh;
+        TalosLinkPanel.IsVisible = talos;
 
         if (serial)
             RefreshSerialPorts();
@@ -124,12 +169,13 @@ public partial class ManualConnectDialog : Window
 
         // 只在原来那个值还是旧协议的默认值时换,用户手填过的端口不动。
         var text = (PortBox.Text ?? "").Trim();
-        if (text.Length == 0 || text is "22" or "23" or "5900" or "3389")
+        if (text.Length == 0 || text is "22" or "23" or "5900" or "3389" or "36971")
             PortBox.Text = _protocol switch
             {
                 HostProtocol.Telnet => "23",
                 HostProtocol.Vnc => "5900",
                 HostProtocol.Rdp => "3389",
+                HostProtocol.TalosLink => "36971",
                 _ => "22",
             };
 
@@ -321,7 +367,7 @@ public partial class ManualConnectDialog : Window
     {
         var needle = query.Trim();
         return DeviceStore.Instance.Devices
-            .Where(d => d.Host.Length > 0)
+            .Where(d => d.Host.Length > 0 || d.Protocol == HostProtocol.TalosLink)
             .Where(d => needle.Length == 0 || Matches(d, needle))
             .OrderByDescending(d => d.LastConnectedAt ?? DateTime.MinValue)
             .ThenBy(d => string.IsNullOrWhiteSpace(d.Name) ? d.Host : d.Name, StringComparer.CurrentCultureIgnoreCase)
@@ -454,7 +500,12 @@ public partial class ManualConnectDialog : Window
 
     private static string PickMeta(DeviceRecord device)
     {
-        var target = device.Protocol == HostProtocol.Serial ? device.Host : $"{device.Target}:{device.Port}";
+        var target = device.Protocol switch
+        {
+            HostProtocol.Serial => device.Host,
+            HostProtocol.TalosLink => string.IsNullOrWhiteSpace(device.Host) ? Loc.T("局域网发现") : device.Host,
+            _ => $"{device.Target}:{device.Port}",
+        };
         return Loc.T($"{device.ProtocolName} · {target}");
     }
 
@@ -535,6 +586,12 @@ public partial class ManualConnectDialog : Window
 
     private void OnConfirm(object? sender, RoutedEventArgs e)
     {
+        if (_protocol == HostProtocol.TalosLink)
+        {
+            ConfirmTalosLink();
+            return;
+        }
+
         if (Host.Length == 0)
         {
             Fail(_protocol == HostProtocol.Serial ? Loc.T("串口不能为空,比如 COM3") : Loc.T("主机不能为空"));
@@ -591,6 +648,29 @@ public partial class ManualConnectDialog : Window
         Close(true);
     }
 
+    private void ConfirmTalosLink()
+    {
+        var code = TalosLinkView.ReadCode(TalosCodeBox.Text);
+        if (code.Length == 0)
+        {
+            Fail(Loc.T("请输入协助码"));
+            TalosCodeBox.Focus();
+            return;
+        }
+
+        var address = (TalosAddressBox.Text ?? "").Trim();
+        var port = TalosServer.DefaultPort;
+        if (address.Length > 0 && !TalosAddress.TryParse(address, out _, out port))
+        {
+            Fail(Loc.T("请输入有效的地址"));
+            TalosAddressBox.Focus();
+            return;
+        }
+
+        Port = port;
+        Close(true);
+    }
+
     private void Fail(string message)
     {
         ErrorText.Text = message;
@@ -611,6 +691,9 @@ public partial class ManualConnectDialog : Window
     /// </summary>
     public DeviceRecord Save()
     {
+        if (_protocol == HostProtocol.TalosLink)
+            return SaveTalosLink();
+
         var host = Host;
         var user = _protocol == HostProtocol.Vnc ? "" : User;
         var existing = DeviceStore.Instance.Devices.FirstOrDefault(d =>
@@ -645,9 +728,42 @@ public partial class ManualConnectDialog : Window
         return record;
     }
 
-    /// <summary>串口与 VNC 没有账户名,比对身份时两边都归成空串。</summary>
+    /// <summary>TalosLink 按协助码 + 地址 + 端口合并;同地址不同协助码是两台不同设备,不互相覆盖。</summary>
+    private DeviceRecord SaveTalosLink()
+    {
+        var code = TalosLinkView.ReadCode(TalosCodeBox.Text);
+        var address = (TalosAddressBox.Text ?? "").Trim();
+        var existing = DeviceStore.Instance.Devices.FirstOrDefault(d =>
+            d.Protocol == HostProtocol.TalosLink
+            && string.Equals(d.Host, address, StringComparison.OrdinalIgnoreCase)
+            && d.Port == Port
+            && string.Equals(TalosLinkView.ReadCode(DeviceStore.ReadPassword(d)), code, StringComparison.Ordinal));
+
+        var record = existing ?? new DeviceRecord
+        {
+            Name = address.Length > 0 ? address : "TalosLink",
+            Group = Loc.T("快速连接"),
+            GroupAuto = true,
+        };
+        record.Host = address;
+        record.Port = Port;
+        record.Protocol = HostProtocol.TalosLink;
+        record.BaudRate = 9600;
+        record.User = "";
+        record.KeyPath = "";
+        record.RememberPassword = true;
+        record.RememberKeyPassphrase = false;
+        record.VerifyHostKey = false;
+        record.ProxyId = "";
+        record.TalosViewOnly = _talosViewOnly;
+        DeviceStore.WritePassword(record, code);
+        DeviceStore.Instance.Upsert(record);
+        return record;
+    }
+
+    /// <summary>串口、VNC 与 TalosLink 没有账户名,比对身份时两边都归成空串。</summary>
     private static string NormalizedUser(DeviceRecord device) =>
-        device.Protocol is HostProtocol.Vnc or HostProtocol.Serial ? "" : device.User;
+        device.Protocol is HostProtocol.Vnc or HostProtocol.Serial or HostProtocol.TalosLink ? "" : device.User;
 
     public static Task<ManualConnectDialog?> TryAskAsync(Window owner) =>
         TryAskAsync(owner, HostProtocol.Ssh);

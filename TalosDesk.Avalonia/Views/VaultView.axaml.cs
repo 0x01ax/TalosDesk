@@ -40,7 +40,6 @@ public enum VaultSection
 
     KnownHosts,
     Logs,
-    TalosLink,
 }
 
 /// <summary>
@@ -51,13 +50,6 @@ public enum VaultSection
 public partial class VaultView : UserControl
 {
     public VaultSection CurrentSection { get; private set; } = VaultSection.Monitor;
-    private TalosLinkView? _talosLink;
-    public event Action<bool>? SharingChanged;
-    public async ValueTask StopTalosLink()
-    {
-        if (_talosLink is { } page) { _talosLink = null; await page.DisposeAsync(); }
-    }
-
     /// <summary>设备清单变了。外部据此重建左树的主机组。</summary>
     public event Action? HostsChanged;
 
@@ -117,14 +109,6 @@ public partial class VaultView : UserControl
             case VaultSection.NetworkDiagnostics:
                 // 这一页自己滚:类型标签与「开始测试」钉在顶上,结果再长也不推走它们。
                 ShowFillPage(new NetworkDiagnosticsView());
-                break;
-            case VaultSection.TalosLink:
-                if (_talosLink is null)
-                {
-                    _talosLink = new TalosLinkView();
-                    _talosLink.SharingChanged += sharing => SharingChanged?.Invoke(sharing);
-                }
-                ShowFillPage(_talosLink);
                 break;
             case VaultSection.NetworkSettings:
                 RenderNetworkSettingsPage();

@@ -50,8 +50,12 @@ $exeName = 'TalosDesk.Avalonia.exe'
 
 # 进程门禁放最前:以前放在测试+发布之后,进程没停时先白跑几分钟
 # 全量测试和自包含发布才报错 —— 现在秒报,不浪费一轮编译。
-$running = Get-Process -Name 'TalosDesk','TalosDesk.Avalonia' -ErrorAction SilentlyContinue
-if ($running) {
+$outputPrefix = [IO.Path]::GetFullPath($out).TrimEnd('\') + '\'
+$running = @(Get-Process -Name 'TalosDesk','TalosDesk.Avalonia' -ErrorAction SilentlyContinue | Where-Object {
+    # 其它已安装版本不占用本次发行目录；取不到路径时仍保守阻止覆盖。
+    -not $_.Path -or $_.Path.StartsWith($outputPrefix, [StringComparison]::OrdinalIgnoreCase)
+})
+if ($running.Count -gt 0) {
     throw "TalosDesk 还在运行(pid=$($running.Id -join ',')),先关掉再打包:免安装目录的文件被占用会删不掉"
 }
 

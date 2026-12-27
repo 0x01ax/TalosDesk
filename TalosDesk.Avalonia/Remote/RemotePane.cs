@@ -234,6 +234,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// </summary>
     public uint? CloseErrorInfo { get; private set; }
 
+    /// <summary>「实际像素」(1:1)开关当前是否打开。</summary>
+    public bool ActualPixels => _actualPixels;
+
     /// <summary>会话断开,参数是退出码。</summary>
     public event Action<RemotePane, int>? Closed;
 
@@ -263,6 +266,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// 不然画面回来了,状态栏还挂着「已断开」,自己打自己的脸。
     /// </summary>
     public event Action<RemotePane>? Restored;
+
+    /// <summary>「实际像素」缩放开关被切换(工具栏或窗格菜单),上层据此同步勾选状态。</summary>
+    public event Action<RemotePane>? ScaleModeChanged;
 
     /// <param name="open">建会话,参数是想要的桌面尺寸。失败自己抛,窗格把错误画在中间。</param>
     public RemotePane(string title, string subtitle, Func<int, int, IRemoteSession> open)
@@ -575,6 +581,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         // 趁会话还没清掉,把服务端 Set Error Info 给的原因记下来(遮罩文案、自动重连判断都要用)。
         var closeError = session.CloseErrorInfo;
+        var closeReason = (session as TalosClient)?.CloseReason;
         CloseErrorInfo = closeError;
         KeyboardGrab.Detach(this);
         ReleaseAllInput();
@@ -604,7 +611,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             _drainScheduled = false;
         }
 
-        ShowDisconnectOverlay(code, closeError);
+        ShowDisconnectOverlay(code, closeError, closeReason);
         Closed?.Invoke(this, code);
         ScheduleAutoReconnect(code, closeError);
     }
@@ -648,9 +655,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     }
 
     /// <summary>盖上遮罩层,写明断开原因,并给一个重连入口。</summary>
-    private void ShowDisconnectOverlay(int code, uint? closeError = null)
+    private void ShowDisconnectOverlay(int code, uint? closeError = null, string? reason = null)
     {
-        _status.Text = DisconnectMessage(code, closeError);
+        _status.Text = string.IsNullOrEmpty(reason) ? DisconnectMessage(code, closeError) : Loc.T(reason);
         _status.Foreground = ThemeLookup.Brush("DangerBrush");
 
         // 重连按钮每次重建:上一次那个已经跟着旧会话一起没意义了。
@@ -1572,7 +1579,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     }
 
     /// <summary>切适应/1:1。切回时平移归零,画面重新居中。</summary>
-    private void SetActualPixels(bool on)
+    public void SetActualPixels(bool on)
     {
         if (_actualPixels == on)
             return;
@@ -1583,6 +1590,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         UpdateViewTransform();
         UpdateCursorOverlay();
+        ScaleModeChanged?.Invoke(this);
     }
 
     /// <summary>

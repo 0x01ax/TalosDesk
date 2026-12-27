@@ -81,4 +81,21 @@ public class ManualConnectDialogTests
         Assert.False(dialog.UserPanel.IsVisible);
         Assert.False(dialog.SecretPanel.IsVisible);
     });
+
+    [Fact]
+    public void PresetTalosLinkInlineWithoutAddressOrCredentials() => AvaloniaUi.Run(() =>
+    {
+        var dialog = Make(HostProtocol.TalosLink);
+
+        Assert.Equal(HostProtocol.TalosLink, dialog.Protocol);
+        Assert.Equal("active", dialog.ProtoTalosLink.Tag);
+        Assert.Equal("36971", dialog.PortBox.Text);
+        Assert.True(dialog.TalosLinkPanel.IsVisible);
+        Assert.False(dialog.HostGrid.IsVisible);
+        Assert.False(dialog.ProbePanel.IsVisible);
+        Assert.False(dialog.UserPanel.IsVisible);
+        Assert.False(dialog.SecretPanel.IsVisible);
+        Assert.False(dialog.KeyPanel.IsVisible);
+        Assert.False(dialog.KeyPassphrasePanel.IsVisible);
+    });
 }

@@ -31,6 +31,8 @@ public partial class MainWindow : Window
     private bool _leftCollapsed;
     private Button? _leftPaneToggle;
     private Button? _remoteKeysButton;
+    private SessionTab? _talosLinkTab;
+    private TalosLinkView? _talosLinkView;
 
     public MainWindow()
     {
@@ -63,6 +65,7 @@ public partial class MainWindow : Window
         Closed += async (_, _) =>
         {
             Loc.Changed -= OnLocaleChanged;
+            var talosLink = _talosLinkView;
             CancelAllSftpProbes();
             _sftpView?.Dispose();
             CloseAgentOnExit();
@@ -71,8 +74,8 @@ public partial class MainWindow : Window
             ShutdownRemote();
             _shellBridge?.Dispose();
             _shellBridge = null;
-            if (_vaultView is { } vault)
-                try { await vault.StopTalosLink(); } catch (Exception ex) { AppLog.Write($"停止局域网共享失败: {ex.Message}"); }
+            if (talosLink is not null)
+                try { await talosLink.DisposeAsync(); } catch (Exception ex) { AppLog.Write($"停止局域网共享失败: {ex.Message}"); }
         };
 
         if (App.OpenSettings)
@@ -189,6 +192,38 @@ public partial class MainWindow : Window
         UpdateStatus();
         RefreshToolBarState();
         RebuildTree();
+    }
+
+    /// <summary>打开/激活 TalosLink 标签页(与 SSH/RDP 一样作为一个会话标签)。</summary>
+    private void OpenTalosLinkSession()
+    {
+        if (_talosLinkTab is { } existing && _tabs.Contains(existing))
+        {
+            if (_detached.TryGetValue(existing, out var window))
+                window.Activate();
+            else
+                ActivateTab(existing);
+            return;
+        }
+
+        var link = new TalosLinkView();
+        link.SharingChanged += sharing =>
+        {
+            if (!ReferenceEquals(_talosLinkView, link)) return;
+            ApplyTalosLinkSharing(sharing);
+        };
+        _talosLinkView = link;
+        var tab = new SessionTab(Loc.T("共享本机"), link);
+        _talosLinkTab = tab;
+        ShowLeftPane(LeftPane.Sessions);
+        AddTab(tab);
+    }
+
+    /// <summary>共享状态反映到标题与状态栏版本号。</summary>
+    private void ApplyTalosLinkSharing(bool sharing)
+    {
+        StatusVersion.Text = "v" + AppInfo.Version + (sharing ? " · " + Loc.T("共享已开启") : "");
+        Title = sharing ? "Talos Desk · " + Loc.T("共享已开启") : "Talos Desk";
     }
 
     private IBrush BrushOf(string key)
@@ -477,7 +512,7 @@ public partial class MainWindow : Window
     }
 }
 
-/// <summary>内容区的三种页面。</summary>
+/// <summary>内容区页面。</summary>
 public enum AppViewKind
 {
     Vault,

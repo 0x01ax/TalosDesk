@@ -1,257 +1,452 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Layout;
-using Avalonia.Input;
 using Avalonia.Input.Platform;
+using Avalonia.Layout;
+using Avalonia.Media;
 using Avalonia.Threading;
 using TalosDesk.Controls;
 using TalosDesk.Platform;
-using TalosDesk.Remote;
 using TalosDesk.TalosLink;
 
 namespace TalosDesk.Views;
 
-/// <summary>连接与共享在同一页。切页保留共享，主窗口关闭时统一停止。</summary>
+/// <summary>
+/// TalosLink 共享本机页:一页只有一张共享卡(本机协助码、出口 IP、公网地址、允许外网、共享状态)。
+/// 连接侧已平铺在设备对话框与快速连接里,连上后直接进会话标签显示远程画面。
+/// </summary>
 public sealed class TalosLinkView : UserControl, IAsyncDisposable
 {
-    private readonly TextBox _address = new() { PlaceholderText = Loc.T("IP:端口"), MinWidth = 150 };
-    private readonly TextBox _password = new() { PlaceholderText = Loc.T("临时密码"), PasswordChar = '●', MinWidth = 130 };
-    private readonly ComboBox _mode = new() { ItemsSource = new[] { Loc.T("仅观看"), Loc.T("远程操作") }, SelectedIndex = 0, MinWidth = 110 };
-    private readonly ComboBox _peers = new() { MinWidth = 260, PlaceholderText = Loc.T("局域网设备") };
-    private readonly ComboBox _monitors = new() { MinWidth = 180, PlaceholderText = Loc.T("显示器") };
-    private readonly TextBlock _status = new() { Text = Loc.T("未连接"), TextWrapping = Avalonia.Media.TextWrapping.Wrap };
-    private readonly TextBox _shareInfo = new() { IsReadOnly = true, TextWrapping = Avalonia.Media.TextWrapping.Wrap, IsVisible = false };
-    private readonly CheckBox _hostClipboard = new() { Content = Loc.T("文本剪贴板"), IsEnabled = false };
-    private readonly CheckBox _clientClipboard = new() { Content = Loc.T("文本剪贴板"), IsEnabled = false };
-    private readonly Button _connect = new() { Content = Loc.T("连接") };
-    private readonly Button _share = new() { Content = Loc.T("开启共享") };
-    private readonly Button _downgrade = new() { Content = Loc.T("降为仅观看"), IsEnabled = false };
-    private readonly Button _disconnectPeer = new() { Content = Loc.T("断开对方"), IsEnabled = false };
-    private readonly Button _switchMode = new() { Content = Loc.T("申请操作"), IsEnabled = false };
-    private readonly Grid _remoteHost = new();
-    private readonly CancellationTokenSource _lifetime = new();
-    private CancellationTokenSource? _connecting;
+    private static readonly Regex SharedEndpointPattern = new(
+        @"(?<![\w.-])(?:\[[0-9A-Fa-f:.]+\](?::\d{1,5})?|(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}(?::\d{1,5})?)(?![\w.-])",
+        RegexOptions.Compiled);
+    private static readonly Regex SharedCodePattern = new(
+        @"(?:协助码|临时密码|Assist code|Temporary password)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9-]{5,79})",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private readonly StackPanel _homeRoot = new()
+    {
+        Spacing = 12,
+        MaxWidth = 640,
+        HorizontalAlignment = HorizontalAlignment.Left,
+        VerticalAlignment = VerticalAlignment.Top,
+    };
+    private readonly StackPanel _shareDetails = new() { Spacing = 10, IsVisible = false };
+    private readonly WrapPanel _peerBar = new() { Orientation = Orientation.Horizontal, IsVisible = false };
+
+    private readonly TextBox _shareCode = ShareBox();
+    private readonly ComboBox _exitIp = new() { MinWidth = 160, Height = 28 };
+    private readonly TextBox _publicAddress = new()
+    {
+        PlaceholderText = Loc.T("例如 home.example.com:36971"),
+        MinWidth = 200,
+        Classes = { "field" },
+    };
+    private readonly CheckBox _allowPublic = new()
+    {
+        Content = Loc.T("允许外网连接"),
+        Classes = { "checkItem" },
+        Margin = new Thickness(76, 0, 0, 0),
+    };
+    private readonly TextBlock _shareStatus = new() { IsVisible = false, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(76, 0, 0, 0) };
+    private readonly CheckBox _hostClipboard = new() { Content = Loc.T("文本剪贴板"), IsEnabled = false, IsVisible = false, Classes = { "checkItem" } };
+    private readonly Button _share = new() { Content = Loc.T("开启共享"), Classes = { "primary" } };
+    private readonly Button _copyShare = new() { Content = Loc.T("复制"), IsEnabled = false, Classes = { "outline" } };
+    private readonly Button _downgrade = new() { Content = Loc.T("降为仅观看"), IsEnabled = false, IsVisible = false, Classes = { "outline" } };
+    private readonly Button _disconnectPeer = new() { Content = Loc.T("断开对方"), IsEnabled = false, IsVisible = false, Classes = { "outline" } };
+
     private readonly Lazy<Task<TalosIdentity>> _identity = new(() => Task.Run(TalosIdentity.Load));
     private TalosServer? _server;
     private TalosDiscovery? _discovery;
     private ITalosDesktop? _desktop;
-    private RemotePane? _pane;
-    private TalosClient? _client;
-    private Window? _owner;
     private bool _loaded, _disposed, _changingShare;
     private readonly DispatcherTimer _clipboardTimer;
     private bool _clipboardBusy;
     private string? _lastClipboard, _hostClipboardText;
+    private int _copyShareVersion;
+    private Task? _disposeTask;
+
     public bool Sharing => _server is not null;
     public event Action<bool>? SharingChanged;
+
+    internal bool HomeVisible => _homeRoot.IsVisible;
+    internal bool ShareDetailsVisible => _shareDetails.IsVisible;
+    internal string ShareCodeDisplay => _shareCode.Text ?? "";
+    internal bool CopyShareEnabled => _copyShare.IsEnabled;
+    internal string ShareButtonText => _share.Content as string ?? "";
+
     public TalosLinkView()
     {
-        var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,*"), Margin = new Thickness(16) };
-        var connectRow = Row(_address, _password, _mode, _connect, _switchMode, _clientClipboard);
-        var find = new Button { Content = Loc.T("刷新设备") };
-        var peersRow = Row(_peers, find);
-        var shareRow = Row(_monitors, _share, _downgrade, _disconnectPeer, _hostClipboard);
-        var status = new StackPanel { Spacing = 6, Margin = new Thickness(0, 8, 0, 8) };
-        status.Children.Add(_status); status.Children.Add(_shareInfo);
-        Add(grid, connectRow, 0); Add(grid, peersRow, 1); Add(grid, shareRow, 2); Add(grid, status, 3); Add(grid, _remoteHost, 4);
-        Content = grid;
-        _connect.Click += async (_, _) => { if (_pane is not null || _connecting is not null) DisconnectClient(); else await Connect(); };
-        _share.Click += async (_, _) => { if (!_changingShare) await ToggleSharing(); };
+        _exitIp.Classes.Add("fieldCombo");
+        _shareCode.FontSize = 13.5; _shareCode.FontWeight = FontWeight.SemiBold;
+        _shareCode.VerticalAlignment = VerticalAlignment.Center;
+        _shareCode.VerticalContentAlignment = VerticalAlignment.Center;
+        _shareCode.Text = "—";
+        _exitIp.ItemsSource = LanAddresses();
+        _exitIp.SelectedIndex = 0;
+
+        var root = new Grid { Margin = new Thickness(16) };
+
+        var shareBody = new StackPanel { Spacing = 10 };
+        shareBody.Children.Add(FieldRow(Loc.T("本机协助码"), _shareCode, _copyShare));
+        shareBody.Children.Add(FieldRow(Loc.T("出口 IP"), _exitIp, _share));
+        shareBody.Children.Add(FieldRow(Loc.T("公网地址（可选）"), _publicAddress));
+        shareBody.Children.Add(_allowPublic);
+        AddTo(_peerBar, _downgrade, _disconnectPeer, _hostClipboard);
+        _peerBar.Margin = new Thickness(76, 0, 0, 0);
+        _shareDetails.Children.Add(_peerBar);
+        _shareDetails.Children.Add(_shareStatus);
+        shareBody.Children.Add(_shareDetails);
+        _homeRoot.Children.Add(new Border { Classes = { "card" }, Child = shareBody });
+
+        Add(root, _homeRoot, 0);
+        Content = root;
+
+        _exitIp.SelectionChanged += (_, _) => UpdateAdvertise();
+        _allowPublic.IsCheckedChanged += (_, _) =>
+        {
+            if (_server is not null)
+                _server.AllowPublic = _allowPublic.IsChecked == true;
+        };
+        _share.Click += async (_, _) => await RunShareChangeAsync(_server is null ? StartSharing : StopSharing);
+        _copyShare.Click += async (_, _) => await CopyShareAsync();
         _downgrade.Click += (_, _) => _server?.Downgrade();
         _disconnectPeer.Click += (_, _) => _server?.Disconnect();
-        _switchMode.Click += (_, _) => _client?.RequestMode(_client.Mode == TalosMode.View ? TalosMode.Control : TalosMode.View);
         _hostClipboard.IsCheckedChanged += (_, _) =>
         {
             _lastClipboard = null; Volatile.Write(ref _hostClipboardText, null);
             _server?.SetClipboardEnabled(_hostClipboard.IsChecked == true);
         };
-        _clientClipboard.IsCheckedChanged += (_, _) => _lastClipboard = null;
-        find.Click += async (_, _) => await FindPeers();
-        _peers.SelectionChanged += (_, _) => { if (_peers.SelectedItem is TalosDiscoveredPeer peer) _address.Text = $"{peer.Address}:{peer.Port}"; };
         AttachedToVisualTree += async (_, _) =>
         {
-            _owner ??= TopLevel.GetTopLevel(this) as Window;
             if (_loaded || _disposed) return;
             _loaded = true;
-            await LoadDesktop(); await FindPeers();
+            await LoadDesktop();
         };
         _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(750) };
         _clipboardTimer.Tick += async (_, _) => await PollClipboard();
     }
-    private static StackPanel Row(params Control[] controls)
+
+    private static void AddTo(WrapPanel row, params Control[] controls)
     {
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 0, 8) };
-        foreach (var control in controls) row.Children.Add(control);
-        return row;
+        foreach (var control in controls) { control.Margin = new Thickness(0, 0, 8, 8); row.Children.Add(control); }
     }
+
     private static void Add(Grid grid, Control child, int row) { Grid.SetRow(child, row); grid.Children.Add(child); }
-    private void Status(string text) { if (!_disposed) _status.Text = Loc.T(text); }
+
+    private static TextBox ShareBox() => new() { Classes = { "selectable" }, VerticalAlignment = VerticalAlignment.Center };
+
+    private static Grid FieldRow(string label, Control content, Control? action = null)
+    {
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions(action is null ? "76,*" : "76,*,Auto") };
+        var text = new TextBlock { Text = label, Classes = { "caption" }, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+        grid.Children.Add(text);
+        content.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(content, 1);
+        grid.Children.Add(content);
+        if (action is not null)
+        {
+            action.VerticalAlignment = VerticalAlignment.Center;
+            action.Margin = new Thickness(8, 0, 0, 0);
+            Grid.SetColumn(action, 2);
+            grid.Children.Add(action);
+        }
+        return grid;
+    }
+
+    private void SetShareStatus(string text) { if (!_disposed) { _shareStatus.Text = Loc.T(text); _shareStatus.IsVisible = true; } }
+    private void ClearShareStatus() { if (_disposed) return; _shareStatus.Text = ""; _shareStatus.IsVisible = false; }
+
+    private void SetShareButton(bool sharing)
+    {
+        _share.Content = Loc.T(sharing ? "停止共享" : "开启共享");
+        var add = sharing ? "outline" : "primary";
+        var remove = sharing ? "primary" : "outline";
+        if (_share.Classes.Contains(remove)) _share.Classes.Remove(remove);
+        if (!_share.Classes.Contains(add)) _share.Classes.Add(add);
+    }
+
+    private void SetCopyText(bool copied) => _copyShare.Content = Loc.T(copied ? "已复制" : "复制");
+
     private async Task LoadDesktop()
     {
         try
         {
             var desktop = await Task.Run(() => (PlatformServices.TalosDesktop ?? throw new PlatformNotSupportedException("此平台暂不支持共享"))());
             if (_disposed) { desktop.Dispose(); return; }
-            _desktop = desktop;
-            _monitors.ItemsSource = desktop.Monitors.Select(m => new MonitorChoice(m)).ToArray(); _monitors.SelectedIndex = 0;
+            _desktop?.Dispose(); _desktop = desktop;
+            _share.IsEnabled = true;
         }
         catch (Exception ex) when (ex is InvalidOperationException or PlatformNotSupportedException or System.ComponentModel.Win32Exception or DllNotFoundException or EntryPointNotFoundException)
-        { _share.IsEnabled = false; Status(ex.Message); }
+        { if (!_disposed) { _share.IsEnabled = false; SetShareStatus(ex.Message); } }
     }
-    private sealed record MonitorChoice(TalosMonitor Monitor) { public override string ToString() => Monitor.Name; }
-    private async Task FindPeers()
-    {
-        try { var peers = await TalosDiscovery.Find(_lifetime.Token); if (!_disposed) _peers.ItemsSource = peers; }
-        catch (Exception ex) when (ex is SocketException or OperationCanceledException) { if (!_disposed) Status(ex.Message); }
-    }
+
     private async Task<bool> Ask(string title, string body, CancellationToken token)
     {
-        if (_owner is null || _disposed) return false;
-        return await Dispatcher.UIThread.InvokeAsync(() => ConfirmDialog.AskAsync(_owner, Loc.T(title), body, token));
+        if (_disposed) return false;
+        return await Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            if (_disposed || TopLevel.GetTopLevel(this) is not Window owner) return false;
+            return await ConfirmDialog.AskAsync(owner, Loc.T(title), body, token);
+        });
     }
-    private static string FormatFingerprint(string value) => string.Join(" ", Enumerable.Range(0, value.Length / 8).Select(i => value.Substring(i * 8, 8)));
-    private async Task ToggleSharing()
+
+    internal static string FormatEndpoint(IPAddress address, int port) =>
+        address.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{address}]:{port}" : $"{address}:{port}";
+
+    private static List<string> LanAddresses()
     {
-        _changingShare = true; _share.IsEnabled = false;
+        var candidates = new List<(string Address, bool Gateway)>();
+        foreach (var network in NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up))
+        {
+            var properties = network.GetIPProperties();
+            var hasGateway = properties.GatewayAddresses.Any(g =>
+                g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any));
+            foreach (var unicast in properties.UnicastAddresses)
+            {
+                if (unicast.Address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(unicast.Address)) continue;
+                candidates.Add((unicast.Address.ToString(), hasGateway));
+            }
+        }
+        var addresses = candidates.OrderByDescending(c => c.Gateway).Select(c => c.Address).Distinct().ToList();
+        if (addresses.Count == 0) addresses.Add(IPAddress.Loopback.ToString());
+        return addresses;
+    }
+
+    private IPAddress SelectedExitIp() =>
+        IPAddress.TryParse(_exitIp.SelectedItem as string, out var ip) ? ip : IPAddress.Loopback;
+
+    private void UpdateAdvertise()
+    {
+        if (_disposed || _discovery is null) return;
+        if (IPAddress.TryParse(_exitIp.SelectedItem as string, out var ip)) _discovery.Advertise = ip;
+    }
+
+    /// <summary>读取协助码:忽略分组连字符与空白、统一大写;非法输入返回空串。</summary>
+    internal static string ReadCode(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var match = SharedCodePattern.Match(text);
+        var raw = match.Success ? match.Groups[1].Value : text;
+        foreach (var ch in raw)
+            if (!char.IsAsciiLetterOrDigit(ch) && ch != '-' && !char.IsWhiteSpace(ch)) return "";
+        var code = TalosAssistCode.Normalize(raw);
+        return code.Length is >= 6 and <= 64 ? code : "";
+    }
+
+    /// <summary>识别从共享方复制来的连接信息(地址 + 协助码),便于一次粘贴完成填写。</summary>
+    internal static bool TryParseSharedInfo(string text, out string address, out string code)
+    {
+        address = ""; code = "";
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var endpointMatch = SharedEndpointPattern.Match(text);
+        var codeMatch = SharedCodePattern.Match(text);
+        if (!endpointMatch.Success || !codeMatch.Success) return false;
+        if (!TalosAddress.TryParse(endpointMatch.Value, out _, out _)) return false;
+        var normalized = TalosAssistCode.Normalize(codeMatch.Groups[1].Value);
+        if (normalized.Length is < 6 or > 64) return false;
+        address = endpointMatch.Value; code = normalized;
+        return true;
+    }
+
+    internal static IPEndPoint ParseEndpoint(string text)
+    {
+        if (!TalosAddress.TryParse(text, out var host, out var port) || !IPAddress.TryParse(host, out var address))
+            throw new ArgumentException("请输入有效的 IP:端口");
+        return new IPEndPoint(address, port);
+    }
+
+    private async Task RunShareChangeAsync(Func<Task> action)
+    {
+        if (_changingShare || _disposed) return;
+        _changingShare = true;
+        _share.IsEnabled = false;
+        try { await action(); }
+        catch (Exception ex) when (ex is IOException or SocketException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
+        { if (!_disposed) SetShareStatus(ex.Message); }
+        finally
+        {
+            _changingShare = false;
+            if (!_disposed) _share.IsEnabled = _server is not null || _desktop is not null;
+        }
+    }
+
+    private async Task StartSharing()
+    {
+        if (_disposed || _server is not null) return;
+        ClearShareStatus();
         try
         {
-            if (_server is not null) { await StopSharing(); return; }
             if (_desktop is null) await LoadDesktop();
-            if (_desktop is null || _monitors.SelectedItem is not MonitorChoice choice) return;
+            if (_desktop is null) return;
+            var monitor = _desktop.Monitors.FirstOrDefault();
+            if (monitor is null) { SetShareStatus("共享显示器不存在"); return; }
             var identity = await _identity.Value;
-            if (_disposed) return;
-            var server = new TalosServer(identity, _desktop, choice.Monitor.Id, (request, token) => Ask("共享请求",
-                Loc.T($"来自 {request.Address}") + "\n" + Loc.T(request.Mode == TalosMode.View ? "仅观看" : "远程操作") + "\nSHA-256\n" + FormatFingerprint(request.Fingerprint), token));
+            if (_disposed || _server is not null) return;
+            var server = new TalosServer(identity, _desktop, monitor.Id, (request, token) => Ask("共享请求",
+                Loc.T($"来自 {request.Address}") + "\n" + Loc.T(request.Mode == TalosMode.View ? "仅观看" : "远程操作"), token),
+                quality: TalosQuality.Auto, allowPublic: _allowPublic.IsChecked == true);
             _desktop = null; _server = server;
-            server.Status += text => Dispatcher.UIThread.Post(() => { if (ReferenceEquals(_server, server)) Status(text); });
-            server.ModeChanged += mode => Dispatcher.UIThread.Post(() =>
-            {
-                if (_disposed || !ReferenceEquals(_server, server)) return;
-                mode = server.Mode;
-                _downgrade.IsEnabled = server.Connected && mode == TalosMode.Control;
-                _disconnectPeer.IsEnabled = server.HasPeer;
-                _hostClipboard.IsEnabled = server.Connected && mode == TalosMode.Control;
-                if (mode == TalosMode.View) _hostClipboard.IsChecked = false;
-            });
+            server.Status += text => Dispatcher.UIThread.Post(() => { if (_disposed || !ReferenceEquals(_server, server)) return; SetShareStatus(text); });
+            server.ModeChanged += mode => Dispatcher.UIThread.Post(() => { if (_disposed || !ReferenceEquals(_server, server)) return; UpdateShareUi(); });
             server.SetClipboardText = (text, epoch) => Dispatcher.UIThread.Post(async () =>
             {
-                if (_server != server || !server.IsClipboardAuthorized(epoch) || _hostClipboard.IsChecked != true || _owner?.Clipboard is not { } clipboard) return;
+                if (_disposed || !ReferenceEquals(_server, server) || !server.IsClipboardAuthorized(epoch) || _hostClipboard.IsChecked != true || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
                 _lastClipboard = text;
-                try { await clipboard.SetTextAsync(text); } catch (Exception ex) { Status(ex.Message); }
+                try { await clipboard.SetTextAsync(text); } catch (Exception ex) { AppLog.Write("TalosLink 剪贴板写入失败: " + ex.Message); }
             });
             server.GetClipboardText = () => Volatile.Read(ref _hostClipboardText);
-            try { _discovery = new TalosDiscovery(server.Port, Environment.MachineName); }
-            catch (SocketException) { Status("自动发现不可用，可手动连接"); }
-            var addresses = NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up)
-                .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
-                .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a)).Select(a => $"{a}:{server.Port}");
-            _shareInfo.Text = string.Join(" · ", addresses) + "\n" + Loc.T("临时密码") + " " + server.Password + "\nSHA-256 " + FormatFingerprint(identity.Fingerprint);
-            _shareInfo.IsVisible = true; _share.Content = Loc.T("停止共享"); _monitors.IsEnabled = false;
-            _clipboardTimer.Start(); Status("共享已开启"); SharingChanged?.Invoke(true);
+            _discovery = null;
+            try { _discovery = new TalosDiscovery(server.Port, Environment.MachineName, server.Password, SelectedExitIp()); }
+            catch (SocketException) { }
+            _shareCode.Text = TalosAssistCode.Format(server.Password);
+            _copyShareVersion++;
+            SetCopyText(false);
+            _copyShare.IsEnabled = true;
+            _shareDetails.IsVisible = true;
+            SetShareButton(true);
+            UpdateShareUi();
+            UpdateClipboardTimer();
+            SetShareStatus("共享已开启");
+            SharingChanged?.Invoke(true);
         }
         catch (Exception ex) when (ex is IOException or SocketException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
-        { Status(ex.Message); }
-        finally { _changingShare = false; if (!_disposed) _share.IsEnabled = true; }
+        { if (!_disposed) SetShareStatus(ex.Message); }
     }
+
     private async Task StopSharing()
     {
-        var server = _server; _server = null;
+        var server = _server;
+        _server = null;
         try
         {
             if (_discovery is { } discovery) { _discovery = null; await discovery.DisposeAsync(); }
         }
         finally
         {
-            if (server is not null) await server.DisposeAsync();
-            SharingChanged?.Invoke(false);
-            _shareInfo.Text = ""; _shareInfo.IsVisible = false;
-            _share.Content = Loc.T("开启共享"); _monitors.IsEnabled = true;
-            _hostClipboard.IsChecked = false; _hostClipboard.IsEnabled = false;
-            _downgrade.IsEnabled = _disconnectPeer.IsEnabled = false;
-            Volatile.Write(ref _hostClipboardText, null);
-            Status("共享已停止");
+            try
+            {
+                if (server is not null) await server.DisposeAsync();
+            }
+            finally
+            {
+                if (server is not null) SharingChanged?.Invoke(false);
+                if (!_disposed)
+                {
+                    _copyShareVersion++;
+                    _shareCode.Text = "—";
+                    _shareDetails.IsVisible = false;
+                    _peerBar.IsVisible = false;
+                    _downgrade.IsVisible = false; _disconnectPeer.IsVisible = false; _hostClipboard.IsVisible = false;
+                    _hostClipboard.IsChecked = false; _hostClipboard.IsEnabled = false;
+                    _downgrade.IsEnabled = _disconnectPeer.IsEnabled = false;
+                    Volatile.Write(ref _hostClipboardText, null);
+                    SetShareButton(false);
+                    _copyShare.IsEnabled = false;
+                    SetCopyText(false);
+                    UpdateClipboardTimer();
+                    SetShareStatus("共享已停止");
+                }
+            }
         }
         if (!_disposed) await LoadDesktop();
     }
-    private async Task Connect()
+
+    private void UpdateShareUi()
     {
-        CancellationTokenSource? connecting = null;
-        try
+        if (_disposed) return;
+        var server = _server;
+        var active = server is not null && server.HasPeer;
+        var connected = server is not null && active && server.Connected;
+        var control = connected && server!.Mode == TalosMode.Control;
+        _peerBar.IsVisible = active;
+        _downgrade.IsVisible = control;
+        _downgrade.IsEnabled = control;
+        _disconnectPeer.IsVisible = active;
+        _disconnectPeer.IsEnabled = active;
+        _hostClipboard.IsVisible = control;
+        _hostClipboard.IsEnabled = control;
+        if (!control) _hostClipboard.IsChecked = false;
+        // 权限可被共享方降级、也可被对端申请升级,状态文字随实际权限同步。
+        if (connected) SetShareStatus(server!.Mode == TalosMode.Control ? "已连接：远程操作" : "已连接：仅观看");
+    }
+
+    private async Task CopyShareAsync()
+    {
+        var server = _server;
+        if (server is null || _disposed) return;
+        var endpoint = string.Empty;
+        if (_allowPublic.IsChecked == true && !string.IsNullOrWhiteSpace(_publicAddress.Text))
         {
-            var endpoint = ParseEndpoint(_address.Text ?? ""); var password = _password.Text ?? "";
-            var mode = _mode.SelectedIndex == 1 ? TalosMode.Control : TalosMode.View;
-            connecting = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token); _connecting = connecting;
-            _connect.Content = Loc.T("取消"); Status("正在连接…");
-            var identity = await _identity.Value;
-            var client = await TalosClient.Connect(endpoint.Address, endpoint.Port, password, mode, identity,
-                (fingerprint, token) => Ask("核验设备指纹", Loc.T("请与共享方核对 SHA-256 指纹") + "\n" + FormatFingerprint(fingerprint), token), connecting.Token);
-            if (_disposed || connecting.IsCancellationRequested) { client.Dispose(); return; }
-            _client = client; _password.Text = "";
-            var pane = new RemotePane("TalosLink", _address.Text ?? "", (_, _, _) => client) { Protocol = "taloslink" };
-            _pane = pane; _remoteHost.Children.Add(pane);
-            pane.Closed += (_, _) => Dispatcher.UIThread.Post(() => { if (ReferenceEquals(_pane, pane)) DisconnectClient(); });
-            client.ModeChanged += next => Dispatcher.UIThread.Post(() => RefreshClientMode(client, next));
-            client.ClipboardFromRemote += (text, epoch) => Dispatcher.UIThread.Post(async () =>
+            if (!TalosAddress.TryParse(_publicAddress.Text, out var host, out var port))
             {
-                if (_client != client || client.Mode != TalosMode.Control || client.PermissionVersion != epoch || !client.ClipboardEnabled || _clientClipboard.IsChecked != true || _owner?.Clipboard is not { } clipboard) return;
-                _lastClipboard = text;
-                try { await clipboard.SetTextAsync(text); } catch (Exception ex) { Status(ex.Message); }
-            });
-            RefreshClientMode(client, client.Mode); _connect.Content = Loc.T("断开"); _clipboardTimer.Start();
+                SetShareStatus("请输入有效的地址");
+                return;
+            }
+            endpoint = TalosAddress.FormatHost(host, port);
         }
-        catch (Exception ex) when (ex is IOException or SocketException or ArgumentException or OperationCanceledException or InvalidOperationException or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException)
-        { if (!_disposed) { Status(ex.Message); _connect.Content = Loc.T("连接"); } }
-        finally { if (ReferenceEquals(_connecting, connecting)) _connecting = null; connecting?.Dispose(); }
+        else
+        {
+            endpoint = FormatEndpoint(SelectedExitIp(), server.Port);
+        }
+        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+        if (clipboard is null) return;
+        var text = "TalosLink\n" + endpoint + "\n" + Loc.T("协助码") + ": " + TalosAssistCode.Format(server.Password);
+        _lastClipboard = text;
+        try { await clipboard.SetTextAsync(text); }
+        catch (Exception ex) { SetShareStatus(ex.Message); return; }
+        if (_disposed || !ReferenceEquals(_server, server)) return;
+        SetCopyText(true);
+        var version = ++_copyShareVersion;
+        await Task.Delay(1200);
+        if (_disposed || version != _copyShareVersion || _server is null) return;
+        SetCopyText(false);
     }
-    internal static IPEndPoint ParseEndpoint(string text)
+
+    private void UpdateClipboardTimer()
     {
-        if (IPAddress.TryParse(text.Trim(), out var address)) return new(address, TalosServer.DefaultPort);
-        if (IPEndPoint.TryParse(text.Trim(), out var endpoint) && endpoint.Port is > 0 and <= 65535) return endpoint;
-        throw new ArgumentException("请输入有效的 IP:端口");
+        if (_disposed) { _clipboardTimer.Stop(); return; }
+        if (_server is not null)
+        {
+            if (!_clipboardTimer.IsEnabled) _clipboardTimer.Start();
+        }
+        else _clipboardTimer.Stop();
     }
-    private void RefreshClientMode(TalosClient client, TalosMode mode)
-    {
-        if (_client != client || _disposed) return;
-        mode = client.Mode;
-        _switchMode.IsEnabled = true; _switchMode.Content = Loc.T(mode == TalosMode.View ? "申请操作" : "仅观看");
-        _clientClipboard.IsEnabled = mode == TalosMode.Control && client.ClipboardEnabled;
-        if (!_clientClipboard.IsEnabled) _clientClipboard.IsChecked = false;
-        if (mode == TalosMode.View && _pane is { } pane) KeyboardGrab.Detach(pane);
-        Status(mode == TalosMode.View ? "已连接：仅观看" : "已连接：远程操作");
-    }
-    private void DisconnectClient()
-    {
-        _connecting?.Cancel();
-        _client?.Dispose(); _client = null; _pane?.Dispose(); _pane = null;
-        _remoteHost.Children.Clear(); _connect.Content = Loc.T("连接"); _switchMode.IsEnabled = false;
-        _clientClipboard.IsChecked = false; _clientClipboard.IsEnabled = false; Status("未连接");
-    }
+
     private async Task PollClipboard()
     {
-        if (_clipboardBusy || _disposed || _owner?.Clipboard is not { } clipboard) return;
-        if (_hostClipboard.IsChecked != true && _clientClipboard.IsChecked != true) return;
+        if (_clipboardBusy || _disposed || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
+        if (_hostClipboard.IsChecked != true) return;
         _clipboardBusy = true;
-        var server = _server; var client = _client;
-        var epoch = client?.PermissionVersion;
+        var server = _server;
         try
         {
             var text = await clipboard.TryGetTextAsync();
             if (_disposed || text is null || text == _lastClipboard) return;
             _lastClipboard = text;
-            if (ReferenceEquals(_server, server) && _hostClipboard.IsChecked == true) Volatile.Write(ref _hostClipboardText, text);
-            if (ReferenceEquals(_client, client) && _clientClipboard.IsChecked == true && client is { Mode: TalosMode.Control } && client.PermissionVersion == epoch) client.OfferClipboardText(text);
+            if (server is not null && ReferenceEquals(_server, server) && _hostClipboard.IsChecked == true) Volatile.Write(ref _hostClipboardText, text);
         }
-        catch (Exception ex) { Status(ex.Message); }
+        catch (Exception ex) { AppLog.Write("TalosLink 剪贴板同步失败: " + ex.Message); }
         finally { _clipboardBusy = false; }
     }
-    public async ValueTask DisposeAsync()
+
+    public ValueTask DisposeAsync()
     {
-        if (_disposed) return; _disposed = true; _lifetime.Cancel(); _clipboardTimer.Stop(); DisconnectClient();
-        await StopSharing(); _desktop?.Dispose(); _desktop = null;
+        if (_disposeTask is not null) return new ValueTask(_disposeTask);
+        if (_disposed) return ValueTask.CompletedTask;
+        _disposed = true;
+        _disposeTask = DisposeCoreAsync();
+        return new ValueTask(_disposeTask);
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        _clipboardTimer.Stop();
+        await StopSharing();
+        _desktop?.Dispose(); _desktop = null;
         if (_identity.IsValueCreated) (await _identity.Value).Dispose();
-        _lifetime.Dispose();
     }
 }
