@@ -62,6 +62,24 @@ public class TerminalContextMenuTests
     }
 
     [Fact]
+    public void MenuRendersAfterWorkspaceFocusChecks()
+    {
+        // 从测试工作线程发起工作区操作,再渲染菜单,覆盖共享 LineBrush 的首次解析路径。
+        var workspace = new AvaloniaWorkspaceFocusTests();
+        workspace.ShowContent重复调用同一标签不重建内容区();
+        workspace.ShowContent换标签时才替换内容区();
+        workspace.LayoutInto结构未变时不重建宿主子节点();
+        workspace.LayoutInto宿主被外部清空后会重新铺上();
+        AvaloniaUi.Run(() =>
+        {
+            var brush = TalosDesk.Theming.ThemeLookup.Brush("LineBrush");
+            if (brush is Avalonia.AvaloniaObject mutable)
+                Assert.True(mutable.CheckAccess(), "共享 LineBrush 必须属于 UI 线程");
+        });
+        SelectAllCoversHistoryAndEnablesCopy();
+    }
+
+    [Fact]
     public void RightClickMenuListsCoreActions() => AvaloniaUi.Run(() =>
     {
         var (window, terminal) = Host();

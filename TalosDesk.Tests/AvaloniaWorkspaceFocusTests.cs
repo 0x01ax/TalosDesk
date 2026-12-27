@@ -20,8 +20,10 @@ namespace TalosDesk.Tests;
 /// </summary>
 public class AvaloniaWorkspaceFocusTests
 {
+    // TabGroup 会首次解析共享的 LineBrush,创建与布局都必须在 headless UI 线程上。
+    // 后台线程实例化这个延迟资源会让后续菜单渲染跨线程访问画刷。
     [Fact]
-    public void ShowContent重复调用同一标签不重建内容区()
+    public void ShowContent重复调用同一标签不重建内容区() => AvaloniaUi.Run(() =>
     {
         var group = new AvTabGroup();
         var tab = new AvSessionTab("a");
@@ -41,10 +43,10 @@ public class AvaloniaWorkspaceFocusTests
         Assert.Equal(0, changes);
         Assert.Same(tab.Root, group.ContentHost.Children[0]);
         Assert.Same(group.ContentHost, tab.Root.Parent);
-    }
+    });
 
     [Fact]
-    public void ShowContent换标签时才替换内容区()
+    public void ShowContent换标签时才替换内容区() => AvaloniaUi.Run(() =>
     {
         var group = new AvTabGroup();
         var a = new AvSessionTab("a");
@@ -60,10 +62,10 @@ public class AvaloniaWorkspaceFocusTests
 
         Assert.Single(group.ContentHost.Children);
         Assert.Same(b.Root, group.ContentHost.Children[0]);
-    }
+    });
 
     [Fact]
-    public void LayoutInto结构未变时不重建宿主子节点()
+    public void LayoutInto结构未变时不重建宿主子节点() => AvaloniaUi.Run(() =>
     {
         var ws = new AvWorkspace();
         var host = new Grid();
@@ -81,10 +83,10 @@ public class AvaloniaWorkspaceFocusTests
 
         Assert.Equal(0, changes);
         Assert.Same(laid, host.Children[0]);
-    }
+    });
 
     [Fact]
-    public void LayoutInto宿主被外部清空后会重新铺上()
+    public void LayoutInto宿主被外部清空后会重新铺上() => AvaloniaUi.Run(() =>
     {
         var ws = new AvWorkspace();
         ws.Groups[0].Add(new AvSessionTab("a"));
@@ -95,5 +97,5 @@ public class AvaloniaWorkspaceFocusTests
 
         ws.LayoutInto(host);
         Assert.Single(host.Children);
-    }
+    });
 }
