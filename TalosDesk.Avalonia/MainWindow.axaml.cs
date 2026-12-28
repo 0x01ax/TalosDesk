@@ -11,6 +11,7 @@ using TalosDesk.Controls;
 using TalosDesk.Hosts;
 using TalosDesk.Remote;
 using TalosDesk.Sessions;
+using TalosDesk.TalosLink;
 using TalosDesk.Theming;
 using TalosDesk.Views;
 using Path = Avalonia.Controls.Shapes.Path;
@@ -213,9 +214,20 @@ public partial class MainWindow : Window
             ApplyTalosLinkSharing(sharing);
         };
         _talosLinkView = link;
+        link.ConnectRequested += OpenTalosLinkConnectSession;
         var tab = new SessionTab(Loc.T("远程协助"), link);
         _talosLinkTab = tab;
         ShowLeftPane(LeftPane.Sessions);
+        AddTab(tab);
+    }
+
+    /// <summary>协助页的「连接他人主机」卡片:直接新开一个连接会话标签。</summary>
+    private void OpenTalosLinkConnectSession(string code, string verifyCode, string address, TalosMode mode)
+    {
+        var title = address.Length > 0 ? address : TalosAssistCode.Format(code);
+        var view = new TalosLinkSessionView(code, verifyCode, address, mode);
+        var tab = new SessionTab(title, view);
+        view.CloseRequested += () => { if (_tabs.Contains(tab)) CloseTab(tab); };
         AddTab(tab);
     }
 

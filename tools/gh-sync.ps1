@@ -41,6 +41,9 @@ foreach ($rid in @('linux-x64', 'linux-arm64')) {
     $linux = Join-Path $artifacts "TalosDesk-$Version-$rid.tar.gz"
     if (Test-Path $linux) { $assets += $linux }
 }
+# 代码签名公钥证书可选:存在就一并上传,供用户导入信任自签名证书。
+$codesignCert = Join-Path $artifacts "TalosDesk-$Version-codesign.cer"
+if (Test-Path $codesignCert) { $assets += $codesignCert }
 if (($CodeOnly -and ($ReleaseOnly -or $CheckCi)) -or ($CheckCi -and $ReleaseOnly)) { throw 'CodeOnly、ReleaseOnly 与 CheckCi 不能同时使用' }
 if ($WaitCi -and -not ($CheckCi -or $ReleaseOnly)) { throw 'WaitCi 仅用于 CheckCi 或 ReleaseOnly' }
 if (-not ($CodeOnly -or $CheckCi)) {
@@ -207,8 +210,15 @@ try {
     if ($newTree.sha -ne $LocalTree) { throw "新 tree($($newTree.sha)) 与本地 tree($LocalTree) 不一致" }
 
     # 4) 建 commit(父为远端 main 当前提交,message 取本地提交全文)
-    # git log 多行输出须用 Out-String 收成一个字符串,否则 ConvertTo-Json 会把 message 变成数组,API 报 422。
-    $msg = ((git -C $root log -1 --format=%B $LocalCommit | Out-String) -replace "`r`n", "`n")
+    # PowerShell 管道捕获 git 输出会按控制台代码页解码 UTF-8,中文会变乱码;用 cmd 重定向取原始字节再按 UTF-8 读。
+    $msgFile = [IO.Path]::GetTempFileName()
+    try {
+        & cmd.exe /c "git -C `"$root`" log -1 --format=%B $LocalCommit > `"$msgFile`""
+        if ($LASTEXITCODE -ne 0) { throw 'git log 读取提交消息失败' }
+        $msg = [IO.File]::ReadAllText($msgFile, [Text.Encoding]::UTF8) -replace "`r`n", "`n"
+    } finally {
+        Remove-Item -LiteralPath $msgFile -ErrorAction SilentlyContinue
+    }
     $msg = $msg.TrimEnd() + "`n"
     $newCommit = Invoke-Gh 'POST' "$api/git/commits" @{ message = $msg; tree = $newTree.sha; parents = @($remoteSha) }
     Write-Host "newCommit=$($newCommit.sha)"

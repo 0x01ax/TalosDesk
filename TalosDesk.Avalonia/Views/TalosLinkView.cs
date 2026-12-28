@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -17,9 +18,9 @@ using TalosDesk.Theming;
 namespace TalosDesk.Views;
 
 /// <summary>
-/// TalosLink 远程协助页:一页只有一张居中的共享卡(本机协助码、验证码短期/长期、出口 IP、允许外网与 DDNS 摘要、共享状态)。
-/// 协助码由设备身份派生、常驻展示;验证码是真正的连接凭据,连接方需同时填写两者。
-/// 连接侧已平铺在设备对话框与快速连接里,连上后直接进会话标签显示远程画面。
+/// TalosLink 远程协助页:首页并排两张卡——本机协助(协助码、验证码短期/长期、出口 IP、允许外网与 DDNS 摘要、共享状态)
+/// 与连接他人主机(协助码、验证码、可选地址、权限、连接)。协助码由设备身份派生、常驻展示;验证码是真正的连接凭据。
+/// 点「连接」后宿主新开会话标签,连上后直接显示远程画面。
 /// </summary>
 public sealed class TalosLinkView : UserControl, IAsyncDisposable
 {
@@ -33,12 +34,12 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         @"(?:验证码|Verification code|Verify code)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9 -]{4,12}[A-Za-z0-9])",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private readonly StackPanel _homeRoot = new()
+    private readonly WrapPanel _homeRoot = new()
     {
-        Width = 420,
+        Orientation = Orientation.Horizontal,
         HorizontalAlignment = HorizontalAlignment.Center,
         VerticalAlignment = VerticalAlignment.Top,
-        Margin = new Thickness(24, 32, 24, 24),
+        Margin = new Thickness(16, 24, 16, 8),
     };
     private const string CodePlaceholder = "…";
     private readonly StackPanel _shareDetails = new() { IsVisible = false };
@@ -92,6 +93,28 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private readonly Button _downgrade = new() { Content = Loc.T("降为仅观看"), IsEnabled = false, IsVisible = false, Height = 32, Classes = { "outline" } };
     private readonly Button _disconnectPeer = new() { Content = Loc.T("断开对方"), IsEnabled = false, IsVisible = false, Height = 32, Classes = { "outline" } };
 
+    private readonly TextBox _connectCode = new() { Name = "ConnectCode", Classes = { "codeValue" }, Text = "" };
+    private readonly TextBox _connectVerify = new() { Name = "ConnectVerify", Classes = { "codeValue" }, Text = "" };
+    private readonly TextBox _connectAddress = new()
+    {
+        Name = "ConnectAddress",
+        Classes = { "field" },
+        Height = 34,
+        Text = "",
+        PlaceholderText = Loc.T("例如 home.example.com:36971"),
+    };
+    private readonly Button _connectControl = new() { Content = Loc.T("远程操作"), Classes = { "paneTab" }, Height = 22, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0, 0, 1, 0), Tag = "active" };
+    private readonly Button _connectView = new() { Content = Loc.T("仅观看"), Classes = { "paneTab" }, Height = 22, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0) };
+    private readonly Button _connect = new() { Content = Loc.T("连接"), Classes = { "primary" }, Height = 40, FontSize = 11.5, Margin = new Thickness(0, 20, 0, 0), HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly TextBlock _connectStatus = new()
+    {
+        IsVisible = false,
+        TextWrapping = TextWrapping.Wrap,
+        Classes = { "caption" },
+        Foreground = ThemeLookup.Brush("DangerBrush"),
+        Margin = new Thickness(0, 10, 0, 0),
+    };
+
     private readonly Lazy<Task<TalosIdentity>> _identity = new(() => Task.Run(TalosIdentity.Load));
     private TalosServer? _server;
     private TalosDiscovery? _discovery;
@@ -104,10 +127,13 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private int _copyShareVersion;
     private Task? _disposeTask;
     private string _assistCode = "", _longTermCode = "", _shortCode = TalosVerifyCode.Generate();
-    private bool _verifyLongTerm, _syncingVerify;
+    private bool _verifyLongTerm, _syncingVerify, _splittingConnect, _connectViewOnly;
 
     public bool Sharing => _server is not null;
     public event Action<bool>? SharingChanged;
+
+    /// <summary>用户点了「连接」并通过校验:协助码与验证码已归一,地址可为空(走局域网发现)。</summary>
+    public event Action<string, string, string, TalosMode>? ConnectRequested;
 
     internal bool HomeVisible => _homeRoot.IsVisible;
     internal bool ShareDetailsVisible => _shareDetails.IsVisible;
@@ -123,6 +149,11 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     internal TalosDdnsUpdater? Ddns => _ddns;
     internal bool ExitIpEnabled => _exitIp.IsEnabled;
     internal bool AllowPublicEnabled => _allowPublic.IsEnabled;
+    internal string ConnectButtonText => _connect.Content as string ?? "";
+    internal bool ConnectStatusVisible => _connectStatus.IsVisible;
+    internal string ConnectStatusText => _connectStatus.IsVisible ? _connectStatus.Text ?? "" : "";
+    internal bool ConnectViewOnly => _connectViewOnly;
+    internal (string Code, string Verify, string Address) ConnectInputs => (_connectCode.Text ?? "", _connectVerify.Text ?? "", _connectAddress.Text ?? "");
 
     public TalosLinkView()
     {
@@ -161,6 +192,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _ddnsSummary.Children.Add(ddnsRow);
 
         var shareBody = new StackPanel();
+        shareBody.Children.Add(CardTitle(Loc.T("本机协助")));
         shareBody.Children.Add(codeLabel);
         shareBody.Children.Add(codeRow);
         shareBody.Children.Add(Divider(new Thickness(0, 18, 0, 16)));
@@ -181,13 +213,35 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _peerBar.Margin = new Thickness(0, 12, 0, 0);
         _shareDetails.Children.Add(_peerBar);
         shareBody.Children.Add(_shareDetails);
-        _homeRoot.Children.Add(new Border
-        {
-            Classes = { "card" },
-            Padding = new Thickness(24, 22),
-            CornerRadius = new CornerRadius(14),
-            Child = shareBody,
-        });
+
+        var connectCodeLabel = Label(Loc.T("协助码"));
+        connectCodeLabel.Margin = new Thickness(0, 0, 0, 7);
+        var connectVerifyLabel = Label(Loc.T("验证码"));
+        connectVerifyLabel.Margin = new Thickness(0, 0, 0, 7);
+        var connectAddressLabel = Label(Loc.T("地址（可选：IP / 域名）"));
+        connectAddressLabel.Margin = new Thickness(0, 0, 0, 7);
+        var connectPermLabel = Label(Loc.T("权限"));
+        connectPermLabel.Margin = new Thickness(0, 16, 0, 7);
+        var connectModes = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        connectModes.Children.Add(_connectControl);
+        connectModes.Children.Add(_connectView);
+        var connectBody = new StackPanel();
+        connectBody.Children.Add(CardTitle(Loc.T("连接他人主机")));
+        connectBody.Children.Add(connectCodeLabel);
+        connectBody.Children.Add(Well(_connectCode));
+        connectBody.Children.Add(Divider(new Thickness(0, 18, 0, 16)));
+        connectBody.Children.Add(connectVerifyLabel);
+        connectBody.Children.Add(Well(_connectVerify));
+        connectBody.Children.Add(Divider(new Thickness(0, 18, 0, 16)));
+        connectBody.Children.Add(connectAddressLabel);
+        connectBody.Children.Add(_connectAddress);
+        connectBody.Children.Add(connectPermLabel);
+        connectBody.Children.Add(new Border { Classes = { "segTrack" }, HorizontalAlignment = HorizontalAlignment.Left, Child = connectModes });
+        connectBody.Children.Add(_connect);
+        connectBody.Children.Add(_connectStatus);
+
+        _homeRoot.Children.Add(Card(shareBody));
+        _homeRoot.Children.Add(Card(connectBody));
 
         Content = new ScrollViewer
         {
@@ -216,6 +270,15 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _verifyRefresh.Click += (_, _) => RegenerateVerifyCode();
         _verifyCode.TextChanged += (_, _) => OnVerifyInputChanged();
         _verifyCode.LostFocus += (_, _) => { if (_verifyLongTerm) CommitLongTermCode(); };
+        _connectControl.Click += (_, _) => SetConnectMode(false);
+        _connectView.Click += (_, _) => SetConnectMode(true);
+        _connect.Click += (_, _) => TryConnect();
+        _connectCode.TextChanged += (_, _) => OnConnectInputChanged(_connectCode);
+        _connectVerify.TextChanged += (_, _) => OnConnectInputChanged(_connectVerify);
+        _connectAddress.TextChanged += (_, _) => OnConnectInputChanged(_connectAddress);
+        _connectCode.KeyDown += OnConnectKeyDown;
+        _connectVerify.KeyDown += OnConnectKeyDown;
+        _connectAddress.KeyDown += OnConnectKeyDown;
         RefreshVerifyUi();
         if (TalosIdentity.CachedAssistCode is { Length: > 0 } cached)
         {
@@ -244,6 +307,25 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         new() { Text = text, Classes = { "caption" }, VerticalAlignment = VerticalAlignment.Center };
 
     private static Border Well(Control content) => new() { Classes = { "codeWell" }, Child = content };
+
+    private static Border Card(Control content) => new()
+    {
+        Classes = { "card" },
+        Width = 420,
+        Padding = new Thickness(24, 22),
+        CornerRadius = new CornerRadius(14),
+        Margin = new Thickness(8),
+        Child = content,
+    };
+
+    private static TextBlock CardTitle(string text) => new()
+    {
+        Text = text,
+        FontSize = 12.5,
+        FontWeight = FontWeight.SemiBold,
+        Foreground = ThemeLookup.Brush("TextBrush"),
+        Margin = new Thickness(0, 0, 0, 14),
+    };
 
     private static Border Divider(Thickness margin) =>
         new() { Height = 1, Background = ThemeLookup.Brush("LineBrush"), Margin = margin };
@@ -520,6 +602,90 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _longTermCode = normalized;
         SaveVerifySettings();
         _server?.SetVerifyCode(normalized);
+    }
+
+    private void SetConnectMode(bool viewOnly)
+    {
+        if (_disposed || _connectViewOnly == viewOnly) return;
+        _connectViewOnly = viewOnly;
+        _connectControl.Tag = viewOnly ? null : "active";
+        _connectView.Tag = viewOnly ? "active" : null;
+    }
+
+    private void SetConnectStatus(string text)
+    {
+        if (_disposed) return;
+        _connectStatus.Text = text;
+        _connectStatus.IsVisible = true;
+    }
+
+    private void ClearConnectStatus()
+    {
+        if (_disposed) return;
+        _connectStatus.Text = "";
+        _connectStatus.IsVisible = false;
+    }
+
+    /// <summary>整段粘贴共享信息时自动拆成地址、协助码与验证码。</summary>
+    private void OnConnectInputChanged(TextBox source)
+    {
+        if (_disposed || _splittingConnect) return;
+        ClearConnectStatus();
+        var text = source.Text;
+        if (string.IsNullOrEmpty(text) || !TryParseSharedInfo(text, out var address, out var code, out var verifyCode)) return;
+        _splittingConnect = true;
+        try
+        {
+            if (!string.Equals(_connectAddress.Text, address)) _connectAddress.Text = address;
+            var formatted = TalosAssistCode.Format(code);
+            if (!string.Equals(_connectCode.Text, formatted)) _connectCode.Text = formatted;
+            if (verifyCode.Length > 0 && !string.Equals(_connectVerify.Text, verifyCode)) _connectVerify.Text = verifyCode;
+        }
+        finally { _splittingConnect = false; }
+    }
+
+    private void OnConnectKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        e.Handled = true;
+        TryConnect();
+    }
+
+    private void TryConnect()
+    {
+        if (_disposed) return;
+        var code = ReadCode(_connectCode.Text);
+        if (code.Length == 0)
+        {
+            SetConnectStatus(Loc.T("请输入协助码"));
+            _connectCode.Focus();
+            return;
+        }
+        var verifyCode = ReadVerify(_connectVerify.Text);
+        if (verifyCode.Length == 0)
+        {
+            SetConnectStatus(Loc.T(string.IsNullOrWhiteSpace(_connectVerify.Text) ? "请输入验证码" : "验证码需要是 6 位字母或数字"));
+            _connectVerify.Focus();
+            return;
+        }
+        var address = (_connectAddress.Text ?? "").Trim();
+        if (address.Length > 0 && !TalosAddress.TryParse(address, out _, out _))
+        {
+            SetConnectStatus(Loc.T("请输入有效的地址"));
+            _connectAddress.Focus();
+            return;
+        }
+
+        ClearConnectStatus();
+        _splittingConnect = true;
+        try
+        {
+            _connectCode.Text = TalosAssistCode.Format(code);
+            _connectVerify.Text = verifyCode;
+            if (!string.Equals(_connectAddress.Text, address, StringComparison.Ordinal)) _connectAddress.Text = address;
+        }
+        finally { _splittingConnect = false; }
+        ConnectRequested?.Invoke(code, verifyCode, address, _connectViewOnly ? TalosMode.View : TalosMode.Control);
     }
 
     private async Task<bool> Ask(string title, string body, CancellationToken token)

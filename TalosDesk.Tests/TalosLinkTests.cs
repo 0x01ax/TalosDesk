@@ -9,6 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
+using Avalonia.Threading;
 using TalosDesk.TalosLink;
 using TalosDesk.Views;
 using Xunit;
@@ -274,7 +275,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
-    public void PageDefaultsToShareCardWithoutConnectFormOrFingerprint() => AvaloniaUi.Run(() =>
+    public void PageDefaultsToShareAndConnectCardsWithoutFingerprint() => AvaloniaUi.Run(() =>
     {
         var page = new TalosLinkView();
         Assert.False(page.Sharing);
@@ -285,6 +286,10 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.False(page.VerifyLongTerm);
         Assert.False(page.CopyShareEnabled);
         Assert.Equal("开始协助", page.ShareButtonText);
+        Assert.Equal("连接", page.ConnectButtonText);
+        Assert.False(page.ConnectStatusVisible);
+        Assert.Equal("", page.ConnectStatusText);
+        Assert.False(page.ConnectViewOnly);
         var controls = page.GetLogicalDescendants().OfType<Control>().ToArray();
         var exitIp = Assert.Single(controls.OfType<ComboBox>());
         Assert.Equal(0, exitIp.SelectedIndex);
@@ -293,9 +298,24 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.All(addresses, a => Assert.True(IPAddress.TryParse(a, out _)));
         Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "本机协助码"));
         Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "验证码"));
+        Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "本机协助"));
+        Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "连接他人主机"));
+        Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "地址（可选：IP / 域名）"));
+        Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "权限"));
         Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "短期") && Equals(b.Tag, "active"));
         Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "长期") && b.Tag is null);
+        Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "远程操作") && Equals(b.Tag, "active"));
+        Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "仅观看") && b.Tag is null);
+        Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "连接"));
         Assert.All(controls.OfType<TextBox>().Where(t => t.Classes.Contains("selectable")), t => Assert.True(t.IsReadOnly));
+        var connectCode = Assert.Single(controls.OfType<TextBox>(), t => Equals(t.Name, "ConnectCode"));
+        var connectVerify = Assert.Single(controls.OfType<TextBox>(), t => Equals(t.Name, "ConnectVerify"));
+        var connectAddress = Assert.Single(controls.OfType<TextBox>(), t => Equals(t.PlaceholderText, "例如 home.example.com:36971"));
+        Assert.False(connectCode.IsReadOnly);
+        Assert.False(connectVerify.IsReadOnly);
+        Assert.Equal("", connectCode.Text);
+        Assert.Equal("", connectVerify.Text);
+        Assert.Equal("", connectAddress.Text);
         var checks = controls.OfType<CheckBox>().ToArray();
         Assert.All(checks, c => Assert.False(c.IsChecked == true));
         var allowPublic = Assert.Single(checks, c => c.IsVisible);
@@ -306,7 +326,6 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.False(page.DdnsSummaryVisible);
         var configure = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "配置"));
         Assert.True(configure.IsEnabled);
-        Assert.DoesNotContain(controls.OfType<TextBox>(), t => Equals(t.PlaceholderText, "例如 home.example.com:36971"));
         allowPublic.IsChecked = true;
         Assert.True(page.DdnsSummaryVisible);
         Assert.Equal("未配置 DDNS", page.DdnsSummaryText);
@@ -325,11 +344,103 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
             refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Assert.NotEqual(shortCode, page.VerifyCodeDisplay);
         Assert.Matches("^[A-Z0-9]{6}$", page.VerifyCodeDisplay);
-        Assert.DoesNotContain(controls.OfType<Button>(), b => Equals(b.Content, "连接") || Equals(b.Content, "控制远程") || Equals(b.Content, "开启共享"));
+        Assert.DoesNotContain(controls.OfType<Button>(), b => Equals(b.Content, "控制远程") || Equals(b.Content, "开启共享"));
         Assert.DoesNotContain(controls.OfType<ComboBox>(), c => c.ItemsSource is string[] choices && choices.Contains("高清"));
         Assert.DoesNotContain(controls.OfType<TextBlock>(), t => Equals(t.Text, "设备指纹") || Equals(t.Text, "请与共享方核对 SHA-256 指纹"));
-        Assert.Equal(1, controls.OfType<Border>().Count(b => b.Classes.Contains("card")));
+        Assert.Equal(2, controls.OfType<Border>().Count(b => b.Classes.Contains("card")));
         page.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    });
+
+    [Fact]
+    public void ConnectCardSplitsPastedShareInfo() => AvaloniaUi.Run(() =>
+    {
+        var page = new TalosLinkView();
+        try
+        {
+            var boxes = page.GetLogicalDescendants().OfType<TextBox>().ToArray();
+            var code = Assert.Single(boxes, t => Equals(t.Name, "ConnectCode"));
+            var verify = Assert.Single(boxes, t => Equals(t.Name, "ConnectVerify"));
+            var address = Assert.Single(boxes, t => Equals(t.PlaceholderText, "例如 home.example.com:36971"));
+
+            code.Text = "TalosLink\nhome.example.com:36971\n协助码: abcd-2345-efgh\n验证码: 12ab-cd";
+            Dispatcher.UIThread.RunJobs(null);
+            Assert.Equal(("ABCD-2345-EFGH", "12ABCD", "home.example.com:36971"), page.ConnectInputs);
+            Assert.Equal("home.example.com:36971", address.Text);
+
+            code.Text = "";
+            verify.Text = "";
+            address.Text = "";
+            Dispatcher.UIThread.RunJobs(null);
+            address.Text = "TalosLink\n192.168.1.8:36971\nAssist code: ABCD-2345-EFGH\nVerification code: 654321";
+            Dispatcher.UIThread.RunJobs(null);
+            Assert.Equal(("ABCD-2345-EFGH", "654321", "192.168.1.8:36971"), page.ConnectInputs);
+        }
+        finally
+        {
+            page.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    });
+
+    [Fact]
+    public void ConnectCardValidatesAndRaisesConnectRequested() => AvaloniaUi.Run(() =>
+    {
+        var page = new TalosLinkView();
+        try
+        {
+            var controls = page.GetLogicalDescendants().OfType<Control>().ToArray();
+            var code = Assert.Single(controls.OfType<TextBox>(), t => Equals(t.Name, "ConnectCode"));
+            var verify = Assert.Single(controls.OfType<TextBox>(), t => Equals(t.Name, "ConnectVerify"));
+            var address = Assert.Single(controls.OfType<TextBox>(), t => Equals(t.PlaceholderText, "例如 home.example.com:36971"));
+            var connect = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "连接"));
+            var viewOnly = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "仅观看"));
+            var requests = new List<(string Code, string Verify, string Address, TalosMode Mode)>();
+            page.ConnectRequested += (c, v, a, m) => requests.Add((c, v, a, m));
+
+            connect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(page.ConnectStatusVisible);
+            Assert.Equal("请输入协助码", page.ConnectStatusText);
+
+            code.Text = "abcd-2345-efgh";
+            Dispatcher.UIThread.RunJobs(null);
+            Assert.False(page.ConnectStatusVisible);
+            connect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("请输入验证码", page.ConnectStatusText);
+
+            verify.Text = "123";
+            Dispatcher.UIThread.RunJobs(null);
+            connect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("验证码需要是 6 位字母或数字", page.ConnectStatusText);
+
+            verify.Text = "12ab-cd";
+            address.Text = "bad host";
+            Dispatcher.UIThread.RunJobs(null);
+            connect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("请输入有效的地址", page.ConnectStatusText);
+            Assert.Empty(requests);
+
+            address.Text = " home.example.com:36971 ";
+            Dispatcher.UIThread.RunJobs(null);
+            connect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.False(page.ConnectStatusVisible);
+            Assert.Equal(("ABCD-2345-EFGH", "12ABCD", "home.example.com:36971"), page.ConnectInputs);
+            var first = Assert.Single(requests);
+            Assert.Equal(("ABCD2345EFGH", "12ABCD", "home.example.com:36971", TalosMode.Control), first);
+
+            viewOnly.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(page.ConnectViewOnly);
+            Assert.Equal("active", viewOnly.Tag);
+            Assert.Null(Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "远程操作")).Tag);
+            address.Text = "";
+            verify.Text = "654321";
+            Dispatcher.UIThread.RunJobs(null);
+            connect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(2, requests.Count);
+            Assert.Equal(("ABCD2345EFGH", "654321", "", TalosMode.View), requests[^1]);
+        }
+        finally
+        {
+            page.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
     });
 
     [Fact]
