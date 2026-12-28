@@ -99,16 +99,34 @@ public class RdpDiagnosticsTests(ITestOutputHelper output)
     public void RenderPerformanceHotPathDoesNotAllocate(bool enabled)
     {
         var performance = new RenderPerformance("测试", enabled, Stopwatch.GetTimestamp());
-        for (var i = 0; i < 10_000; i++)
+        // 预热跨过 Tier-1 编译阈值,避免分层编译切换落进测量窗口。
+        for (var i = 0; i < 40_000; i++)
             performance.Finish(RenderStage.BackCopy, performance.Start(), 4);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var started = Stopwatch.GetTimestamp();
-        for (var i = 0; i < 100_000; i++)
-            performance.Finish(RenderStage.BackCopy, performance.Start(), 4);
-        var elapsed = Stopwatch.GetTimestamp() - started;
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        output.WriteLine($"统计开关={enabled}: 100000 次取时/记录 {elapsed * 1000.0 / Stopwatch.Frequency:F2}ms, 分配 {allocated}B");
-        Assert.Equal(0, allocated);
+
+        // 当前线程分配计数单调递增:并行测试触发的 GC 会把运行时内部字节(偶发如 6544B)叠加进来,
+        // 但不会把真实分配抹成 0。因此精确测到 0 即证明热路径零分配,未测到 0 时重采样取最小值滤噪。
+        var minAllocated = long.MaxValue;
+        var bestMs = 0.0;
+        var attempts = 0;
+        for (var attempt = 1; attempt <= 20; attempt++)
+        {
+            attempts = attempt;
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            var started = Stopwatch.GetTimestamp();
+            for (var i = 0; i < 100_000; i++)
+                performance.Finish(RenderStage.BackCopy, performance.Start(), 4);
+            var elapsed = Stopwatch.GetTimestamp() - started;
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            if (allocated < minAllocated)
+            {
+                minAllocated = allocated;
+                bestMs = elapsed * 1000.0 / Stopwatch.Frequency;
+            }
+            if (minAllocated == 0)
+                break;
+        }
+        output.WriteLine($"统计开关={enabled}: 100000 次取时/记录 {bestMs:F2}ms, 最小分配 {minAllocated}B (尝试 {attempts} 次)");
+        Assert.Equal(0, minAllocated);
     }
 
     [Fact]
