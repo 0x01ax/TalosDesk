@@ -13,7 +13,7 @@ public sealed record TalosDiscoveredPeer(string Name, IPAddress Address, int Por
 
 /// <summary>
 /// 局域网发现只是地址提示，不携带密码，也不作为证书信任来源。
-/// 查询必须带上协助码哈希，共享方只回答匹配的请求；连接后仍要核对设备指纹并由共享方逐次审批。
+/// 查询必须带上协助码哈希，共享方只回答匹配的请求；认证通过即按请求模式直接授权。
 /// </summary>
 public sealed class TalosDiscovery : IAsyncDisposable
 {
@@ -76,6 +76,11 @@ public sealed class TalosDiscovery : IAsyncDisposable
         var hash = TalosAssistCode.Hash(code);
         var query = TalosWire.Pack(w => { w.Write(Query); w.Write(HashLength == hash.Length ? hash : hash[..HashLength]); });
         using var udp = new UdpClient(AddressFamily.InterNetwork) { EnableBroadcast = true };
+        // Windows 默认把 ICMP 端口不可达转成下一次接收的 ConnectionReset,广播多网卡探测时极易误触发;
+        // 禁用该行为并容错单次接收异常,保证 2.5 秒发现窗口不被无关网卡/端口干扰提前打断。
+        try { udp.Client.IOControl((IOControlCode)0x9800000C, new byte[4], new byte[4]); }
+        catch (SocketException) { }
+        catch (PlatformNotSupportedException) { }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(wait ?? TimeSpan.FromMilliseconds(2500));
         var targets = new HashSet<IPAddress>();
@@ -128,6 +133,10 @@ public sealed class TalosDiscovery : IAsyncDisposable
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+        catch (SocketException) when (!token.IsCancellationRequested && !timeout.IsCancellationRequested)
+        {
+            // 残余 ICMP 不可达等瞬时错误忽略即可,等待超时后返回 null。
+        }
         return null;
     }
 

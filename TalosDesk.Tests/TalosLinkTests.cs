@@ -893,6 +893,59 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task DiscoverySurvivesUnreachableProbeAndStillFindsPeer()
+    {
+        // 模拟真实多网卡环境:部分探测地址同一端口无人监听回 ICMP 不可达,另一目标共享方正常应答。
+        var lanIp = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+            .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up
+                        && n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback)
+            .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+            .Select(a => a.Address)
+            .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+        if (lanIp is null) return;
+
+        const string code = "ABCD-2345-EFGH";
+        var queryPrefix = "TLK2-DISCOVER"u8.ToArray();
+        using var listener = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        int port = ((IPEndPoint)listener.Client.LocalEndPoint!).Port;
+        var hash = TalosAssistCode.Hash(code);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        var responder = Task.Run(async () =>
+        {
+            var deadline = Environment.TickCount64 + 5000;
+            while (Environment.TickCount64 < deadline && !cts.IsCancellationRequested)
+            {
+                UdpReceiveResult received;
+                try { received = await listener.ReceiveAsync(cts.Token); }
+                catch (OperationCanceledException) { break; }
+                if (!received.Buffer.AsSpan().StartsWith(queryPrefix)) continue;
+                var response = TalosWire.Pack(w =>
+                {
+                    w.Write(queryPrefix); w.Write(hash); w.Write(36971);
+                    TalosWire.Text(w, "127.0.0.1"); TalosWire.Text(w, "icmp-survivor");
+                });
+                try { await listener.SendAsync(response, received.RemoteEndPoint, cts.Token); }
+                catch (OperationCanceledException) { break; }
+            }
+        });
+
+        try
+        {
+            var found = await TalosDiscovery.Resolve(code, cts.Token, port, [lanIp, IPAddress.Loopback], TimeSpan.FromSeconds(3));
+            Assert.NotNull(found);
+            Assert.Equal("icmp-survivor", found!.Name);
+            Assert.Equal(36971, found.Port);
+            Assert.Equal(IPAddress.Loopback, found.Address);
+        }
+        finally
+        {
+            cts.Cancel();
+            try { await responder; } catch (OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
     public async Task SingleConnectionAndReplayAreRejected()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
