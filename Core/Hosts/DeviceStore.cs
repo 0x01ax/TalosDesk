@@ -63,7 +63,7 @@ public sealed class DeviceRecord
         HostProtocol.Telnet => Loc.T("密码"),
         HostProtocol.Vnc => Loc.T("密码"),
         HostProtocol.Rdp => Loc.T("账号 + 密码"),
-        HostProtocol.TalosLink => Loc.T("协助码"),
+        HostProtocol.TalosLink => Loc.T("协助码 + 验证码"),
         _ => string.IsNullOrWhiteSpace(KeyPath) ? Loc.T("密码") : Loc.T("公钥 + 密码"),
     };
 
@@ -76,6 +76,9 @@ public sealed class DeviceRecord
     public string? KeyPassphraseCipher { get; set; }
 
     public bool RememberKeyPassphrase { get; set; }
+
+    /// <summary>TalosLink 的验证码,与协助码一起加密保存。</summary>
+    public string? TalosVerifyCipher { get; set; }
 
     /// <summary>兼容旧 JSON;主机指纹始终校验,变化指纹只能人工确认后替换。</summary>
     public bool VerifyHostKey { get; set; } = true;
@@ -387,6 +390,41 @@ public sealed class DeviceStore
         {
             record.PasswordCipher = null;
             AppLog.Write($"加密密码失败({record.Name}): {ex.Message}");
+        }
+    }
+
+    public static string? ReadTalosVerify(DeviceRecord record)
+    {
+        if (string.IsNullOrEmpty(record.TalosVerifyCipher))
+            return null;
+
+        try
+        {
+            return SecretProtector.Unprotect(record.TalosVerifyCipher);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"解密验证码失败({record.Name}): {ex.Message}");
+            return null;
+        }
+    }
+
+    public static void WriteTalosVerify(DeviceRecord record, string verifyCode)
+    {
+        if (string.IsNullOrEmpty(verifyCode))
+        {
+            record.TalosVerifyCipher = null;
+            return;
+        }
+
+        try
+        {
+            record.TalosVerifyCipher = SecretProtector.Protect(verifyCode);
+        }
+        catch (Exception ex)
+        {
+            record.TalosVerifyCipher = null;
+            AppLog.Write($"加密验证码失败({record.Name}): {ex.Message}");
         }
     }
 

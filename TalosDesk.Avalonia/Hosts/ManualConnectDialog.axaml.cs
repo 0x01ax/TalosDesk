@@ -110,18 +110,19 @@ public partial class ManualConnectDialog : Window
         TalosViewButton.Tag = _talosViewOnly ? "active" : null;
     }
 
-    /// <summary>整段粘贴共享信息时自动拆成地址与协助码。</summary>
+    /// <summary>整段粘贴共享信息时自动拆成地址、协助码与验证码。</summary>
     private void OnTalosInputChanged(object? sender, TextChangedEventArgs e)
     {
         if (_splittingTalos) return;
-        var text = sender == TalosCodeBox ? TalosCodeBox.Text : TalosAddressBox.Text;
-        if (string.IsNullOrEmpty(text) || !TalosLinkView.TryParseSharedInfo(text, out var address, out var code)) return;
+        var text = sender == TalosCodeBox ? TalosCodeBox.Text : sender == TalosVerifyBox ? TalosVerifyBox.Text : TalosAddressBox.Text;
+        if (string.IsNullOrEmpty(text) || !TalosLinkView.TryParseSharedInfo(text, out var address, out var code, out var verify)) return;
         _splittingTalos = true;
         try
         {
             if (!string.Equals(TalosAddressBox.Text, address)) TalosAddressBox.Text = address;
             var formatted = TalosAssistCode.Format(code);
             if (!string.Equals(TalosCodeBox.Text, formatted)) TalosCodeBox.Text = formatted;
+            if (verify.Length > 0 && !string.Equals(TalosVerifyBox.Text, verify)) TalosVerifyBox.Text = verify;
         }
         finally { _splittingTalos = false; }
     }
@@ -657,6 +658,13 @@ public partial class ManualConnectDialog : Window
             TalosCodeBox.Focus();
             return;
         }
+        var verify = TalosLinkView.ReadVerify(TalosVerifyBox.Text);
+        if (verify.Length == 0)
+        {
+            Fail(Loc.T(string.IsNullOrWhiteSpace(TalosVerifyBox.Text) ? "请输入验证码" : "验证码需要是 6 位数字"));
+            TalosVerifyBox.Focus();
+            return;
+        }
 
         var address = (TalosAddressBox.Text ?? "").Trim();
         var port = TalosServer.DefaultPort;
@@ -732,6 +740,7 @@ public partial class ManualConnectDialog : Window
     private DeviceRecord SaveTalosLink()
     {
         var code = TalosLinkView.ReadCode(TalosCodeBox.Text);
+        var verify = TalosLinkView.ReadVerify(TalosVerifyBox.Text);
         var address = (TalosAddressBox.Text ?? "").Trim();
         var existing = DeviceStore.Instance.Devices.FirstOrDefault(d =>
             d.Protocol == HostProtocol.TalosLink
@@ -757,6 +766,7 @@ public partial class ManualConnectDialog : Window
         record.ProxyId = "";
         record.TalosViewOnly = _talosViewOnly;
         DeviceStore.WritePassword(record, code);
+        DeviceStore.WriteTalosVerify(record, verify);
         DeviceStore.Instance.Upsert(record);
         return record;
     }

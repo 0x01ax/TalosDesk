@@ -1221,5 +1221,12 @@
   "请输入有效的地址": "Enter a valid address",
   "DNS 解析失败": "DNS resolution failed",
   "例如 home.example.com:36971": "e.g. home.example.com:36971",
-  "局域网发现": "LAN discovery"
+  "局域网发现": "LAN discovery",
+  "验证码": "Verification code",
+  "短期": "Temporary",
+  "长期": "Long-term",
+  "请输入验证码": "Enter the verification code",
+  "验证码错误": "Incorrect verification code",
+  "验证码需要是 6 位数字": "Verification code must be 6 digits",
+  "协助码 + 验证码": "Assist code + verification code"
 }

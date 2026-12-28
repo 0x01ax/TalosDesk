@@ -52,8 +52,8 @@ public sealed class TalosClient : IRemoteSession
     private TalosClient(TcpClient tcp, TalosWire wire, string fingerprint, TalosMode requestedMode, byte[] permission)
     { _tcp = tcp; _wire = wire; Fingerprint = fingerprint; _requestedMode = requestedMode; ApplyPermission(permission); }
 
-    /// <summary>先核验 TLS 设备指纹，再发送临时密码证明；调用方可直接放行指纹回调。</summary>
-    public static async Task<TalosClient> Connect(IPAddress address, int port, string password, TalosMode mode,
+    /// <summary>先核验 TLS 设备指纹，再用验证码发送认证证明；调用方可直接放行指纹回调。</summary>
+    public static async Task<TalosClient> Connect(IPAddress address, int port, string verifyCode, TalosMode mode,
         TalosIdentity identity, Func<string, CancellationToken, Task<bool>> verifyFingerprint, CancellationToken token)
     {
         if (mode is not (TalosMode.View or TalosMode.Control)) throw new ArgumentException("连接模式非法");
@@ -83,7 +83,7 @@ public sealed class TalosClient : IRemoteSession
                 throw new AuthenticationException("设备指纹未确认");
             var challenge = await wire.Read(token).ConfigureAwait(false);
             if (challenge.Type != TalosPacket.Challenge || challenge.Data.Length != 32) throw new AuthenticationException("认证挑战非法");
-            var proof = TalosWire.Proof(password, challenge.Data, mode, identity.Fingerprint, fingerprint, wire.Version);
+            var proof = TalosWire.Proof(verifyCode, challenge.Data, mode, identity.Fingerprint, fingerprint, wire.Version);
             await wire.Send(TalosPacket.Authenticate, [(byte)mode, ..proof], token).ConfigureAwait(false);
             var permission = await wire.Read(token).ConfigureAwait(false);
             if (permission.Type != TalosPacket.Permission) throw new AuthenticationException("共享方未授权");

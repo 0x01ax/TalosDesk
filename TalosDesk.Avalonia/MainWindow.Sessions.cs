@@ -785,7 +785,7 @@ public partial class MainWindow
     {
         var title = string.IsNullOrWhiteSpace(device.Name) ? device.Host : device.Name;
 
-        // TalosLink:协助码存在密码槽(DPAPI),有地址走地址(IP/域名),没有地址走局域网发现。
+        // TalosLink:协助码与验证码存在加密凭据里,有地址走地址(IP/域名),没有地址走局域网发现。
         if (device.Protocol == HostProtocol.TalosLink)
         {
             var code = TalosLinkView.ReadCode(FirstNonEmpty(passwordOverride, DeviceStore.ReadPassword(device)) ?? "");
@@ -794,10 +794,16 @@ public partial class MainWindow
                 Notify(Loc.T("请输入协助码"), null, ToastKind.Info);
                 return false;
             }
+            var verifyCode = TalosLinkView.ReadVerify(DeviceStore.ReadTalosVerify(device) ?? "");
+            if (verifyCode.Length == 0)
+            {
+                Notify(Loc.T("请输入验证码"), null, ToastKind.Info);
+                return false;
+            }
 
             var linkTitle = !string.IsNullOrWhiteSpace(device.Name) ? device.Name
                 : !string.IsNullOrWhiteSpace(device.Host) ? device.Host : device.ProtocolName;
-            var view = new TalosLinkSessionView(code, device.Host, device.TalosViewOnly ? TalosMode.View : TalosMode.Control);
+            var view = new TalosLinkSessionView(code, verifyCode, device.Host, device.TalosViewOnly ? TalosMode.View : TalosMode.Control);
             var linkTab = new SessionTab(linkTitle, view);
             view.CloseRequested += () => { if (_tabs.Contains(linkTab)) CloseTab(linkTab); };
             AddTab(linkTab);

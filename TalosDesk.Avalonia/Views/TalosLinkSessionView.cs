@@ -11,12 +11,12 @@ using TalosDesk.TalosLink;
 namespace TalosDesk.Views;
 
 /// <summary>
-/// TalosLink 连接会话页:进入即按协助码(+可选地址)建连,连上后直接显示远程画面;
+/// TalosLink 连接会话页:进入即按「协助码 + 验证码」(+可选地址)建连,连上后直接显示远程画面;
 /// 顶栏保留状态、申请操作/仅观看、文本剪贴板、实际像素与断开。关闭标签统一释放。
 /// </summary>
 public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
 {
-    private readonly string _code, _address;
+    private readonly string _code, _verify, _address;
     private readonly TalosMode _mode;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lazy<Task<TalosIdentity>> _identity = new(() => Task.Run(TalosIdentity.Load));
@@ -37,7 +37,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private string? _lastClipboard;
     private readonly object _sessionGate = new();
     private IPEndPoint? _sessionEndpoint;
-    private string _sessionPassword = "";
+    private string _sessionVerifyCode = "";
     private TalosMode _sessionMode = TalosMode.View;
     private Task? _disposeTask;
 
@@ -48,9 +48,10 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     internal bool RetryVisible => _retry.IsVisible;
     internal string ExitText => _exit.Content as string ?? "";
 
-    public TalosLinkSessionView(string code, string address, TalosMode mode)
+    public TalosLinkSessionView(string code, string verifyCode, string address, TalosMode mode)
     {
         _code = code;
+        _verify = verifyCode;
         _address = address;
         _mode = mode;
         _status.Text = Loc.T("正在连接…");
@@ -132,7 +133,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             }
             var key = TalosLinkView.FormatEndpoint(endpoint.Address, endpoint.Port);
             var identity = await _identity.Value;
-            var client = await TalosClient.Connect(endpoint.Address, endpoint.Port, _code, _mode, identity,
+            var client = await TalosClient.Connect(endpoint.Address, endpoint.Port, _verify, _mode, identity,
                 (_, _) => Task.FromResult(true), connecting.Token);
             if (_disposed || connecting.IsCancellationRequested || !ReferenceEquals(_connecting, connecting))
             {
@@ -141,7 +142,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             }
             lock (_sessionGate)
             {
-                _sessionEndpoint = endpoint; _sessionPassword = _code; _sessionMode = _mode;
+                _sessionEndpoint = endpoint; _sessionVerifyCode = _verify; _sessionMode = _mode;
             }
             var slot = new SessionSlot(client);
             var pane = new RemotePane("TalosLink", key, (_, _, token) => OpenSession(slot, token)) { Protocol = "taloslink" };
@@ -175,15 +176,15 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private IRemoteSession OpenSession(SessionSlot slot, CancellationToken token)
     {
         if (slot.Take() is { } connected) return connected;
-        IPEndPoint endpoint; string password; TalosMode mode;
+        IPEndPoint endpoint; string verifyCode; TalosMode mode;
         lock (_sessionGate)
         {
-            if (_disposed || _sessionEndpoint is null || _sessionPassword.Length == 0) throw new InvalidOperationException("会话已结束");
-            endpoint = _sessionEndpoint; password = _sessionPassword; mode = _sessionMode;
+            if (_disposed || _sessionEndpoint is null || _sessionVerifyCode.Length == 0) throw new InvalidOperationException("会话已结束");
+            endpoint = _sessionEndpoint; verifyCode = _sessionVerifyCode; mode = _sessionMode;
         }
         var identity = _identity.Value.GetAwaiter().GetResult();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
-        var client = TalosClient.Connect(endpoint.Address, endpoint.Port, password, mode, identity,
+        var client = TalosClient.Connect(endpoint.Address, endpoint.Port, verifyCode, mode, identity,
             (_, _) => Task.FromResult(true), linked.Token).GetAwaiter().GetResult();
         if (_disposed || !client.IsAlive) { client.Dispose(); throw new OperationCanceledException(); }
         Dispatcher.UIThread.Post(() => BindClient(client));
@@ -257,7 +258,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         var pane = _pane; _pane = null; _client = null;
         lock (_sessionGate)
         {
-            _sessionEndpoint = null; _sessionPassword = ""; _sessionMode = TalosMode.View;
+            _sessionEndpoint = null; _sessionVerifyCode = ""; _sessionMode = TalosMode.View;
         }
         _remoteHost.Children.Clear();
         pane?.Dispose();

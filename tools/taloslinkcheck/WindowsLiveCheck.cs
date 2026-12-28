@@ -110,7 +110,7 @@ internal static class WindowsLiveCheck
             using var qualityDesktop = new GuardedDesktop();
             await using var qualityServer = new TalosServer(host, qualityDesktop, qualityDesktop.Monitors[0].Id,
                 (_, _) => Task.FromResult(true), 0, IPAddress.Loopback, quality);
-            using var client = await TalosClient.Connect(IPAddress.Loopback, qualityServer.Port, qualityServer.Password,
+            using var client = await TalosClient.Connect(IPAddress.Loopback, qualityServer.Port, qualityServer.VerifyCode,
                 TalosMode.View, identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), token);
             var received = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             client.Frame += frame => received.TrySetResult(frame.PixelSource.Length == frame.ScreenWidth * frame.ScreenHeight * 4);
@@ -148,7 +148,7 @@ internal static class WindowsLiveCheck
                     ClientCertificates = new X509CertificateCollection { identity.Certificate }, EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13 }, token);
                 var wire = new TalosWire(tls); var peer = new Peer(tcp, wire, token);
                 var nonce = await peer.Read(TalosPacket.Challenge);
-                var proof = TalosWire.Proof(server.Password, nonce, mode, identity.Fingerprint, server.Fingerprint);
+                var proof = TalosWire.Proof(server.VerifyCode, nonce, mode, identity.Fingerprint, server.Fingerprint);
                 await wire.Send(TalosPacket.Authenticate, [(byte)mode, ..proof], token); await peer.Permission(); return peer;
             }
             catch { tcp.Dispose(); throw; }

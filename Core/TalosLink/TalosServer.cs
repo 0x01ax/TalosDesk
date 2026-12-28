@@ -42,7 +42,17 @@ public sealed class TalosServer : IAsyncDisposable
     public int TargetBitrate { get; private set; } = 24000000;
     public event Action<TalosPerformance>? PerformanceUpdated;
     private (int W, int H, int NativeW, int NativeH) _size;
-    public string Password { get; }
+    private string _verifyCode;
+    /// <summary>本机固定协助码,用于识别设备与发现查询;认证只认验证码。</summary>
+    public string AssistCode { get; }
+    /// <summary>当前生效的 6 位验证码;长期模式可由共享方随时更换。</summary>
+    public string VerifyCode => Volatile.Read(ref _verifyCode);
+    public void SetVerifyCode(string code)
+    {
+        var normalized = TalosVerifyCode.Normalize(code);
+        if (!TalosVerifyCode.IsValid(normalized)) throw new ArgumentException("验证码需要是 6 位数字", nameof(code));
+        Volatile.Write(ref _verifyCode, normalized);
+    }
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
     public string Fingerprint => _identity.Fingerprint;
     public bool Connected => Volatile.Read(ref _wire) is not null;
@@ -66,7 +76,7 @@ public sealed class TalosServer : IAsyncDisposable
 
     public TalosServer(TalosIdentity identity, ITalosDesktop desktop, string monitorId,
         Func<TalosPeerRequest, CancellationToken, Task<bool>> approve, int port = DefaultPort, IPAddress? bind = null,
-        TalosQuality quality = TalosQuality.Auto, bool allowPublic = false)
+        TalosQuality quality = TalosQuality.Auto, bool allowPublic = false, string? verifyCode = null)
     {
         _qualityLimits = TalosQualityLimits.For(quality); Quality = quality;
         _targetRate = _qualityLimits.FramesPerSecond; TargetBitrate = _qualityLimits.InitialBitrate;
@@ -74,8 +84,9 @@ public sealed class TalosServer : IAsyncDisposable
         _identity = identity; _desktop = desktop; _monitor = monitorId; _approve = approve;
         _allowPublic = allowPublic ? 1 : 0;
         _permission = new(desktop);
-        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-        Password = string.Concat(Enumerable.Range(0, 12).Select(_ => alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)]));
+        AssistCode = identity.AssistCode;
+        var requestedVerify = TalosVerifyCode.Normalize(verifyCode);
+        _verifyCode = TalosVerifyCode.IsValid(requestedVerify) ? requestedVerify : TalosVerifyCode.Generate();
         _listener = new TcpListener(bind ?? (Socket.OSSupportsIPv6 ? IPAddress.IPv6Any : IPAddress.Any), port);
         if (bind is null && Socket.OSSupportsIPv6) _listener.Server.DualMode = true;
         _listener.Start(4);
@@ -155,9 +166,9 @@ public sealed class TalosServer : IAsyncDisposable
                 var auth = await wire.Read(token).ConfigureAwait(false);
                 if (auth.Type != TalosPacket.Authenticate || auth.Data.Length != 33) throw new AuthenticationException("认证消息非法");
                 var mode = TalosWire.Mode(auth.Data[0]);
-                var expected = TalosWire.Proof(Password, nonce, mode, fingerprint, Fingerprint, wire.Version);
+                var expected = TalosWire.Proof(VerifyCode, nonce, mode, fingerprint, Fingerprint, wire.Version);
                 if (!CryptographicOperations.FixedTimeEquals(expected, auth.Data.AsSpan(1)))
-                    throw new AuthenticationException("临时密码错误");
+                    throw new AuthenticationException("验证码错误");
                 if (!await Approve(ip.ToString(), fingerprint, mode, token).ConfigureAwait(false))
                     throw new AuthenticationException("共享方未同意连接");
                 lock (_state) { _wire = wire; _sessionStop = sessionStop; _refresh = 1; }

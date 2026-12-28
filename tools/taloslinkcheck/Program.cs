@@ -59,7 +59,7 @@ var approvals = 0;
 await using var server = new TalosServer(host, desktop, desktop.Monitors[0].Id,
     (_, _) => { ++approvals; return Task.FromResult(true); }, 0, IPAddress.Loopback);
 server.Status += Console.WriteLine;
-using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.Password, TalosMode.View,
+using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.View,
     identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), token);
 var first = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 client.Frame += f =>
@@ -105,7 +105,7 @@ foreach (var quality in Enum.GetValues<TalosQuality>())
     using var qualityDesktop = new LinuxTalosDesktop(args[0]);
     await using var qualityServer = new TalosServer(host, qualityDesktop, qualityDesktop.Monitors[0].Id,
         (_, _) => Task.FromResult(true), 0, IPAddress.Loopback, quality);
-    using var qualityClient = await TalosClient.Connect(IPAddress.Loopback, qualityServer.Port, qualityServer.Password,
+    using var qualityClient = await TalosClient.Connect(IPAddress.Loopback, qualityServer.Port, qualityServer.VerifyCode,
         TalosMode.View, identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), token);
     var received = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
     qualityClient.Frame += f => received.TrySetResult(f.PixelSource.Length == f.ScreenWidth * f.ScreenHeight * 4);

@@ -64,11 +64,15 @@
         </StackPanel>
       </Grid>
 
-      <!-- TalosLink:协助码 + 可选地址(IP / 域名) + 权限。 -->
+      <!-- TalosLink:协助码 + 验证码 + 可选地址(IP / 域名) + 权限。 -->
       <StackPanel x:Name="TalosLinkPanel" IsVisible="False" Margin="0,14,0,0">
         <TextBlock Text="{loc:T '协助码'}" Foreground="{DynamicResource TextDimBrush}"
                    FontSize="10.5" Margin="0,0,0,6" />
         <TextBox x:Name="TalosCodeBox" Classes="field" TextChanged="OnTalosInputChanged" />
+
+        <TextBlock Text="{loc:T '验证码'}" Foreground="{DynamicResource TextDimBrush}"
+                   FontSize="10.5" Margin="0,12,0,6" />
+        <TextBox x:Name="TalosVerifyBox" Classes="field" TextChanged="OnTalosInputChanged" />
 
         <TextBlock Text="{loc:T '地址（可选：IP / 域名）'}" Foreground="{DynamicResource TextDimBrush}"
                    FontSize="10.5" Margin="0,12,0,6" />

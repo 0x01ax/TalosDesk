@@ -13,7 +13,9 @@ public sealed class TalosIdentity : IDisposable
         (OperatingSystem.IsWindows() ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.EphemeralKeySet);
     public X509Certificate2 Certificate { get; }
     public string Fingerprint => FingerprintOf(Certificate);
-    private TalosIdentity(X509Certificate2 certificate) => Certificate = certificate;
+    /// <summary>本机固定协助码,由身份证书派生,不同共享会话保持一致。</summary>
+    public string AssistCode { get; }
+    private TalosIdentity(X509Certificate2 certificate) { Certificate = certificate; AssistCode = TalosAssistCode.FromIdentity(certificate); }
     public static string FingerprintOf(X509Certificate certificate) => Convert.ToHexString(SHA256.HashData(certificate.GetRawCertData()));
     public static TalosIdentity Create()
     {

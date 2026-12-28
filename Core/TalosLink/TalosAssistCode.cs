@@ -1,14 +1,27 @@
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace TalosDesk.TalosLink;
 
 /// <summary>
-/// 协助码就是每次开启共享随机生成的临时密码。
-/// 界面按 4 位分组显示，连接方输入时忽略分隔符与大小写；发现查询只携带哈希。
+/// 协助码是本机固定身份码,由设备身份证书派生,更换共享也不变。
+/// 界面按 4 位分组显示,连接方输入时忽略分隔符与大小写;它只用于识别设备与发现查询(只携带哈希),不是认证凭据。
 /// </summary>
 public static class TalosAssistCode
 {
+    public const int Length = 12;
+    private const string Alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+    /// <summary>由设备身份证书派生 12 位固定协助码;字母表 32 个字符正好整除 256。</summary>
+    public static string FromIdentity(X509Certificate2 certificate)
+    {
+        var hash = SHA256.HashData(certificate.GetRawCertData());
+        var chars = new char[Length];
+        for (var i = 0; i < chars.Length; i++) chars[i] = Alphabet[hash[i] % Alphabet.Length];
+        return new string(chars);
+    }
+
     public static string Normalize(string text)
     {
         if (string.IsNullOrEmpty(text)) return "";

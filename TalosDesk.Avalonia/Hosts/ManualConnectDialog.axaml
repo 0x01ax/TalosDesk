@@ -116,6 +116,10 @@
                      Foreground="{DynamicResource TextDimBrush}" />
           <TextBox x:Name="TalosCodeBox" Classes="field" TextChanged="OnTalosInputChanged" />
 
+          <TextBlock Text="{loc:T '验证码'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,14,0,7"
+                     Foreground="{DynamicResource TextDimBrush}" />
+          <TextBox x:Name="TalosVerifyBox" Classes="field" TextChanged="OnTalosInputChanged" />
+
           <TextBlock Text="{loc:T '地址（可选：IP / 域名）'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,14,0,7"
                      Foreground="{DynamicResource TextDimBrush}" />
           <TextBox x:Name="TalosAddressBox" Classes="field"
