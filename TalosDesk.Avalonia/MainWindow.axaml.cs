@@ -221,7 +221,7 @@ public partial class MainWindow : Window
         AddTab(tab);
     }
 
-    /// <summary>协助页的「连接他人主机」卡片:直接新开一个连接会话标签。</summary>
+    /// <summary>协助页的「远控伙伴设备」区:直接新开一个连接会话标签。</summary>
     private void OpenTalosLinkConnectSession(string code, string verifyCode, string address, TalosMode mode)
     {
         var title = address.Length > 0 ? address : TalosAssistCode.Format(code);

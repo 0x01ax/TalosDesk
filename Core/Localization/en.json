@@ -1291,5 +1291,9 @@
   "等待 DNS 生效（解析尚未指向当前公网 IP）": "Waiting for DNS (not yet pointing to the current public IP)",
   "更新过程出错：{0}": "Update failed with an error: {0}",
   "本机协助": "Assist this PC",
-  "连接他人主机": "Connect to another host"
+  "连接他人主机": "Connect to another host",
+  "远控伙伴设备": "Remote partner device",
+  "请输入协助码或粘贴共享信息": "Enter an assist code or paste shared info",
+  "输入验证码": "Enter verification code",
+  "对方验证码": "Partner's verification code"
 }

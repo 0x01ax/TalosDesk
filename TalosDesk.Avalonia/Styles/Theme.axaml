@@ -1353,6 +1353,43 @@
     <Setter Property="Opacity" Value="0.45" />
   </Style>
 
+  <!-- 拨动开关:文字在左、滑块在右,用于卡片标题行右侧的启用开关(TalosLink 允许外网连接)。 -->
+  <Style Selector="CheckBox.switch">
+    <Setter Property="FontFamily" Value="{DynamicResource UiFont}" />
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="Foreground" Value="{DynamicResource TextDimBrush}" />
+    <Setter Property="Cursor" Value="Hand" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <StackPanel Orientation="Horizontal" Background="Transparent">
+          <ContentPresenter VerticalAlignment="Center"
+                            Content="{TemplateBinding Content}"
+                            ContentTemplate="{TemplateBinding ContentTemplate}"
+                            Foreground="{TemplateBinding Foreground}" />
+          <Border Name="Track" Width="34" Height="18" CornerRadius="9" Margin="8,0,0,0"
+                  Background="{DynamicResource SegTrackBrush}" VerticalAlignment="Center">
+            <Border Name="Knob" Width="14" Height="14" CornerRadius="7"
+                    Background="{DynamicResource OnAccentBrush}"
+                    HorizontalAlignment="Left" Margin="2,0,0,0" VerticalAlignment="Center" />
+          </Border>
+        </StackPanel>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+  <Style Selector="CheckBox.switch:checked /template/ Border#Track">
+    <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+  </Style>
+  <Style Selector="CheckBox.switch:checked /template/ Border#Knob">
+    <Setter Property="HorizontalAlignment" Value="Right" />
+    <Setter Property="Margin" Value="0,0,2,0" />
+  </Style>
+  <Style Selector="CheckBox.switch:pointerover /template/ Border#Track">
+    <Setter Property="Opacity" Value="0.85" />
+  </Style>
+  <Style Selector="CheckBox.switch:disabled">
+    <Setter Property="Opacity" Value="0.45" />
+  </Style>
+
   <!-- ================= 下拉框 ================= -->
 
   <Style Selector="ComboBox.fieldCombo">
