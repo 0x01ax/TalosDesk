@@ -212,18 +212,40 @@ internal sealed class LinuxTalosEncoder : LinuxTalosSession, ITalosVideoEncoder
         var pts = Math.Max(_lastPts + 1, checked(timestampMicroseconds * _fps / 1000000)); _lastPts = pts;
         Marshal.WriteInt64(Frame, 136, pts);
         Marshal.WriteInt32(Frame, Api.PictureOffset, requestKeyFrame || _count % _fps == 0 ? 1 : 0);
-        TalosFfmpeg.Check(Api.SendFrame(Context, Frame), "send frame");
-        var result = Api.ReceivePacket(Context, Packet);
-        if (result == -11) return null;
-        TalosFfmpeg.Check(result, "receive packet");
-        try
+        var sent = Api.SendFrame(Context, Frame);
+        if (sent == -11)
         {
-            var length = Marshal.ReadInt32(Packet, 32); var data = Marshal.ReadIntPtr(Packet, 24);
-            if (length < 1 || length > TalosWire.MaxPayload - TalosVideoFrame.HeaderLength || data == 0) throw new InvalidDataException("FFmpeg 编码包长度非法");
-            var bytes = new byte[length]; Marshal.Copy(data, bytes, 0, length); _count++;
-            return new(bytes, (Marshal.ReadInt32(Packet, 40) & 1) != 0);
+            // 输入队列满（反压）：先取出一个编码包暂存，再重送一次，不能把反压当编码器损坏。
+            if (!TryDrain()) return _ready.Count > 0 ? _ready.Dequeue() : null;
+            sent = Api.SendFrame(Context, Frame);
+            if (sent == -11) return _ready.Count > 0 ? _ready.Dequeue() : null;
         }
+        TalosFfmpeg.Check(sent, "send frame");
+        var result = Api.ReceivePacket(Context, Packet);
+        if (result == -11) return _ready.Count > 0 ? _ready.Dequeue() : null;
+        TalosFfmpeg.Check(result, "receive packet");
+        TalosVideoPacket current;
+        try { current = ReadPacket(); }
         finally { Api.UnrefPacket(Packet); }
+        // 有先前暂存的包时严格按编码器产出顺序出队。
+        if (_ready.Count > 0) { _ready.Enqueue(current); return _ready.Dequeue(); }
+        return current;
+    }
+    private readonly Queue<TalosVideoPacket> _ready = new();
+    private bool TryDrain()
+    {
+        var result = Api.ReceivePacket(Context, Packet);
+        if (result == -11 || result == -541478725) return false; // EAGAIN 或 EOF
+        TalosFfmpeg.Check(result, "receive packet");
+        try { _ready.Enqueue(ReadPacket()); return true; }
+        finally { Api.UnrefPacket(Packet); }
+    }
+    private TalosVideoPacket ReadPacket()
+    {
+        var length = Marshal.ReadInt32(Packet, 32); var data = Marshal.ReadIntPtr(Packet, 24);
+        if (length < 1 || length > TalosWire.MaxPayload - TalosVideoFrame.HeaderLength || data == 0) throw new InvalidDataException("FFmpeg 编码包长度非法");
+        var bytes = new byte[length]; Marshal.Copy(data, bytes, 0, length); _count++;
+        return new(bytes, (Marshal.ReadInt32(Packet, 40) & 1) != 0);
     }
 }
 
@@ -248,7 +270,9 @@ internal sealed class LinuxTalosDecoder : LinuxTalosSession, ITalosVideoDecoder
         {
             var data = Marshal.ReadIntPtr(Packet, 24); annexB.CopyTo(new Span<byte>((void*)data, annexB.Length));
             Marshal.WriteInt64(Packet, 8, timestampMicroseconds); Marshal.WriteInt64(Packet, 16, timestampMicroseconds);
-            TalosFfmpeg.Check(Api.SendPacket(Context, Packet), "send packet");
+            var sent = Api.SendPacket(Context, Packet);
+            // 解码器输入满（-11 EAGAIN）表示需要先取输出帧，走下方 ReceiveFrame 正常排水，不视为损坏。
+            if (sent != -11) TalosFfmpeg.Check(sent, "send packet");
         }
         finally { Api.UnrefPacket(Packet); }
         var result = Api.ReceiveFrame(Context, Frame);

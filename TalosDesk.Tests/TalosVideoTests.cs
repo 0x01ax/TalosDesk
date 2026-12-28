@@ -294,29 +294,133 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
     public void CodecFailureAndReconfigurationKeepGenerationsContiguous()
     {
         var backend = new FakeVideoBackend(); using var sender = new TalosVideoSender(backend, true, 120);
-        using var capture = new TalosCapture(new byte[16], 2, 2); var receiver = new TalosReceiveSequence();
+        using var capture = new TalosCapture(new byte[64], 4, 4); var receiver = new TalosReceiveSequence();
         for (var i = 0; i < 3; i++)
         {
             Array.Fill(capture.Bgra, (byte)i); var packet = sender.Encode(capture, i * 9000, false, false)!;
             Assert.True(receiver.Accept(packet));
         }
         Assert.Equal(TalosCodec.H264, sender.Codec); Assert.Equal(1, backend.Created);
-        sender.ObserveWindow(10, false, 90); Array.Fill(capture.Bgra, (byte)4);
-        var reconfigured = sender.Encode(capture, 27000, false, false)!;
-        Assert.True(receiver.Accept(reconfigured)); Assert.True(reconfigured.KeyFrame); Assert.Equal(2, backend.Created);
-        Assert.Equal(1, backend.Disposed);
-        backend.Fail = true; Array.Fill(capture.Bgra, (byte)5);
-        var fallback = sender.Encode(capture, 36000, false, false)!;
+        // 帧率/码率自适应不再重建编码器，也不改变 generation。
+        var h264Generation = receiver.Generation;
+        sender.ObserveWindow(100, true, 90); sender.ObserveWindow(100, true, 60); sender.ObserveWindow(10, false, 30);
+        for (var i = 0; i < 20; i++) sender.ObserveWindow(100, true, 30);
+        Array.Fill(capture.Bgra, (byte)4);
+        var tuned = sender.Encode(capture, 2_000_000, false, false)!;
+        Assert.True(receiver.Accept(tuned)); Assert.Equal(TalosCodec.H264, tuned.Codec);
+        Assert.Equal(h264Generation, tuned.Generation); Assert.Equal(1, backend.Created); Assert.Equal(0, backend.Disposed);
+        // 分辨率真实变化才递增代次并重建编码器。
+        using var resized = new TalosCapture(new byte[8 * 8 * 4], 8, 8);
+        var resizedPacket = sender.Encode(resized, 2_100_000, false, false)!;
+        Assert.True(receiver.Accept(resizedPacket)); Assert.Equal(h264Generation + 1, resizedPacket.Generation);
+        Assert.Equal(2, backend.Created); Assert.Equal(1, backend.Disposed);
+        // 编码器硬异常立即冷却回退无损，冷却后可恢复。
+        backend.Fail = true; Array.Fill(resized.Bgra, (byte)5);
+        var fallback = sender.Encode(resized, 2_200_000, false, false)!;
         Assert.True(receiver.Accept(fallback)); Assert.Equal(TalosCodec.Bgra, fallback.Codec); Assert.True(fallback.KeyFrame);
         Assert.Equal(2, backend.Disposed); Assert.NotEmpty(sender.FallbackReason);
-        var repeated = sender.Encode(capture, 45000, false, true)!;
+        var repeated = sender.Encode(resized, 2_250_000, false, true)!;
         Assert.True(receiver.Accept(repeated)); Assert.Equal(fallback.Generation, repeated.Generation);
-        Assert.Null(sender.Encode(capture, 54000, false, false));
+        backend.Fail = false; var tick = 2_300_000L;
+        for (var i = 0; i < 3; i++)
+        {
+            Array.Fill(resized.Bgra, (byte)(10 + i));
+            Assert.Equal(TalosCodec.Bgra, sender.Encode(resized, tick += 9000, false, false)!.Codec); // 冷却未结束不切回
+        }
+        tick = 33_000_000;
+        TalosVideoFrame? recovered = null;
+        for (var i = 0; i < 6 && recovered is null; i++)
+        {
+            Array.Fill(resized.Bgra, (byte)(30 + i)); tick += 9000;
+            var candidate = sender.Encode(resized, tick, false, false);
+            if (candidate?.Codec == TalosCodec.H264) recovered = candidate;
+        }
+        Assert.NotNull(recovered); Assert.True(recovered.KeyFrame); Assert.True(receiver.Accept(recovered));
+        Assert.True(recovered.Generation > fallback.Generation);
+    }
+
+    [Fact]
+    public void TransientEncoderNullSkipsWithoutFallbackAndForcesNextKeyFrame()
+    {
+        var backend = new FakeVideoBackend(); using var sender = new TalosVideoSender(backend, true, 120);
+        using var capture = new TalosCapture(new byte[64], 4, 4); var receiver = new TalosReceiveSequence();
+        TalosVideoFrame? current = null;
+        for (var i = 0; i < 3; i++)
+        {
+            Array.Fill(capture.Bgra, (byte)(i + 1)); current = sender.Encode(capture, i * 9000, false, false)!;
+            Assert.True(receiver.Accept(current));
+        }
+        Assert.Equal(TalosCodec.H264, sender.Codec); var generation = current!.Generation;
+        backend.NullRemaining = 2;
+        Array.Fill(capture.Bgra, (byte)50); Assert.Null(sender.Encode(capture, 2_000_000, false, false));
+        Array.Fill(capture.Bgra, (byte)60); Assert.Null(sender.Encode(capture, 2_010_000, false, false));
+        Assert.Equal(TalosCodec.H264, sender.Codec); Assert.Equal(0, backend.Disposed);
+        // 非连续第 3 次空输出不触发回退；上一帧被跳过后下一帧强制请求关键帧并沿用同一代次。
+        Array.Fill(capture.Bgra, (byte)70); var next = sender.Encode(capture, 2_020_000, false, false)!;
+        Assert.True(backend.LastKeyRequested); Assert.True(next.KeyFrame); Assert.Equal(generation, next.Generation);
+        Assert.True(receiver.Accept(next));
+        // 连续 3 次未输出才按编码异常进入冷却回退。
+        backend.NullRemaining = 3;
+        Array.Fill(capture.Bgra, (byte)80); Assert.Null(sender.Encode(capture, 2_030_000, false, false));
+        Array.Fill(capture.Bgra, (byte)90); Assert.Null(sender.Encode(capture, 2_040_000, false, false));
+        Array.Fill(capture.Bgra, (byte)100); var fallback = sender.Encode(capture, 2_050_000, false, false)!;
+        Assert.Equal(TalosCodec.Bgra, fallback.Codec); Assert.True(receiver.Accept(fallback));
+        Assert.True(fallback.Generation > generation);
+    }
+
+    [Fact]
+    public void PeerFallbackCooldownBlocksStaleAcksAndAutoRecovers()
+    {
+        var backend = new FakeVideoBackend(); using var sender = new TalosVideoSender(backend, true, 120);
+        using var capture = new TalosCapture(new byte[64], 4, 4); var receiver = new TalosReceiveSequence();
+        TalosVideoFrame? current = null;
+        for (var i = 0; i < 3; i++)
+        {
+            Array.Fill(capture.Bgra, (byte)(i + 1)); current = sender.Encode(capture, i * 9000, false, false)!;
+            Assert.True(receiver.Accept(current));
+        }
+        Assert.Equal(TalosCodec.H264, sender.Codec);
+        Array.Fill(capture.Bgra, (byte)10);
+        var fallback = sender.Encode(capture, 2_000_000, false, true)!;
+        Assert.Equal(TalosCodec.Bgra, fallback.Codec); Assert.True(receiver.Accept(fallback));
+        // 冷却期间持续运动与迟到旧世代重复 stage 4 都不再切 H.264，也不延长冷却。
+        for (var i = 0; i < 10; i++)
+        {
+            Array.Fill(capture.Bgra, (byte)(20 + i));
+            var frame = sender.Encode(capture, 5_000_000 + i * 1_000_000, false, i % 3 == 0)!;
+            Assert.Equal(TalosCodec.Bgra, frame.Codec); Assert.Equal(fallback.Generation, frame.Generation);
+            Assert.True(receiver.Accept(frame));
+        }
+        // 30 秒冷却到期后持续运动自动重试 H.264，不永久锁死无损。
+        TalosVideoFrame? recovered = null; var tick = 32_100_000L;
+        for (var i = 0; i < 8 && recovered is null; i++)
+        {
+            Array.Fill(capture.Bgra, (byte)(80 + i)); tick += 9000;
+            var candidate = sender.Encode(capture, tick, false, false);
+            if (candidate is not null) { Assert.True(receiver.Accept(candidate)); if (candidate.Codec == TalosCodec.H264) recovered = candidate; }
+        }
+        Assert.NotNull(recovered); Assert.True(recovered.KeyFrame); Assert.NotEmpty(sender.FallbackReason);
+    }
+
+    [Fact]
+    public async Task StageFiveAckParsesAndReleasesWindowCreditOnly()
+    {
+        var parsed = TalosAck.Parse(new TalosAck(3, 9, 5).Pack());
+        Assert.Equal((byte)5, parsed.Stage); Assert.Equal(3, parsed.Generation); Assert.Equal(9, parsed.Sequence);
+        foreach (var invalid in new byte[] { 0, 3, 6, 255 })
+            Assert.Throws<InvalidDataException>(() => TalosAck.Parse(new TalosAck(1, 1, invalid).Pack()));
+        using var window = new TalosFrameWindow();
+        using var one = await window.Acquire(CancellationToken.None); one.Commit(1, 1);
+        using var two = await window.Acquire(CancellationToken.None); two.Commit(1, 2);
+        Assert.Equal(2, window.Pending);
+        Assert.True(window.Acknowledge(new TalosAck(1, 1, 5))); Assert.Equal(1, window.Pending);
+        Assert.False(window.Acknowledge(new TalosAck(1, 1, 5)));
+        Assert.True(window.Acknowledge(new TalosAck(1, 2, 4))); Assert.Equal(0, window.Pending);
     }
 
     private sealed class FakeVideoBackend : ITalosVideoBackend
     {
-        public int Created, Disposed; public bool Fail;
+        public int Created, Disposed, NullRemaining; public bool Fail, LastKeyRequested;
         public ITalosVideoEncoder? TryCreateEncoder(int width, int height, int framesPerSecond, int bitrate, out string note)
         { Created++; note = "fake"; return new Encoder(this); }
         public ITalosVideoDecoder? TryCreateDecoder(int width, int height, out string note) { note = "fake"; return null; }
@@ -324,6 +428,8 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         {
             public TalosVideoPacket? Encode(ReadOnlySpan<byte> bgra, long timestampMicroseconds, bool requestKeyFrame)
             {
+                owner.LastKeyRequested = requestKeyFrame;
+                if (owner.NullRemaining > 0) { owner.NullRemaining--; return null; }
                 if (owner.Fail) throw new InvalidOperationException("模拟编码失败");
                 return new([0, 0, 1, 7, 1, 0, 0, 1, 8, 1, 0, 0, 1, 5, 1], true);
             }

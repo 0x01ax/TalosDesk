@@ -297,7 +297,7 @@ public sealed class TalosServer : IAsyncDisposable
                         {
                             if (ack.Stage == 1) Interlocked.Increment(ref _diagnostics.Decoded);
                             else if (ack.Stage == 2) Interlocked.Increment(ref _diagnostics.Submitted);
-                            else Interlocked.Exchange(ref _videoFallback, 1);
+                            else if (ack.Stage == 4) Interlocked.Exchange(ref _videoFallback, 1); // stage 5 只释放槽位信用，不回退编码格式。
                         }
                         continue;
                     }
@@ -419,7 +419,19 @@ public sealed class TalosServer : IAsyncDisposable
                 while (!stop.IsCancellationRequested)
                 {
                     var started = Stopwatch.GetTimestamp();
-                    var native = _desktop.Capture(_monitor);
+                    TalosCapture? capturedNative = null;
+                    for (var attempt = 0; ; attempt++)
+                    {
+                        try { capturedNative = _desktop.Capture(_monitor); break; }
+                        catch (Exception ex) when ((ex is System.ComponentModel.Win32Exception or IOException) && !stop.IsCancellationRequested)
+                        {
+                            // GDI BitBlt/桌面切换偶发瞬时失败不应直接杀死整条会话；连续 5 次失败才向上抛出。
+                            if (attempt >= 4) throw;
+                            AppLog.Write($"TalosLink 桌面捕获瞬时异常，50ms 后重试（{attempt + 1}/4）：{ex.Message}");
+                            Thread.Sleep(50);
+                        }
+                    }
+                    var native = capturedNative;
                     _diagnostics.Measure("capture", started); Interlocked.Increment(ref _diagnostics.Captured);
                     if (!latest.Writer.TryWrite(new(native, started))) native.Dispose();
                     pacer.SetRate(rate.Rate, Stopwatch.GetTimestamp());
@@ -444,6 +456,7 @@ public sealed class TalosServer : IAsyncDisposable
                 var started = Stopwatch.GetTimestamp();
                 using var frame = TalosFrames.Scale(native, false);
                 _diagnostics.Measure("conversion", started);
+                var localProcessing = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                 lock (_state) _size = (frame.Width, frame.Height, native.Width, native.Height);
                 if (peer is not null && (frame.Width > peer.Width || frame.Height > peer.Height)) throw new InvalidDataException("对方不支持共享画幅");
                 started = Stopwatch.GetTimestamp();
@@ -452,6 +465,7 @@ public sealed class TalosServer : IAsyncDisposable
                     Interlocked.Exchange(ref _videoFallback, 0) != 0) : null;
                 var bytes = wire.Version == 2 ? encoded?.Pack() : frames.Encode(frame, force);
                 _diagnostics.Measure("encoding", started);
+                localProcessing += Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                 if (video.FallbackReason.Length != 0) CodecFallbackReason = video.FallbackReason;
                 ActiveCodec = video.Codec; EncoderBackend = video.EncoderBackend; TargetBitrate = video.TargetBitrate;
                 if (bytes is not null)
@@ -474,7 +488,8 @@ public sealed class TalosServer : IAsyncDisposable
                     }
                 }
                 else previousClipboard = null;
-                processingMax = Math.Max(processingMax, Stopwatch.GetElapsedTime(captured.Timestamp).TotalMilliseconds);
+                // 只统计本地缩放+编码耗时；窗口等槽位与 wire.Send 网络耗时由 congested 单独表达，避免误判编码过载。
+                processingMax = Math.Max(processingMax, localProcessing);
                 if (Stopwatch.GetElapsedTime(statisticsAt).TotalSeconds >= 1)
                 {
                     rate.Observe(processingMax, congested);

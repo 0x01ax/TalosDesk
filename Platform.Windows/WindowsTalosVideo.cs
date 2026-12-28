@@ -191,7 +191,7 @@ internal sealed class MfTalosSession : IDisposable
     }
 }
 
-internal sealed class MfTalosEncoder : ITalosVideoEncoder
+internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
 {
     private readonly MfTalosSession _session;
     private readonly int _width, _height, _fps;
@@ -337,6 +337,11 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder
         var key = nals.Any(n => n.Type == 5);
         if (key && !TalosVideoFrame.HasIdrAndParameters(bytes) && _parameters.Length > 0) bytes = [.. _parameters, .. bytes];
         return new(bytes, key);
+    }
+    public void SetTargetBitrate(int bitrate)
+    {
+        try { ((ICodecAPI)_session.Transform).SetValue(typeof(CODECAPI_AVEncCommonMeanBitRate).GUID, (uint)Math.Clamp(bitrate, 8000000, 80000000)); }
+        catch (Exception ex) when (ex is COMException or ArgumentException) { } // 不支持动态码率的 MFT 保持建流码率，不重建编码器。
     }
     private static byte[] AnnexB(ReadOnlySpan<byte> data)
     {

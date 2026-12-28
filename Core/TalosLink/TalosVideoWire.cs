@@ -80,8 +80,8 @@ internal sealed record TalosAck(int Generation, long Sequence, byte Stage)
         if (data.Length != 13) throw new InvalidDataException("TalosLink ACK 长度非法");
         var gen = BinaryPrimitives.ReadInt32LittleEndian(data);
         var seq = BinaryPrimitives.ReadInt64LittleEndian(data.AsSpan(4)); var stage = data[12];
-        if (gen < 1 || seq < 1 || stage is not (1 or 2 or 4)) throw new InvalidDataException("TalosLink ACK 非法");
-        return new(gen, seq, stage); // 1 解码完成、2 bitmap 提交、4 解码失败（释放信用但必须重建流）。
+        if (gen < 1 || seq < 1 || stage is not (1 or 2 or 4 or 5)) throw new InvalidDataException("TalosLink ACK 非法");
+        return new(gen, seq, stage); // 1 解码完成、2 bitmap 提交、4 解码失败（重建流）、5 跳过单帧（只释放信用不回退）。
     }
 }
 

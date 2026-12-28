@@ -10,6 +10,12 @@ PlatformServices.TalosVideo = new WindowsTalosVideo();
 #else
 PlatformServices.TalosVideo = new LinuxTalosVideo();
 #endif
+if (args.Length > 0 && args[0] is "--serve" or "--connect" or "--motion-window")
+{
+    await LiveCrossCheck.Run(args);
+    return;
+}
+
 if (args is ["--video-check"])
 {
     using var encoder = PlatformServices.TalosVideo.TryCreateEncoder(128, 96, 120, 24000000, out var note);

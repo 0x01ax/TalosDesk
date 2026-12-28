@@ -225,27 +225,45 @@ public sealed class TalosClient : IRemoteSession
             }
             else
             {
+                // 已确认不可用的世代只回一次 stage 4，后续同代帧直接跳过并用 stage 5 释放窗口信用。
+                if (_failedGeneration == video.Generation)
+                {
+                    await _wire.Send(TalosPacket.Acknowledge, new TalosAck(video.Generation, video.Sequence, 5).Pack(), _stop.Token).ConfigureAwait(false);
+                    return;
+                }
                 byte[]? pixels = null;
                 try
                 {
-                    if (_failedGeneration != video.Generation)
+                    if (fresh)
                     {
-                        if (fresh)
-                        {
-                            _decoder = PlatformServices.TalosVideo?.TryCreateDecoder(video.Width, video.Height, out _);
-                            AppLog.Write($"TalosLink 创建 H.264 解码器 {video.Width}×{video.Height}：{(_decoder is not null ? "就绪" : "不可用")}（代次 {video.Generation}）");
-                        }
-                        pixels = _decoder?.Decode(video.Payload, video.CapturedMicroseconds);
+                        _decoder = PlatformServices.TalosVideo?.TryCreateDecoder(video.Width, video.Height, out _);
+                        AppLog.Write($"TalosLink 创建 H.264 解码器 {video.Width}×{video.Height}：{(_decoder is not null ? "就绪" : "不可用")}（代次 {video.Generation}）");
                     }
-                    if (pixels is null || pixels.Length != video.Width * video.Height * 4) throw new InvalidOperationException("H.264 未输出完整画面");
+                    if (_decoder is null) throw new InvalidOperationException("H.264 解码器不可用");
+                    pixels = _decoder.Decode(video.Payload, video.CapturedMicroseconds);
                 }
-                catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+                catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or System.Runtime.InteropServices.COMException)
                 {
                     _failedGeneration = video.Generation; CodecFallbackReason = ex.Message;
                     AppLog.Write($"TalosLink H.264 解码失败回退无损：{ex.GetType().Name} {ex.Message}");
                     await _wire.Send(TalosPacket.Acknowledge, new TalosAck(video.Generation, video.Sequence, 4).Pack(), _stop.Token).ConfigureAwait(false);
                     if (Environment.TickCount64 - _lastKeyFrameRequest >= 1000)
                     { _lastKeyFrameRequest = Environment.TickCount64; Queue(TalosPacket.KeyFrameRequest, []); }
+                    return;
+                }
+                if (pixels is null)
+                {
+                    // 200ms 未出帧/输入未就绪属瞬态：不判整代失败，仅释放信用并节流请求关键帧，下一帧继续解码。
+                    await _wire.Send(TalosPacket.Acknowledge, new TalosAck(video.Generation, video.Sequence, 5).Pack(), _stop.Token).ConfigureAwait(false);
+                    if (Environment.TickCount64 - _lastKeyFrameRequest >= 500)
+                    { _lastKeyFrameRequest = Environment.TickCount64; Queue(TalosPacket.KeyFrameRequest, []); }
+                    return;
+                }
+                if (pixels.Length != video.Width * video.Height * 4)
+                {
+                    _failedGeneration = video.Generation; CodecFallbackReason = "H.264 解码画幅长度不符";
+                    AppLog.Write($"TalosLink H.264 解码失败回退无损：{CodecFallbackReason}");
+                    await _wire.Send(TalosPacket.Acknowledge, new TalosAck(video.Generation, video.Sequence, 4).Pack(), _stop.Token).ConfigureAwait(false);
                     return;
                 }
                 frame = new RemoteFrame { Width = video.Width, Height = video.Height, ScreenWidth = video.Width, ScreenHeight = video.Height,
