@@ -213,7 +213,7 @@ public partial class MainWindow : Window
             ApplyTalosLinkSharing(sharing);
         };
         _talosLinkView = link;
-        var tab = new SessionTab(Loc.T("共享本机"), link);
+        var tab = new SessionTab(Loc.T("远程协助"), link);
         _talosLinkTab = tab;
         ShowLeftPane(LeftPane.Sessions);
         AddTab(tab);
@@ -222,8 +222,8 @@ public partial class MainWindow : Window
     /// <summary>共享状态反映到标题与状态栏版本号。</summary>
     private void ApplyTalosLinkSharing(bool sharing)
     {
-        StatusVersion.Text = "v" + AppInfo.Version + (sharing ? " · " + Loc.T("共享已开启") : "");
-        Title = sharing ? "Talos Desk · " + Loc.T("共享已开启") : "Talos Desk";
+        StatusVersion.Text = "v" + AppInfo.Version + (sharing ? " · " + Loc.T("协助已开启") : "");
+        Title = sharing ? "Talos Desk · " + Loc.T("协助已开启") : "Talos Desk";
     }
 
     private IBrush BrushOf(string key)

@@ -305,8 +305,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         {
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Padding = new Thickness(18, 12, 18, 12),
-            CornerRadius = new CornerRadius(2),
+            Padding = new Thickness(22, 16, 22, 16),
+            CornerRadius = new CornerRadius(12),
             Background = ThemeLookup.Brush("BgElevBrush"),
             BorderBrush = ThemeLookup.Brush("LineBrush"),
             BorderThickness = new Thickness(1),
@@ -666,11 +666,12 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         var button = new Button
         {
-            Classes = { "outline" },
+            Classes = { "primary" },
             Content = Loc.T("重新连接"),
-            Margin = new Thickness(0, 12, 0, 0),
+            Margin = new Thickness(0, 14, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Center,
-            Padding = new Thickness(14, 5, 14, 5),
+            Height = 30,
+            Padding = new Thickness(16, 0, 16, 0),
             Cursor = new Cursor(StandardCursorType.Hand),
         };
         button.Click += (_, _) => Reconnect();

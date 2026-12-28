@@ -661,7 +661,7 @@ public partial class ManualConnectDialog : Window
         var verify = TalosLinkView.ReadVerify(TalosVerifyBox.Text);
         if (verify.Length == 0)
         {
-            Fail(Loc.T(string.IsNullOrWhiteSpace(TalosVerifyBox.Text) ? "请输入验证码" : "验证码需要是 6 位数字"));
+            Fail(Loc.T(string.IsNullOrWhiteSpace(TalosVerifyBox.Text) ? "请输入验证码" : "验证码需要是 6 位字母或数字"));
             TalosVerifyBox.Focus();
             return;
         }

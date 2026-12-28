@@ -279,11 +279,11 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.False(page.Sharing);
         Assert.True(page.HomeVisible);
         Assert.False(page.ShareDetailsVisible);
-        Assert.Equal("—", page.ShareCodeDisplay);
-        Assert.Equal("—", page.VerifyCodeDisplay);
+        Assert.Equal("…", page.ShareCodeDisplay);
+        Assert.Matches("^[A-Z0-9]{6}$", page.VerifyCodeDisplay);
         Assert.False(page.VerifyLongTerm);
         Assert.False(page.CopyShareEnabled);
-        Assert.Equal("开启共享", page.ShareButtonText);
+        Assert.Equal("开始协助", page.ShareButtonText);
         var controls = page.GetLogicalDescendants().OfType<Control>().ToArray();
         var exitIp = Assert.Single(controls.OfType<ComboBox>());
         Assert.Equal(0, exitIp.SelectedIndex);
@@ -299,9 +299,21 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.All(checks, c => Assert.False(c.IsChecked == true));
         var allowPublic = Assert.Single(checks, c => c.IsVisible);
         Assert.Equal("允许外网连接", allowPublic.Content);
-        Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "开启共享"));
+        var publicBox = Assert.Single(controls.OfType<TextBox>(), t => t.PlaceholderText == "例如 home.example.com:36971");
+        Assert.True(page.ExitIpEnabled);
+        Assert.True(page.AllowPublicEnabled);
+        Assert.False(publicBox.IsEnabled);
+        Assert.False(page.PublicAddressEnabled);
+        allowPublic.IsChecked = true;
+        Assert.True(publicBox.IsEnabled);
+        Assert.True(page.PublicAddressEnabled);
+        allowPublic.IsChecked = false;
+        Assert.False(publicBox.IsEnabled);
+        Assert.False(page.PublicAddressEnabled);
+        Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "开始协助"));
+        Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "换一个") && !b.IsVisible);
         Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "复制") && !b.IsEnabled);
-        Assert.DoesNotContain(controls.OfType<Button>(), b => Equals(b.Content, "连接") || Equals(b.Content, "控制远程") || Equals(b.Content, "共享本机"));
+        Assert.DoesNotContain(controls.OfType<Button>(), b => Equals(b.Content, "连接") || Equals(b.Content, "控制远程") || Equals(b.Content, "开启共享"));
         Assert.DoesNotContain(controls.OfType<ComboBox>(), c => c.ItemsSource is string[] choices && choices.Contains("高清"));
         Assert.DoesNotContain(controls.OfType<TextBlock>(), t => Equals(t.Text, "设备指纹") || Equals(t.Text, "请与共享方核对 SHA-256 指纹"));
         Assert.Equal(1, controls.OfType<Border>().Count(b => b.Classes.Contains("card")));
@@ -425,28 +437,38 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
-    public void VerifyCodeGeneratesSixDigitsAndNormalizes()
+    public void VerifyCodeGeneratesSixMixedCharsAndNormalizes()
     {
         var codes = Enumerable.Range(0, 16).Select(_ => TalosVerifyCode.Generate()).ToArray();
-        Assert.All(codes, c => Assert.Matches("^[0-9]{6}$", c));
+        Assert.All(codes, c =>
+        {
+            Assert.Matches("^[A-Z0-9]{6}$", c);
+            Assert.True(c.Any(char.IsAsciiLetter) && c.Any(char.IsAsciiDigit));
+        });
         Assert.True(codes.Distinct().Count() > 1);
         Assert.Equal("123456", TalosVerifyCode.Normalize(" 12-34 56 "));
-        Assert.Equal("", TalosVerifyCode.Normalize("12a456"));
+        Assert.Equal("12A456", TalosVerifyCode.Normalize("12a456"));
         Assert.True(TalosVerifyCode.IsValid("654321"));
+        Assert.True(TalosVerifyCode.IsValid("ab12cd"));
         Assert.False(TalosVerifyCode.IsValid("12345"));
         Assert.False(TalosVerifyCode.IsValid("1234567"));
         Assert.False(TalosVerifyCode.IsValid(""));
+        Assert.False(TalosVerifyCode.IsValid("ABC12!"));
     }
 
     [Theory]
     [InlineData("123456", "123456")]
     [InlineData(" 12-34 56 ", "123456")]
+    [InlineData("ab12cd", "AB12CD")]
+    [InlineData("ab-12 cd", "AB12CD")]
+    [InlineData("abcdef", "ABCDEF")]
     [InlineData("验证码: 123456", "123456")]
+    [InlineData("验证码: 12ab-CD", "12ABCD")]
     [InlineData("Verification code: 654-321", "654321")]
     [InlineData("", "")]
     [InlineData("12345", "")]
     [InlineData("1234567", "")]
-    [InlineData("abcdef", "")]
+    [InlineData("abc-12!", "")]
     [InlineData("验证码: 12345", "")]
     public void ReadsVerifyCodeFromInput(string input, string expected) => Assert.Equal(expected, TalosLinkView.ReadVerify(input));
 

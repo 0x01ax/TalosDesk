@@ -482,7 +482,7 @@ public partial class DeviceDialog : Window
         var verify = TalosLinkView.ReadVerify(TalosVerifyBox.Text);
         if (verify.Length == 0)
         {
-            await WarnAsync(Loc.T(string.IsNullOrWhiteSpace(TalosVerifyBox.Text) ? "请输入验证码" : "验证码需要是 6 位数字"));
+            await WarnAsync(Loc.T(string.IsNullOrWhiteSpace(TalosVerifyBox.Text) ? "请输入验证码" : "验证码需要是 6 位字母或数字"));
             TalosVerifyBox.Focus();
             return false;
         }

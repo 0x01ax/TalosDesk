@@ -50,7 +50,7 @@ public sealed class TalosServer : IAsyncDisposable
     public void SetVerifyCode(string code)
     {
         var normalized = TalosVerifyCode.Normalize(code);
-        if (!TalosVerifyCode.IsValid(normalized)) throw new ArgumentException("验证码需要是 6 位数字", nameof(code));
+        if (!TalosVerifyCode.IsValid(normalized)) throw new ArgumentException("验证码需要是 6 位字母或数字", nameof(code));
         Volatile.Write(ref _verifyCode, normalized);
     }
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -170,7 +170,7 @@ public sealed class TalosServer : IAsyncDisposable
                 if (!CryptographicOperations.FixedTimeEquals(expected, auth.Data.AsSpan(1)))
                     throw new AuthenticationException("验证码错误");
                 if (!await Approve(ip.ToString(), fingerprint, mode, token).ConfigureAwait(false))
-                    throw new AuthenticationException("共享方未同意连接");
+                    throw new AuthenticationException("协助方未同意连接");
                 lock (_state) { _wire = wire; _sessionStop = sessionStop; _refresh = 1; }
                 await NotifyPermission(wire, token).ConfigureAwait(false);
                 TalosCapabilities? peerCapabilities = null;
@@ -265,7 +265,7 @@ public sealed class TalosServer : IAsyncDisposable
                 try { await Task.WhenAll(frames, heartbeat).ConfigureAwait(false); } catch (OperationCanceledException) { }
                 Volatile.Write(ref _busy, 0);
                 ModeChanged?.Invoke(TalosMode.View);
-                Status?.Invoke(_stop.IsCancellationRequested ? "共享已停止" : "共享已开启");
+                Status?.Invoke(_stop.IsCancellationRequested ? "协助已停止" : "协助已开启");
             }
         }
     }
@@ -333,7 +333,7 @@ public sealed class TalosServer : IAsyncDisposable
                 }
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or System.ComponentModel.Win32Exception)
-            { if (!stop.IsCancellationRequested) Status?.Invoke("桌面共享中断：" + ex.Message); stop.Cancel(); }
+            { if (!stop.IsCancellationRequested) Status?.Invoke("桌面协助中断：" + ex.Message); stop.Cancel(); }
             finally { latest.Writer.TryComplete(); }
         });
         var statisticsAt = Stopwatch.GetTimestamp(); var processingMax = 0d; var congested = false;
@@ -391,7 +391,7 @@ public sealed class TalosServer : IAsyncDisposable
             }
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or System.ComponentModel.Win32Exception)
-        { if (!stop.IsCancellationRequested) Status?.Invoke("桌面共享中断：" + ex.Message); stop.Cancel(); }
+        { if (!stop.IsCancellationRequested) Status?.Invoke("桌面协助中断：" + ex.Message); stop.Cancel(); }
         finally
         {
             stop.Cancel(); await producer.ConfigureAwait(false);

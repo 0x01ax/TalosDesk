@@ -227,6 +227,50 @@
     <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
   </Style>
 
+  <!-- 警示操作按钮:红底白字,用于进行中的停止/断开类主操作。 -->
+  <Style Selector="Button.danger">
+    <Setter Property="FontFamily" Value="{DynamicResource UiFont}" />
+    <Setter Property="FontSize" Value="10.5" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource OnAccentBrush}" />
+    <Setter Property="Background" Value="{DynamicResource DangerBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Padding" Value="12,0" />
+    <Setter Property="Height" Value="26" />
+    <Setter Property="MinWidth" Value="58" />
+    <Setter Property="Cursor" Value="Hand" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Name="Bd" Background="{TemplateBinding Background}"
+                BorderBrush="{TemplateBinding BorderBrush}"
+                BorderThickness="{TemplateBinding BorderThickness}"
+                CornerRadius="6" Padding="{TemplateBinding Padding}">
+          <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                            VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                            Content="{TemplateBinding Content}"
+                            ContentTemplate="{TemplateBinding ContentTemplate}"
+                            Foreground="{TemplateBinding Foreground}" />
+        </Border>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+  <Style Selector="Button.danger:pointerover /template/ Border#Bd">
+    <Setter Property="Opacity" Value="0.88" />
+  </Style>
+  <Style Selector="Button.danger:pressed /template/ Border#Bd">
+    <Setter Property="Opacity" Value="0.78" />
+  </Style>
+  <Style Selector="Button.danger:disabled">
+    <Setter Property="Foreground" Value="{DynamicResource TextFaintBrush}" />
+  </Style>
+  <Style Selector="Button.danger:disabled /template/ Border#Bd">
+    <Setter Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+  </Style>
+
   <!-- 实心强调色主操作(与 Primary 同形,按下描边为前景色)。 -->
   <Style Selector="Button.accent">
     <Setter Property="FontFamily" Value="{DynamicResource UiFont}" />
@@ -928,6 +972,17 @@
     <Setter Property="Padding" Value="14,12" />
   </Style>
 
+  <!-- 凭据凹槽:深色底 + 等宽大字的壳(TalosLink 协助码/验证码)。 -->
+  <Style Selector="Border.codeWell">
+    <Setter Property="Background" Value="{DynamicResource BgInsetBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Padding" Value="12,9" />
+    <Setter Property="MinHeight" Value="46" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+
   <Style Selector="Border.toast">
     <Setter Property="Background" Value="{DynamicResource BgElevBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
@@ -1099,6 +1154,32 @@
     <Setter Property="BorderBrush" Value="Transparent" />
   </Style>
 
+  <!-- 凭据值:等宽大号,嵌在 codeWell 里;是否只读由代码按验证码模式切换。 -->
+  <Style Selector="TextBox.codeValue">
+    <Setter Property="FontFamily" Value="{DynamicResource MonoFont}" />
+    <Setter Property="FontSize" Value="20" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+    <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="Margin" Value="0" />
+    <Setter Property="MinHeight" Value="0" />
+    <Setter Property="TextWrapping" Value="NoWrap" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="SelectionBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+  <Style Selector="TextBox.codeValue:pointerover /template/ Border#PART_BorderElement">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+  </Style>
+  <Style Selector="TextBox.codeValue:focus /template/ Border#PART_BorderElement">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+  </Style>
+
   <!-- ChipText 的可选中版。 -->
   <Style Selector="TextBox.chipBox">
     <Setter Property="FontFamily" Value="{DynamicResource UiFont}" />
@@ -1151,6 +1232,9 @@
   <Style Selector="TextBox.field:focus /template/ Border#PART_BorderElement">
     <Setter Property="Background" Value="{DynamicResource ButtonFaceBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+  <Style Selector="TextBox.field:disabled">
+    <Setter Property="Opacity" Value="0.45" />
   </Style>
 
   <!-- 密钥掩码输入:外壳与 FieldBox 同壳,字符不显。 -->
@@ -1265,6 +1349,9 @@
   <Style Selector="CheckBox.checkItem:pointerover /template/ Border#Box">
     <Setter Property="BorderBrush" Value="{DynamicResource TextFaintBrush}" />
   </Style>
+  <Style Selector="CheckBox.checkItem:disabled">
+    <Setter Property="Opacity" Value="0.45" />
+  </Style>
 
   <!-- ================= 下拉框 ================= -->
 
@@ -1279,6 +1366,9 @@
     <Setter Property="Padding" Value="5,2" />
     <Setter Property="MinHeight" Value="0" />
     <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="ComboBox.fieldCombo:disabled">
+    <Setter Property="Opacity" Value="0.45" />
   </Style>
 
   <Style Selector="ComboBoxItem">

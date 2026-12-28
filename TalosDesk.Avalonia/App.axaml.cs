@@ -70,6 +70,9 @@ public partial class App : Application
             desktop.Exit += (_, _) => AppLog.Shutdown();
         }
 
+        // 后台预热本机身份:进协助页时协助码立即可显,不用等身份读取完成。
+        Task.Run(TalosLink.TalosIdentity.WarmUp);
+
         base.OnFrameworkInitializationCompleted();
     }
 }

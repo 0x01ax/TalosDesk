@@ -75,7 +75,7 @@ public sealed class TalosClient : IRemoteSession
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck
             }, connectTimeout.Token).ConfigureAwait(false);
             wire.Version = TalosWire.NegotiatedVersion(tls.NegotiatedApplicationProtocol);
-            if (tls.RemoteCertificate is null) throw new AuthenticationException("共享方没有设备身份");
+            if (tls.RemoteCertificate is null) throw new AuthenticationException("协助方没有设备身份");
             var fingerprint = TalosIdentity.FingerprintOf(tls.RemoteCertificate);
             using var approvalTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             approvalTimeout.CancelAfter(TimeSpan.FromSeconds(25));
@@ -86,7 +86,7 @@ public sealed class TalosClient : IRemoteSession
             var proof = TalosWire.Proof(verifyCode, challenge.Data, mode, identity.Fingerprint, fingerprint, wire.Version);
             await wire.Send(TalosPacket.Authenticate, [(byte)mode, ..proof], token).ConfigureAwait(false);
             var permission = await wire.Read(token).ConfigureAwait(false);
-            if (permission.Type != TalosPacket.Permission) throw new AuthenticationException("共享方未授权");
+            if (permission.Type != TalosPacket.Permission) throw new AuthenticationException("协助方未授权");
             TalosCapabilities? capabilities = null;
             var fallback = "";
             if (wire.Version == 2)
@@ -153,7 +153,7 @@ public sealed class TalosClient : IRemoteSession
                         break;
                     case TalosPacket.Ping: if (packet.Data.Length != 0) throw new InvalidDataException(); break;
                     case TalosPacket.Close: return;
-                    default: throw new InvalidDataException("共享方消息不允许");
+                    default: throw new InvalidDataException("协助方消息不允许");
                 }
             }
         }

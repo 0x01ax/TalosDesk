@@ -26,7 +26,7 @@ public partial class MainWindow
 
         AddToolButton("IconLink", Loc.T("连接"), ConnectManual, dropdown: true);
         AddToolButton("IconPlus", Loc.T("新建主机"), NewHost);
-        AddToolButton("IconTalosLink", Loc.T("共享本机"), OpenTalosLinkSession);
+        AddToolButton("IconTalosLink", Loc.T("远程协助"), OpenTalosLinkSession);
 
         AddToolSeparator();
 

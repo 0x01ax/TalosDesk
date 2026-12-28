@@ -8,6 +8,7 @@ namespace TalosDesk.TalosLink;
 public sealed class TalosIdentity : IDisposable
 {
     private static readonly object StoreGate = new();
+    private static string? _cachedAssistCode;
     // Windows SChannel 不支持临时私钥句柄；用户密钥容器随证书 Dispose 清理，不使用 PersistKeySet。
     private static X509KeyStorageFlags KeyFlags => X509KeyStorageFlags.Exportable |
         (OperatingSystem.IsWindows() ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.EphemeralKeySet);
@@ -30,6 +31,15 @@ public sealed class TalosIdentity : IDisposable
         try { return new(X509CertificateLoader.LoadPkcs12(pfx, null, KeyFlags)); }
         finally { CryptographicOperations.ZeroMemory(pfx); }
     }
+    /// <summary>最近一次加载到的本机协助码;应用启动预热后,进入协助页可直接显示,不必等身份读取。</summary>
+    public static string? CachedAssistCode => Volatile.Read(ref _cachedAssistCode);
+    /// <summary>后台预热本机身份:成功即缓存协助码,失败只记日志,不影响后续正常加载。</summary>
+    public static void WarmUp()
+    {
+        try { using var identity = Load(); }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or CryptographicException or UnauthorizedAccessException or FormatException)
+        { AppLog.Write("TalosLink 预热本机身份失败: " + ex.Message); }
+    }
     public static TalosIdentity Load()
     {
         var secrets = PlatformServices.Secrets ?? throw new InvalidOperationException("设备凭据保护器未注册");
@@ -41,7 +51,12 @@ public sealed class TalosIdentity : IDisposable
             if (File.Exists(path))
             {
                 var bytes = Convert.FromBase64String(secrets.Unprotect(File.ReadAllText(path)));
-                try { return new(X509CertificateLoader.LoadPkcs12(bytes, null, KeyFlags)); }
+                try
+                {
+                    var stored = new TalosIdentity(X509CertificateLoader.LoadPkcs12(bytes, null, KeyFlags));
+                    Volatile.Write(ref _cachedAssistCode, stored.AssistCode);
+                    return stored;
+                }
                 finally { CryptographicOperations.ZeroMemory(bytes); }
             }
             var identity = Create();
@@ -51,6 +66,7 @@ public sealed class TalosIdentity : IDisposable
                 var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllText(temp, secrets.Protect(Convert.ToBase64String(pfx)));
                 File.Move(temp, path);
+                Volatile.Write(ref _cachedAssistCode, identity.AssistCode);
                 return identity;
             }
             catch { identity.Dispose(); throw; }
