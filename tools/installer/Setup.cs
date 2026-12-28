@@ -2,8 +2,10 @@
 //
 // 用系统自带的 .NET Framework 4.x 编译(工程里没有 MSVC,也没有 Inno Setup),
 // 所以目标机只要装了 Windows 就能直接跑,不需要预装 .NET 10。
-// 载荷是一个 zip,构建脚本会把它拼在 exe 末尾,最后 8 字节记长度:
-//     [安装器 exe][载荷 zip][8 字节 little-endian 长度]
+// 载荷是一个 zip,构建脚本会把它拼在 exe 末尾,尾部是标记加 8 字节长度:
+//     [安装器 exe][TALOSDESKPAYLOAD 标记][载荷 zip][8 字节 little-endian 长度]
+// 签名后的 exe 末尾还会追加 Authenticode 证书表(前面可能有 0~7 字节对齐填充),
+// 所以读取载荷要按 PE 安全目录避开证书表,不能直接看文件末尾。
 // 安装动作:解到 %LOCALAPPDATA%\Programs\TalosDesk,建快捷方式和卸载项,然后启动。
 using System;
 using System.Diagnostics;
@@ -162,22 +164,64 @@ internal static class Setup
         form.Refresh();
     }
 
-    /// <summary>取出拼在 exe 尾部的 zip。末尾 8 字节是长度,前面紧跟标记,标记前面再是数据。</summary>
+    /// <summary>
+    /// 取出拼在 exe 尾部的 zip。数据末尾是 8 字节长度,往前是标记,再往前是 zip 数据。
+    /// 未签名时数据末尾就是文件末尾;签名后末尾跟着证书表与 0~7 字节对齐填充,
+    /// 要从证书表起点逐个回退尝试。
+    /// </summary>
     private static byte[] ReadPayload()
     {
         var bytes = File.ReadAllBytes(Assembly.GetExecutingAssembly().Location);
-        var length = BitConverter.ToInt64(bytes, bytes.Length - 8);
-        var start = bytes.Length - 8 - length;
+        var dataEnd = bytes.Length;
+        var certOffset = CertTableOffset(bytes);
+        if (certOffset > 0 && certOffset <= bytes.Length) dataEnd = certOffset;
+
         var markLength = System.Text.Encoding.ASCII.GetByteCount(PayloadMark);
-        var markStart = (int)(start - markLength);
+        for (var pad = 0; pad <= 7; pad++)
+        {
+            var end = dataEnd - pad;
+            if (end < 8 + markLength) break;
+            var length = BitConverter.ToInt64(bytes, end - 8);
+            if (length <= 0 || length > end - 8 - markLength) continue;
+            var start = end - 8 - (int)length;
+            var markStart = start - markLength;
+            if (markStart < 0) continue;
+            if (System.Text.Encoding.ASCII.GetString(bytes, markStart, markLength) != PayloadMark) continue;
 
-        if (markStart < 0 ||
-            System.Text.Encoding.ASCII.GetString(bytes, markStart, markLength) != PayloadMark)
-            throw new InvalidDataException("安装包不完整,请重新下载。");
+            var zip = new byte[length];
+            Buffer.BlockCopy(bytes, start, zip, 0, (int)length);
+            return zip;
+        }
 
-        var zip = new byte[length];
-        Buffer.BlockCopy(bytes, (int)start, zip, 0, (int)length);
-        return zip;
+        throw new InvalidDataException("安装包不完整,请重新下载。");
+    }
+
+    /// <summary>读 PE 安全目录(证书表)的文件偏移;未签名或结构异常时返回 0。</summary>
+    private static int CertTableOffset(byte[] bytes)
+    {
+        try
+        {
+            if (bytes.Length < 0x40) return 0;
+            var pe = BitConverter.ToInt32(bytes, 0x3C);
+            if (pe <= 0 || pe + 24 + 96 > bytes.Length) return 0;
+            if (bytes[pe] != (byte)'P' || bytes[pe + 1] != (byte)'E' ||
+                bytes[pe + 2] != 0 || bytes[pe + 3] != 0) return 0;
+            var optional = pe + 24;
+            var magic = BitConverter.ToUInt16(bytes, optional);
+            // 数据目录:PE32 在可选头 +96,PE32+ 在 +112;安全目录是第 5 项(索引 4)。
+            var dataDirs = magic == 0x20B ? optional + 112 : magic == 0x10B ? optional + 96 : 0;
+            if (dataDirs == 0 || dataDirs + 5 * 8 > bytes.Length) return 0;
+            var count = BitConverter.ToUInt32(bytes, dataDirs - 4);
+            if (count <= 4) return 0;
+            var offset = BitConverter.ToUInt32(bytes, dataDirs + 4 * 8);
+            var size = BitConverter.ToUInt32(bytes, dataDirs + 4 * 8 + 4);
+            if (offset == 0 || size < 8 || (long)offset + size > bytes.Length) return 0;
+            return offset > int.MaxValue ? 0 : (int)offset;
+        }
+        catch (Exception)
+        {
+            return 0;
+        }
     }
 
     private static void StopRunning()

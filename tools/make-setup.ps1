@@ -51,6 +51,7 @@ $appIcon = Join-Path $desk 'Assets\TalosDesk.ico'
 if ($LASTEXITCODE -ne 0) { throw "csc 编译失败,退出码 $LASTEXITCODE" }
 
 Write-Host "== 打载荷" -ForegroundColor Cyan
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $uninstall = Join-Path $PSScriptRoot 'installer\uninstall.cmd'
 if ($ZipPath -and (Test-Path $ZipPath)) {
