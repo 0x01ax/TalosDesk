@@ -142,14 +142,17 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
                 if (peer is null)
                 {
                     if (connecting.IsCancellationRequested) throw new OperationCanceledException(connecting.Token);
+                    AppLog.Write("TalosLink 局域网发现未找到协助码对应的设备");
                     throw new InvalidOperationException("未找到该协助码对应的设备");
                 }
                 endpoint = new IPEndPoint(peer.Address, peer.Port);
             }
             var key = TalosLinkView.FormatEndpoint(endpoint.Address, endpoint.Port);
+            AppLog.Write($"TalosLink 开始连接 {key}（{(address.Length > 0 ? "指定地址" : "局域网发现")}，{(_mode == TalosMode.View ? "仅观看" : "远程操作")}）");
             var identity = await _identity.Value;
             var client = await TalosClient.Connect(endpoint.Address, endpoint.Port, _verify, _mode, identity,
                 (_, _) => Task.FromResult(true), connecting.Token);
+            AppLog.Write($"TalosLink 已建立连接 {key}（协议 v{client.ProtocolVersion}）");
             if (_disposed || connecting.IsCancellationRequested || !ReferenceEquals(_connecting, connecting))
             {
                 client.Dispose();
@@ -173,9 +176,10 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         }
         catch (Exception ex) when (ex is IOException or SocketException or ArgumentException or OperationCanceledException or InvalidOperationException or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException)
         {
+            AppLog.Write($"TalosLink 连接失败：{ex.GetType().Name} {ex.Message}");
             if (!_disposed)
             {
-                SetStatus(Loc.T(ex.Message), error: true);
+                SetStatus(DescribeConnectError(ex), error: true);
                 _retry.IsVisible = true;
                 _exit.Content = Loc.T("关闭");
             }
@@ -188,6 +192,24 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         }
     }
 
+    /// <summary>把底层网络/认证异常映射成可读中文提示;原始异常文本只进日志。</summary>
+    private static string DescribeConnectError(Exception ex) => ex switch
+    {
+        SocketException { SocketErrorCode: SocketError.ConnectionRefused } => Loc.T("对方未开启协助或端口未开放"),
+        SocketException { SocketErrorCode: SocketError.HostNotFound or SocketError.NoData } => Loc.T("找不到对方地址，请检查地址是否正确"),
+        SocketException { SocketErrorCode: SocketError.HostUnreachable or SocketError.NetworkUnreachable or SocketError.NetworkDown or SocketError.TimedOut } => Loc.T("网络不可达或超时，请检查双方网络"),
+        SocketException => Loc.T("网络连接失败，请检查地址与网络"),
+        OperationCanceledException => Loc.T("连接超时，请检查双方网络或地址"),
+        System.Security.Authentication.AuthenticationException { Message: "协助方未授权" or "协助方没有设备身份" } auth => Loc.T(auth.Message),
+        System.Security.Authentication.AuthenticationException => Loc.T("加密握手失败，对方可能不是 TalosDesk 或版本不兼容"),
+        IOException => Loc.T("连接被对方拒绝或中断，请核对验证码并确认对方已同意"),
+        InvalidOperationException or ArgumentException when HasCjk(ex.Message) => Loc.T(ex.Message),
+        System.Security.Cryptography.CryptographicException => Loc.T("本机设备身份读取失败，请重试"),
+        _ => Loc.T("连接失败，请稍后重试"),
+    };
+
+    private static bool HasCjk(string? text) => !string.IsNullOrEmpty(text) && text.Any(c => c is >= '\u4e00' and <= '\u9fff');
+
     private IRemoteSession OpenSession(SessionSlot slot, CancellationToken token)
     {
         if (slot.Take() is { } connected) return connected;
@@ -199,8 +221,18 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         }
         var identity = _identity.Value.GetAwaiter().GetResult();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
-        var client = TalosClient.Connect(endpoint.Address, endpoint.Port, verifyCode, mode, identity,
-            (_, _) => Task.FromResult(true), linked.Token).GetAwaiter().GetResult();
+        TalosClient client;
+        try
+        {
+            client = TalosClient.Connect(endpoint.Address, endpoint.Port, verifyCode, mode, identity,
+                (_, _) => Task.FromResult(true), linked.Token).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (linked.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (ex is IOException or SocketException or InvalidOperationException or OperationCanceledException or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException)
+        {
+            AppLog.Write($"TalosLink 重连失败：{ex.GetType().Name} {ex.Message}");
+            throw new InvalidOperationException(DescribeConnectError(ex), ex);
+        }
         if (_disposed || !client.IsAlive) { client.Dispose(); throw new OperationCanceledException(); }
         Dispatcher.UIThread.Post(() => BindClient(client));
         return client;

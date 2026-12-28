@@ -6,6 +6,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
@@ -352,6 +353,57 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     });
 
     [Fact]
+    public void PageAlignsCardsOnSharedGrid() => AvaloniaUi.Run(() =>
+    {
+        var page = new TalosLinkView();
+        try
+        {
+            var controls = page.GetLogicalDescendants().OfType<Control>().ToArray();
+            var cards = controls.OfType<Border>().Where(b => b.Classes.Contains("card")).ToArray();
+            Assert.Equal(2, cards.Length);
+            Assert.All(cards, card =>
+            {
+                Assert.Equal(500, card.Width);
+                Assert.Equal(new Thickness(20, 16), card.Padding);
+                Assert.Equal(new Thickness(0), card.Margin);
+            });
+            // 标题行 24、凭据槽与主操作 40、分段页签 20、窄按钮 64:两卡共用同一套横平竖直网格。
+            Assert.Equal(4, controls.OfType<Grid>().Count(g => g.Height == 24));
+            var copy = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "复制"));
+            var refresh = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "换一个"));
+            var connect = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "连接"));
+            var input = Assert.Single(controls.OfType<TextBox>(), t => Equals(t.Name, "ConnectInput"));
+            Assert.Equal(40, copy.Height); Assert.Equal(40, refresh.Height); Assert.Equal(40, connect.Height); Assert.Equal(40, input.Height);
+            Assert.Equal(64, copy.Width); Assert.Equal(64, refresh.Width);
+            Assert.Equal(new Thickness(8, 0, 0, 0), copy.Margin);
+            Assert.Equal(new Thickness(8, 0, 0, 0), refresh.Margin);
+            Assert.Equal(new Thickness(8, 0, 0, 0), connect.Margin);
+            var codesRow = Assert.Single(controls.OfType<Grid>(), g => g.ColumnSpacing == 16 && g.ColumnDefinitions.Count == 2);
+            Assert.All(codesRow.ColumnDefinitions, c => Assert.Equal(GridUnitType.Star, c.Width.GridUnitType));
+            var wells = controls.OfType<Border>().Where(b => b.Classes.Contains("codeWell")).ToArray();
+            Assert.Equal(2, wells.Length);
+            Assert.All(wells, well => Assert.Equal(40, well.Height));
+            page.Measure(new Size(800, 800));
+            page.Arrange(new Rect(0, 0, 800, 800));
+            Assert.Equal(wells[0].Bounds.Width, wells[1].Bounds.Width);
+            var tabs = controls.OfType<Button>().Where(b => b.Classes.Contains("paneTab")).ToArray();
+            Assert.Equal(4, tabs.Length);
+            Assert.All(tabs, tab => Assert.Equal(20, tab.Height));
+            var dividers = controls.OfType<Border>().Where(b => b.Height == 1).ToArray();
+            Assert.Equal(2, dividers.Count(d => d.Margin == new Thickness(0, 8, 0, 12)));
+            Assert.Single(dividers, d => d.Margin == new Thickness(0, 12, 0, 12));
+            var statuses = controls.OfType<TextBlock>()
+                .Where(t => t.Classes.Contains("caption") && t.TextWrapping == Avalonia.Media.TextWrapping.Wrap).ToArray();
+            Assert.Equal(2, statuses.Length);
+            Assert.All(statuses, t => Assert.Equal(new Thickness(0, 10, 0, 0), t.Margin));
+        }
+        finally
+        {
+            page.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    });
+
+    [Fact]
     public void PartnerInputSplitsPastedShareInfoOnConnect() => AvaloniaUi.Run(() =>
     {
         var page = new TalosLinkView();
@@ -645,7 +697,80 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task DiscoveryAnswersOnlyMatchingCodeAndTracksAdvertise()
+    public async Task RejectedApprovalKeepsShortVerifyCodeForRetry()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
+        var allow = 0; var changes = 0;
+        await using var server = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(Volatile.Read(ref allow) != 0),
+            0, IPAddress.Loopback, verifyCode: "AB12CD", rotateVerifyOnUse: true);
+        server.VerifyCodeChanged += _ => Interlocked.Increment(ref changes);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var rejected = await Record.ExceptionAsync(async () =>
+        {
+            using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, "AB12CD", TalosMode.View,
+                identity, (_, _) => Task.FromResult(true), timeout.Token);
+        });
+        Assert.NotNull(rejected); Assert.True(rejected is IOException or AuthenticationException, rejected.ToString());
+        await Wait(() => !server.HasPeer);
+        Assert.Equal("AB12CD", server.VerifyCode); Assert.Equal(0, changes);
+        Volatile.Write(ref allow, 1);
+        using (var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, "AB12CD", TalosMode.View,
+            identity, (_, _) => Task.FromResult(true), timeout.Token))
+        {
+            await Wait(() => Volatile.Read(ref changes) >= 1);
+            Assert.NotEqual("AB12CD", server.VerifyCode);
+        }
+        await Wait(() => !server.HasPeer);
+    }
+
+    [Fact]
+    public async Task OutOfRangePointerIsIgnoredWithoutDroppingSession()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
+        await using var server = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(true), 0, IPAddress.Loopback);
+        using var peer = await Peer.Connect(server, identity, TalosMode.Control);
+        await peer.Read(TalosPacket.Frame);
+        await peer.Wire.Send(TalosPacket.Pointer, TalosWire.Pack(w => { w.Write(peer.Epoch); w.Write(9999); w.Write(9999); w.Write(1); }), peer.Token);
+        await peer.Wire.Send(TalosPacket.Pointer, TalosWire.Pack(w => { w.Write(peer.Epoch); w.Write(-5); w.Write(3); w.Write(0); }), peer.Token);
+        await peer.Wire.Send(TalosPacket.ModeRequest, [(byte)TalosMode.View], peer.Token);
+        await peer.Permission(); // 权限响应作为输入处理屏障:若越界指针会断会话,这里读不到权限包。
+        Assert.Equal(TalosMode.View, peer.Mode);
+        Assert.True(server.HasPeer); Assert.True(server.Connected);
+    }
+    
+    [Fact]
+    public async Task PeerDisconnectProducesNonEmptyCloseReasonAndClosedEvent()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
+        await using var server = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(true), 0, IPAddress.Loopback);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.View,
+            identity, (_, _) => Task.FromResult(true), timeout.Token);
+        var closed = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Closed += code => closed.TrySetResult(code);
+        client.RequestFullUpdate();
+        server.Disconnect();
+        var codeResult = await closed.Task.WaitAsync(timeout.Token);
+        Assert.NotEqual(0, codeResult);
+        Assert.False(string.IsNullOrWhiteSpace(client.CloseReason));
+        Assert.NotEqual(client.CloseReason, Loc.Translate(client.CloseReason, true));
+    }
+    
+    [Theory]
+    [InlineData("开启协助失败，请重试")]
+    [InlineData("切换协助状态失败，请重试")]
+    [InlineData("身份验证失败")]
+    [InlineData("连接数据异常，会话已结束")]
+    [InlineData("桌面协助中断，请检查捕获与编码器")]
+    [InlineData("画面发送超时，连接已中断")]
+    [InlineData("网络连接中断，请检查网络后重试")]
+    [InlineData("连接数据异常，会话已中断")]
+    [InlineData("对方结束了协助会话")]
+    public void DisconnectStatusKeysHaveEnglishTranslations(string key)
+        => Assert.NotEqual(key, Loc.Translate(key, true));
+    
+    [Fact]
+    public async Task DiscoveryAnswersOnlyMatchingCodeAndTracksAdvertise()     
     {
         await using var discovery = new TalosDiscovery(36971, "test-host", "ABCD-2345-EFGH", IPAddress.Parse("192.168.1.20"), 0);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));

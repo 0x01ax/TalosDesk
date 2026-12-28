@@ -26,6 +26,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# 大文件上传: 关闭 Expect: 100-continue, 放开并发连接上限(默认 2 路会把并发上传串行化)。
+[Net.ServicePointManager]::Expect100Continue = $false
+[Net.ServicePointManager]::DefaultConnectionLimit = [Math]::Max(16, $Parallel + 4)
 if ($Version -notmatch '^\d{1,2}\.\d{1,2}\.\d{1,2}$') { throw "版本号格式不对: '$Version'" }
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -94,7 +97,8 @@ function Invoke-Gh([string]$Method, [string]$Url, $BodyObj) {
     # 响应落盘再按 UTF-8 读: PowerShell 5.1 管道捕获 curl 输出会按控制台代码页解码,
     # 带中文的 JSON(如 commit message)会被弄坏导致 ConvertFrom-Json 失败。
     $respFile = Join-Path $work '_resp.json'
-    $cargs = @('-sS', '--max-time', '300', '-X', $Method, $Url,
+    $cargs = @('-sS', '--max-time', '300', '--connect-timeout', '30', '-X', $Method, $Url,
+        '-H', 'Expect:',
         '-H', "Authorization: Bearer $token",
         '-H', 'Accept: application/vnd.github+json',
         '-H', 'User-Agent: talosdesk-release-script',
@@ -111,7 +115,8 @@ function Invoke-Gh([string]$Method, [string]$Url, $BodyObj) {
 # 并发 curl 的公共脚本块:在 runspace 池里执行,主线程只负责收集结果。
 $curlScript = {
     param($token, $url, $bodyFile, $contentType)
-    $cargs = @('-sS', '--max-time', '1800', '-X', 'POST', $url,
+    $cargs = @('-sS', '--max-time', '1800', '--connect-timeout', '30', '-X', 'POST', $url,
+        '-H', 'Expect:',
         '-H', "Authorization: Bearer $token",
         '-H', 'Accept: application/vnd.github+json',
         '-H', 'User-Agent: talosdesk-release-script',
@@ -121,6 +126,165 @@ $curlScript = {
     $resp = & curl.exe @cargs 2>&1 | Out-String
     return @{ Code = $LASTEXITCODE; Body = $resp }
 }
+
+# 大文件上传器: 内嵌 C# (PS 5.1 的 Add-Type 是 C# 5, 不可用插值/模式匹配等新语法)。
+# curl 的进度表在重定向/非 tty 下不输出, 所以上传改成 HttpClient 直传流, 自带每 2 秒百分比/速率心跳;
+# 各资产并行上传, 互不阻塞。
+$uploaderSource = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+public sealed class TalosUploadJob
+{
+    public string Name;
+    public string Path;
+    public string Url;
+    public long Total;
+    public long Sent;
+    public long StartMs;
+    public volatile bool Done;
+    public string ResponseBody = "";
+    public string Error = "";
+}
+
+public sealed class TalosUploadContent : HttpContent
+{
+    private readonly TalosUploadJob _job;
+    public TalosUploadContent(TalosUploadJob job) { _job = job; }
+    protected override bool TryComputeLength(out long length) { length = _job.Total; return true; }
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext context)
+    {
+        return Task.Factory.StartNew(delegate
+        {
+            var buffer = new byte[65536];
+            using (var file = new FileStream(_job.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan))
+            {
+                int read;
+                while ((read = file.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    stream.Write(buffer, 0, read);
+                    Interlocked.Add(ref _job.Sent, read);
+                }
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+}
+
+public static class TalosGhUploader
+{
+    public static string UploadAll(string token, string[] names, string[] urls, string[] paths, int parallel)
+    {
+        var jobs = new List<TalosUploadJob>();
+        for (int i = 0; i < names.Length; i++)
+            jobs.Add(new TalosUploadJob { Name = names[i], Url = urls[i], Path = paths[i], Total = new FileInfo(paths[i]).Length });
+        if (jobs.Count == 0) return "";
+        if (parallel < 1) parallel = 1;
+        var clock = Stopwatch.StartNew();
+        var handler = new HttpClientHandler();
+        try { handler.MaxConnectionsPerServer = Math.Max(16, parallel + 4); } catch (PlatformNotSupportedException) { }
+        using (handler)
+        using (var client = new HttpClient(handler))
+        {
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var gate = new SemaphoreSlim(parallel, parallel);
+            var tasks = new List<Task>();
+            foreach (var job in jobs)
+            {
+                var local = job;
+                tasks.Add(Task.Run(delegate
+                {
+                    gate.Wait();
+                    local.StartMs = clock.ElapsedMilliseconds;
+                    try
+                    {
+                        using (var cts = new CancellationTokenSource(TimeSpan.FromMinutes(60)))
+                        using (var request = new HttpRequestMessage(HttpMethod.Post, local.Url))
+                        {
+                            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+                            request.Headers.UserAgent.ParseAdd("talosdesk-release-script");
+                            request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+                            request.Headers.ExpectContinue = false;
+                            var content = new TalosUploadContent(local);
+                            content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                            request.Content = content;
+                            using (var response = client.SendAsync(request, cts.Token).GetAwaiter().GetResult())
+                            {
+                                var body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                                if (body == null) body = "";
+                                local.ResponseBody = body;
+                                if (!response.IsSuccessStatusCode) local.Error = "HTTP " + (int)response.StatusCode;
+                                else if (!Regex.IsMatch(body, "\"state\"\\s*:\\s*\"uploaded\"")) local.Error = "unexpected response";
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) { local.Error = "timeout after 60min"; }
+                    catch (Exception ex) { local.Error = ex.GetType().Name + ": " + ex.Message; }
+                    finally { local.Done = true; gate.Release(); }
+                }));
+            }
+            var all = tasks.ToArray();
+            while (!Task.WaitAll(all, 2000))
+                Console.WriteLine(FormatStatus(jobs, clock, false));
+            Console.WriteLine(FormatStatus(jobs, clock, true));
+            var output = new StringBuilder();
+            foreach (var job in jobs)
+            {
+                long secs = Math.Max(1, clock.ElapsedMilliseconds - job.StartMs) / 1000;
+                if (job.Error.Length == 0)
+                {
+                    string mb = (job.Total / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture);
+                    output.Append("ok\t").Append(job.Name).Append('\t').Append(mb).Append('\t')
+                        .Append(secs.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                }
+                else
+                {
+                    string body = (job.ResponseBody ?? "").Replace("\r", " ").Replace("\n", " ");
+                    if (body.Length > 300) body = body.Substring(0, 300);
+                    output.Append("fail\t").Append(job.Name).Append('\t').Append(job.Error.Replace("\t", " ")).Append('\t').Append(body).Append('\n');
+                }
+            }
+            return output.ToString();
+        }
+    }
+
+    private static string FormatStatus(List<TalosUploadJob> jobs, Stopwatch clock, bool final)
+    {
+        int done = 0;
+        foreach (var job in jobs) if (job.Done) done++;
+        var sb = new StringBuilder();
+        sb.Append(final ? "upload done " : "upload ").Append(done).Append('/').Append(jobs.Count)
+            .Append(' ').Append(clock.ElapsedMilliseconds / 1000).Append('s');
+        if (final) return sb.ToString();
+        foreach (var job in jobs)
+        {
+            if (job.Done) continue;
+            long sent = Interlocked.Read(ref job.Sent);
+            double pct = job.Total > 0 ? sent * 100.0 / job.Total : 100.0;
+            if (pct > 100.0) pct = 100.0;
+            long ms = clock.ElapsedMilliseconds - job.StartMs;
+            double rate = ms > 50 ? sent / 1048576.0 / (ms / 1000.0) : 0;
+            double sentMb = sent / 1048576.0, totalMb = job.Total / 1048576.0;
+            sb.Append(" | ").Append(job.Name).Append(' ')
+                .Append(sentMb.ToString("0.0", CultureInfo.InvariantCulture)).Append('/')
+                .Append(totalMb.ToString("0.0", CultureInfo.InvariantCulture)).Append("MB ")
+                .Append(pct.ToString("0", CultureInfo.InvariantCulture))
+                .Append("% ").Append(rate.ToString("0.0", CultureInfo.InvariantCulture)).Append("MB/s");
+        }
+        return sb.ToString();
+    }
+}
+'@
 
 # core.autocrlf=true: 必须取 git 对象库原字节,工作区 CRLF 内容会让 blob/tree sha 对不上。
 function Get-GitBlobBytes([string]$blobSha) {
@@ -191,7 +355,19 @@ try {
         $blobJobs += @{ File = $f; Sha = $localBlobSha; Mode = $mode; PS = $ps; Handle = $ps.BeginInvoke() }
     }
 
+    Write-Host "并发建 blob 中(共 $($blobJobs.Count) 个,长等待时每 10s 汇报一次)..."
+    $blobStarted = Get-Date
+    $blobBeat = 0
     foreach ($job in $blobJobs) {
+        while (-not $job.Handle.IsCompleted) {
+            $waited = [int]((Get-Date) - $blobStarted).TotalSeconds
+            if ($waited - $blobBeat -ge 10) {
+                $doneCount = @($blobJobs | Where-Object { $_.Handle.IsCompleted }).Count
+                Write-Host "blob 上传等待中 $doneCount/$($blobJobs.Count) 完成 · 已等待 ${waited}s(大文件或跨境网络耗时较长,仍在继续)"
+                $blobBeat = $waited
+            }
+            Start-Sleep -Milliseconds 500
+        }
         try {
             $res = $job.PS.EndInvoke($job.Handle)[0]
         } finally {
@@ -235,15 +411,19 @@ try {
     if ($CodeOnly) { Write-Host "DONE code-only main=$($newCommit.sha)"; return }
     # 发版必须针对同一提交的双平台 CI 全绿,不能用其它提交的结果代替。
     $deadline = [DateTime]::UtcNow.AddMinutes(20)
-    $previous = ''
+    $previous = ''; $ciStarted = [DateTime]::UtcNow; $lastBeat = $ciStarted
     do {
         $runs = Invoke-Gh 'GET' "$api/actions/runs?head_sha=$($newCommit.sha)&per_page=100"
         $ci = @($runs.workflow_runs | Where-Object { $_.name -eq 'ci' } | Sort-Object created_at -Descending) | Select-Object -First 1
         $state = if ($ci) { "$($ci.id) $($ci.status) $($ci.conclusion)" } else { '等待 ci 工作流' }
-        if ($state -ne $previous) { Write-Host "CI $state"; $previous = $state }
+        if ($state -ne $previous) { Write-Host "CI $state"; $previous = $state; $lastBeat = [DateTime]::UtcNow }
         if ($ci -and $ci.status -eq 'completed') { break }
         if (-not $WaitCi -or [DateTime]::UtcNow -ge $deadline) { break }
-        Start-Sleep -Seconds 20
+        Start-Sleep -Seconds 10
+        if (([DateTime]::UtcNow - $lastBeat).TotalSeconds -ge 45) {
+            Write-Host "CI 运行中 $state · 已等待 $([int]([DateTime]::UtcNow - $ciStarted).TotalSeconds)s"
+            $lastBeat = [DateTime]::UtcNow
+        }
     } while ($true)
     if (-not $ci -or $ci.status -ne 'completed' -or $ci.conclusion -ne 'success') {
         throw "当前提交的云端 CI 尚未全绿: $($newCommit.sha) $($ci.html_url)"
@@ -276,35 +456,38 @@ try {
     }
     Write-Host "release id=$($rel.id) url=$($rel.html_url)"
 
-    # 7) 并发上传(已有同名跳过;--data-binary 对 50MB 级文件有效)
+    # 7) 并发上传(实时进度): 内嵌 C# HttpClient 直传文件流, 每 2 秒打印各资产百分比与速率
     $uploadBase = "https://uploads.github.com/repos/$Owner/$Repo/releases/$($rel.id)/assets"
     $existing = @()
     try { $existing = @((Invoke-Gh 'GET' "$api/releases/$($rel.id)/assets") | ForEach-Object { $_.name }) } catch { }
-    $uploadJobs = @()
+    $upNames = @(); $upUrls = @(); $upPaths = @()
     foreach ($path in $assets) {
         $assetName = [IO.Path]::GetFileName($path)
         if ($existing -contains $assetName) { Write-Host "skip existing $assetName"; continue }
-        $size = (Get-Item $path).Length
-        $ps = [powershell]::Create()
-        $ps.RunspacePool = $pool
-        [void]$ps.AddScript($curlScript.ToString()).
-            AddArgument($token).
-            AddArgument("$uploadBase`?name=$assetName").
-            AddArgument($path).
-            AddArgument('application/octet-stream')
-        $uploadJobs += @{ Name = $assetName; Size = $size; PS = $ps; Handle = $ps.BeginInvoke() }
+        $upNames += $assetName
+        $upUrls += "$uploadBase`?name=$([Uri]::EscapeDataString($assetName))"
+        $upPaths += $path
     }
-    foreach ($job in $uploadJobs) {
-        try {
-            $res = $job.PS.EndInvoke($job.Handle)[0]
-        } finally {
-            $job.PS.Dispose()
+    if ($upNames.Count -gt 0) {
+        if (-not ('TalosGhUploader' -as [type])) {
+            Add-Type -TypeDefinition $uploaderSource -ReferencedAssemblies @('System.dll', 'System.Core.dll', 'System.Net.Http.dll')
         }
-        if ($res.Code -ne 0) { throw "上传 $($job.Name) 失败: $($res.Body.Substring(0, [Math]::Min(300, $res.Body.Length)))" }
-        if ($res.Body -notmatch '"state"\s*:\s*"uploaded"') {
-            throw "上传 $($job.Name) 失败: $($res.Body.Substring(0, [Math]::Min(300, $res.Body.Length)))"
+        $totalMbAll = 0.0
+        foreach ($p in $upPaths) { $totalMbAll += (Get-Item $p).Length / 1MB }
+        Write-Host ("准备上传 {0} 个资产(共 {1:N1} MB, 并发 {2}): 建连可能需要几十秒,之后每 2s 输出实时进度与速率,请耐心等待" -f $upNames.Count, $totalMbAll, $Parallel)
+        $lines = [TalosGhUploader]::UploadAll($token, [string[]]$upNames, [string[]]$upUrls, [string[]]$upPaths, $Parallel)
+        $uploadErrors = @()
+        foreach ($line in ($lines -split "`r?`n")) {
+            if (-not $line) { continue }
+            $parts = $line -split "`t"
+            if ($parts[0] -eq 'ok') {
+                Write-Host "uploaded $($parts[1]) ($($parts[2]) MB, $($parts[3])s)"
+            } else {
+                $body = if ($parts.Count -gt 3) { $parts[3] } else { '' }
+                $uploadErrors += "上传 $($parts[1]) 失败: $($parts[2]) $body"
+            }
         }
-        Write-Host "uploaded $($job.Name) ($([Math]::Round($job.Size / 1MB, 1)) MB)"
+        if ($uploadErrors.Count -gt 0) { throw ($uploadErrors -join "`n") }
     }
 
     # 8) 复核:资产大小与本地一致、main 指向新提交

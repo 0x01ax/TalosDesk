@@ -33,7 +33,7 @@ public sealed class TalosClient : IRemoteSession
     private TalosMode _mode, _requestedMode;
     private int _epoch;
     private bool _clipboard;
-    private int _started, _closed;
+    private int _started, _closed, _localDispose;
     private Task _run = Task.CompletedTask;
     public bool IsAlive => Volatile.Read(ref _closed) == 0;
     public int Width { get; private set; }
@@ -131,11 +131,13 @@ public sealed class TalosClient : IRemoteSession
     }
     private async Task Run()
     {
-        var sender = SendLoop(); var heartbeat = TalosServer.Heartbeat(_wire, _stop);
-        var code = 0;
+        var sender = SendLoop(); var heartbeat = ClientHeartbeat();
+        var code = -1;
+        var closeReason = "网络连接中断，请检查网络后重试";
+        var peerClosed = false;
         try
         {
-            while (!_stop.IsCancellationRequested)
+            while (!peerClosed && !_stop.IsCancellationRequested)
             {
                 var packet = await _wire.Read(_stop.Token).ConfigureAwait(false);
                 switch (packet.Type)
@@ -151,34 +153,50 @@ public sealed class TalosClient : IRemoteSession
                                 if (_mode == TalosMode.Control && _clipboard && epoch == _epoch) ClipboardFromRemote?.Invoke(text, epoch);
                         }
                         break;
-                    case TalosPacket.Ping: if (packet.Data.Length != 0) throw new InvalidDataException(); break;
-                    case TalosPacket.Close: return;
+                    case TalosPacket.Ping: if (packet.Data.Length != 0) throw new InvalidDataException("心跳报文长度非法"); break;
+                    case TalosPacket.Close: code = 0; closeReason = "对方结束了协助会话"; peerClosed = true; break;
                     default: throw new InvalidDataException("协助方消息不允许");
                 }
             }
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException or InvalidOperationException or InvalidDataException or System.Text.DecoderFallbackException)
         {
-            if (!_stop.IsCancellationRequested)
+            if (_localDispose == 0)
             {
-                // 对端关闭连接(FIN)按正常结束处理;协议/解码错误保留中文原因,其它网络异常只给通用中断文案,不把运行时英文消息抛给界面。
-                if (ex is EndOfStreamException) code = 0;
-                else
-                {
-                    code = -1;
-                    if (ex is InvalidDataException or System.Text.DecoderFallbackException)
-                    { CloseReason = "连接结束：" + ex.Message; Status?.Invoke(CloseReason); }
-                }
+                AppLog.Write($"TalosLink 客户端连接中断：{ex.GetType().Name} {ex.Message}");
+                closeReason = ex is InvalidDataException or System.Text.DecoderFallbackException
+                    ? "连接数据异常，会话已中断"
+                    : "网络连接中断，请检查网络后重试";
             }
         }
         finally
         {
+            // 子任务取消(发送/心跳失败)或 EOF 都不能静默吞掉:统一给出中文原因并保证 Closed 触发。
             Interlocked.Exchange(ref _closed, 1); _stop.Cancel(); _output.Writer.TryComplete();
-            _decoder?.Dispose(); _decoder = null;
+            try { _decoder?.Dispose(); } catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 释放解码器失败：{ex.Message}"); }
+            _decoder = null;
             _wire.Dispose(); _tcp.Dispose();
-            try { await Task.WhenAll(sender, heartbeat).ConfigureAwait(false); } catch (OperationCanceledException) { }
+            if (_localDispose != 0) { code = 0; closeReason = ""; }
+            CloseReason = closeReason;
+            try { await Task.WhenAll(sender, heartbeat).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 子任务收尾异常：{ex.GetType().Name} {ex.Message}"); }
+            if (closeReason.Length > 0) Status?.Invoke(Loc.T(closeReason));
             Closed?.Invoke(code);
         }
+    }
+    private async Task ClientHeartbeat()
+    {
+        try
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                await Task.Delay(5000, _stop.Token).ConfigureAwait(false);
+                await _wire.Send(TalosPacket.Ping, [], _stop.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException)
+        { AppLog.Write($"TalosLink 心跳发送失败：{ex.GetType().Name} {ex.Message}"); _stop.Cancel(); }
     }
     private async Task ReceiveFrame(byte[] data)
     {
@@ -248,7 +266,9 @@ public sealed class TalosClient : IRemoteSession
             await foreach (var packet in _output.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
                 await _wire.Send(packet.Type, packet.Data, _stop.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException) { _stop.Cancel(); }
+        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException)
+        { AppLog.Write($"TalosLink 发送循环失败：{ex.GetType().Name} {ex.Message}"); _stop.Cancel(); }
     }
     private void Queue(TalosPacket type, byte[] bytes)
     {
@@ -290,6 +310,7 @@ public sealed class TalosClient : IRemoteSession
     { if (System.Text.Encoding.UTF8.GetByteCount(text) <= 32768) Input(TalosPacket.Clipboard, w => TalosWire.Text(w, text), clipboard: true); }
     public void Dispose()
     {
+        Interlocked.Exchange(ref _localDispose, 1);
         if (Interlocked.Exchange(ref _closed, 1) != 0) return;
         _stop.Cancel(); _output.Writer.TryComplete(); _tcp.Dispose(); _wire.Dispose();
         // 接收循环负责完成清理；不在 UI 线程同步等待网络。

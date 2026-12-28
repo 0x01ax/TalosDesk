@@ -39,19 +39,24 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     {
         HorizontalAlignment = HorizontalAlignment.Center,
         VerticalAlignment = VerticalAlignment.Top,
-        Margin = new Thickness(16, 16, 16, 8),
+        Margin = new Thickness(16),
         Spacing = 12,
     };
     private const string CodePlaceholder = "…";
+    // 两卡共用一套网格:标题行 24、凭据槽/主操作 40、分段页签 20(+segTrack 内边距 2*2=24)。
+    private const double HeadHeight = 24;
+    private const double ControlHeight = 40;
+    private const double ActionWidth = 64;
+    private const double ModeTabHeight = 20;
     private readonly StackPanel _shareDetails = new() { IsVisible = false };
     private readonly StackPanel _peerBar = new() { IsVisible = false, Spacing = 8 };
     private readonly Grid _peerActions = new() { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 8 };
 
     private readonly TextBox _shareCode = new() { Classes = { "codeValue" }, IsReadOnly = true, Text = CodePlaceholder };
     private readonly TextBox _verifyCode = new() { Classes = { "codeValue" }, IsReadOnly = true, Text = "—" };
-    private readonly Button _verifyShort = new() { Content = Loc.T("短期"), Classes = { "paneTab" }, Height = 22, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0, 0, 1, 0) };
-    private readonly Button _verifyLong = new() { Content = Loc.T("长期"), Classes = { "paneTab" }, Height = 22, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0) };
-    private readonly Button _verifyRefresh = new() { Content = Loc.T("换一个"), Classes = { "outline" }, Width = 64, Height = 40, FontSize = 10.5, Padding = new Thickness(0), Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _verifyShort = new() { Content = Loc.T("短期"), Classes = { "paneTab" }, Height = ModeTabHeight, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0, 0, 1, 0) };
+    private readonly Button _verifyLong = new() { Content = Loc.T("长期"), Classes = { "paneTab" }, Height = ModeTabHeight, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0) };
+    private readonly Button _verifyRefresh = new() { Content = Loc.T("换一个"), Classes = { "outline" }, Width = ActionWidth, Height = ControlHeight, FontSize = 10.5, Padding = new Thickness(0), Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
     private readonly ComboBox _exitIp = new() { Height = 32, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0) };
     private readonly StackPanel _ddnsSummary = new() { IsVisible = false, Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock _ddnsEndpoint = new()
@@ -92,10 +97,10 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         IsVisible = false,
         TextWrapping = TextWrapping.Wrap,
         Classes = { "caption" },
-        Margin = new Thickness(0, 8, 0, 0),
+        Margin = new Thickness(0, 10, 0, 0),
     };
     private readonly CheckBox _hostClipboard = new() { Content = Loc.T("文本剪贴板"), IsEnabled = false, IsVisible = false, Classes = { "checkItem" } };
-    private readonly Button _copyShare = new() { Content = Loc.T("复制"), IsEnabled = false, Classes = { "outline" }, Width = 64, Height = 40, FontSize = 10.5, Padding = new Thickness(0), Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _copyShare = new() { Content = Loc.T("复制"), IsEnabled = false, Classes = { "outline" }, Width = ActionWidth, Height = ControlHeight, FontSize = 10.5, Padding = new Thickness(0), Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
     private readonly Button _downgrade = new() { Content = Loc.T("降为仅观看"), IsEnabled = false, IsVisible = false, Height = 32, Classes = { "outline" } };
     private readonly Button _disconnectPeer = new() { Content = Loc.T("断开对方"), IsEnabled = false, IsVisible = false, Height = 32, Classes = { "outline" } };
 
@@ -103,13 +108,13 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     {
         Name = "ConnectInput",
         Classes = { "field" },
-        Height = 38,
+        Height = ControlHeight,
         Text = "",
         PlaceholderText = Loc.T("请输入协助码或粘贴共享信息"),
     };
-    private readonly Button _connectControl = new() { Content = Loc.T("远程操作"), Classes = { "paneTab" }, Height = 22, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0, 0, 1, 0), Tag = "active" };
-    private readonly Button _connectView = new() { Content = Loc.T("仅观看"), Classes = { "paneTab" }, Height = 22, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0) };
-    private readonly Button _connect = new() { Content = Loc.T("连接"), Classes = { "primary" }, Width = 104, Height = 38, FontSize = 11.5, Margin = new Thickness(10, 0, 0, 0), HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly Button _connectControl = new() { Content = Loc.T("远程操作"), Classes = { "paneTab" }, Height = ModeTabHeight, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0, 0, 1, 0), Tag = "active" };
+    private readonly Button _connectView = new() { Content = Loc.T("仅观看"), Classes = { "paneTab" }, Height = ModeTabHeight, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0) };
+    private readonly Button _connect = new() { Content = Loc.T("连接"), Classes = { "primary" }, Width = 104, Height = ControlHeight, FontSize = 11.5, Margin = new Thickness(8, 0, 0, 0), HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBlock _connectStatus = new()
     {
         IsVisible = false,
@@ -166,15 +171,17 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _exitIp.ItemsSource = LanAddresses();
         _exitIp.SelectedIndex = 0;
 
+        var codeHead = new Grid { Height = HeadHeight };
+        codeHead.Children.Add(Label(Loc.T("本机协助码")));
         var codeRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 6, 0, 0) };
         codeRow.Children.Add(Well(_shareCode));
         Grid.SetColumn(_copyShare, 1);
         codeRow.Children.Add(_copyShare);
         var codeCol = new StackPanel();
-        codeCol.Children.Add(new Border { Height = 22, Child = Label(Loc.T("本机协助码")) });
+        codeCol.Children.Add(codeHead);
         codeCol.Children.Add(codeRow);
 
-        var verifyHead = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        var verifyHead = new Grid { Height = HeadHeight, ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         verifyHead.Children.Add(Label(Loc.T("验证码")));
         var verifyModes = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         verifyModes.Children.Add(_verifyShort);
@@ -191,7 +198,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         verifyCol.Children.Add(verifyHead);
         verifyCol.Children.Add(verifyRow);
 
-        var codesRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 16 };
+        // 等宽两列:左右凭据槽与右侧按钮严格对齐。
+        var codesRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 16 };
         codesRow.Children.Add(codeCol);
         Grid.SetColumn(verifyCol, 1);
         codesRow.Children.Add(verifyCol);
@@ -204,20 +212,20 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         ddnsRow.Children.Add(_ddnsConfig);
         _ddnsSummary.Children.Add(ddnsRow);
 
-        var exitRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 8, Margin = new Thickness(0, 12, 0, 0) };
+        var exitRow = new Grid { Height = 32, ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 8, Margin = new Thickness(0, 12, 0, 0) };
         exitRow.Children.Add(Label(Loc.T("出口 IP")));
         Grid.SetColumn(_exitIp, 1);
         exitRow.Children.Add(_exitIp);
         Grid.SetColumn(_allowPublic, 2);
         exitRow.Children.Add(_allowPublic);
 
-        var shareHead = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        var shareHead = new Grid { Height = HeadHeight, ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         shareHead.Children.Add(CardTitle(Loc.T("本设备")));
         Grid.SetColumn(_allowAssist, 1);
         shareHead.Children.Add(_allowAssist);
         var shareCard = new StackPanel();
         shareCard.Children.Add(shareHead);
-        shareCard.Children.Add(Divider(new Thickness(0, 10, 0, 12)));
+        shareCard.Children.Add(Divider(new Thickness(0, 8, 0, 12)));
         shareCard.Children.Add(codesRow);
         shareCard.Children.Add(Divider(new Thickness(0, 12, 0, 12)));
         shareCard.Children.Add(exitRow);
@@ -239,11 +247,15 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         connectRow.Children.Add(_connectInput);
         Grid.SetColumn(_connect, 1);
         connectRow.Children.Add(_connect);
+        var connectHead = new Grid { Height = HeadHeight, ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        connectHead.Children.Add(CardTitle(Loc.T("远控伙伴设备")));
+        var connectModesTrack = new Border { Classes = { "segTrack" }, Child = connectModes };
+        Grid.SetColumn(connectModesTrack, 1);
+        connectHead.Children.Add(connectModesTrack);
         var connectCard = new StackPanel();
-        connectCard.Children.Add(CardTitle(Loc.T("远控伙伴设备")));
-        connectCard.Children.Add(Divider(new Thickness(0, 10, 0, 12)));
+        connectCard.Children.Add(connectHead);
+        connectCard.Children.Add(Divider(new Thickness(0, 8, 0, 12)));
         connectCard.Children.Add(connectRow);
-        connectCard.Children.Add(new Border { Classes = { "segTrack" }, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 10, 0, 0), Child = connectModes });
         connectCard.Children.Add(_connectStatus);
 
         _homeRoot.Children.Add(Card(shareCard));
@@ -308,7 +320,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private static TextBlock Label(string text) =>
         new() { Text = text, Classes = { "caption" }, VerticalAlignment = VerticalAlignment.Center };
 
-    private static Border Well(Control content) => new() { Classes = { "codeWell" }, Child = content };
+    private static Border Well(Control content, double minWidth = 0) =>
+        new() { Classes = { "codeWell" }, Height = ControlHeight, MinWidth = minWidth, Child = content };
 
     private static Border Card(Control content) => new()
     {
@@ -316,7 +329,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         Width = 500,
         Padding = new Thickness(20, 16),
         CornerRadius = new CornerRadius(12),
-        Margin = new Thickness(8),
+        Margin = new Thickness(0),
         Child = content,
     };
 
@@ -778,7 +791,10 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _allowAssist.IsEnabled = false;
         try { await action(); }
         catch (Exception ex) when (ex is IOException or SocketException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
-        { if (!_disposed) SetShareStatus(ex.Message); }
+        {
+            AppLog.Write($"TalosLink 切换共享状态失败：{ex.GetType().Name} {ex.Message}");
+            if (!_disposed) SetShareStatus("切换协助状态失败，请重试");
+        }
         finally
         {
             _changingShare = false;
@@ -840,7 +856,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             server.GetClipboardText = () => Volatile.Read(ref _hostClipboardText);
             _discovery = null;
             try { _discovery = new TalosDiscovery(server.Port, Environment.MachineName, server.AssistCode, SelectedExitIp()); }
-            catch (SocketException) { }
+            catch (SocketException ex) { AppLog.Write("TalosLink 局域网发现服务启动失败: " + ex.Message); }
             _assistCode = server.AssistCode;
             _shareCode.Text = TalosAssistCode.Format(server.AssistCode);
             RefreshVerifyUi();
@@ -852,16 +868,21 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             UpdateShareUi();
             UpdateClipboardTimer();
             SetShareStatus("协助已开启");
+            AppLog.Write($"TalosLink 开始协助：端口 {server.Port}，出口 {SelectedExitIp()}，允许外网 {server.AllowPublic}，长期验证码 {_verifyLongTerm}");
             SharingChanged?.Invoke(true);
         }
         catch (Exception ex) when (ex is IOException or SocketException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
-        { if (!_disposed) SetShareStatus(ex.Message); }
+        {
+            AppLog.Write($"TalosLink 开启协助失败：{ex.GetType().Name} {ex.Message}");
+            if (!_disposed) SetShareStatus(ex is SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse } ? "端口 36971 已被占用，请关闭占用程序后重试" : "开启协助失败，请重试");
+        }
     }
 
     private async Task StopSharing()
     {
         var server = _server;
         _server = null;
+        if (server is not null) AppLog.Write("TalosLink 停止协助");
         try
         {
             if (_discovery is { } discovery) { _discovery = null; await discovery.DisposeAsync(); }

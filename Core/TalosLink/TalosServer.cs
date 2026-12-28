@@ -29,8 +29,10 @@ public sealed class TalosServer : IAsyncDisposable
     private Task _sessionTask = Task.CompletedTask;
     private TalosWire? _wire;
     private CancellationTokenSource? _sessionStop;
+    private const int MaxAttemptsPerIp = 10;
+    private const int MaxAttemptsGlobal = 60;
     private int _busy, _revision, _refresh = 1, _allowPublic;
-    private long _window;
+    private long _window, _lastRejectLog;
     private int _globalAttempts;
     private int _videoFallback;
     private readonly TalosDiagnostics _diagnostics = new();
@@ -107,11 +109,19 @@ public sealed class TalosServer : IAsyncDisposable
     {
         var now = Environment.TickCount64;
         if (now - _window >= 60000) { _attempts.Clear(); _globalAttempts = 0; _window = now; }
-        if (++_globalAttempts > 30) return false;
+        if (++_globalAttempts > MaxAttemptsGlobal) return false;
         var old = _attempts.GetValueOrDefault(ip);
         var next = now - old.Since >= 60000 ? (now, 1) : (old.Since, old.Count + 1);
         _attempts[ip] = next;
-        return next.Item2 <= 5;
+        return next.Item2 <= MaxAttemptsPerIp;
+    }
+    private void Reject(TcpClient tcp, IPAddress ip, string reason)
+    {
+        tcp.Dispose();
+        var now = Environment.TickCount64;
+        var last = Interlocked.Read(ref _lastRejectLog);
+        if (now - last < 2000 || Interlocked.CompareExchange(ref _lastRejectLog, now, last) != last) return;
+        AppLog.Write($"TalosLink 拒绝来自 {ip} 的连接：{reason}");
     }
     private async Task AcceptLoop()
     {
@@ -121,8 +131,10 @@ public sealed class TalosServer : IAsyncDisposable
             {
                 var tcp = await _listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false);
                 var ip = ((IPEndPoint)tcp.Client.RemoteEndPoint!).Address;
-                if ((!AllowPublic && !TalosWire.IsLan(ip)) || !AllowAttempt(ip) || Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
-                { tcp.Dispose(); continue; }
+                if (!AllowPublic && !TalosWire.IsLan(ip)) { Reject(tcp, ip, "来源不在局域网范围且未开启允许外网连接"); continue; }
+                // 忙时先拒绝且不消耗尝试额度:审批中/已连接期间的多余探测不能把正常重试挤进限流。
+                if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { Reject(tcp, ip, "已有连接正在处理"); continue; }
+                if (!AllowAttempt(ip)) { Volatile.Write(ref _busy, 0); Reject(tcp, ip, "尝试过于频繁，已暂时限流"); continue; }
                 _sessionTask = Serve(tcp, ip);
             }
         }
@@ -165,6 +177,7 @@ public sealed class TalosServer : IAsyncDisposable
             ModeChanged?.Invoke(TalosMode.View);
             Task frames = Task.CompletedTask;
             Task heartbeat = Task.CompletedTask;
+            string? endStatus = null;
             using var window = new TalosFrameWindow();
             try
             {
@@ -193,9 +206,10 @@ public sealed class TalosServer : IAsyncDisposable
                 var expected = TalosWire.Proof(verify, nonce, mode, fingerprint, Fingerprint, wire.Version);
                 if (!CryptographicOperations.FixedTimeEquals(expected, auth.Data.AsSpan(1)))
                     throw new AuthenticationException("验证码错误");
-                ConsumeVerifyCode(verify);
+                AppLog.Write($"TalosLink 收到连接请求：来自 {ip}，模式 {(mode == TalosMode.View ? "仅观看" : "远程操作")}，协议 v{wire.Version}");
                 if (!await Approve(ip.ToString(), fingerprint, mode, token).ConfigureAwait(false))
                     throw new AuthenticationException("协助方未同意连接");
+                AppLog.Write($"TalosLink 已同意来自 {ip} 的连接");
                 lock (_state) { _wire = wire; _sessionStop = sessionStop; _refresh = 1; }
                 await NotifyPermission(wire, token).ConfigureAwait(false);
                 TalosCapabilities? peerCapabilities = null;
@@ -218,6 +232,8 @@ public sealed class TalosServer : IAsyncDisposable
                     if (peerCapabilities.Width < w || peerCapabilities.Height < h) throw new InvalidDataException("对方不支持共享画幅");
                     if (encoder is null) peerCapabilities = peerCapabilities with { DecodeCodecs = 1 };
                 }
+                // 审批通过且能力协商成功才算用掉短期验证码:被拒、超时或协商失败都不轮换,对方可直接用原码重试。
+                ConsumeVerifyCode(verify);
                 Interlocked.Exchange(ref _videoFallback, 0);
                 Status?.Invoke(mode == TalosMode.View ? "已连接：仅观看" : "已连接：远程操作");
                 ModeChanged?.Invoke(mode);
@@ -237,8 +253,8 @@ public sealed class TalosServer : IAsyncDisposable
                     if (packet.Type == TalosPacket.Text && (textBytes += packet.Data.Length) > 4096)
                         throw new InvalidDataException("文本输入频率超出限制");
                     if (packet.Type == TalosPacket.Close) break;
-                    if (packet.Type == TalosPacket.Ping) { if (packet.Data.Length != 0) throw new InvalidDataException(); continue; }
-                    if (packet.Type == TalosPacket.Refresh) { if (packet.Data.Length != 0) throw new InvalidDataException(); Interlocked.Exchange(ref _refresh, 1); continue; }
+                    if (packet.Type == TalosPacket.Ping) { if (packet.Data.Length != 0) throw new InvalidDataException("心跳报文长度非法"); continue; }
+                    if (packet.Type == TalosPacket.Refresh) { if (packet.Data.Length != 0) throw new InvalidDataException("刷新报文长度非法"); Interlocked.Exchange(ref _refresh, 1); continue; }
                     if (wire.Version == 2 && packet.Type == TalosPacket.Acknowledge)
                     {
                         var ack = TalosAck.Parse(packet.Data);
@@ -252,14 +268,14 @@ public sealed class TalosServer : IAsyncDisposable
                     }
                     if (wire.Version == 2 && packet.Type == TalosPacket.KeyFrameRequest)
                     {
-                        if (packet.Data.Length != 0) throw new InvalidDataException();
+                        if (packet.Data.Length != 0) throw new InvalidDataException("关键帧请求长度非法");
                         var now = Environment.TickCount64;
                         if (now - lastKeyFrameRequest >= 1000) { lastKeyFrameRequest = now; Interlocked.Exchange(ref _refresh, 1); }
                         continue;
                     }
                     if (packet.Type == TalosPacket.ModeRequest)
                     {
-                        if (packet.Data.Length != 1) throw new InvalidDataException();
+                        if (packet.Data.Length != 1) throw new InvalidDataException("权限请求长度非法");
                         var requested = TalosWire.Mode(packet.Data[0]);
                         if (requested == TalosMode.View)
                             lock (_state) { ++_revision; _permission.Set(TalosMode.View); }
@@ -275,9 +291,20 @@ public sealed class TalosServer : IAsyncDisposable
                     ProcessInput(packet.Type, packet.Data);
                 }
             }
-            catch (Exception ex) when (ex is IOException or SocketException or AuthenticationException or OperationCanceledException or InvalidOperationException or DecoderFallbackException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                if (!_stop.IsCancellationRequested) Status?.Invoke("连接结束：" + ex.Message);
+                // 任何单会话异常都不能逃逸成未处理任务;原因用固定中文键供界面 Loc.T 翻译,原始异常只写日志。
+                var reason = ex switch
+                {
+                    OperationCanceledException when (token.IsCancellationRequested) => "对方已断开连接",
+                    OperationCanceledException => "等待确认超时",
+                    AuthenticationException => ex.Message is "验证码错误" or "协助方未同意连接" or "对方没有设备身份" or "认证消息非法" ? ex.Message : "身份验证失败",
+                    InvalidDataException or DecoderFallbackException => "连接数据异常，会话已结束",
+                    _ => "对方已断开连接",
+                };
+                endStatus = reason;
+                AppLog.Write($"TalosLink 会话结束 {ip}：{ex.GetType().Name} {ex.Message}");
+                if (!_stop.IsCancellationRequested) Status?.Invoke(reason);
             }
             finally
             {
@@ -287,10 +314,12 @@ public sealed class TalosServer : IAsyncDisposable
                     _wire = null; _sessionStop = null; ++_revision;
                     _permission.Set(TalosMode.View);
                 }
-                try { await Task.WhenAll(frames, heartbeat).ConfigureAwait(false); } catch (OperationCanceledException) { }
+                // 收尾异常不能逃逸:否则 _busy 永远停在 1,后续连接会被永久静默拒绝。
+                try { await Task.WhenAll(frames, heartbeat).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 会话收尾失败：{ex.GetType().Name} {ex.Message}"); }
                 Volatile.Write(ref _busy, 0);
                 ModeChanged?.Invoke(TalosMode.View);
-                Status?.Invoke(_stop.IsCancellationRequested ? "协助已停止" : "协助已开启");
+                Status?.Invoke(_stop.IsCancellationRequested ? "协助已停止" : endStatus ?? "协助已开启");
             }
         }
     }
@@ -313,7 +342,9 @@ public sealed class TalosServer : IAsyncDisposable
                 var x = reader.ReadInt32(); var y = reader.ReadInt32(); var buttons = reader.ReadInt32(); TalosWire.End(reader);
                 (int W, int H, int NativeW, int NativeH) size;
                 lock (_state) size = _size;
-                if (x < 0 || y < 0 || x >= size.W || y >= size.H || buttons is < 0 or > 7) throw new InvalidDataException("指针数据非法");
+                if (buttons is < 0 or > 7) throw new InvalidDataException("鼠标按键数据非法");
+                // 分辨率切换或窗口缩放过渡期坐标可能短暂越界:忽略该点,不能因此踢掉整条会话。
+                if (size.W <= 0 || size.H <= 0 || x < 0 || y < 0 || x >= size.W || y >= size.H) break;
                 _permission.Execute(epoch, () => _desktop.Pointer((int)((long)x * size.NativeW / size.W), (int)((long)y * size.NativeH / size.H), buttons)); break;
             case TalosPacket.Wheel:
                 var delta = reader.ReadInt32(); var horizontal = reader.ReadBoolean(); TalosWire.End(reader);
@@ -357,8 +388,8 @@ public sealed class TalosServer : IAsyncDisposable
                     pacer.Advance(Stopwatch.GetTimestamp());
                 }
             }
-            catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or System.ComponentModel.Win32Exception)
-            { if (!stop.IsCancellationRequested) Status?.Invoke("桌面协助中断：" + ex.Message); stop.Cancel(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            { if (!stop.IsCancellationRequested) { AppLog.Write($"TalosLink 桌面捕获中断：{ex.GetType().Name} {ex.Message}"); Status?.Invoke("桌面协助中断，请检查捕获与编码器"); } stop.Cancel(); }
             finally { latest.Writer.TryComplete(); }
         });
         var statisticsAt = Stopwatch.GetTimestamp(); var processingMax = 0d; var congested = false;
@@ -415,11 +446,20 @@ public sealed class TalosServer : IAsyncDisposable
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or System.ComponentModel.Win32Exception)
-        { if (!stop.IsCancellationRequested) Status?.Invoke("桌面协助中断：" + ex.Message); stop.Cancel(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (!stop.IsCancellationRequested)
+            {
+                AppLog.Write($"TalosLink 画面发送中断：{ex.GetType().Name} {ex.Message}");
+                Status?.Invoke(ex is OperationCanceledException ? "画面发送超时，连接已中断" : "桌面协助中断，请检查捕获与编码器");
+            }
+            stop.Cancel();
+        }
         finally
         {
-            stop.Cancel(); await producer.ConfigureAwait(false);
+            stop.Cancel();
+            try { await producer.ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 捕获收尾失败：{ex.GetType().Name} {ex.Message}"); }
             while (latest.Reader.TryRead(out var captured)) captured.Native.Dispose();
         }
     }
@@ -433,7 +473,9 @@ public sealed class TalosServer : IAsyncDisposable
                 await wire.Send(TalosPacket.Ping, [], stop.Token).ConfigureAwait(false);
             }
         }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException) { stop.Cancel(); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or InvalidOperationException)
+        { AppLog.Write($"TalosLink 服务端心跳中断：{ex.GetType().Name} {ex.Message}"); stop.Cancel(); }
     }
     public void Downgrade()
     {
@@ -454,7 +496,9 @@ public sealed class TalosServer : IAsyncDisposable
     private async Task SendNotification(TalosWire wire, CancellationTokenSource stop)
     {
         try { await NotifyPermission(wire, stop.Token).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException) { stop.Cancel(); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or InvalidOperationException)
+        { AppLog.Write($"TalosLink 权限通知失败：{ex.GetType().Name} {ex.Message}"); stop.Cancel(); }
     }
     public void Disconnect()
     {
@@ -463,7 +507,13 @@ public sealed class TalosServer : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _stop.Cancel(); _listener.Stop(); Disconnect();
-        try { await _acceptTask.ConfigureAwait(false); await _sessionTask.ConfigureAwait(false); }
+        try
+        {
+            try { await _acceptTask.ConfigureAwait(false); }
+            catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException) { }
+            try { await _sessionTask.ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 停止共享时收尾失败：{ex.GetType().Name} {ex.Message}"); }
+        }
         finally { _desktop.Dispose(); _stop.Dispose(); }
     }
 }
