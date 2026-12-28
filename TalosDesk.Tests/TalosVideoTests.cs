@@ -45,6 +45,51 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
+    public void MftDecoderCropsMacroblockAlignedHeightWithoutLosingChroma()
+    {
+#if TALOS_WINDOWS
+        ITalosVideoBackend backend = new WindowsTalosVideo();
+        using var encoder = backend.TryCreateEncoder(1920, 1080, 120, 24000000, out var encodingNote);
+        output.WriteLine("encoder: " + encodingNote);
+        if (encoder is null) { Assert.NotEmpty(encodingNote); return; }
+        using var decoder = backend.TryCreateDecoder(1920, 1080, out var decodingNote);
+        output.WriteLine("decoder: " + decodingNote); Assert.NotNull(decoder);
+
+        // 1080 非 16 的倍数,MFT 解码输出常补齐为 1920×1088:上下半屏异色可同时验证不抛画幅不符、
+        // 左上裁剪正确,以及色度平面按输出补齐高度(1088)而非可见高度(1080)定位。
+        var pixels = new byte[1920 * 1080 * 4];
+        for (var y = 0; y < 1080; y++)
+        {
+            var top = y < 540;
+            for (var x = 0; x < 1920; x++)
+            {
+                var at = (y * 1920 + x) * 4;
+                pixels[at] = (byte)(top ? 210 : 30);
+                pixels[at + 1] = (byte)(top ? 40 : 50);
+                pixels[at + 2] = (byte)(top ? 30 : 220);
+                pixels[at + 3] = 255;
+            }
+        }
+        var decodedAny = false;
+        for (var frame = 0; frame < 16; frame++)
+        {
+            var packet = encoder.Encode(pixels, frame * 1000000L / 120, frame is 0 or 8);
+            Assert.NotNull(packet);
+            var decoded = decoder.Decode(packet.AnnexB, frame * 1000000L / 120);
+            if (decoded is null) continue; // 解码器首帧前可能需要更多输入
+            decodedAny = true;
+            Assert.Equal(1920 * 1080 * 4, decoded.Length);
+            var topAt = (200 * 1920 + 960) * 4;
+            var bottomAt = (880 * 1920 + 960) * 4;
+            output.WriteLine($"frame {frame}: top B={decoded[topAt]} R={decoded[topAt + 2]}, bottom R={decoded[bottomAt + 2]} B={decoded[bottomAt]}");
+            Assert.True(decoded[topAt] - decoded[topAt + 2] > 100, "上半屏蓝色丢失或色度取错平面");
+            Assert.True(decoded[bottomAt + 2] - decoded[bottomAt] > 120, "下半屏红色丢失或色度取错平面");
+        }
+        Assert.True(decodedAny, "16 帧输入未产出任何解码帧");
+#endif
+    }
+
+    [Fact]
     public void VersionTwoProofCannotBeReplayedAsVersionOne()
     {
         var nonce = new byte[32];

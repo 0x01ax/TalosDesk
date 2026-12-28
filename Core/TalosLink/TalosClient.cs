@@ -49,12 +49,15 @@ public sealed class TalosClient : IRemoteSession
     public string Fingerprint { get; }
     /// <summary>最近一次异常断线的说明;正常关闭时为空。仅存内存,供界面遮罩显示。</summary>
     public string CloseReason { get; private set; } = "";
+    /// <summary>本次已认证连接派生的会话续期凭据,供断线重连免重复输验证码使用。</summary>
+    public string ResumeKey { get; private init; } = "";
     private TalosClient(TcpClient tcp, TalosWire wire, string fingerprint, TalosMode requestedMode, byte[] permission)
     { _tcp = tcp; _wire = wire; Fingerprint = fingerprint; _requestedMode = requestedMode; ApplyPermission(permission); }
 
     /// <summary>先核验 TLS 设备指纹，再用验证码发送认证证明；调用方可直接放行指纹回调。</summary>
+    /// <param name="resumeKey">非空时作为会话续期凭据发送证明(替代短期验证码,凭据本身不上送);为空走常规验证码认证。</param>
     public static async Task<TalosClient> Connect(IPAddress address, int port, string verifyCode, TalosMode mode,
-        TalosIdentity identity, Func<string, CancellationToken, Task<bool>> verifyFingerprint, CancellationToken token)
+        TalosIdentity identity, Func<string, CancellationToken, Task<bool>> verifyFingerprint, CancellationToken token, string? resumeKey = null)
     {
         if (mode is not (TalosMode.View or TalosMode.Control)) throw new ArgumentException("连接模式非法");
         if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
@@ -83,7 +86,7 @@ public sealed class TalosClient : IRemoteSession
                 throw new AuthenticationException("设备指纹未确认");
             var challenge = await wire.Read(token).ConfigureAwait(false);
             if (challenge.Type != TalosPacket.Challenge || challenge.Data.Length != 32) throw new AuthenticationException("认证挑战非法");
-            var proof = TalosWire.Proof(verifyCode, challenge.Data, mode, identity.Fingerprint, fingerprint, wire.Version);
+            var proof = TalosWire.Proof(string.IsNullOrEmpty(resumeKey) ? verifyCode : resumeKey, challenge.Data, mode, identity.Fingerprint, fingerprint, wire.Version);
             await wire.Send(TalosPacket.Authenticate, [(byte)mode, ..proof], token).ConfigureAwait(false);
             var permission = await wire.Read(token).ConfigureAwait(false);
             if (permission.Type != TalosPacket.Permission) throw new AuthenticationException("协助方未授权");
@@ -105,7 +108,8 @@ public sealed class TalosClient : IRemoteSession
                 await wire.Send(TalosPacket.Capabilities, new TalosCapabilities(1, decodeCodecs).Pack(), capabilityTimeout.Token).ConfigureAwait(false);
                 if (decoder is null) capabilities = capabilities with { EncodeCodecs = 1 };
             }
-            return new(tcp, wire, fingerprint, mode, permission.Data) { _peerCapabilities = capabilities, CodecFallbackReason = fallback };
+            return new(tcp, wire, fingerprint, mode, permission.Data)
+            { _peerCapabilities = capabilities, CodecFallbackReason = fallback, ResumeKey = TalosWire.ResumeKey(challenge.Data) };
         }
         catch { wire?.Dispose(); tcp.Dispose(); throw; }
     }
@@ -226,7 +230,11 @@ public sealed class TalosClient : IRemoteSession
                 {
                     if (_failedGeneration != video.Generation)
                     {
-                        if (fresh) _decoder = PlatformServices.TalosVideo?.TryCreateDecoder(video.Width, video.Height, out _);
+                        if (fresh)
+                        {
+                            _decoder = PlatformServices.TalosVideo?.TryCreateDecoder(video.Width, video.Height, out _);
+                            AppLog.Write($"TalosLink 创建 H.264 解码器 {video.Width}×{video.Height}：{(_decoder is not null ? "就绪" : "不可用")}（代次 {video.Generation}）");
+                        }
                         pixels = _decoder?.Decode(video.Payload, video.CapturedMicroseconds);
                     }
                     if (pixels is null || pixels.Length != video.Width * video.Height * 4) throw new InvalidOperationException("H.264 未输出完整画面");
@@ -234,6 +242,7 @@ public sealed class TalosClient : IRemoteSession
                 catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Runtime.InteropServices.COMException)
                 {
                     _failedGeneration = video.Generation; CodecFallbackReason = ex.Message;
+                    AppLog.Write($"TalosLink H.264 解码失败回退无损：{ex.GetType().Name} {ex.Message}");
                     await _wire.Send(TalosPacket.Acknowledge, new TalosAck(video.Generation, video.Sequence, 4).Pack(), _stop.Token).ConfigureAwait(false);
                     if (Environment.TickCount64 - _lastKeyFrameRequest >= 1000)
                     { _lastKeyFrameRequest = Environment.TickCount64; Queue(TalosPacket.KeyFrameRequest, []); }

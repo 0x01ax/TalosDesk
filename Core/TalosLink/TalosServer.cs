@@ -47,6 +47,11 @@ public sealed class TalosServer : IAsyncDisposable
     private string _verifyCode;
     private readonly object _codeLock = new();
     private int _rotateVerifyOnUse;
+    // 会话续期凭据(由 _state 保护):只在原设备指纹下于断开后短时间内有效,不放宽 6 位短期码本身的单次性。
+    private const long ResumeWindowMs = 5 * 60 * 1000;
+    private string? _resumeKey, _resumeFingerprint;
+    private long _resumeUntil;
+    private TalosMode _resumeMode;
     /// <summary>本机固定协助码,用于识别设备与发现查询;认证只认验证码。</summary>
     public string AssistCode { get; }
     /// <summary>当前生效的 6 位验证码;长期模式可由共享方随时更换,短期模式使用一次即自动换新。</summary>
@@ -64,6 +69,8 @@ public sealed class TalosServer : IAsyncDisposable
         var normalized = TalosVerifyCode.Normalize(code);
         if (!TalosVerifyCode.IsValid(normalized)) throw new ArgumentException("验证码需要是 6 位字母或数字", nameof(code));
         lock (_codeLock) Volatile.Write(ref _verifyCode, normalized);
+        // 手动换码/改码同时撤销旧会话续期凭据。
+        lock (_state) { _resumeKey = null; _resumeFingerprint = null; _resumeUntil = 0; }
     }
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
     public string Fingerprint => _identity.Fingerprint;
@@ -177,7 +184,7 @@ public sealed class TalosServer : IAsyncDisposable
             ModeChanged?.Invoke(TalosMode.View);
             Task frames = Task.CompletedTask;
             Task heartbeat = Task.CompletedTask;
-            string? endStatus = null;
+            string? endStatus = null, sessionResumeKey = null;
             using var window = new TalosFrameWindow();
             try
             {
@@ -204,13 +211,41 @@ public sealed class TalosServer : IAsyncDisposable
                 var mode = TalosWire.Mode(auth.Data[0]);
                 var verify = VerifyCode;
                 var expected = TalosWire.Proof(verify, nonce, mode, fingerprint, Fingerprint, wire.Version);
+                var isResume = false;
                 if (!CryptographicOperations.FixedTimeEquals(expected, auth.Data.AsSpan(1)))
-                    throw new AuthenticationException("验证码错误");
-                AppLog.Write($"TalosLink 收到连接请求：来自 {ip}，模式 {(mode == TalosMode.View ? "仅观看" : "远程操作")}，协议 v{wire.Version}");
-                if (!await Approve(ip.ToString(), fingerprint, mode, token).ConfigureAwait(false))
-                    throw new AuthenticationException("协助方未同意连接");
-                AppLog.Write($"TalosLink 已同意来自 {ip} 的连接");
-                lock (_state) { _wire = wire; _sessionStop = sessionStop; _refresh = 1; }
+                {
+                    // 常规验证码不匹配时才尝试会话续期:必须是同一 mTLS 设备指纹 + 未过期的会话续期凭据,且不超出原授权模式。
+                    string? candidateKey;
+                    lock (_state) candidateKey = _resumeKey;
+                    var resumeProof = string.IsNullOrEmpty(candidateKey)
+                        ? null
+                        : TalosWire.Proof(candidateKey, nonce, mode, fingerprint, Fingerprint, wire.Version);
+                    lock (_state)
+                    {
+                        if (wire.Version != 2 || resumeProof is null || _resumeKey is null || _resumeKey != candidateKey
+                            || _resumeFingerprint != fingerprint || _resumeUntil <= Environment.TickCount64
+                            || !CryptographicOperations.FixedTimeEquals(resumeProof, auth.Data.AsSpan(1)))
+                            throw new AuthenticationException("验证码错误");
+                        mode = mode == TalosMode.Control && _resumeMode == TalosMode.Control ? TalosMode.Control : TalosMode.View;
+                        _permission.Set(mode);
+                        isResume = true;
+                    }
+                }
+                AppLog.Write(isResume
+                    ? $"TalosLink 收到会话续期请求：来自 {ip}，模式 {(mode == TalosMode.View ? "仅观看" : "远程操作")}，协议 v{wire.Version}"
+                    : $"TalosLink 收到连接请求：来自 {ip}，模式 {(mode == TalosMode.View ? "仅观看" : "远程操作")}，协议 v{wire.Version}");
+                if (!isResume)
+                {
+                    if (!await Approve(ip.ToString(), fingerprint, mode, token).ConfigureAwait(false))
+                        throw new AuthenticationException("协助方未同意连接");
+                    AppLog.Write($"TalosLink 已同意来自 {ip} 的连接");
+                }
+                lock (_state)
+                {
+                    _wire = wire; _sessionStop = sessionStop; _refresh = 1;
+                    sessionResumeKey = TalosWire.ResumeKey(nonce);
+                    _resumeKey = sessionResumeKey; _resumeFingerprint = fingerprint; _resumeMode = mode; _resumeUntil = long.MaxValue;
+                }
                 await NotifyPermission(wire, token).ConfigureAwait(false);
                 TalosCapabilities? peerCapabilities = null;
                 if (wire.Version == 2)
@@ -232,8 +267,8 @@ public sealed class TalosServer : IAsyncDisposable
                     if (peerCapabilities.Width < w || peerCapabilities.Height < h) throw new InvalidDataException("对方不支持共享画幅");
                     if (encoder is null) peerCapabilities = peerCapabilities with { DecodeCodecs = 1 };
                 }
-                // 审批通过且能力协商成功才算用掉短期验证码:被拒、超时或协商失败都不轮换,对方可直接用原码重试。
-                ConsumeVerifyCode(verify);
+                // 审批通过且能力协商成功才算用掉短期验证码:被拒、超时或协商失败都不轮换,对方可直接用原码重试;续期不消耗新短码。
+                if (!isResume) ConsumeVerifyCode(verify);
                 Interlocked.Exchange(ref _videoFallback, 0);
                 Status?.Invoke(mode == TalosMode.View ? "已连接：仅观看" : "已连接：远程操作");
                 ModeChanged?.Invoke(mode);
@@ -285,6 +320,7 @@ public sealed class TalosServer : IAsyncDisposable
                             await Approve(ip.ToString(), fingerprint, requested, token).ConfigureAwait(false);
                         }
                         await NotifyPermission(wire, token).ConfigureAwait(false);
+                        lock (_state) _resumeMode = Mode;
                         ModeChanged?.Invoke(Mode);
                         continue;
                     }
@@ -313,6 +349,9 @@ public sealed class TalosServer : IAsyncDisposable
                 {
                     _wire = null; _sessionStop = null; ++_revision;
                     _permission.Set(TalosMode.View);
+                    // 会话结束后保留 5 分钟续期窗口供瞬态重连;主动断开/改码已先清空 _resumeKey,不会被这里复活。
+                    if (_resumeKey is not null && _resumeKey == sessionResumeKey)
+                        _resumeUntil = Environment.TickCount64 + ResumeWindowMs;
                 }
                 // 收尾异常不能逃逸:否则 _busy 永远停在 1,后续连接会被永久静默拒绝。
                 try { await Task.WhenAll(frames, heartbeat).ConfigureAwait(false); }
@@ -479,7 +518,7 @@ public sealed class TalosServer : IAsyncDisposable
     }
     public void Downgrade()
     {
-        lock (_state) { ++_revision; _permission.Set(TalosMode.View); }
+        lock (_state) { ++_revision; _permission.Set(TalosMode.View); _resumeMode = TalosMode.View; }
         ModeChanged?.Invoke(TalosMode.View);
         NotifyCurrent();
     }
@@ -502,7 +541,12 @@ public sealed class TalosServer : IAsyncDisposable
     }
     public void Disconnect()
     {
-        lock (_state) { ++_revision; _permission.Set(TalosMode.View); _sessionStop?.Cancel(); }
+        lock (_state)
+        {
+            ++_revision; _permission.Set(TalosMode.View); _sessionStop?.Cancel();
+            // 共享方主动「断开对方」同时撤销续期凭据,对方不能静默续回。
+            _resumeKey = null; _resumeFingerprint = null; _resumeUntil = 0;
+        }
     }
     public async ValueTask DisposeAsync()
     {

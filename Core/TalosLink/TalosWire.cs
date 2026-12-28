@@ -111,6 +111,12 @@ internal sealed class TalosWire(Stream stream, int version = 1) : IDisposable
         }
         finally { CryptographicOperations.ZeroMemory(key); }
     }
+    /// <summary>会话续期凭据:由首条 TLS 内随机挑战派生的 256 位密钥,双方各自计算,不经网络传输,也不等于短期验证码。</summary>
+    public static string ResumeKey(byte[] nonce)
+    {
+        if (nonce.Length != 32) throw new InvalidDataException("TalosLink 会话续期参数非法");
+        return Convert.ToHexString(HMACSHA256.HashData(nonce, Encoding.UTF8.GetBytes("taloslink/session-resume/1")));
+    }
     public static bool IsLan(IPAddress address)
     {
         if (IPAddress.IsLoopback(address)) return true;

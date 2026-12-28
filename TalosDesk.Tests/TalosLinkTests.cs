@@ -736,6 +736,96 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task SessionResumeKeyReconnectsAfterRotationWithoutConsumingCode()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
+        var approvals = 0;
+        await using var server = new TalosServer(host, desktop, "test", (_, _) => { Interlocked.Increment(ref approvals); return Task.FromResult(true); },
+            0, IPAddress.Loopback, verifyCode: "AB12CD", rotateVerifyOnUse: true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var first = await TalosClient.Connect(IPAddress.Loopback, server.Port, "AB12CD", TalosMode.View,
+            identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
+        var firstKey = first.ResumeKey;
+        Assert.NotEmpty(firstKey);
+        await Wait(() => server.VerifyCode != "AB12CD");
+        var rotated = server.VerifyCode;
+        first.Dispose();
+        await Wait(() => !server.HasPeer);
+
+        // 6 位旧短码本身仍然单次作废,不能拿旧短码直接重放。
+        await AssertAuthRejected(() => TalosClient.Connect(IPAddress.Loopback, server.Port, "AB12CD", TalosMode.View,
+            identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token));
+        await Wait(() => !server.HasPeer);
+        Assert.Equal(1, approvals);
+
+        // 会话续期凭据免审批重连:不消耗新短码、权限不超过原授权(View 续期请求 Control 仍只给 View)。
+        var resumed = await TalosClient.Connect(IPAddress.Loopback, server.Port, rotated, TalosMode.Control,
+            identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, firstKey);
+        Assert.Equal(TalosMode.View, resumed.Mode);
+        Assert.NotEqual(firstKey, resumed.ResumeKey);
+        Assert.Equal(rotated, server.VerifyCode);
+        Assert.Equal(1, approvals);
+        var secondKey = resumed.ResumeKey;
+        resumed.Dispose();
+        await Wait(() => !server.HasPeer);
+        Assert.Equal(rotated, server.VerifyCode);
+
+        // 另一台设备(不同 mTLS 指纹)拿到续期凭据也不能续期,且不触发审批。
+        using var other = TalosIdentity.Create();
+        await AssertAuthRejected(() => TalosClient.Connect(IPAddress.Loopback, server.Port, rotated, TalosMode.View,
+            other, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, secondKey));
+        await Wait(() => !server.HasPeer);
+        Assert.Equal(1, approvals);
+
+        // 共享方手动换码立即撤销旧续期凭据。
+        server.SetVerifyCode("ZX99QW");
+        await AssertAuthRejected(() => TalosClient.Connect(IPAddress.Loopback, server.Port, rotated, TalosMode.View,
+            identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, secondKey));
+        await Wait(() => !server.HasPeer);
+        Assert.Equal(1, approvals);
+    }
+
+    [Fact]
+    public async Task SessionResumeKeyRevokedByHostDisconnectAndKeepsGrantedControl()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
+        var approvals = 0;
+        await using var server = new TalosServer(host, desktop, "test", (_, _) => { Interlocked.Increment(ref approvals); return Task.FromResult(true); },
+            0, IPAddress.Loopback, verifyCode: "654321", rotateVerifyOnUse: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var first = await TalosClient.Connect(IPAddress.Loopback, server.Port, "654321", TalosMode.Control,
+            identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
+        var firstKey = first.ResumeKey;
+        Assert.Equal(TalosMode.Control, first.Mode);
+        first.Dispose();
+        await Wait(() => !server.HasPeer);
+
+        // 长期码未变时,原授权为 Control 的会话续期仍可保持 Control,且不重复审批。
+        var resumed = await TalosClient.Connect(IPAddress.Loopback, server.Port, "654321", TalosMode.Control,
+            identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, firstKey);
+        Assert.Equal(TalosMode.Control, resumed.Mode);
+        Assert.Equal(1, approvals);
+        Assert.Equal("654321", server.VerifyCode);
+
+        // 共享方点「断开对方」立即撤销续期凭据,对方不能静默续回。
+        var secondKey = resumed.ResumeKey;
+        server.Disconnect();
+        resumed.Dispose();
+        await Wait(() => !server.HasPeer);
+        await AssertAuthRejected(() => TalosClient.Connect(IPAddress.Loopback, server.Port, "654321", TalosMode.View,
+            identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, secondKey));
+        await Wait(() => !server.HasPeer);
+        Assert.Equal(1, approvals);
+    }
+
+    private static async Task AssertAuthRejected(Func<Task> connect)
+    {
+        var error = await Record.ExceptionAsync(connect);
+        Assert.NotNull(error);
+        Assert.True(error is IOException or AuthenticationException, error.ToString());
+    }
+
+    [Fact]
     public async Task OutOfRangePointerIsIgnoredWithoutDroppingSession()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();

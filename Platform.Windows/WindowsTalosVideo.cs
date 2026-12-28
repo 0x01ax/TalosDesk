@@ -149,9 +149,11 @@ internal sealed class MfTalosSession : IDisposable
         if (_async && !_haveOutput) return false;
         _outputBuffer?.SetCurrentLength(0);
         _outputs[0] = new MFT_OUTPUT_DATA_BUFFER { dwStreamID = 0, pSample = _output! };
+        // 无论 ProcessOutput 成功还是抛流变化/需更多输入,本次事件额度都已消费,不能残留 _haveOutput。
+        _haveOutput = false;
         try
         {
-            Transform.ProcessOutput(0, 1, _outputs, out _); _haveOutput = false;
+            Transform.ProcessOutput(0, 1, _outputs, out _);
             var sample = _outputs[0].pSample;
             if (sample is null) return false;
             sample.ConvertToContiguousBuffer(out var buffer);
@@ -376,17 +378,22 @@ internal sealed class MfTalosDecoder : ITalosVideoDecoder
             Thread.Sleep(1);
         }
         _session.Transform.GetOutputCurrentType(0, out var type);
-        int stride;
+        int stride, outWidth, outHeight;
         try
         {
             type.GetUINT64(PInvoke.MF_MT_FRAME_SIZE, out var size);
-            if ((int)(size >> 32) != _width || (int)(size & 0xffffffff) != _height) throw new InvalidDataException("MFT 解码画幅不符");
-            try { type.GetUINT32(PInvoke.MF_MT_DEFAULT_STRIDE, out var value); stride = checked((int)value); } catch (COMException) { stride = _width; }
+            outWidth = (int)(size >> 32); outHeight = (int)(size & 0xffffffff);
+            // MFT 常输出按 16 宏块对齐的画幅(如 1920×1080 报 1920×1088):高度补齐不能判失败,裁左上可见区即可。
+            if (outWidth < _width || outHeight < _height || (outHeight & 1) != 0)
+                throw new InvalidDataException($"MFT 解码画幅不符（输出 {outWidth}×{outHeight}，期望至少 {_width}×{_height}）");
+            try { type.GetUINT32(PInvoke.MF_MT_DEFAULT_STRIDE, out var value); stride = checked((int)value); } catch (COMException) { stride = outWidth; }
+            if (stride <= 0) stride = outWidth;
         }
         finally { Marshal.ReleaseComObject(type); }
-        if (stride < _width || (long)stride * _height * 3 / 2 > length) throw new InvalidDataException("MFT NV12 行跨度非法");
+        if (stride < outWidth || (long)stride * outHeight * 3 / 2 > length) throw new InvalidDataException("MFT NV12 行跨度非法");
+        // NV12 色度平面位于 stride*outHeight,必须按输出补齐高度寻址,否则会误读到亮度尾部。
         for (var y = 0; y < _height; y++) _raw.AsSpan(y * stride, _width).CopyTo(_nv12.AsSpan(y * _width));
-        for (var y = 0; y < _height / 2; y++) _raw.AsSpan(stride * _height + y * stride, _width).CopyTo(_nv12.AsSpan(_width * _height + y * _width));
+        for (var y = 0; y < _height / 2; y++) _raw.AsSpan(stride * outHeight + y * stride, _width).CopyTo(_nv12.AsSpan(_width * _height + y * _width));
         TalosYuv.ToBgra(_nv12, _bgra, _width, _height); return _bgra;
     }
     public void Dispose() => _session.Dispose();

@@ -39,6 +39,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private readonly object _sessionGate = new();
     private IPEndPoint? _sessionEndpoint;
     private string _sessionVerifyCode = "";
+    private string _sessionResumeKey = "";
     private TalosMode _sessionMode = TalosMode.View;
     private Task? _disposeTask;
 
@@ -160,7 +161,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             }
             lock (_sessionGate)
             {
-                _sessionEndpoint = endpoint; _sessionVerifyCode = _verify; _sessionMode = _mode;
+                _sessionEndpoint = endpoint; _sessionVerifyCode = _verify; _sessionResumeKey = client.ResumeKey; _sessionMode = _mode;
             }
             var slot = new SessionSlot(client);
             var pane = new RemotePane("TalosLink", key, (_, _, token) => OpenSession(slot, token)) { Protocol = "taloslink" };
@@ -213,19 +214,20 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private IRemoteSession OpenSession(SessionSlot slot, CancellationToken token)
     {
         if (slot.Take() is { } connected) return connected;
-        IPEndPoint endpoint; string verifyCode; TalosMode mode;
+        IPEndPoint endpoint; string verifyCode, resumeKey; TalosMode mode;
         lock (_sessionGate)
         {
-            if (_disposed || _sessionEndpoint is null || _sessionVerifyCode.Length == 0) throw new InvalidOperationException("会话已结束");
-            endpoint = _sessionEndpoint; verifyCode = _sessionVerifyCode; mode = _sessionMode;
+            if (_disposed || _sessionEndpoint is null || (_sessionVerifyCode.Length == 0 && _sessionResumeKey.Length == 0)) throw new InvalidOperationException("会话已结束");
+            endpoint = _sessionEndpoint; verifyCode = _sessionVerifyCode; resumeKey = _sessionResumeKey; mode = _sessionMode;
         }
         var identity = _identity.Value.GetAwaiter().GetResult();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
         TalosClient client;
         try
         {
+            // 优先用会话续期凭据重连:短期验证码首次连接后已轮换,旧短码重发必被服务端拒绝。
             client = TalosClient.Connect(endpoint.Address, endpoint.Port, verifyCode, mode, identity,
-                (_, _) => Task.FromResult(true), linked.Token).GetAwaiter().GetResult();
+                (_, _) => Task.FromResult(true), linked.Token, resumeKey.Length > 0 ? resumeKey : null).GetAwaiter().GetResult();
         }
         catch (OperationCanceledException) when (linked.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is IOException or SocketException or InvalidOperationException or OperationCanceledException or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException)
@@ -234,6 +236,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             throw new InvalidOperationException(DescribeConnectError(ex), ex);
         }
         if (_disposed || !client.IsAlive) { client.Dispose(); throw new OperationCanceledException(); }
+        lock (_sessionGate) _sessionResumeKey = client.ResumeKey;
         Dispatcher.UIThread.Post(() => BindClient(client));
         return client;
     }
@@ -305,7 +308,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         var pane = _pane; _pane = null; _client = null;
         lock (_sessionGate)
         {
-            _sessionEndpoint = null; _sessionVerifyCode = ""; _sessionMode = TalosMode.View;
+            _sessionEndpoint = null; _sessionVerifyCode = ""; _sessionResumeKey = ""; _sessionMode = TalosMode.View;
         }
         _remoteHost.Children.Clear();
         pane?.Dispose();
