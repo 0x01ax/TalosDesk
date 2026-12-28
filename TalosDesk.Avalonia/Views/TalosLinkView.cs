@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
@@ -345,6 +346,11 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private static Border Divider(Thickness margin) =>
         new() { Height = 1, Background = ThemeLookup.Brush("LineBrush"), Margin = margin };
 
+    // 切换会话标签会把本页从可视树摘下(TopLevel.GetTopLevel(this) 为 null),审批弹窗与剪贴板需回退主窗口。
+    private Window? OwnerWindow =>
+        TopLevel.GetTopLevel(this) as Window
+        ?? (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
+
     private void SetShareStatus(string text) { if (!_disposed) { _shareStatus.Text = Loc.T(text); _shareStatus.IsVisible = true; } }
     private void ClearShareStatus() { if (_disposed) return; _shareStatus.Text = ""; _shareStatus.IsVisible = false; }
 
@@ -513,7 +519,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private async Task<bool> OpenDdnsDialogAsync()
     {
         if (_disposed || _ddns is not { } ddns) return false;
-        if (TopLevel.GetTopLevel(this) is not Window owner) return false;
+        if (OwnerWindow is not { } owner) return false;
         var dialog = new DdnsDialog(ddns);
         await dialog.ShowDialog(owner);
         if (_disposed) return false;
@@ -687,7 +693,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private async Task<string> AskVerifyCodeAsync()
     {
-        if (_disposed || TopLevel.GetTopLevel(this) is not Window owner) return "";
+        if (_disposed || OwnerWindow is not { } owner) return "";
         while (!_disposed)
         {
             var raw = await PromptDialog.AskAsync(owner, Loc.T("输入验证码"), Loc.T("对方验证码"));
@@ -704,7 +710,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         if (_disposed) return false;
         return await Dispatcher.UIThread.InvokeAsync(async () =>
         {
-            if (_disposed || TopLevel.GetTopLevel(this) is not Window owner) return false;
+            if (_disposed || OwnerWindow is not { } owner) return false;
             return await ConfirmDialog.AskAsync(owner, Loc.T(title), body, token);
         });
     }
@@ -849,7 +855,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             });
             server.SetClipboardText = (text, epoch) => Dispatcher.UIThread.Post(async () =>
             {
-                if (_disposed || !ReferenceEquals(_server, server) || !server.IsClipboardAuthorized(epoch) || _hostClipboard.IsChecked != true || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
+                if (_disposed || !ReferenceEquals(_server, server) || !server.IsClipboardAuthorized(epoch) || _hostClipboard.IsChecked != true || OwnerWindow?.Clipboard is not { } clipboard) return;
                 _lastClipboard = text;
                 try { await clipboard.SetTextAsync(text); } catch (Exception ex) { AppLog.Write("TalosLink 剪贴板写入失败: " + ex.Message); }
             });
@@ -960,7 +966,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         var server = _server;
         if (server is null || _disposed) return;
         var endpoint = ResolveShareEndpoint(server.Port);
-        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+        var clipboard = OwnerWindow?.Clipboard;
         if (clipboard is null) return;
         var text = FormatShareCardText(endpoint, server.AssistCode, server.VerifyCode);
         _lastClipboard = text;
@@ -986,7 +992,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private async Task PollClipboard()
     {
-        if (_clipboardBusy || _disposed || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
+        if (_clipboardBusy || _disposed || OwnerWindow?.Clipboard is not { } clipboard) return;
         if (_hostClipboard.IsChecked != true) return;
         _clipboardBusy = true;
         var server = _server;

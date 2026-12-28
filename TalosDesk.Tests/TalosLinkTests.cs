@@ -383,9 +383,21 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
             var wells = controls.OfType<Border>().Where(b => b.Classes.Contains("codeWell")).ToArray();
             Assert.Equal(2, wells.Length);
             Assert.All(wells, well => Assert.Equal(40, well.Height));
-            page.Measure(new Size(800, 800));
-            page.Arrange(new Rect(0, 0, 800, 800));
-            Assert.Equal(wells[0].Bounds.Width, wells[1].Bounds.Width);
+            var host = new Window { Content = page, Width = 800, Height = 800 };
+            try
+            {
+                host.Show();
+                page.Measure(new Size(800, 800));
+                page.Arrange(new Rect(0, 0, 800, 800));
+                Assert.Equal(wells[0].Bounds.Width, wells[1].Bounds.Width);
+                // 完整 14 位分组协助码(XXXX-XXXX-XXXX)必须整串显示,不得在末尾截断字符。
+                var shareBox = Assert.IsType<TextBox>(wells[0].Child);
+                shareBox.Text = "NTJ6-C4SV-KRDM";
+                var probe = new TextBlock { Text = shareBox.Text, FontFamily = shareBox.FontFamily, FontSize = shareBox.FontSize, FontWeight = shareBox.FontWeight };
+                probe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                Assert.True(probe.DesiredSize.Width <= shareBox.Bounds.Width, $"协助码宽 {probe.DesiredSize.Width} 超出文本框 {shareBox.Bounds.Width}");
+            }
+            finally { host.Close(); }
             var tabs = controls.OfType<Button>().Where(b => b.Classes.Contains("paneTab")).ToArray();
             Assert.Equal(4, tabs.Length);
             Assert.All(tabs, tab => Assert.Equal(20, tab.Height));
