@@ -978,8 +978,8 @@
     <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="CornerRadius" Value="8" />
-    <Setter Property="Padding" Value="12,9" />
-    <Setter Property="MinHeight" Value="46" />
+    <Setter Property="Padding" Value="10,6" />
+    <Setter Property="MinHeight" Value="40" />
     <Setter Property="VerticalAlignment" Value="Center" />
   </Style>
 
@@ -1157,7 +1157,7 @@
   <!-- 凭据值:等宽大号,嵌在 codeWell 里;是否只读由代码按验证码模式切换。 -->
   <Style Selector="TextBox.codeValue">
     <Setter Property="FontFamily" Value="{DynamicResource MonoFont}" />
-    <Setter Property="FontSize" Value="20" />
+    <Setter Property="FontSize" Value="18" />
     <Setter Property="FontWeight" Value="SemiBold" />
     <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
     <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
@@ -1353,7 +1353,7 @@
     <Setter Property="Opacity" Value="0.45" />
   </Style>
 
-  <!-- 拨动开关:文字在左、滑块在右,用于卡片标题行右侧的启用开关(TalosLink 允许外网连接)。 -->
+  <!-- 拨动开关:文字在左、滑块在右,用于卡片标题行右侧的启用开关(TalosLink 允许他人协助本机、允许外网连接)。 -->
   <Style Selector="CheckBox.switch">
     <Setter Property="FontFamily" Value="{DynamicResource UiFont}" />
     <Setter Property="FontSize" Value="11" />

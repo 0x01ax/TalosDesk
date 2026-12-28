@@ -285,7 +285,8 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.Matches("^[A-Z0-9]{6}$", page.VerifyCodeDisplay);
         Assert.False(page.VerifyLongTerm);
         Assert.False(page.CopyShareEnabled);
-        Assert.Equal("开始协助", page.ShareButtonText);
+        Assert.Equal("允许他人协助本机", page.AllowAssistText);
+        Assert.False(page.AllowAssistChecked);
         Assert.Equal("连接", page.ConnectButtonText);
         Assert.False(page.ConnectStatusVisible);
         Assert.Equal("", page.ConnectStatusText);
@@ -298,7 +299,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.All(addresses, a => Assert.True(IPAddress.TryParse(a, out _)));
         Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "本机协助码"));
         Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "验证码"));
-        Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "本机协助"));
+        Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "本设备"));
         Assert.Contains(controls.OfType<TextBlock>(), t => Equals(t.Text, "远控伙伴设备"));
         Assert.DoesNotContain(controls.OfType<TextBlock>(), t => Equals(t.Text, "连接他人主机"));
         Assert.DoesNotContain(controls.OfType<TextBlock>(), t => Equals(t.Text, "地址（可选：IP / 域名）"));
@@ -316,8 +317,9 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.Equal(1, controls.OfType<TextBox>().Count(t => t.Name == "ConnectInput"));
         var checks = controls.OfType<CheckBox>().ToArray();
         Assert.All(checks, c => Assert.False(c.IsChecked == true));
-        var allowPublic = Assert.Single(checks, c => c.IsVisible);
-        Assert.Equal("允许外网连接", allowPublic.Content);
+        var allowAssist = Assert.Single(checks, c => c.IsVisible && Equals(c.Content, "允许他人协助本机"));
+        Assert.Contains("switch", allowAssist.Classes);
+        var allowPublic = Assert.Single(checks, c => c.IsVisible && Equals(c.Content, "允许外网连接"));
         Assert.True(page.ExitIpEnabled);
         Assert.True(page.AllowPublicEnabled);
         Assert.True(page.DdnsConfigEnabled);
@@ -330,7 +332,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.Equal("", page.DdnsStateText);
         allowPublic.IsChecked = false;
         Assert.False(page.DdnsSummaryVisible);
-        Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "开始协助"));
+        Assert.DoesNotContain(controls.OfType<Button>(), b => Equals(b.Content, "开始协助") || Equals(b.Content, "停止协助"));
         var copy = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "复制"));
         var refresh = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "换一个"));
         Assert.False(copy.IsEnabled);

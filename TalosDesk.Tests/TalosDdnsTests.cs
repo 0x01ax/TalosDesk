@@ -988,7 +988,7 @@ public class TalosDdnsTests
         try
         {
             var controls = page.GetLogicalDescendants().OfType<Control>().ToArray();
-            var allowPublic = Assert.Single(controls.OfType<CheckBox>(), c => c.IsVisible);
+            var allowPublic = Assert.Single(controls.OfType<CheckBox>(), c => c.IsVisible && Equals(c.Content, "允许外网连接"));
             var exitIp = Assert.Single(controls.OfType<ComboBox>());
             var exitAddress = exitIp.SelectedItem as string ?? ((IList<string>)exitIp.ItemsSource!)[0];
             var localEndpoint = TalosLinkView.FormatEndpoint(IPAddress.Parse(exitAddress), 36971);
