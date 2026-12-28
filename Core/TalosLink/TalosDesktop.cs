@@ -41,8 +41,6 @@ internal sealed class TalosCapturePool : IDisposable
     { lock (_gate) if (!_disposed && pixels.Length == _length && _free.Count < 3) _free.Push(pixels); }
     public void Dispose() { lock (_gate) { _disposed = true; _free.Clear(); } }
 }
-public sealed record TalosPeerRequest(string Address, string Fingerprint, TalosMode Mode);
-
 /// <summary>仅共享已登录桌面；平台实现必须在锁屏或安全桌面切换时拒绝捕屏及输入。</summary>
 public interface ITalosDesktop : IDisposable
 {

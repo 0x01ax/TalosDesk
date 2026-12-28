@@ -51,9 +51,9 @@ internal static class WindowsLiveCheck
         await Task.Delay(500, token); FocusGuard();
         if (Enumerable.Range(1, 255).Any(Down)) throw new InvalidOperationException("桌面存在按下的键或鼠标按钮，停止测试");
         using var desktop = new GuardedDesktop(); using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create();
-        var approvals = 0; var clipboard = new List<string>();
+        var clipboard = new List<string>();
         await using var server = new TalosServer(host, desktop, desktop.Monitors[0].Id,
-            (_, _) => { Interlocked.Increment(ref approvals); return Task.FromResult(true); }, 0, IPAddress.Loopback);
+            0, IPAddress.Loopback);
         server.Status += Console.WriteLine;
         server.SetClipboardText = (text, _) => { lock (clipboard) clipboard.Add(text); };
         await using (var peer = await Peer.Connect(server, identity, TalosMode.View, token))
@@ -69,14 +69,14 @@ internal static class WindowsLiveCheck
                 throw new InvalidOperationException("观看模式执行了写入");
             Console.WriteLine("view-all-writes=REJECTED");
             await peer.Mode(TalosMode.Control);
-            if (peer.CurrentMode != TalosMode.Control || approvals != 2) throw new InvalidOperationException("操作升级没有重新审批");
+            if (peer.CurrentMode != TalosMode.Control) throw new InvalidOperationException("操作升级未生效");
             FocusGuard(); await peer.Send(TalosPacket.Text, w => TalosWire.Text(w, "TalosLink中文123"));
             await Wait(() => { lock (Text) return Text.ToString() == "TalosLink中文123"; }, token);
             FocusGuard(); await peer.Key(true, 65); await peer.Key(false, 65);
             await peer.Pointer(x, y, 1); await peer.Pointer(x, y, 0);
             await peer.Send(TalosPacket.Wheel, w => { w.Write(120); w.Write(false); });
             await Wait(() => Volatile.Read(ref _keys) > before.Item1 && Volatile.Read(ref _clicks) > before.Item2 && Volatile.Read(ref _wheels) > before.Item3, token);
-            Console.WriteLine("control-native-key-pointer-wheel=PASS unicode-text=PASS approvals=2");
+            Console.WriteLine("control-native-key-pointer-wheel=PASS unicode-text=PASS upgrade-no-approval=PASS");
             await peer.Send(TalosPacket.Clipboard, w => TalosWire.Text(w, "blocked"));
             server.SetClipboardEnabled(true); await peer.Permission();
             await peer.Send(TalosPacket.Clipboard, w => TalosWire.Text(w, "allowed"));
@@ -103,13 +103,12 @@ internal static class WindowsLiveCheck
             await Wait(() => Down(0x11), token);
         }
         await Wait(() => !server.HasPeer && !Down(0x11), token);
-        if (approvals != 3) throw new InvalidOperationException("重连没有重新审批");
-        Console.WriteLine("disconnect-key-release=PASS reconnect-approval=PASS windows-native-live=PASS");
+        Console.WriteLine("disconnect-key-release=PASS reconnect-no-approval=PASS windows-native-live=PASS");
         foreach (var quality in Enum.GetValues<TalosQuality>())
         {
             using var qualityDesktop = new GuardedDesktop();
             await using var qualityServer = new TalosServer(host, qualityDesktop, qualityDesktop.Monitors[0].Id,
-                (_, _) => Task.FromResult(true), 0, IPAddress.Loopback, quality);
+                0, IPAddress.Loopback, quality);
             using var client = await TalosClient.Connect(IPAddress.Loopback, qualityServer.Port, qualityServer.VerifyCode,
                 TalosMode.View, identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), token);
             var received = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);

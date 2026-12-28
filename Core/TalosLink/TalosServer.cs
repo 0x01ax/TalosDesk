@@ -19,7 +19,6 @@ public sealed class TalosServer : IAsyncDisposable
     private readonly string _monitor;
     private readonly TalosQualityLimits _qualityLimits;
     public TalosQuality Quality { get; }
-    private readonly Func<TalosPeerRequest, CancellationToken, Task<bool>> _approve;
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _stop = new();
     private readonly object _state = new();
@@ -94,13 +93,13 @@ public sealed class TalosServer : IAsyncDisposable
     public Func<string?>? GetClipboardText { get; set; }
 
     public TalosServer(TalosIdentity identity, ITalosDesktop desktop, string monitorId,
-        Func<TalosPeerRequest, CancellationToken, Task<bool>> approve, int port = DefaultPort, IPAddress? bind = null,
+        int port = DefaultPort, IPAddress? bind = null,
         TalosQuality quality = TalosQuality.Auto, bool allowPublic = false, string? verifyCode = null, bool rotateVerifyOnUse = false)
     {
         _qualityLimits = TalosQualityLimits.For(quality); Quality = quality;
         _targetRate = _qualityLimits.FramesPerSecond; TargetBitrate = _qualityLimits.InitialBitrate;
         if (!desktop.Monitors.Any(m => m.Id == monitorId)) throw new ArgumentException("共享显示器不存在", nameof(monitorId));
-        _identity = identity; _desktop = desktop; _monitor = monitorId; _approve = approve;
+        _identity = identity; _desktop = desktop; _monitor = monitorId;
         _allowPublic = allowPublic ? 1 : 0;
         _rotateVerifyOnUse = rotateVerifyOnUse ? 1 : 0;
         _permission = new(desktop);
@@ -139,7 +138,7 @@ public sealed class TalosServer : IAsyncDisposable
                 var tcp = await _listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false);
                 var ip = ((IPEndPoint)tcp.Client.RemoteEndPoint!).Address;
                 if (!AllowPublic && !TalosWire.IsLan(ip)) { Reject(tcp, ip, "来源不在局域网范围且未开启允许外网连接"); continue; }
-                // 忙时先拒绝且不消耗尝试额度:审批中/已连接期间的多余探测不能把正常重试挤进限流。
+                // 忙时先拒绝且不消耗尝试额度:握手或已连接期间的多余探测不能把正常重试挤进限流。
                 if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { Reject(tcp, ip, "已有连接正在处理"); continue; }
                 if (!AllowAttempt(ip)) { Volatile.Write(ref _busy, 0); Reject(tcp, ip, "尝试过于频繁，已暂时限流"); continue; }
                 _sessionTask = Serve(tcp, ip);
@@ -159,20 +158,6 @@ public sealed class TalosServer : IAsyncDisposable
             Volatile.Write(ref _verifyCode, next);
         }
         VerifyCodeChanged?.Invoke(next);
-    }
-    private async Task<bool> Approve(string address, string fingerprint, TalosMode mode, CancellationToken token)
-    {
-        int revision;
-        lock (_state) revision = _revision;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(25));
-        var allowed = await _approve(new(address, fingerprint, mode), timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false);
-        lock (_state)
-        {
-            if (!allowed || revision != _revision || token.IsCancellationRequested) return false;
-            _permission.Set(mode);
-            return true;
-        }
     }
     private async Task Serve(TcpClient tcp, IPAddress ip)
     {
@@ -227,21 +212,16 @@ public sealed class TalosServer : IAsyncDisposable
                             || !CryptographicOperations.FixedTimeEquals(resumeProof, auth.Data.AsSpan(1)))
                             throw new AuthenticationException("验证码错误");
                         mode = mode == TalosMode.Control && _resumeMode == TalosMode.Control ? TalosMode.Control : TalosMode.View;
-                        _permission.Set(mode);
                         isResume = true;
                     }
                 }
                 AppLog.Write(isResume
                     ? $"TalosLink 收到会话续期请求：来自 {ip}，模式 {(mode == TalosMode.View ? "仅观看" : "远程操作")}，协议 v{wire.Version}"
                     : $"TalosLink 收到连接请求：来自 {ip}，模式 {(mode == TalosMode.View ? "仅观看" : "远程操作")}，协议 v{wire.Version}");
-                if (!isResume)
-                {
-                    if (!await Approve(ip.ToString(), fingerprint, mode, token).ConfigureAwait(false))
-                        throw new AuthenticationException("协助方未同意连接");
-                    AppLog.Write($"TalosLink 已同意来自 {ip} 的连接");
-                }
+                // 验证码/续期凭据认证通过即按请求模式直接授权,无需本机弹窗确认。
                 lock (_state)
                 {
+                    _permission.Set(mode);
                     _wire = wire; _sessionStop = sessionStop; _refresh = 1;
                     sessionResumeKey = TalosWire.ResumeKey(nonce);
                     _resumeKey = sessionResumeKey; _resumeFingerprint = fingerprint; _resumeMode = mode; _resumeUntil = long.MaxValue;
@@ -267,7 +247,7 @@ public sealed class TalosServer : IAsyncDisposable
                     if (peerCapabilities.Width < w || peerCapabilities.Height < h) throw new InvalidDataException("对方不支持共享画幅");
                     if (encoder is null) peerCapabilities = peerCapabilities with { DecodeCodecs = 1 };
                 }
-                // 审批通过且能力协商成功才算用掉短期验证码:被拒、超时或协商失败都不轮换,对方可直接用原码重试;续期不消耗新短码。
+                // 认证且能力协商成功才算用掉短期验证码:密码错误或协商失败都不轮换,对方可直接用原码重试;续期不消耗新短码。
                 if (!isResume) ConsumeVerifyCode(verify);
                 Interlocked.Exchange(ref _videoFallback, 0);
                 Status?.Invoke(mode == TalosMode.View ? "已连接：仅观看" : "已连接：远程操作");
@@ -277,7 +257,6 @@ public sealed class TalosServer : IAsyncDisposable
                 var inputWindow = Environment.TickCount64;
                 var inputCount = 0;
                 var textBytes = 0;
-                var lastUpgrade = 0L;
                 var lastKeyFrameRequest = -1000L;
                 while (!token.IsCancellationRequested)
                 {
@@ -312,13 +291,7 @@ public sealed class TalosServer : IAsyncDisposable
                     {
                         if (packet.Data.Length != 1) throw new InvalidDataException("权限请求长度非法");
                         var requested = TalosWire.Mode(packet.Data[0]);
-                        if (requested == TalosMode.View)
-                            lock (_state) { ++_revision; _permission.Set(TalosMode.View); }
-                        else if (Mode == TalosMode.View && (lastUpgrade == 0 || Environment.TickCount64 - lastUpgrade >= 30000))
-                        {
-                            lastUpgrade = Environment.TickCount64;
-                            await Approve(ip.ToString(), fingerprint, requested, token).ConfigureAwait(false);
-                        }
+                        lock (_state) { ++_revision; _permission.Set(requested); }
                         await NotifyPermission(wire, token).ConfigureAwait(false);
                         lock (_state) _resumeMode = Mode;
                         ModeChanged?.Invoke(Mode);
@@ -333,8 +306,8 @@ public sealed class TalosServer : IAsyncDisposable
                 var reason = ex switch
                 {
                     OperationCanceledException when (token.IsCancellationRequested) => "对方已断开连接",
-                    OperationCanceledException => "等待确认超时",
-                    AuthenticationException => ex.Message is "验证码错误" or "协助方未同意连接" or "对方没有设备身份" or "认证消息非法" ? ex.Message : "身份验证失败",
+                    OperationCanceledException => "连接超时，请检查双方网络或地址",
+                    AuthenticationException => ex.Message is "验证码错误" or "对方没有设备身份" or "认证消息非法" ? ex.Message : "身份验证失败",
                     InvalidDataException or DecoderFallbackException => "连接数据异常，会话已结束",
                     _ => "对方已断开连接",
                 };

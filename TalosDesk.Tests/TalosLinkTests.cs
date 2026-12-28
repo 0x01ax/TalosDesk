@@ -169,12 +169,11 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task RealTlsViewHardRejectsAllWritesAndRequiresUpgradeApproval()
+    public async Task RealTlsViewHardRejectsWritesUntilRequestedUpgradeWithoutApproval()
     {
         using var hostIdentity = TalosIdentity.Create(); using var peerIdentity = TalosIdentity.Create();
-        using var desktop = new FakeDesktop(); var approvals = 0; var clipWrites = 0;
-        await using var server = new TalosServer(hostIdentity, desktop, "test", (_, _) =>
-        { Interlocked.Increment(ref approvals); return Task.FromResult(true); }, 0, IPAddress.Loopback);
+        using var desktop = new FakeDesktop(); var clipWrites = 0;
+        await using var server = new TalosServer(hostIdentity, desktop, "test", 0, IPAddress.Loopback);
         server.Status += output.WriteLine;
         server.SetClipboardText = (_, _) => Interlocked.Increment(ref clipWrites);
         using var peer = await Peer.Connect(server, peerIdentity, TalosMode.View);
@@ -185,7 +184,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.Empty(desktop.Writes); Assert.Equal(0, clipWrites);
         await peer.Wire.Send(TalosPacket.ModeRequest, [(byte)TalosMode.Control], peer.Token);
         await peer.Permission();
-        Assert.Equal(TalosMode.Control, peer.Mode); Assert.Equal(2, approvals);
+        Assert.Equal(TalosMode.Control, peer.Mode);
         var old = peer.Epoch;
         await peer.Wire.Send(TalosPacket.Key, TalosWire.Pack(w => { w.Write(old); w.Write(true); w.Write(65); }), peer.Token);
         await Wait(() => desktop.Writes.Count == 1);
@@ -201,7 +200,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
         var clipboard = new ConcurrentQueue<string>();
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(true), 0, IPAddress.Loopback);
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
         server.SetClipboardText = (text, _) => clipboard.Enqueue(text);
         using var peer = await Peer.Connect(server, identity, TalosMode.Control);
         await peer.Read(TalosPacket.Frame);
@@ -220,10 +219,10 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     [InlineData(TalosQuality.Auto)]
     [InlineData(TalosQuality.Responsive)]
     [InlineData(TalosQuality.Detail)]
-    public async Task ClientGetsFramesAndNeverLocallyUpgradesWithoutApproval(TalosQuality quality)
+    public async Task ClientGetsFramesAndUpgradesWithoutApprovalViaServerPermission(TalosQuality quality)
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        await using var server = new TalosServer(host, desktop, "test", (r, _) => Task.FromResult(r.Mode == TalosMode.View), 0, IPAddress.Loopback, quality);
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback, quality);
         Assert.Equal(quality, server.Quality);
         Assert.Equal(TalosQualityLimits.For(quality).InitialBitrate, server.TargetBitrate);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -233,23 +232,22 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         client.Frame += f => frame.TrySetResult(f.ScreenWidth == 128 && f.ScreenHeight == 72);
         client.RequestFullUpdate(); Assert.True(await frame.Task.WaitAsync(timeout.Token));
         client.SendKey(true, 65); client.SendText("中文"); client.OfferClipboardText("blocked");
-        var denied = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        client.ModeChanged += mode => denied.TrySetResult(mode == TalosMode.View);
+        await Task.Delay(100, timeout.Token);
+        Assert.Empty(desktop.Writes); Assert.Equal(TalosMode.View, client.Mode);
+        var upgraded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.ModeChanged += mode => { if (mode == TalosMode.Control) upgraded.TrySetResult(true); };
         client.RequestMode(TalosMode.Control);
-        Assert.True(await denied.Task.WaitAsync(timeout.Token)); Assert.Empty(desktop.Writes);
-        Assert.False(client.ClipboardEnabled);
+        Assert.True(await upgraded.Task.WaitAsync(timeout.Token));
+        Assert.Equal(TalosMode.Control, client.Mode);
     }
 
     [Theory]
     [InlineData("password")]
     [InlineData("fingerprint")]
-    [InlineData("approval")]
     public async Task RejectionNeverCapturesOrWrites(string kind)
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        var approvals = 0;
-        await using var server = new TalosServer(host, desktop, "test", (_, _) =>
-        { Interlocked.Increment(ref approvals); return Task.FromResult(kind != "approval"); }, 0, IPAddress.Loopback);
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var error = await Record.ExceptionAsync(async () =>
         {
@@ -258,21 +256,28 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         });
         Assert.NotNull(error); Assert.True(error is IOException or AuthenticationException, error.ToString());
         await Wait(() => !server.HasPeer);
-        Assert.Equal(kind == "approval" ? 1 : 0, approvals); Assert.Equal(0, desktop.Captures); Assert.Empty(desktop.Writes);
+        Assert.Equal(0, desktop.Captures); Assert.Empty(desktop.Writes);
     }
 
     [Fact]
-    public async Task LocalDisconnectCancelsInitialApprovalAndReleasesInputs()
+    public async Task LocalDisconnectReleasesSessionAndRevokesResume()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var server = new TalosServer(host, desktop, "test", async (_, token) =>
-        { entered.TrySetResult(true); await Task.Delay(Timeout.Infinite, token); return true; }, 0, IPAddress.Loopback);
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback, verifyCode: "654321", rotateVerifyOnUse: false);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var connect = TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.Control, identity, (_, _) => Task.FromResult(true), timeout.Token);
-        await entered.Task.WaitAsync(timeout.Token); server.Disconnect();
-        await Assert.ThrowsAnyAsync<IOException>(async () => { using var client = await connect; });
-        await Wait(() => !server.HasPeer); Assert.Equal(0, desktop.Captures); Assert.True(desktop.Releases > 0);
+        var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.Control, identity, (_, _) => Task.FromResult(true), timeout.Token);
+        var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Closed += _ => closed.TrySetResult(true);
+        var resumeKey = client.ResumeKey;
+        client.RequestFullUpdate();
+        client.SendKey(true, 65);
+        await Wait(() => desktop.Writes.Count >= 1 && server.HasPeer);
+        server.Disconnect();
+        await closed.Task.WaitAsync(timeout.Token);
+        client.Dispose();
+        await Wait(() => !server.HasPeer); Assert.True(desktop.Releases > 0);
+        await AssertAuthRejected(() => TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.View,
+            identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, resumeKey));
     }
 
     [Fact]
@@ -648,9 +653,9 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     public async Task ServerUsesIdentityAssistCodeAndConfigurableVerifyCode()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        await using var first = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(true), 0, IPAddress.Loopback);
-        await using var second = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(true), 0, IPAddress.Loopback);
-        await using var fixedCode = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(true), 0, IPAddress.Loopback, verifyCode: " 654-321 ");
+        await using var first = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
+        await using var second = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
+        await using var fixedCode = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback, verifyCode: " 654-321 ");
         Assert.Equal(host.AssistCode, first.AssistCode);
         Assert.Equal(first.AssistCode, second.AssistCode);
         Assert.Equal("654321", fixedCode.VerifyCode);
@@ -669,8 +674,8 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     public async Task ShortTermVerifyCodeRotatesAfterSingleUse()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        var approvals = 0; var changes = new List<string>();
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => { Interlocked.Increment(ref approvals); return Task.FromResult(true); },
+        var changes = new List<string>();
+        await using var server = new TalosServer(host, desktop, "test",
             0, IPAddress.Loopback, verifyCode: "AB12CD", rotateVerifyOnUse: true);
         server.VerifyCodeChanged += code => { lock (changes) changes.Add(code); };
         using (var first = await Peer.Connect(server, identity, TalosMode.View))
@@ -691,7 +696,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
             });
             Assert.NotNull(error); Assert.True(error is IOException or AuthenticationException, error.ToString());
         }
-        await Wait(() => !server.HasPeer); Assert.Equal(1, approvals);
+        await Wait(() => !server.HasPeer);
         var secondCode = server.VerifyCode;
         using (var second = await Peer.Connect(server, identity, TalosMode.View))
         {
@@ -701,34 +706,30 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
             Assert.NotEqual(secondCode, next);
             Assert.Equal(next, server.VerifyCode);
         }
-        await Wait(() => !server.HasPeer); Assert.Equal(2, approvals);
+        await Wait(() => !server.HasPeer);
         server.RotateVerifyOnUse = false; server.SetVerifyCode("XY34ZW");
         using (var third = await Peer.Connect(server, identity, TalosMode.View))
             Assert.Equal("XY34ZW", server.VerifyCode);
-        await Wait(() => !server.HasPeer); Assert.Equal(3, approvals);
+        await Wait(() => !server.HasPeer);
     }
 
     [Fact]
-    public async Task RejectedApprovalKeepsShortVerifyCodeForRetry()
+    public async Task WrongVerifyCodeKeepsShortCodeAndCorrectCodeConnectsWithoutApproval()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        var allow = 0; var changes = 0;
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(Volatile.Read(ref allow) != 0),
+        var changes = 0;
+        await using var server = new TalosServer(host, desktop, "test",
             0, IPAddress.Loopback, verifyCode: "AB12CD", rotateVerifyOnUse: true);
         server.VerifyCodeChanged += _ => Interlocked.Increment(ref changes);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var rejected = await Record.ExceptionAsync(async () =>
-        {
-            using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, "AB12CD", TalosMode.View,
-                identity, (_, _) => Task.FromResult(true), timeout.Token);
-        });
-        Assert.NotNull(rejected); Assert.True(rejected is IOException or AuthenticationException, rejected.ToString());
+        await AssertAuthRejected(() => TalosClient.Connect(IPAddress.Loopback, server.Port, "ZZ99ZZ", TalosMode.Control,
+            identity, (_, _) => Task.FromResult(true), timeout.Token));
         await Wait(() => !server.HasPeer);
         Assert.Equal("AB12CD", server.VerifyCode); Assert.Equal(0, changes);
-        Volatile.Write(ref allow, 1);
-        using (var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, "AB12CD", TalosMode.View,
+        using (var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, "AB12CD", TalosMode.Control,
             identity, (_, _) => Task.FromResult(true), timeout.Token))
         {
+            Assert.Equal(TalosMode.Control, client.Mode);
             await Wait(() => Volatile.Read(ref changes) >= 1);
             Assert.NotEqual("AB12CD", server.VerifyCode);
         }
@@ -739,8 +740,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     public async Task SessionResumeKeyReconnectsAfterRotationWithoutConsumingCode()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        var approvals = 0;
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => { Interlocked.Increment(ref approvals); return Task.FromResult(true); },
+        await using var server = new TalosServer(host, desktop, "test",
             0, IPAddress.Loopback, verifyCode: "AB12CD", rotateVerifyOnUse: true);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var first = await TalosClient.Connect(IPAddress.Loopback, server.Port, "AB12CD", TalosMode.View,
@@ -756,41 +756,36 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         await AssertAuthRejected(() => TalosClient.Connect(IPAddress.Loopback, server.Port, "AB12CD", TalosMode.View,
             identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token));
         await Wait(() => !server.HasPeer);
-        Assert.Equal(1, approvals);
 
-        // 会话续期凭据免审批重连:不消耗新短码、权限不超过原授权(View 续期请求 Control 仍只给 View)。
+        // 会话续期凭据直接重连:不消耗新短码、权限不超过原授权(View 续期请求 Control 仍只给 View)。
         var resumed = await TalosClient.Connect(IPAddress.Loopback, server.Port, rotated, TalosMode.Control,
             identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, firstKey);
         Assert.Equal(TalosMode.View, resumed.Mode);
         Assert.NotEqual(firstKey, resumed.ResumeKey);
         Assert.Equal(rotated, server.VerifyCode);
-        Assert.Equal(1, approvals);
         var secondKey = resumed.ResumeKey;
         resumed.Dispose();
         await Wait(() => !server.HasPeer);
         Assert.Equal(rotated, server.VerifyCode);
 
-        // 另一台设备(不同 mTLS 指纹)拿到续期凭据也不能续期,且不触发审批。
+        // 另一台设备(不同 mTLS 指纹)拿到续期凭据也不能续期。
         using var other = TalosIdentity.Create();
         await AssertAuthRejected(() => TalosClient.Connect(IPAddress.Loopback, server.Port, rotated, TalosMode.View,
             other, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, secondKey));
         await Wait(() => !server.HasPeer);
-        Assert.Equal(1, approvals);
 
         // 共享方手动换码立即撤销旧续期凭据。
         server.SetVerifyCode("ZX99QW");
         await AssertAuthRejected(() => TalosClient.Connect(IPAddress.Loopback, server.Port, rotated, TalosMode.View,
             identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, secondKey));
         await Wait(() => !server.HasPeer);
-        Assert.Equal(1, approvals);
     }
 
     [Fact]
     public async Task SessionResumeKeyRevokedByHostDisconnectAndKeepsGrantedControl()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        var approvals = 0;
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => { Interlocked.Increment(ref approvals); return Task.FromResult(true); },
+        await using var server = new TalosServer(host, desktop, "test",
             0, IPAddress.Loopback, verifyCode: "654321", rotateVerifyOnUse: false);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var first = await TalosClient.Connect(IPAddress.Loopback, server.Port, "654321", TalosMode.Control,
@@ -800,11 +795,10 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         first.Dispose();
         await Wait(() => !server.HasPeer);
 
-        // 长期码未变时,原授权为 Control 的会话续期仍可保持 Control,且不重复审批。
+        // 长期码未变时,原授权为 Control 的会话续期仍可保持 Control。
         var resumed = await TalosClient.Connect(IPAddress.Loopback, server.Port, "654321", TalosMode.Control,
             identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, firstKey);
         Assert.Equal(TalosMode.Control, resumed.Mode);
-        Assert.Equal(1, approvals);
         Assert.Equal("654321", server.VerifyCode);
 
         // 共享方点「断开对方」立即撤销续期凭据,对方不能静默续回。
@@ -815,7 +809,6 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         await AssertAuthRejected(() => TalosClient.Connect(IPAddress.Loopback, server.Port, "654321", TalosMode.View,
             identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, secondKey));
         await Wait(() => !server.HasPeer);
-        Assert.Equal(1, approvals);
     }
 
     private static async Task AssertAuthRejected(Func<Task> connect)
@@ -829,7 +822,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     public async Task OutOfRangePointerIsIgnoredWithoutDroppingSession()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(true), 0, IPAddress.Loopback);
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
         using var peer = await Peer.Connect(server, identity, TalosMode.Control);
         await peer.Read(TalosPacket.Frame);
         await peer.Wire.Send(TalosPacket.Pointer, TalosWire.Pack(w => { w.Write(peer.Epoch); w.Write(9999); w.Write(9999); w.Write(1); }), peer.Token);
@@ -844,7 +837,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     public async Task PeerDisconnectProducesNonEmptyCloseReasonAndClosedEvent()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(true), 0, IPAddress.Loopback);
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.View,
             identity, (_, _) => Task.FromResult(true), timeout.Token);
@@ -903,8 +896,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     public async Task SingleConnectionAndReplayAreRejected()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        var approvals = 0;
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => { ++approvals; return Task.FromResult(true); }, 0, IPAddress.Loopback);
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
         byte[] proof;
         using (var peer = await Peer.Connect(server, identity, TalosMode.View))
         {
@@ -915,11 +907,10 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
                 using var extra = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.View,
                     identity, (_, _) => Task.FromResult(true), timeout.Token);
             });
-            Assert.Equal(1, approvals);
         }
         await Wait(() => !server.HasPeer);
         await Assert.ThrowsAnyAsync<IOException>(async () => { using var replay = await Peer.Connect(server, identity, TalosMode.View, proof); });
-        await Wait(() => !server.HasPeer); Assert.Equal(1, approvals);
+        await Wait(() => !server.HasPeer);
     }
 
     [Fact]
@@ -927,7 +918,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     {
         Assert.True(Socket.OSSupportsIPv6);
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(true), 0);
+        await using var server = new TalosServer(host, desktop, "test", 0);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var client = await TalosClient.Connect(IPAddress.IPv6Loopback, server.Port, server.VerifyCode, TalosMode.View,
             identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
@@ -935,25 +926,26 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task LocalDowngradeInvalidatesDelayedApproval()
+    public async Task LocalDowngradeRevokesControlImmediatelyWithoutApprovalPrompt()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var allow = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => { entered.TrySetResult(true); return allow.Task; }, 0, IPAddress.Loopback);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var connect = TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.Control,
-            identity, (_, _) => Task.FromResult(true), timeout.Token);
-        await entered.Task.WaitAsync(timeout.Token); server.Downgrade(); allow.TrySetResult(true);
-        await Assert.ThrowsAnyAsync<IOException>(async () => { using var client = await connect; });
-        await Wait(() => !server.HasPeer); Assert.Empty(desktop.Writes); Assert.Equal(0, desktop.Captures);
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
+        using var peer = await Peer.Connect(server, identity, TalosMode.Control);
+        Assert.Equal(TalosMode.Control, peer.Mode);
+        var oldEpoch = peer.Epoch;
+        server.Downgrade(); await peer.Permission();
+        Assert.Equal(TalosMode.View, peer.Mode);
+        await peer.Wire.Send(TalosPacket.Key, TalosWire.Pack(w => { w.Write(oldEpoch); w.Write(true); w.Write(65); }), peer.Token);
+        await peer.Wire.Send(TalosPacket.ModeRequest, [(byte)TalosMode.View], peer.Token);
+        await peer.Permission();
+        Assert.Empty(desktop.Writes); Assert.True(server.Connected);
     }
 
     [Fact]
     public async Task ClientDowngradeCannotBeUndoneByDelayedControlPermission()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
-        await using var server = new TalosServer(host, desktop, "test", (_, _) => Task.FromResult(true), 0, IPAddress.Loopback);
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.Control,
             identity, (_, _) => Task.FromResult(true), timeout.Token);

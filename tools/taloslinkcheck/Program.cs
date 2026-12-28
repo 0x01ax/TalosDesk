@@ -61,9 +61,8 @@ var token = timeout.Token;
 using var window = new ProbeWindow(args[0]);
 using var desktop = new LinuxTalosDesktop(args[0]);
 using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create();
-var approvals = 0;
 await using var server = new TalosServer(host, desktop, desktop.Monitors[0].Id,
-    (_, _) => { ++approvals; return Task.FromResult(true); }, 0, IPAddress.Loopback);
+    0, IPAddress.Loopback);
 server.Status += Console.WriteLine;
 using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.View,
     identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), token);
@@ -92,7 +91,7 @@ await Task.Delay(100, token);
 var events = window.InputCount();
 if (events < 4 || !window.Symbols.Contains(0x01004e2d) || !window.Symbols.Contains(0x01006587))
     throw new InvalidOperationException($"键鼠与中文符号校验失败: {events}");
-Console.WriteLine($"control-input={events} unicode-symbols=中文 approvals={approvals}");
+Console.WriteLine($"control-input={events} unicode-symbols=中文 approval-free=PASS");
 client.SendKey(true, 0xffe3); client.SendKey(true, 66);
 await Task.Delay(100, token);
 if (!window.AnyKeyHeld()) throw new InvalidOperationException("隔离桌面未收到组合按键");
@@ -110,7 +109,7 @@ foreach (var quality in Enum.GetValues<TalosQuality>())
 {
     using var qualityDesktop = new LinuxTalosDesktop(args[0]);
     await using var qualityServer = new TalosServer(host, qualityDesktop, qualityDesktop.Monitors[0].Id,
-        (_, _) => Task.FromResult(true), 0, IPAddress.Loopback, quality);
+        0, IPAddress.Loopback, quality);
     using var qualityClient = await TalosClient.Connect(IPAddress.Loopback, qualityServer.Port, qualityServer.VerifyCode,
         TalosMode.View, identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), token);
     var received = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);

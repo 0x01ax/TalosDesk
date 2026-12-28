@@ -79,10 +79,7 @@ internal static class LiveCrossCheck
         var verify = Get(options, "verify");
         using var identity = TalosIdentity.Create();
         using var desktop = CreateDesktop();
-        var approvals = 0;
-        var peerInfo = "";
         await using var server = new TalosServer(identity, desktop, desktop.Monitors[0].Id,
-            (request, _) => { Interlocked.Increment(ref approvals); peerInfo = $"{request.Address}/{request.Mode}"; return Task.FromResult(true); },
             port, bind, TalosQuality.Auto, allowPublic: false, string.IsNullOrEmpty(verify) ? null : verify, rotate);
         server.Status += status => Emit("server-status", new { status });
         Emit("ready", new { port = server.Port, bind = bind.ToString(), assistCode = server.AssistCode, verify = server.VerifyCode, fingerprint = server.Fingerprint, desktop = desktop.Monitors[0] });
@@ -100,7 +97,7 @@ internal static class LiveCrossCheck
                 perf.Captured, perf.Sent, perf.Decoded, perf.Submitted, perf.PendingFrames, targetFps = perf.TargetFramesPerSecond,
                 encodeP50 = encoding?.P50Milliseconds ?? 0, encodeP95 = encoding?.P95Milliseconds ?? 0,
                 sendP50 = send?.P50Milliseconds ?? 0, sendP95 = send?.P95Milliseconds ?? 0,
-                approvals, peerInfo, verify = server.VerifyCode,
+                approvals = 0, peerInfo = "", verify = server.VerifyCode,
             });
         }
         AppLog.Shutdown();

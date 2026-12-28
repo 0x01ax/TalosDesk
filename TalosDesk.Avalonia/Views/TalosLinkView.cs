@@ -346,7 +346,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private static Border Divider(Thickness margin) =>
         new() { Height = 1, Background = ThemeLookup.Brush("LineBrush"), Margin = margin };
 
-    // 切换会话标签会把本页从可视树摘下(TopLevel.GetTopLevel(this) 为 null),审批弹窗与剪贴板需回退主窗口。
+    // 切换会话标签会把本页从可视树摘下(TopLevel.GetTopLevel(this) 为 null),输入弹窗与剪贴板需回退主窗口。
     private Window? OwnerWindow =>
         TopLevel.GetTopLevel(this) as Window
         ?? (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
@@ -705,16 +705,6 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         return "";
     }
 
-    private async Task<bool> Ask(string title, string body, CancellationToken token)
-    {
-        if (_disposed) return false;
-        return await Dispatcher.UIThread.InvokeAsync(async () =>
-        {
-            if (_disposed || OwnerWindow is not { } owner) return false;
-            return await ConfirmDialog.AskAsync(owner, Loc.T(title), body, token);
-        });
-    }
-
     internal static string FormatEndpoint(IPAddress address, int port) =>
         address.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{address}]:{port}" : $"{address}:{port}";
 
@@ -839,8 +829,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
                 if (!TalosVerifyCode.IsValid(_shortCode)) _shortCode = TalosVerifyCode.Generate();
                 verifyCode = _shortCode;
             }
-            var server = new TalosServer(identity, _desktop, monitor.Id, (request, token) => Ask("协助请求",
-                Loc.T($"来自 {request.Address}") + "\n" + Loc.T(request.Mode == TalosMode.View ? "仅观看" : "远程操作"), token),
+            var server = new TalosServer(identity, _desktop, monitor.Id,
                 quality: TalosQuality.Auto, allowPublic: _allowPublic.IsChecked == true, verifyCode: verifyCode, rotateVerifyOnUse: !_verifyLongTerm);
             _desktop = null; _server = server;
             server.Status += text => Dispatcher.UIThread.Post(() => { if (_disposed || !ReferenceEquals(_server, server)) return; SetShareStatus(text); });
