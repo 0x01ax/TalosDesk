@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using TalosDesk.Platform;
@@ -124,11 +125,22 @@ internal sealed class MediaFoundationH264Session : IH264Session
             return;
 
         // 【异步解码器的瞬时延迟】MF 在后台线程解,刚喂完马上取可能还没出帧。
-        // 短暂等几拍再取,把这一帧拿回来;仍取不到就留空(不再拿上一帧顶替),
-        // 由上层按「解码器暂时没出画面」跳过这一块,下一块接着取。
+        // 短暂让出 CPU 等解码线程把这一帧交出来;等满 4ms 仍取不到就留空
+        // (不再拿上一帧顶替),由上层按「解码器暂时没出画面」跳过这一块,
+        // 下一块接着取。
+        //
+        // 【为什么不用 Thread.Sleep(1)】系统默认时钟粒度 15.6ms 时 Sleep(1)
+        // 实际会睡近 15.6ms —— 诊断日志里「AVC后端解码取帧」偶发 22~39ms 的
+        // 尖峰正好是一两次重试的时长,一帧 16ms 的预算被一次重试吃光。
+        // 这里改用 Stopwatch 量真实时间:最多等 4ms,期间只 Thread.Yield
+        // 让出时间片,不睡系统时钟。
+        var waitStarted = Stopwatch.GetTimestamp();
+        var waitUnit = (long)(0.001 * Stopwatch.Frequency);
         for (var i = 0; i < 4 && !produced; i++)
         {
-            Thread.Sleep(1);
+            var until = waitStarted + waitUnit * (i + 1);
+            while (Stopwatch.GetTimestamp() < until)
+                Thread.Yield();
             produced = DrainOutput();
         }
     }

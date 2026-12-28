@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using Avalonia.Controls;
+using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using TalosDesk.TalosLink;
 using TalosDesk.Views;
@@ -299,20 +300,31 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.All(checks, c => Assert.False(c.IsChecked == true));
         var allowPublic = Assert.Single(checks, c => c.IsVisible);
         Assert.Equal("允许外网连接", allowPublic.Content);
-        var publicBox = Assert.Single(controls.OfType<TextBox>(), t => t.PlaceholderText == "例如 home.example.com:36971");
         Assert.True(page.ExitIpEnabled);
         Assert.True(page.AllowPublicEnabled);
-        Assert.False(publicBox.IsEnabled);
-        Assert.False(page.PublicAddressEnabled);
+        Assert.True(page.DdnsConfigEnabled);
+        Assert.False(page.DdnsSummaryVisible);
+        var configure = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "配置"));
+        Assert.True(configure.IsEnabled);
+        Assert.DoesNotContain(controls.OfType<TextBox>(), t => Equals(t.PlaceholderText, "例如 home.example.com:36971"));
         allowPublic.IsChecked = true;
-        Assert.True(publicBox.IsEnabled);
-        Assert.True(page.PublicAddressEnabled);
+        Assert.True(page.DdnsSummaryVisible);
+        Assert.Equal("未配置 DDNS", page.DdnsSummaryText);
+        Assert.Equal("", page.DdnsStateText);
         allowPublic.IsChecked = false;
-        Assert.False(publicBox.IsEnabled);
-        Assert.False(page.PublicAddressEnabled);
+        Assert.False(page.DdnsSummaryVisible);
         Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "开始协助"));
-        Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "换一个") && !b.IsVisible);
-        Assert.Contains(controls.OfType<Button>(), b => Equals(b.Content, "复制") && !b.IsEnabled);
+        var copy = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "复制"));
+        var refresh = Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, "换一个"));
+        Assert.False(copy.IsEnabled);
+        Assert.True(refresh.IsVisible);
+        Assert.Equal(copy.Width, refresh.Width);
+        Assert.Equal(copy.Height, refresh.Height);
+        var shortCode = page.VerifyCodeDisplay;
+        for (var i = 0; i < 4 && page.VerifyCodeDisplay == shortCode; i++)
+            refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.NotEqual(shortCode, page.VerifyCodeDisplay);
+        Assert.Matches("^[A-Z0-9]{6}$", page.VerifyCodeDisplay);
         Assert.DoesNotContain(controls.OfType<Button>(), b => Equals(b.Content, "连接") || Equals(b.Content, "控制远程") || Equals(b.Content, "开启共享"));
         Assert.DoesNotContain(controls.OfType<ComboBox>(), c => c.ItemsSource is string[] choices && choices.Contains("高清"));
         Assert.DoesNotContain(controls.OfType<TextBlock>(), t => Equals(t.Text, "设备指纹") || Equals(t.Text, "请与共享方核对 SHA-256 指纹"));
@@ -490,6 +502,50 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         using var client = await TalosClient.Connect(IPAddress.Loopback, fixedCode.Port, "111222", TalosMode.View,
             identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
         Assert.Equal(TalosMode.View, client.Mode);
+        Assert.Equal("111222", fixedCode.VerifyCode);
+    }
+
+    [Fact]
+    public async Task ShortTermVerifyCodeRotatesAfterSingleUse()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
+        var approvals = 0; var changes = new List<string>();
+        await using var server = new TalosServer(host, desktop, "test", (_, _) => { Interlocked.Increment(ref approvals); return Task.FromResult(true); },
+            0, IPAddress.Loopback, verifyCode: "AB12CD", rotateVerifyOnUse: true);
+        server.VerifyCodeChanged += code => { lock (changes) changes.Add(code); };
+        using (var first = await Peer.Connect(server, identity, TalosMode.View))
+        {
+            await Wait(() => { lock (changes) return changes.Count >= 1; });
+            string next; lock (changes) next = changes[0];
+            Assert.True(TalosVerifyCode.IsValid(next));
+            Assert.NotEqual("AB12CD", next);
+            Assert.Equal(next, server.VerifyCode);
+        }
+        await Wait(() => !server.HasPeer);
+        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+        {
+            var error = await Record.ExceptionAsync(async () =>
+            {
+                using var stale = await TalosClient.Connect(IPAddress.Loopback, server.Port, "AB12CD", TalosMode.View,
+                    identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
+            });
+            Assert.NotNull(error); Assert.True(error is IOException or AuthenticationException, error.ToString());
+        }
+        await Wait(() => !server.HasPeer); Assert.Equal(1, approvals);
+        var secondCode = server.VerifyCode;
+        using (var second = await Peer.Connect(server, identity, TalosMode.View))
+        {
+            await Wait(() => { lock (changes) return changes.Count >= 2; });
+            string next; lock (changes) next = changes[1];
+            Assert.True(TalosVerifyCode.IsValid(next));
+            Assert.NotEqual(secondCode, next);
+            Assert.Equal(next, server.VerifyCode);
+        }
+        await Wait(() => !server.HasPeer); Assert.Equal(2, approvals);
+        server.RotateVerifyOnUse = false; server.SetVerifyCode("XY34ZW");
+        using (var third = await Peer.Connect(server, identity, TalosMode.View))
+            Assert.Equal("XY34ZW", server.VerifyCode);
+        await Wait(() => !server.HasPeer); Assert.Equal(3, approvals);
     }
 
     [Fact]

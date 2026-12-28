@@ -43,15 +43,25 @@ public sealed class TalosServer : IAsyncDisposable
     public event Action<TalosPerformance>? PerformanceUpdated;
     private (int W, int H, int NativeW, int NativeH) _size;
     private string _verifyCode;
+    private readonly object _codeLock = new();
+    private int _rotateVerifyOnUse;
     /// <summary>本机固定协助码,用于识别设备与发现查询;认证只认验证码。</summary>
     public string AssistCode { get; }
-    /// <summary>当前生效的 6 位验证码;长期模式可由共享方随时更换。</summary>
+    /// <summary>当前生效的 6 位验证码;长期模式可由共享方随时更换,短期模式使用一次即自动换新。</summary>
     public string VerifyCode => Volatile.Read(ref _verifyCode);
+    /// <summary>验证码验证通过一次后立刻作废并换新(短期模式);长期模式保持关闭。</summary>
+    public bool RotateVerifyOnUse
+    {
+        get => Volatile.Read(ref _rotateVerifyOnUse) != 0;
+        set => Volatile.Write(ref _rotateVerifyOnUse, value ? 1 : 0);
+    }
+    /// <summary>短期验证码被使用后自动轮换出的新码(供界面同步显示)。</summary>
+    public event Action<string>? VerifyCodeChanged;
     public void SetVerifyCode(string code)
     {
         var normalized = TalosVerifyCode.Normalize(code);
         if (!TalosVerifyCode.IsValid(normalized)) throw new ArgumentException("验证码需要是 6 位字母或数字", nameof(code));
-        Volatile.Write(ref _verifyCode, normalized);
+        lock (_codeLock) Volatile.Write(ref _verifyCode, normalized);
     }
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
     public string Fingerprint => _identity.Fingerprint;
@@ -76,13 +86,14 @@ public sealed class TalosServer : IAsyncDisposable
 
     public TalosServer(TalosIdentity identity, ITalosDesktop desktop, string monitorId,
         Func<TalosPeerRequest, CancellationToken, Task<bool>> approve, int port = DefaultPort, IPAddress? bind = null,
-        TalosQuality quality = TalosQuality.Auto, bool allowPublic = false, string? verifyCode = null)
+        TalosQuality quality = TalosQuality.Auto, bool allowPublic = false, string? verifyCode = null, bool rotateVerifyOnUse = false)
     {
         _qualityLimits = TalosQualityLimits.For(quality); Quality = quality;
         _targetRate = _qualityLimits.FramesPerSecond; TargetBitrate = _qualityLimits.InitialBitrate;
         if (!desktop.Monitors.Any(m => m.Id == monitorId)) throw new ArgumentException("共享显示器不存在", nameof(monitorId));
         _identity = identity; _desktop = desktop; _monitor = monitorId; _approve = approve;
         _allowPublic = allowPublic ? 1 : 0;
+        _rotateVerifyOnUse = rotateVerifyOnUse ? 1 : 0;
         _permission = new(desktop);
         AssistCode = identity.AssistCode;
         var requestedVerify = TalosVerifyCode.Normalize(verifyCode);
@@ -117,6 +128,18 @@ public sealed class TalosServer : IAsyncDisposable
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
         catch (SocketException) when (_stop.IsCancellationRequested) { }
+    }
+    private void ConsumeVerifyCode(string used)
+    {
+        if (!RotateVerifyOnUse) return;
+        string next;
+        lock (_codeLock)
+        {
+            if (!RotateVerifyOnUse || !string.Equals(Volatile.Read(ref _verifyCode), used, StringComparison.Ordinal)) return;
+            next = TalosVerifyCode.Generate();
+            Volatile.Write(ref _verifyCode, next);
+        }
+        VerifyCodeChanged?.Invoke(next);
     }
     private async Task<bool> Approve(string address, string fingerprint, TalosMode mode, CancellationToken token)
     {
@@ -166,9 +189,11 @@ public sealed class TalosServer : IAsyncDisposable
                 var auth = await wire.Read(token).ConfigureAwait(false);
                 if (auth.Type != TalosPacket.Authenticate || auth.Data.Length != 33) throw new AuthenticationException("认证消息非法");
                 var mode = TalosWire.Mode(auth.Data[0]);
-                var expected = TalosWire.Proof(VerifyCode, nonce, mode, fingerprint, Fingerprint, wire.Version);
+                var verify = VerifyCode;
+                var expected = TalosWire.Proof(verify, nonce, mode, fingerprint, Fingerprint, wire.Version);
                 if (!CryptographicOperations.FixedTimeEquals(expected, auth.Data.AsSpan(1)))
                     throw new AuthenticationException("验证码错误");
+                ConsumeVerifyCode(verify);
                 if (!await Approve(ip.ToString(), fingerprint, mode, token).ConfigureAwait(false))
                     throw new AuthenticationException("协助方未同意连接");
                 lock (_state) { _wire = wire; _sessionStop = sessionStop; _refresh = 1; }

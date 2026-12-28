@@ -17,7 +17,7 @@ using TalosDesk.Theming;
 namespace TalosDesk.Views;
 
 /// <summary>
-/// TalosLink 远程协助页:一页只有一张居中的共享卡(本机协助码、验证码短期/长期、出口 IP、公网地址、允许外网、共享状态)。
+/// TalosLink 远程协助页:一页只有一张居中的共享卡(本机协助码、验证码短期/长期、出口 IP、允许外网与 DDNS 摘要、共享状态)。
 /// 协助码由设备身份派生、常驻展示;验证码是真正的连接凭据,连接方需同时填写两者。
 /// 连接侧已平铺在设备对话框与快速连接里,连上后直接进会话标签显示远程画面。
 /// </summary>
@@ -47,16 +47,31 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private readonly TextBox _shareCode = new() { Classes = { "codeValue" }, IsReadOnly = true, Text = CodePlaceholder };
     private readonly TextBox _verifyCode = new() { Classes = { "codeValue" }, IsReadOnly = true, Text = "—" };
-    private readonly Button _verifyShort = new() { Content = Loc.T("短期"), Classes = { "viewTab" }, Height = 22, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0) };
-    private readonly Button _verifyLong = new() { Content = Loc.T("长期"), Classes = { "viewTab" }, Height = 22, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0) };
-    private readonly Button _verifyRefresh = new() { Content = Loc.T("换一个"), Classes = { "outline" }, Height = 46, Padding = new Thickness(14, 0), Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, IsVisible = false };
-    private readonly ComboBox _exitIp = new() { Height = 30, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 6, 0, 0) };
-    private readonly TextBox _publicAddress = new()
+    private readonly Button _verifyShort = new() { Content = Loc.T("短期"), Classes = { "paneTab" }, Height = 22, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0, 0, 1, 0) };
+    private readonly Button _verifyLong = new() { Content = Loc.T("长期"), Classes = { "paneTab" }, Height = 22, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0) };
+    private readonly Button _verifyRefresh = new() { Content = Loc.T("换一个"), Classes = { "outline" }, Width = 76, Height = 46, Padding = new Thickness(0), Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+    private readonly ComboBox _exitIp = new() { Height = 34, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 7, 0, 0) };
+    private readonly StackPanel _ddnsSummary = new() { IsVisible = false, Margin = new Thickness(0, 10, 0, 0) };
+    private readonly TextBlock _ddnsEndpoint = new()
     {
-        PlaceholderText = Loc.T("例如 home.example.com:36971"),
-        Height = 30,
-        Classes = { "field" },
-        Margin = new Thickness(0, 6, 0, 0),
+        Classes = { "caption" },
+        VerticalAlignment = VerticalAlignment.Center,
+        TextTrimming = TextTrimming.CharacterEllipsis,
+    };
+    private readonly TextBlock _ddnsState = new()
+    {
+        Classes = { "caption" },
+        VerticalAlignment = VerticalAlignment.Center,
+        IsVisible = false,
+    };
+    private readonly Button _ddnsConfig = new()
+    {
+        Content = Loc.T("配置"),
+        Classes = { "outline" },
+        Height = 28,
+        FontSize = 10.5,
+        Padding = new Thickness(12, 0),
+        VerticalAlignment = VerticalAlignment.Center,
     };
     private readonly CheckBox _allowPublic = new()
     {
@@ -72,8 +87,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         Margin = new Thickness(0, 10, 0, 0),
     };
     private readonly CheckBox _hostClipboard = new() { Content = Loc.T("文本剪贴板"), IsEnabled = false, IsVisible = false, Classes = { "checkItem" } };
-    private readonly Button _share = new() { Content = Loc.T("开始协助"), Classes = { "primary" }, Height = 38, FontSize = 11.5, Margin = new Thickness(0, 20, 0, 0), HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly Button _copyShare = new() { Content = Loc.T("复制"), IsEnabled = false, Classes = { "outline" } };
+    private readonly Button _share = new() { Content = Loc.T("开始协助"), Classes = { "primary" }, Height = 40, FontSize = 11.5, Margin = new Thickness(0, 20, 0, 0), HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly Button _copyShare = new() { Content = Loc.T("复制"), IsEnabled = false, Classes = { "outline" }, Width = 76, Height = 46, Padding = new Thickness(0), Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
     private readonly Button _downgrade = new() { Content = Loc.T("降为仅观看"), IsEnabled = false, IsVisible = false, Height = 32, Classes = { "outline" } };
     private readonly Button _disconnectPeer = new() { Content = Loc.T("断开对方"), IsEnabled = false, IsVisible = false, Height = 32, Classes = { "outline" } };
 
@@ -81,7 +96,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private TalosServer? _server;
     private TalosDiscovery? _discovery;
     private ITalosDesktop? _desktop;
-    private bool _loaded, _disposed, _changingShare;
+    private TalosDdnsUpdater? _ddns;
+    private bool _loaded, _disposed, _changingShare, _loadingDdns;
     private readonly DispatcherTimer _clipboardTimer;
     private bool _clipboardBusy;
     private string? _lastClipboard, _hostClipboardText;
@@ -100,7 +116,11 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     internal bool VerifyLongTerm => _verifyLongTerm;
     internal bool CopyShareEnabled => _copyShare.IsEnabled;
     internal string ShareButtonText => _share.Content as string ?? "";
-    internal bool PublicAddressEnabled => _publicAddress.IsEnabled;
+    internal bool DdnsSummaryVisible => _ddnsSummary.IsVisible;
+    internal bool DdnsConfigEnabled => _ddnsConfig.IsEnabled;
+    internal string DdnsSummaryText => _ddnsEndpoint.Text ?? "";
+    internal string DdnsStateText => _ddnsState.IsVisible ? _ddnsState.Text ?? "" : "";
+    internal TalosDdnsUpdater? Ddns => _ddns;
     internal bool ExitIpEnabled => _exitIp.IsEnabled;
     internal bool AllowPublicEnabled => _allowPublic.IsEnabled;
 
@@ -109,10 +129,6 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _exitIp.Classes.Add("fieldCombo");
         _exitIp.ItemsSource = LanAddresses();
         _exitIp.SelectedIndex = 0;
-        _copyShare.Height = 46;
-        _copyShare.Padding = new Thickness(16, 0);
-        _copyShare.Margin = new Thickness(10, 0, 0, 0);
-        _copyShare.VerticalAlignment = VerticalAlignment.Center;
 
         var codeRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         codeRow.Children.Add(Well(_shareCode));
@@ -121,22 +137,28 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
         var verifyHead = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         verifyHead.Children.Add(Label(Loc.T("验证码")));
-        var verifyModes = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        var verifyModes = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         verifyModes.Children.Add(_verifyShort);
         verifyModes.Children.Add(_verifyLong);
-        Grid.SetColumn(verifyModes, 1);
-        verifyHead.Children.Add(verifyModes);
+        var verifySwitch = new Border { Classes = { "segTrack" }, Child = verifyModes };
+        Grid.SetColumn(verifySwitch, 1);
+        verifyHead.Children.Add(verifySwitch);
 
         var verifyWell = Well(_verifyCode);
-        var verifyRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 6, 0, 0) };
+        var verifyRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 8, 0, 0) };
         verifyRow.Children.Add(verifyWell);
         Grid.SetColumn(_verifyRefresh, 1);
         verifyRow.Children.Add(_verifyRefresh);
 
         var codeLabel = Label(Loc.T("本机协助码"));
-        codeLabel.Margin = new Thickness(0, 0, 0, 6);
-        var publicLabel = Label(Loc.T("公网地址（可选）"));
-        publicLabel.Margin = new Thickness(0, 14, 0, 0);
+        codeLabel.Margin = new Thickness(0, 0, 0, 7);
+        var ddnsRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 8 };
+        ddnsRow.Children.Add(_ddnsEndpoint);
+        Grid.SetColumn(_ddnsState, 1);
+        ddnsRow.Children.Add(_ddnsState);
+        Grid.SetColumn(_ddnsConfig, 2);
+        ddnsRow.Children.Add(_ddnsConfig);
+        _ddnsSummary.Children.Add(ddnsRow);
 
         var shareBody = new StackPanel();
         shareBody.Children.Add(codeLabel);
@@ -147,9 +169,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         shareBody.Children.Add(Divider(new Thickness(0, 18, 0, 16)));
         shareBody.Children.Add(Label(Loc.T("出口 IP")));
         shareBody.Children.Add(_exitIp);
-        shareBody.Children.Add(publicLabel);
-        shareBody.Children.Add(_publicAddress);
         shareBody.Children.Add(_allowPublic);
+        shareBody.Children.Add(_ddnsSummary);
         shareBody.Children.Add(_share);
         shareBody.Children.Add(_shareStatus);
         _peerActions.Children.Add(_downgrade);
@@ -176,18 +197,23 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             Content = _homeRoot,
         };
 
+        _ddns = new TalosDdnsUpdater();
+        _ddns.StatusChanged += OnDdnsStatusChanged;
         _exitIp.SelectionChanged += (_, _) => UpdateAdvertise();
         _allowPublic.IsCheckedChanged += (_, _) =>
         {
             if (_server is not null && _allowPublic.IsEnabled)
                 _server.AllowPublic = _allowPublic.IsChecked == true;
+            OnAllowPublicToggled();
+            RefreshDdnsUi();
             ApplySettingsLock(_server is not null);
         };
-        _share.Click += async (_, _) => await RunShareChangeAsync(_server is null ? StartSharing : StopSharing);
+        _ddnsConfig.Click += async (_, _) => await OpenDdnsDialogAsync();
+        _share.Click += async (_, _) => await OnShareButtonAsync();
         _copyShare.Click += async (_, _) => await CopyShareAsync();
         _verifyShort.Click += (_, _) => SwitchVerifyMode(false);
         _verifyLong.Click += (_, _) => SwitchVerifyMode(true);
-        _verifyRefresh.Click += (_, _) => RegenerateLongTermCode();
+        _verifyRefresh.Click += (_, _) => RegenerateVerifyCode();
         _verifyCode.TextChanged += (_, _) => OnVerifyInputChanged();
         _verifyCode.LostFocus += (_, _) => { if (_verifyLongTerm) CommitLongTermCode(); };
         RefreshVerifyUi();
@@ -208,7 +234,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         {
             if (_loaded || _disposed) return;
             _loaded = true;
-            await Task.WhenAll(LoadDesktop(), LoadIdentityAsync(), LoadVerifySettingsAsync());
+            await Task.WhenAll(LoadDesktop(), LoadIdentityAsync(), LoadVerifySettingsAsync(), LoadDdnsSettingsAsync());
         };
         _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(750) };
         _clipboardTimer.Tick += async (_, _) => await PollClipboard();
@@ -234,12 +260,14 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         if (!_share.Classes.Contains(add)) _share.Classes.Add(add);
     }
 
-    /// <summary>共享中锁定出口与公网设置:中途改动不影响已建立的连接;公网地址仅在允许外网连接时可用。</summary>
-    private void ApplySettingsLock(bool sharing)
+    /// <summary>共享中锁定出口、外网开关与 DDNS 配置入口:中途改动不影响已建立的连接;DDNS 摘要仅在允许外网连接时显示。</summary>
+    internal void ApplySettingsLock(bool sharing)
     {
+        var allowPublic = _allowPublic.IsChecked == true;
         _exitIp.IsEnabled = !sharing;
         _allowPublic.IsEnabled = !sharing;
-        _publicAddress.IsEnabled = !sharing && _allowPublic.IsChecked == true;
+        _ddnsSummary.IsVisible = allowPublic;
+        _ddnsConfig.IsEnabled = !sharing;
     }
 
     private void SetCopyText(bool copied) => _copyShare.Content = Loc.T(copied ? "已复制" : "复制");
@@ -290,11 +318,123 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _verifyShort.Tag = _verifyLongTerm ? null : "active";
         _verifyLong.Tag = _verifyLongTerm ? "active" : null;
         _verifyCode.IsReadOnly = !_verifyLongTerm;
-        _verifyRefresh.IsVisible = _verifyLongTerm;
         var text = _verifyLongTerm
             ? (TalosVerifyCode.IsValid(_longTermCode) ? _longTermCode : "—")
             : _shortCode;
         SetVerifyText(text);
+    }
+
+    private async Task LoadDdnsSettingsAsync()
+    {
+        if (_ddns is not { } ddns) return;
+        try
+        {
+            var config = await Task.Run(TalosDdnsStore.Load);
+            if (_disposed) return;
+            _loadingDdns = true;
+            try { _allowPublic.IsChecked = config.Enabled; }
+            finally { _loadingDdns = false; }
+            ddns.UpdateConfig(config);
+            RefreshDdnsUi();
+            ApplySettingsLock(_server is not null);
+            ddns.StartWatch();
+            if (config.Enabled && config.Configured)
+                _ = ddns.RefreshAsync();
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
+        { AppLog.Write("TalosLink 加载 DDNS 设置失败: " + ex.Message); }
+    }
+
+    private void OnAllowPublicToggled()
+    {
+        if (!_loaded || _loadingDdns || _ddns is not { } ddns) return;
+        var enabled = _allowPublic.IsChecked == true;
+        ddns.UpdateConfig(ddns.Config with { Enabled = enabled });
+        SaveDdnsConfig();
+        if (enabled && ddns.Config.Configured)
+            _ = ddns.RefreshAsync();
+    }
+
+    private void OnDdnsStatusChanged(TalosDdnsStatus status)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_disposed) return;
+            if (_loaded && status.State is TalosDdnsState.Updated or TalosDdnsState.WaitingDns or TalosDdnsState.Failed)
+                SaveDdnsConfig();
+            RefreshDdnsUi();
+        });
+    }
+
+    private void SaveDdnsConfig()
+    {
+        if (_ddns is not { } ddns) return;
+        _ = Task.Run(() =>
+        {
+            try { TalosDdnsStore.Save(ddns.Config); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
+            { AppLog.Write("保存 TalosLink DDNS 设置失败: " + ex.Message); }
+        });
+    }
+
+    private void RefreshDdnsUi()
+    {
+        if (_disposed) return;
+        _ddnsSummary.IsVisible = _allowPublic.IsChecked == true;
+        if (_ddns is not { } ddns) return;
+        var config = ddns.Config;
+        if (!config.Configured)
+        {
+            _ddnsEndpoint.Text = Loc.T("未配置 DDNS");
+            _ddnsEndpoint.Foreground = ThemeLookup.Brush("TextDimBrush");
+            _ddnsState.IsVisible = false;
+            _ddnsState.Text = "";
+            return;
+        }
+
+        _ddnsEndpoint.Text = TalosAddress.FormatHost(TalosDdnsConfig.NormalizeHostname(config.Hostname), config.ExternalPort);
+        _ddnsEndpoint.Foreground = ThemeLookup.Brush("TextBrush");
+        var (text, brushKey) = DescribeDdnsState(ddns.Status);
+        _ddnsState.IsVisible = text.Length > 0;
+        _ddnsState.Text = text.Length > 0 ? "● " + text : "";
+        _ddnsState.Foreground = ThemeLookup.Brush(brushKey);
+    }
+
+    private static (string Text, string BrushKey) DescribeDdnsState(TalosDdnsStatus status) => status.State switch
+    {
+        TalosDdnsState.Updating => (Loc.T("更新中"), "AccentBrush"),
+        TalosDdnsState.Updated => (FormatUpdatedState(status), "OkBrush"),
+        TalosDdnsState.WaitingDns => (Loc.T("等待生效"), "WarnBrush"),
+        TalosDdnsState.Failed => (Loc.T("失败"), "DangerBrush"),
+        _ => ("", "TextDimBrush"),
+    };
+
+    private static string FormatUpdatedState(TalosDdnsStatus status)
+    {
+        var at = status.UpdatedAt ?? status.CheckedAt;
+        return at is { } time ? Loc.T("已更新") + " " + time.LocalDateTime.ToString("HH:mm") : Loc.T("已更新");
+    }
+
+    private async Task<bool> OpenDdnsDialogAsync()
+    {
+        if (_disposed || _ddns is not { } ddns) return false;
+        if (TopLevel.GetTopLevel(this) is not Window owner) return false;
+        var dialog = new DdnsDialog(ddns);
+        await dialog.ShowDialog(owner);
+        if (_disposed) return false;
+        RefreshDdnsUi();
+        return dialog.Saved;
+    }
+
+    private async Task OnShareButtonAsync()
+    {
+        // 勾选外网但尚未配置域名:点「开始协助」直接打开 DDNS 配置弹窗,保存后继续开启。
+        if (_server is null && _allowPublic.IsChecked == true && (_ddns is null || !_ddns.Config.Configured))
+        {
+            if (!await OpenDdnsDialogAsync()) return;
+            if (_disposed || _server is not null) return;
+        }
+        await RunShareChangeAsync(_server is null ? StartSharing : StopSharing);
     }
 
     private void SetVerifyText(string text)
@@ -321,19 +461,37 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         SaveVerifySettings();
         if (_server is { } server)
         {
-            // 共享中切换模式:长期用保存的码,短期换一个新码(已连会话不受影响)。
-            server.SetVerifyCode(longTerm ? _longTermCode : _shortCode);
+            // 共享中切换模式:长期用保存的码并关闭一次作废,短期换一个新码并开启一次作废(已连会话不受影响)。
+            if (longTerm) { server.RotateVerifyOnUse = false; server.SetVerifyCode(_longTermCode); }
+            else { server.SetVerifyCode(_shortCode); server.RotateVerifyOnUse = true; }
         }
         RefreshVerifyUi();
     }
 
-    private void RegenerateLongTermCode()
+    private void RegenerateVerifyCode()
     {
-        if (_disposed || !_verifyLongTerm) return;
-        _longTermCode = TalosVerifyCode.Generate();
-        SaveVerifySettings();
-        _server?.SetVerifyCode(_longTermCode);
-        SetVerifyText(_longTermCode);
+        if (_disposed) return;
+        if (_verifyLongTerm)
+        {
+            _longTermCode = TalosVerifyCode.Generate();
+            SaveVerifySettings();
+            _server?.SetVerifyCode(_longTermCode);
+            SetVerifyText(_longTermCode);
+        }
+        else
+        {
+            _shortCode = TalosVerifyCode.Generate();
+            _server?.SetVerifyCode(_shortCode);
+            SetVerifyText(_shortCode);
+        }
+        ClearCopyFeedback();
+    }
+
+    private void ClearCopyFeedback()
+    {
+        if (_disposed) return;
+        _copyShareVersion++;
+        SetCopyText(false);
     }
 
     private void OnVerifyInputChanged()
@@ -468,6 +626,9 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     {
         if (_disposed || _server is not null) return;
         ClearShareStatus();
+        // 开启协助前补一次检测/更新(不阻塞启动;失败也不影响局域网与认证)。
+        if (_allowPublic.IsChecked == true && _ddns is { } ddns && ddns.Config.Configured)
+            _ = ddns.RefreshAsync();
         try
         {
             if (_desktop is null) await LoadDesktop();
@@ -490,10 +651,18 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             }
             var server = new TalosServer(identity, _desktop, monitor.Id, (request, token) => Ask("协助请求",
                 Loc.T($"来自 {request.Address}") + "\n" + Loc.T(request.Mode == TalosMode.View ? "仅观看" : "远程操作"), token),
-                quality: TalosQuality.Auto, allowPublic: _allowPublic.IsChecked == true, verifyCode: verifyCode);
+                quality: TalosQuality.Auto, allowPublic: _allowPublic.IsChecked == true, verifyCode: verifyCode, rotateVerifyOnUse: !_verifyLongTerm);
             _desktop = null; _server = server;
             server.Status += text => Dispatcher.UIThread.Post(() => { if (_disposed || !ReferenceEquals(_server, server)) return; SetShareStatus(text); });
             server.ModeChanged += mode => Dispatcher.UIThread.Post(() => { if (_disposed || !ReferenceEquals(_server, server)) return; UpdateShareUi(); });
+            server.VerifyCodeChanged += code => Dispatcher.UIThread.Post(() =>
+            {
+                if (_disposed || !ReferenceEquals(_server, server) || _verifyLongTerm) return;
+                if (!string.Equals(server.VerifyCode, code, StringComparison.Ordinal)) return;
+                _shortCode = code;
+                SetVerifyText(code);
+                ClearCopyFeedback();
+            });
             server.SetClipboardText = (text, epoch) => Dispatcher.UIThread.Post(async () =>
             {
                 if (_disposed || !ReferenceEquals(_server, server) || !server.IsClipboardAuthorized(epoch) || _hostClipboard.IsChecked != true || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
@@ -584,28 +753,29 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         if (connected) SetShareStatus(server!.Mode == TalosMode.Control ? "已连接：远程操作" : "已连接：仅观看");
     }
 
+    /// <summary>共享卡片的连接端点:外网模式输出「域名:外部端口」,局域网模式输出「出口 IP:本地端口」。</summary>
+    internal string ResolveShareEndpoint(int localPort)
+    {
+        if (_allowPublic.IsChecked == true && _ddns is { } ddns && ddns.Config.Configured)
+        {
+            var config = ddns.Config;
+            return TalosAddress.FormatHost(TalosDdnsConfig.NormalizeHostname(config.Hostname), config.ExternalPort);
+        }
+        return FormatEndpoint(SelectedExitIp(), localPort);
+    }
+
+    internal static string FormatShareCardText(string endpoint, string assistCode, string verifyCode) =>
+        "TalosLink\n" + endpoint + "\n" + Loc.T("协助码") + ": " + TalosAssistCode.Format(assistCode)
+        + "\n" + Loc.T("验证码") + ": " + verifyCode;
+
     private async Task CopyShareAsync()
     {
         var server = _server;
         if (server is null || _disposed) return;
-        var endpoint = string.Empty;
-        if (_allowPublic.IsChecked == true && !string.IsNullOrWhiteSpace(_publicAddress.Text))
-        {
-            if (!TalosAddress.TryParse(_publicAddress.Text, out var host, out var port))
-            {
-                SetShareStatus("请输入有效的地址");
-                return;
-            }
-            endpoint = TalosAddress.FormatHost(host, port);
-        }
-        else
-        {
-            endpoint = FormatEndpoint(SelectedExitIp(), server.Port);
-        }
+        var endpoint = ResolveShareEndpoint(server.Port);
         var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
         if (clipboard is null) return;
-        var text = "TalosLink\n" + endpoint + "\n" + Loc.T("协助码") + ": " + TalosAssistCode.Format(server.AssistCode)
-            + "\n" + Loc.T("验证码") + ": " + server.VerifyCode;
+        var text = FormatShareCardText(endpoint, server.AssistCode, server.VerifyCode);
         _lastClipboard = text;
         try { await clipboard.SetTextAsync(text); }
         catch (Exception ex) { SetShareStatus(ex.Message); return; }
@@ -657,6 +827,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     {
         _clipboardTimer.Stop();
         await StopSharing();
+        if (_ddns is { } ddns) { _ddns = null; ddns.StatusChanged -= OnDdnsStatusChanged; ddns.Dispose(); }
         _desktop?.Dispose(); _desktop = null;
         if (_identity.IsValueCreated) (await _identity.Value).Dispose();
     }
