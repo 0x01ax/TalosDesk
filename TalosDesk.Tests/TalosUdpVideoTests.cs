@@ -120,6 +120,20 @@ public sealed class TalosUdpVideoTests
     }
 
     [Fact]
+    public void OpenWithDisposedKeyIsRejectedInsteadOfEscapingTheReceiveThread()
+    {
+        var key = RandomNumberGenerator.GetBytes(32);
+        using var sender = new AesGcm(key, TalosUdpPacket.TagSize);
+        const uint session = 0x12345678;
+        var datagram = TalosUdpPacket.Seal(sender, TalosUdpPacket.KindAck, false, session, 1, 0, 1, 0, ReadOnlySpan<byte>.Empty);
+        var receiver = new AesGcm(key, TalosUdpPacket.TagSize);
+        receiver.Dispose();
+        // 通道释放先取消再释放密钥,接收线程可能拿着已释放的 AesGcm 解密;
+        // 原生线程上的未捕获异常会终止进程,所以这里必须按拒绝返回。
+        Assert.False(TalosUdpPacket.Open(receiver, datagram, datagram.Length, session, out _, out _, out _, out _, out _, out _, out _));
+    }
+
+    [Fact]
     public void FrameLimitsAndFitSupport2K4KWithoutDownscale()
     {
         TalosFrames.ValidateSize(2560, 1440);

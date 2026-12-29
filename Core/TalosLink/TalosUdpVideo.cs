@@ -89,7 +89,9 @@ internal static class TalosUdpPacket
             written = bodyLength;
             return true;
         }
-        catch (CryptographicException)
+        // 通道释放先取消再释放密钥,接收线程可能拿着已释放的 AesGcm 走到这里;
+        // 原生线程上的未捕获异常会终止进程,已释放一律按拒绝报文处理。
+        catch (Exception ex) when (ex is CryptographicException or ObjectDisposedException)
         {
             return false;
         }
@@ -408,7 +410,8 @@ internal sealed class TalosUdpClientChannel : IDisposable
                 await Task.Delay(1000, _stop.Token).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+        // Dispose 先取消再释放 CTS,循环下一拍重新求值 _stop.Token 可能撞上已释放状态。
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }
     }
 
     private static bool SameAddress(IPAddress a, IPAddress b)
