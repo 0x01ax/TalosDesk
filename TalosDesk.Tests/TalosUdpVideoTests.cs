@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using TalosDesk.TalosLink;
 using Xunit;
@@ -154,6 +155,42 @@ public sealed class TalosUdpVideoTests
         Assert.Contains("pointer:500:600:1", finalWrites);
         Assert.Contains("pointer:500:600:0", finalWrites);
         Assert.True(client.IsAlive, $"会话异常断开：{client.CloseReason}");
+    }
+
+    [Fact]
+    public async Task ServerChannelPortAndHelloReceiveStaySafeAcrossConcurrentDispose()
+    {
+        for (var round = 0; round < 12; round++)
+        {
+            var channel = new TalosUdpServerChannel(0);
+            var port = channel.Port;
+            Assert.True(port > 0);
+            Assert.True(TalosUdpClientChannel.TryParseOffer(channel.Offer(), out var offerPort, out var sessionId, out var key));
+            Assert.Equal(port, offerPort);
+
+            byte[] hello;
+            using (var aes = new AesGcm(key, TalosUdpPacket.TagSize))
+                hello = TalosUdpPacket.Seal(aes, TalosUdpPacket.KindHello, false, sessionId, 1, 0, 1, 0, ReadOnlySpan<byte>.Empty);
+
+            using var sender = new UdpClient();
+            var target = new IPEndPoint(IPAddress.Loopback, port);
+            var blasting = Task.Run(() =>
+            {
+                for (var i = 0; i < 400; i++)
+                {
+                    try { sender.Client.SendTo(hello, target); }
+                    catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { break; }
+                }
+            });
+            await Task.Delay(3);
+            channel.Dispose();
+            await blasting.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // 释放后端口缓存与 Offer 仍可安全读取，不再触碰已释放的 Socket。
+            Assert.Equal(port, channel.Port);
+            Assert.True(TalosUdpClientChannel.TryParseOffer(channel.Offer(), out var afterPort, out _, out _));
+            Assert.Equal(port, afterPort);
+        }
     }
 
     private sealed class LargeFakeDesktop(int width, int height, int refresh) : ITalosDesktop, ITalosRefreshRate

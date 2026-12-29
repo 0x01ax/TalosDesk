@@ -121,6 +121,7 @@ internal static class TalosUdpPacket
 internal sealed class TalosUdpServerChannel : IDisposable
 {
     private readonly UdpClient _udp;
+    private readonly int _port;
     private readonly uint _sessionId;
     private readonly byte[] _key;
     private readonly object _sendLock = new();
@@ -139,6 +140,7 @@ internal sealed class TalosUdpServerChannel : IDisposable
     public TalosUdpServerChannel(int tcpPort)
     {
         _udp = TalosUdpPacket.CreateServerSocket(tcpPort);
+        _port = ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
         _sessionId = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
         _key = RandomNumberGenerator.GetBytes(32);
         _sendAes = new AesGcm(_key, TalosUdpPacket.TagSize);
@@ -148,7 +150,7 @@ internal sealed class TalosUdpServerChannel : IDisposable
         _retransmitTask = Task.Run(RetransmitLoop);
     }
 
-    public int Port => ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
+    public int Port => _port;
     public byte[] Offer() => TalosWire.Pack(w => { w.Write(Port); w.Write(_sessionId); w.Write(_key); });
 
     public bool Active
@@ -243,21 +245,26 @@ internal sealed class TalosUdpServerChannel : IDisposable
             catch (SocketException) { continue; }
             catch (InvalidOperationException) when (_stop.IsCancellationRequested) { break; }
             catch (InvalidOperationException) { continue; }
-            if (!TalosUdpPacket.Open(_recvAes, buffer, read, _sessionId, out var kind, out _, out var sequence, out _, out _, out _, out _))
-                continue;
-            if (kind == TalosUdpPacket.KindHello)
+            try
             {
-                var source = (IPEndPoint)remote;
-                if (Volatile.Read(ref _client) is null) AppLog.Write($"TalosLink UDP 服务端收到 Hello：来源 {source}，本地端口 {Port}");
-                Volatile.Write(ref _client, new IPEndPoint(source.Address, source.Port));
-                Interlocked.Exchange(ref _lastRxTicks, Environment.TickCount64);
+                if (!TalosUdpPacket.Open(_recvAes, buffer, read, _sessionId, out var kind, out _, out var sequence, out _, out _, out _, out _))
+                    continue;
+                if (kind == TalosUdpPacket.KindHello)
+                {
+                    var source = (IPEndPoint)remote;
+                    if (Volatile.Read(ref _client) is null) AppLog.Write($"TalosLink UDP 服务端收到 Hello：来源 {source}，本地端口 {Port}");
+                    Volatile.Write(ref _client, new IPEndPoint(source.Address, source.Port));
+                    Interlocked.Exchange(ref _lastRxTicks, Environment.TickCount64);
+                }
+                else if (kind == TalosUdpPacket.KindAck)
+                {
+                    Interlocked.Exchange(ref _lastRxTicks, Environment.TickCount64);
+                    lock (_sendLock)
+                        if (_keyDatagrams is not null && sequence >= _keySequence) _keyDatagrams = null;
+                }
             }
-            else if (kind == TalosUdpPacket.KindAck)
-            {
-                Interlocked.Exchange(ref _lastRxTicks, Environment.TickCount64);
-                lock (_sendLock)
-                    if (_keyDatagrams is not null && sequence >= _keySequence) _keyDatagrams = null;
-            }
+            // 原生接收线程上的未捕获异常会直接终止整个进程，释放竞态一律退出循环。
+            catch (Exception ex) when (ex is ObjectDisposedException or CryptographicException or InvalidOperationException) { break; }
         }
     }
 
@@ -333,9 +340,12 @@ internal sealed class TalosUdpClientChannel : IDisposable
 
     private void SendControl(byte kind, long sequence)
     {
-        var packet = TalosUdpPacket.Seal(_sendAes, kind, false, _sessionId, sequence, 0, 1, 0, ReadOnlySpan<byte>.Empty);
-        try { _udp.Client.SendTo(packet, _server); }
-        catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
+        try
+        {
+            var packet = TalosUdpPacket.Seal(_sendAes, kind, false, _sessionId, sequence, 0, 1, 0, ReadOnlySpan<byte>.Empty);
+            _udp.Client.SendTo(packet, _server);
+        }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException or CryptographicException) { }
     }
 
     private async Task HelloLoop()
@@ -438,7 +448,7 @@ internal sealed class TalosUdpClientChannel : IDisposable
                     RxCallback++;
                     _onFrame(parsed);
                 }
-                catch (Exception ex) when (ex is InvalidDataException or ArgumentException) { }
+                catch (Exception ex) when (ex is InvalidDataException or ArgumentException or ObjectDisposedException) { }
             }
         }
     }
