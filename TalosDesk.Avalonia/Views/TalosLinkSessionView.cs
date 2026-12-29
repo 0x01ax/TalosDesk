@@ -1,4 +1,3 @@
-using System.Net;
 using System.Net.Sockets;
 using Avalonia;
 using Avalonia.Controls;
@@ -6,6 +5,7 @@ using Avalonia.Input.Platform;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
+using TalosDesk.Controls;
 using TalosDesk.Remote;
 using TalosDesk.TalosLink;
 using TalosDesk.Theming;
@@ -37,7 +37,8 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private bool _started, _disposed, _lastFailureIsVerify, _askingVerify;
     private string? _lastClipboard;
     private readonly object _sessionGate = new();
-    private IPEndPoint? _sessionEndpoint;
+    private string? _sessionFingerprint;
+    private TalosRelaySettings? _relay;
     private string _sessionVerifyCode = "";
     private string _sessionResumeKey = "";
     private TalosMode _sessionMode = TalosMode.View;
@@ -49,6 +50,8 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     public event Action? StatusUpdated;
 
     internal RemotePane? Pane => _pane;
+    internal string RouteDisplay => _client is { } client
+        ? TalosLinkView.RouteName(client.Route) + (client.VideoOverUdp ? " · UDP" : " · TLS") : "";
     internal string StatusDisplay => _status.Text ?? "";
     internal bool RetryVisible => _retry.IsVisible;
     internal string ExitText => _exit.Content as string ?? "";
@@ -166,42 +169,25 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             _retry.IsVisible = false;
             _exit.Content = Loc.T("断开");
 
-            IPEndPoint endpoint;
             var address = _address.Trim();
-            if (address.Length > 0)
-            {
-                endpoint = await TalosAddress.ResolveAsync(address, connecting.Token);
-            }
-            else
-            {
-                // 只填协助码:局域网发现按协助码哈希找到共享方公布的出口地址,仅作地址提示。
-                var peer = await TalosDiscovery.Resolve(_code, connecting.Token);
-                if (peer is null)
-                {
-                    if (connecting.IsCancellationRequested) throw new OperationCanceledException(connecting.Token);
-                    AppLog.Write("TalosLink 局域网发现未找到协助码对应的设备");
-                    throw new InvalidOperationException("未找到该协助码对应的设备");
-                }
-                endpoint = new IPEndPoint(peer.Address, peer.Port);
-            }
-            var key = TalosLinkView.FormatEndpoint(endpoint.Address, endpoint.Port);
-            AppLog.Write($"TalosLink 开始连接 {key}（{(address.Length > 0 ? "指定地址" : "局域网发现")}，{(_mode == TalosMode.View ? "仅观看" : "远程操作")}）");
+            var key = address.Length == 0 ? TalosAssistCode.Format(_code) : address;
+            _relay = _code.Length == 0 ? null : (await Task.Run(TalosDdnsStore.Load, connecting.Token)).Relay;
             var identity = await _identity.Value;
-            var client = await TalosClient.Connect(endpoint.Address, endpoint.Port, _verify, _mode, identity,
-                (_, _) => Task.FromResult(true), connecting.Token);
-            AppLog.Write($"TalosLink 已建立连接 {key}（协议 v{client.ProtocolVersion}）");
+            var client = await TalosConnector.Connect(_code, address, _verify, _mode, identity, _relay,
+                ConfirmPeer, connecting.Token);
+            AppLog.Write($"TalosLink 已建立连接（{client.Route}，协议 v{client.ProtocolVersion}）");
             _lastFailureIsVerify = false;
-            var historyVerify = _verify;
-            var historyAddress = key;
-            _ = Task.Run(() => TalosHistoryStore.Record(TalosAssistCode.Normalize(_code), historyVerify, historyAddress));
             if (_disposed || connecting.IsCancellationRequested || !ReferenceEquals(_connecting, connecting))
             {
                 client.Dispose();
                 return;
             }
+            var historyCode = TalosAssistCode.FromFingerprint(client.Fingerprint);
+            var historyVerify = _verify;
+            _ = Task.Run(() => TalosHistoryStore.Record(historyCode, historyVerify, address, _code.Length == 0));
             lock (_sessionGate)
             {
-                _sessionEndpoint = endpoint; _sessionVerifyCode = _verify; _sessionResumeKey = client.ResumeKey; _sessionMode = _mode;
+                _sessionFingerprint = client.Fingerprint; _sessionVerifyCode = _verify; _sessionResumeKey = client.ResumeKey; _sessionMode = _mode;
             }
             var slot = new SessionSlot(client);
             var pane = new RemotePane("TalosLink", key, (_, _, token) => OpenSession(slot, token)) { Protocol = "taloslink" };
@@ -217,7 +203,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         {
             if (!_disposed) SetStatus(Loc.T("已断开"));
         }
-        catch (Exception ex) when (ex is IOException or SocketException or ArgumentException or OperationCanceledException or InvalidOperationException or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or SocketException or ArgumentException or OperationCanceledException or InvalidOperationException or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException)
         {
             AppLog.Write($"TalosLink 连接失败：{ex.GetType().Name} {ex.Message}");
             _lastFailureIsVerify = ex is System.Security.Authentication.AuthenticationException { Message: "验证码错误" };
@@ -239,6 +225,17 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         if (promptVerify && !_disposed) await PromptVerifyAndReconnectAsync();
     }
 
+    private async Task<bool> ConfirmPeer(string fingerprint, CancellationToken token)
+    {
+        return await Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            if (_disposed || OwnerWindow is not { } owner) return false;
+            var code = TalosAssistCode.Format(TalosAssistCode.FromFingerprint(fingerprint));
+            return await ConfirmDialog.AskAsync(owner, Loc.T("确认对方设备"),
+                _address + "\n" + Loc.T("请与对方核对协助码，一致后再继续。") + "\n\n" + code, token);
+        });
+    }
+
     /// <summary>把底层网络/认证异常映射成可读中文提示;原始异常文本只进日志。</summary>
     private static string DescribeConnectError(Exception ex) => ex switch
     {
@@ -247,7 +244,9 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         SocketException { SocketErrorCode: SocketError.HostUnreachable or SocketError.NetworkUnreachable or SocketError.NetworkDown or SocketError.TimedOut } => Loc.T("网络不可达或超时，请检查双方网络"),
         SocketException => Loc.T("网络连接失败，请检查地址与网络"),
         OperationCanceledException => Loc.T("连接超时，请检查双方网络或地址"),
+        InvalidDataException => Loc.T("连接数据异常，会话已中断"),
         System.Security.Authentication.AuthenticationException { Message: "验证码错误" } => Loc.T("验证码错误"),
+        System.Security.Authentication.AuthenticationException { Message: "设备指纹未确认" } => Loc.T("设备身份未确认，请核对协助码或地址"),
         System.Security.Authentication.AuthenticationException { Message: "协助方未授权" or "协助方没有设备身份" } auth => Loc.T(auth.Message),
         System.Security.Authentication.AuthenticationException => Loc.T("加密握手失败，对方可能不是 TalosDesk 或版本不兼容"),
         IOException => Loc.T("连接被对方拒绝或中断，请核对验证码并确认对方已同意"),
@@ -261,11 +260,11 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private IRemoteSession OpenSession(SessionSlot slot, CancellationToken token)
     {
         if (slot.Take() is { } connected) return connected;
-        IPEndPoint endpoint; string verifyCode, resumeKey; TalosMode mode;
+        string fingerprint, verifyCode, resumeKey; TalosMode mode;
         lock (_sessionGate)
         {
-            if (_disposed || _sessionEndpoint is null || (_sessionVerifyCode.Length == 0 && _sessionResumeKey.Length == 0)) throw new InvalidOperationException("会话已结束");
-            endpoint = _sessionEndpoint; verifyCode = _sessionVerifyCode; resumeKey = _sessionResumeKey; mode = _sessionMode;
+            if (_disposed || _sessionFingerprint is null || (_sessionVerifyCode.Length == 0 && _sessionResumeKey.Length == 0)) throw new InvalidOperationException("会话已结束");
+            fingerprint = _sessionFingerprint; verifyCode = _sessionVerifyCode; resumeKey = _sessionResumeKey; mode = _sessionMode;
         }
         var identity = _identity.Value.GetAwaiter().GetResult();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
@@ -273,11 +272,11 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         try
         {
             // 优先用会话续期凭据重连:短期验证码首次连接后已轮换,旧短码重发必被服务端拒绝。
-            client = TalosClient.Connect(endpoint.Address, endpoint.Port, verifyCode, mode, identity,
-                (_, _) => Task.FromResult(true), linked.Token, resumeKey.Length > 0 ? resumeKey : null).GetAwaiter().GetResult();
+            client = TalosConnector.Connect(_code, _address, verifyCode, mode, identity, _relay,
+                ConfirmPeer, linked.Token, fingerprint, resumeKey).GetAwaiter().GetResult();
         }
         catch (OperationCanceledException) when (linked.IsCancellationRequested) { throw; }
-        catch (Exception ex) when (ex is IOException or SocketException or InvalidOperationException or OperationCanceledException or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or SocketException or InvalidOperationException or OperationCanceledException or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException)
         {
             AppLog.Write($"TalosLink 重连失败：{ex.GetType().Name} {ex.Message}");
             throw new InvalidOperationException(DescribeConnectError(ex), ex);
@@ -298,6 +297,10 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     {
         if (_disposed || _pane is null || !client.IsAlive) { client.Dispose(); return; }
         _client = client;
+        client.TransportChanged += () => Dispatcher.UIThread.Post(() =>
+        {
+            if (!_disposed && ReferenceEquals(_client, client)) StatusUpdated?.Invoke();
+        });
         client.ModeChanged += next => Dispatcher.UIThread.Post(() => RefreshClientMode(client, next));
         client.ClipboardFromRemote += (text, epoch) => Dispatcher.UIThread.Post(async () =>
         {
@@ -342,7 +345,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         var pane = _pane; _pane = null; _client = null;
         lock (_sessionGate)
         {
-            _sessionEndpoint = null; _sessionVerifyCode = ""; _sessionResumeKey = ""; _sessionMode = TalosMode.View;
+            _sessionFingerprint = null; _sessionVerifyCode = ""; _sessionResumeKey = ""; _sessionMode = TalosMode.View;
         }
         if (pane is not null) _remoteHost.Children.Remove(pane);
         pane?.Dispose();

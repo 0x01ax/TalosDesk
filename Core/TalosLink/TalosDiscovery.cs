@@ -129,7 +129,7 @@ public sealed class TalosDiscovery : IAsyncDisposable
                     var address = IPAddress.TryParse(advertise, out var chosen) && TalosWire.IsLan(chosen) ? chosen : response.RemoteEndPoint.Address;
                     return new TalosDiscoveredPeer(name, address, port);
                 }
-                catch (Exception ex) when (ex is IOException or DecoderFallbackException) { }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or DecoderFallbackException) { }
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { }

@@ -1,0 +1,61 @@
+namespace TalosDesk.TalosLink;
+
+/// <summary>由 UDP 发送锁保护。只承认实际发出的完整帧，Hello 和重复 ACK 都不推进交付进度。</summary>
+internal sealed class TalosDelivery
+{
+    private readonly (long Sequence, long Sent, bool Delivered)[] _window = new (long, long, bool)[512];
+    private long _latest, _confirmed, _pendingSince;
+    private int _samples, _lost;
+    public bool Failed { get; private set; }
+
+    public void Sent(long sequence, long now)
+    {
+        if (_latest == _confirmed) _pendingSince = now;
+        _latest = sequence;
+        ref var slot = ref _window[sequence % _window.Length];
+        Count(ref slot);
+        slot = (sequence, now, false);
+    }
+
+    public bool Confirm(long sequence, long now)
+    {
+        if (sequence <= 0 || sequence > _latest || Failed) return false;
+        ref var slot = ref _window[sequence % _window.Length];
+        if (slot.Sequence != sequence || slot.Delivered) return false;
+        slot.Delivered = true;
+        if (sequence > _confirmed)
+        {
+            _confirmed = sequence;
+            _pendingSince = now;
+        }
+        return true;
+    }
+
+    public bool CheckTimeout(long now) =>
+        !Failed && _latest > _confirmed && now - _pendingSince >= 1500 && Fail();
+
+    public bool Fail()
+    {
+        if (Failed) return false;
+        Failed = true;
+        return true;
+    }
+
+    private void Count(ref (long Sequence, long Sent, bool Delivered) slot)
+    {
+        if (slot.Sequence == 0) return;
+        _samples++;
+        if (!slot.Delivered) _lost++;
+        slot = default;
+    }
+
+    // 留出乱序窗口。静态桌面没有足够样本时不判健康，最后一帧丢失由超时检测兜底。
+    public bool? TakeWindow(long now)
+    {
+        foreach (ref var slot in _window.AsSpan())
+            if (now - slot.Sent >= 500) Count(ref slot);
+        bool? congested = _samples < 5 ? null : _lost * 10 >= _samples;
+        _samples = _lost = 0;
+        return congested;
+    }
+}

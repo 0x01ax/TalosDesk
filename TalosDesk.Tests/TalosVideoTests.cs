@@ -1100,6 +1100,46 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.Equal(1, backend.DynamicBitrateCalls); // 异常后同样进入冷却，不逐帧重试。
     }
 
+    [Theory]
+    [InlineData(TalosRoute.Lan, 240, 48_000_000, 200_000_000)]
+    [InlineData(TalosRoute.Wan, 120, 20_000_000, 60_000_000)]
+    [InlineData(TalosRoute.Relay, 60, 12_000_000, 24_000_000)]
+    public void RouteBudgetsCapBothCreationAndRecovery(TalosRoute route, int fps, int initial, int maximum)
+    {
+        var backend = new FakeVideoBackend();
+        var limits = TalosQualityLimits.For(TalosQuality.Auto, route);
+        Assert.Equal(fps, limits.FramesPerSecond);
+        using var sender = new TalosVideoSender(backend, true, fps, route: route);
+        using var capture = new TalosCapture(new byte[64 * 64 * 4], 64, 64);
+        sender.Encode(capture, 0, false, false);
+        Assert.Equal(initial, backend.LastAppliedBitrate);
+        for (var i = 0; i < 200; i++) sender.ObserveWindow(1, false, fps);
+        sender.Encode(capture, 1_000_000, false, false);
+        Assert.Equal(maximum, backend.LastAppliedBitrate);
+    }
+
+    [Fact]
+    public void RealNetworkPressureCanReduceUhdBelowClarityFloorWithoutRestart()
+    {
+        var backend = new FakeVideoBackend();
+        var rate = new TalosRateController(120);
+        using var sender = new TalosVideoSender(backend, true, rate.Rate);
+        using var capture = new TalosCapture(new byte[3840 * 2160 * 4], 3840, 2160);
+        var first = sender.Encode(capture, 0, false, false, false)!;
+        void Sample(int count) => TalosServer.ObserveCaptureWindow(rate, sender, 2, false, true, count, true);
+        Sample(60); Sample(0); Sample(60);
+        Assert.Equal(48_000_000, sender.TargetBitrate);
+        Sample(60);
+        Assert.Equal(38_400_000, sender.TargetBitrate);
+        for (var i = 0; i < 30; i++) Sample(60);
+        var next = sender.Encode(capture, 1_000_000, false, false, false)!;
+        Assert.Equal(8_000_000, sender.ConfirmedBitrate);
+        Assert.Equal(first.Generation, next.Generation);
+        Assert.Equal(1, backend.Created);
+        Assert.Equal((1920, 810), TalosServer.FitSize(5120, 2160, 1920, 1080));
+        Assert.Equal((606, 1080), TalosServer.FitSize(2160, 3840, 1920, 1080));
+    }
+
     private sealed class FakeVideoBackend : ITalosVideoBackend
     {
         public int Created, Disposed, NullRemaining, DynamicBitrateCalls, LastDynamicBitrate, LastAppliedBitrate;

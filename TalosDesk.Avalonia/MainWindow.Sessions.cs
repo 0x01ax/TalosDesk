@@ -789,7 +789,7 @@ public partial class MainWindow
         if (device.Protocol == HostProtocol.TalosLink)
         {
             var code = TalosLinkView.ReadCode(FirstNonEmpty(passwordOverride, DeviceStore.ReadPassword(device)) ?? "");
-            if (code.Length == 0)
+            if (code.Length == 0 && !TalosAddress.TryParse(device.Host, out _, out _))
             {
                 Notify(Loc.T("请输入协助码"), null, ToastKind.Info);
                 return false;
@@ -1036,6 +1036,7 @@ public partial class MainWindow
             if (_active.Content is TalosLinkSessionView linkSession && linkSession.Pane is { } linkPane)
             {
                 var (w, h) = linkPane.ScreenSize;
+                if (linkPane.IsAlive && linkSession.RouteDisplay.Length != 0) StatusSession.Text += " · " + linkSession.RouteDisplay;
                 StatusSize.Text = w > 0 && h > 0 ? $"{w} × {h}" : "— × —";
                 if (!linkPane.IsAlive)
                 {

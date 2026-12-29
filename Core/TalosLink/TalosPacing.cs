@@ -54,8 +54,10 @@ public enum TalosQuality { Auto, Responsive, Detail }
 
 internal sealed record TalosQualityLimits(int FramesPerSecond, int InitialBitrate, int MaximumBitrate)
 {
-    public static TalosQualityLimits For(TalosQuality quality) => quality switch
+    public static TalosQualityLimits For(TalosQuality quality, TalosRoute route = TalosRoute.Lan) => quality switch
     {
+        TalosQuality.Auto when route == TalosRoute.Relay => new(60, 12_000_000, 24_000_000),
+        TalosQuality.Auto when route == TalosRoute.Wan => new(120, 20_000_000, 60_000_000),
         TalosQuality.Auto => new(240, 48000000, 200000000),
         TalosQuality.Responsive => new(120, 20000000, 60000000),
         TalosQuality.Detail => new(120, 60000000, 240000000),
@@ -74,6 +76,7 @@ internal sealed class TalosRateController
         _rate = maximum;
     }
     public int Rate => Volatile.Read(ref _rate);
+    public void ResetWindow() => _bad = _good = 0;
     public void Observe(double processingMilliseconds, bool congested)
     {
         var budget = 1000d / Rate;

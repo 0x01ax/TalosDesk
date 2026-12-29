@@ -103,6 +103,7 @@ public static class TalosDdnsStore
             Hostname = TalosDdnsConfig.NormalizeHostname(config.Hostname),
             ExternalPort = config.ExternalPort is > 0 and <= 65535 ? config.ExternalPort : TalosDdnsConfig.DefaultExternalPort,
             Credentials = credentials,
+            Relay = config.Relay is { Valid: true } relay ? relay : null,
             LastPublicIp = lastIp,
         };
     }

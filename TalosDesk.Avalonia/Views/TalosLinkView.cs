@@ -118,6 +118,14 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private readonly Button _connectControl = new() { Content = Loc.T("远程操作"), Classes = { "paneTab" }, Height = ModeTabHeight, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0, 0, 1, 0), Tag = "active" };
     private readonly Button _connectView = new() { Content = Loc.T("仅观看"), Classes = { "paneTab" }, Height = ModeTabHeight, FontSize = 10.5, Padding = new Thickness(10, 0), Margin = new Thickness(0) };
     private readonly Button _connect = new() { Content = Loc.T("连接"), Classes = { "primary" }, Width = 104, Height = ControlHeight, FontSize = 11.5, Margin = new Thickness(8, 0, 0, 0), HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly Button _automatic = RouteTab(Loc.T("协助码"));
+    private readonly Button _direct = RouteTab(Loc.T("IP 直连"));
+    private readonly Button _relayConfig = new() { Content = Loc.T("自建中继"), Classes = { "outline" }, Height = 26, FontSize = 11 };
+    private bool _directOnly;
+    private static Button RouteTab(string title) => new()
+    {
+        Content = title, Classes = { "paneTab" }, Height = ModeTabHeight, FontSize = 10.5, Padding = new Thickness(10, 0)
+    };
     private readonly TextBlock _connectStatus = new()
     {
         IsVisible = false,
@@ -262,6 +270,16 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         var connectCard = new StackPanel();
         connectCard.Children.Add(connectHead);
         connectCard.Children.Add(Divider(new Thickness(0, 8, 0, 12)));
+        var routes = new StackPanel { Orientation = Orientation.Horizontal, Children = { _automatic, _direct } };
+        var routeRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 0, 0, 8) };
+        routeRow.Children.Add(new Border { Classes = { "segTrack" }, Child = routes, HorizontalAlignment = HorizontalAlignment.Left });
+        Grid.SetColumn(_relayConfig, 1);
+        routeRow.Children.Add(_relayConfig);
+        connectCard.Children.Add(routeRow);
+        _automatic.Tag = "active";
+        _automatic.Click += (_, _) => SelectDirect(false);
+        _direct.Click += (_, _) => SelectDirect(true);
+        _relayConfig.Click += async (_, _) => await ConfigureRelay();
         connectCard.Children.Add(connectRow);
         connectCard.Children.Add(_historyList);
         connectCard.Children.Add(_connectStatus);
@@ -374,6 +392,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _allowPublic.IsEnabled = !sharing;
         _ddnsSummary.IsVisible = allowPublic;
         _ddnsConfig.IsEnabled = !sharing;
+        _relayConfig.IsEnabled = !sharing;
+        RefreshRelay();
     }
 
     private void SetCopyText(bool copied) => _copyShare.Content = Loc.T(copied ? "已复制" : "复制");
@@ -532,20 +552,34 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         return dialog.Saved;
     }
 
-    /// <summary>「允许他人协助本机」开关:打开即开始协助、关闭即停止;外网已开但未配域名时先弹 DDNS 配置,取消则回到关闭。</summary>
+    private void RefreshRelay()
+    {
+        _relayConfig.Content = _ddns?.Config.Relay is null ? Loc.T("自建中继")
+            : _server is not { AllowPublic: true } ? Loc.T("中继已配置")
+            : _server.RelayReady ? Loc.T("中继在线") : _server.Connected ? Loc.T("中继已配置") : Loc.T("中继连接中");
+    }
+
+    private async Task ConfigureRelay()
+    {
+        if (_disposed || _server is not null || _ddns is not { } ddns || OwnerWindow is not { } owner) return;
+        var dialog = new TalosRelayDialog(ddns.Config.Relay);
+        if (!await dialog.ShowDialog<bool>(owner) || _disposed || _server is not null) return;
+        var config = ddns.Config with { Relay = dialog.Settings };
+        try
+        {
+            TalosDdnsStore.Save(config);
+            ddns.UpdateConfig(config);
+            RefreshRelay();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
+        { SetConnectStatus(Loc.T("保存中继设置失败")); }
+    }
+
+    /// <summary>外网可使用公网地址或中继，DDNS 仅为可选地址来源。</summary>
     private async Task OnAllowAssistToggledAsync()
     {
         if (_syncingAssist || _disposed) return;
         var enable = _allowAssist.IsChecked == true;
-        if (enable && _server is null && _allowPublic.IsChecked == true && (_ddns is null || !_ddns.Config.Configured))
-        {
-            if (!await OpenDdnsDialogAsync())
-            {
-                if (!_disposed) SyncAssistSwitch(false);
-                return;
-            }
-            if (_disposed || _server is not null) return;
-        }
         await RunShareChangeAsync(enable ? StartSharing : StopSharing);
     }
 
@@ -632,6 +666,18 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _longTermCode = normalized;
         SaveVerifySettings();
         _server?.SetVerifyCode(normalized);
+    }
+
+    private void SelectDirect(bool direct)
+    {
+        if (_directOnly == direct) return;
+        _directOnly = direct;
+        _automatic.Tag = direct ? null : "active";
+        _direct.Tag = direct ? "active" : null;
+        _connectInput.Text = "";
+        _connectInput.PlaceholderText = direct ? Loc.T("IP 或域名，可附端口") : Loc.T("请输入协助码或粘贴共享信息");
+        ClearConnectStatus();
+        _connectInput.Focus();
     }
 
     private void SetConnectMode(bool viewOnly)
@@ -745,7 +791,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         if (_disposed) return;
         var code = TalosAssistCode.Normalize(entry.Code);
         if (code.Length is < 6 or > 64) return;
-        _connectInput.Text = TalosAssistCode.Format(code);
+        SelectDirect(entry.Direct);
+        _connectInput.Text = entry.Direct ? entry.Address : TalosAssistCode.Format(code);
         ClearConnectStatus();
         var verify = TalosVerifyCode.Normalize(entry.VerifyCode);
         if (!TalosVerifyCode.IsValid(verify))
@@ -753,7 +800,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             verify = await AskVerifyCodeAsync();
             if (_disposed || verify.Length == 0) return;
         }
-        ConnectRequested?.Invoke(code, verify, (entry.Address ?? "").Trim(), _connectViewOnly ? TalosMode.View : TalosMode.Control);
+        ConnectRequested?.Invoke(entry.Direct ? "" : code, verify, (entry.Address ?? "").Trim(), _connectViewOnly ? TalosMode.View : TalosMode.Control);
     }
 
     /// <summary>单框输入:整段共享信息按地址/协助码/验证码拆解;否则只取协助码与验证码,缺验证码时弹窗补输。</summary>
@@ -761,6 +808,12 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     {
         if (_disposed) return;
         var text = NormalizeConnectPaste(_connectInput.Text);
+        if (_directOnly && !TalosAddress.TryParse(text, out _, out _))
+        {
+            SetConnectStatus(Loc.T("请输入有效的地址"));
+            _connectInput.Focus();
+            return;
+        }
         if (text.Length == 0)
         {
             SetConnectStatus(Loc.T("请输入协助码"));
@@ -768,17 +821,26 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             return;
         }
         string address, code, verifyCode;
-        if (!TryParseSharedInfo(text, out address, out code, out verifyCode))
+        if (_directOnly)
+        {
+            address = text; code = ""; verifyCode = "";
+        }
+        else if (!TryParseSharedInfo(text, out address, out code, out verifyCode))
         {
             address = "";
             code = ReadCode(text);
-            verifyCode = ReadVerify(text);
+            verifyCode = SharedVerifyPattern.IsMatch(text) ? ReadVerify(text) : "";
             if (code.Length == 0)
             {
                 SetConnectStatus(Loc.T("请输入协助码"));
                 _connectInput.Focus();
                 return;
             }
+        }
+        if (!_directOnly && code.Length != TalosAssistCode.Length)
+        {
+            SetConnectStatus(Loc.T("协助码应为 12 位"));
+            return;
         }
         ClearConnectStatus();
         if (verifyCode.Length == 0)
@@ -906,6 +968,24 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         }
     }
 
+    internal static string RouteName(TalosRoute route) => route switch
+    {
+        TalosRoute.Lan => Loc.T("局域网直连"),
+        TalosRoute.Wan => Loc.T("外网直连"),
+        _ => Loc.T("中继转发"),
+    };
+
+    private async Task<bool> ApprovePeer(TalosRoute route, string fingerprint, TalosMode mode, CancellationToken token)
+    {
+        return await Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            if (_disposed || _server is null || OwnerWindow is not { } owner) return false;
+            var request = mode == TalosMode.Control ? Loc.T("允许对方查看画面、操作本机并同步剪贴板？") : Loc.T("允许对方查看本机画面？");
+            return await ConfirmDialog.AskAsync(owner, Loc.T("远程协助请求"),
+                RouteName(route) + " · " + TalosAssistCode.Format(TalosAssistCode.FromFingerprint(fingerprint)) + "\n\n" + request, token);
+        });
+    }
+
     private async Task StartSharing()
     {
         if (_disposed || _server is not null) return;
@@ -934,8 +1014,10 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
                 verifyCode = _shortCode;
             }
             var server = new TalosServer(identity, _desktop, monitor.Id,
-                quality: TalosQuality.Auto, allowPublic: _allowPublic.IsChecked == true, verifyCode: verifyCode, rotateVerifyOnUse: !_verifyLongTerm);
+                quality: TalosQuality.Auto, allowPublic: _allowPublic.IsChecked == true, verifyCode: verifyCode, rotateVerifyOnUse: !_verifyLongTerm,
+                relay: _ddns?.Config.Relay, approve: ApprovePeer);
             _desktop = null; _server = server;
+            server.RelayAvailabilityChanged += _ => Dispatcher.UIThread.Post(() => { if (!_disposed && ReferenceEquals(_server, server)) RefreshRelay(); });
             server.Status += text => Dispatcher.UIThread.Post(() => { if (_disposed || !ReferenceEquals(_server, server)) return; SetShareStatus(text); });
             server.ModeChanged += mode => Dispatcher.UIThread.Post(() => { if (_disposed || !ReferenceEquals(_server, server)) return; UpdateShareUi(); });
             server.VerifyCodeChanged += code => Dispatcher.UIThread.Post(() =>
@@ -1055,14 +1137,15 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     }
 
     internal static string FormatShareCardText(string endpoint, string assistCode, string verifyCode) =>
-        "TalosLink\n" + endpoint + "\n" + Loc.T("协助码") + ": " + TalosAssistCode.Format(assistCode)
+        "TalosLink\n" + (endpoint.Length != 0 ? endpoint + "\n" : "") + Loc.T("协助码") + ": " + TalosAssistCode.Format(assistCode)
         + "\n" + Loc.T("验证码") + ": " + verifyCode;
 
     private async Task CopyShareAsync()
     {
         var server = _server;
         if (server is null || _disposed) return;
-        var endpoint = ResolveShareEndpoint(server.Port);
+        var endpoint = server.AllowPublic && _ddns?.Config is { Configured: false, Relay: not null }
+            ? "" : ResolveShareEndpoint(server.Port);
         var clipboard = OwnerWindow?.Clipboard;
         if (clipboard is null) return;
         var text = FormatShareCardText(endpoint, server.AssistCode, server.VerifyCode);

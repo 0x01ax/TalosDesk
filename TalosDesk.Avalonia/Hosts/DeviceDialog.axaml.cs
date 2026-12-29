@@ -473,9 +473,10 @@ public partial class DeviceDialog : Window
     private async Task<bool> CommitTalosLinkAsync()
     {
         var code = TalosLinkView.ReadCode(TalosCodeBox.Text);
-        if (code.Length == 0)
+        if (code.Length != TalosAssistCode.Length &&
+            (!string.IsNullOrWhiteSpace(TalosCodeBox.Text) || string.IsNullOrWhiteSpace(TalosAddressBox.Text)))
         {
-            await WarnAsync(Loc.T("请输入协助码"));
+            await WarnAsync(Loc.T("协助码应为 12 位"));
             TalosCodeBox.Focus();
             return false;
         }

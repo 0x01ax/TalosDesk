@@ -13,6 +13,8 @@ public sealed record TalosDdnsConfig
 
     /// <summary>「允许外网连接」开关,随 DDNS 配置一起持久化。</summary>
     public bool Enabled { get; init; }
+    /// <summary>可选自建中继，随网络设置整体加密。连接方使用中继无需开启本机入站。</summary>
+    public TalosRelaySettings? Relay { get; init; }
 
     /// <summary>服务商 Id,取值见 <see cref="TalosDdnsProviders"/>;未知值按手动域名处理。</summary>
     public string ProviderId { get; init; } = TalosDdnsProviders.ManualId;

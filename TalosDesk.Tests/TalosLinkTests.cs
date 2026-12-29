@@ -211,10 +211,15 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         server.SetClipboardEnabled(false); await peer.Permission();
         await peer.Clipboard("late", peer.Epoch);
         await peer.Wire.Send(TalosPacket.ModeRequest, [(byte)TalosMode.Control], peer.Token); await peer.Permission();
+        // 同模式请求不能覆盖共享方的撤权；只有共享方再次开启后才恢复同步。
+        Assert.False(peer.ClipboardAllowed);
+        await peer.Clipboard("still blocked", peer.Epoch);
+        server.SetClipboardEnabled(true); await peer.Permission();
         Assert.True(peer.ClipboardAllowed);
+        await peer.Clipboard("restored", peer.Epoch); await Wait(() => clipboard.Count == 2);
         await peer.Wire.Send(TalosPacket.ModeRequest, [(byte)TalosMode.View], peer.Token); await peer.Permission();
         Assert.False(peer.ClipboardAllowed);
-        Assert.Equal(new[] { "ok" }, clipboard.ToArray());
+        Assert.Equal(new[] { "ok", "restored" }, clipboard.ToArray());
         Assert.False(server.IsClipboardAuthorized(peer.Epoch));
     }
 
@@ -458,7 +463,9 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
             }
             finally { host.Close(); }
             var tabs = controls.OfType<Button>().Where(b => b.Classes.Contains("paneTab")).ToArray();
-            Assert.Equal(4, tabs.Length);
+            Assert.Equal(6, tabs.Length);
+            Assert.Contains(tabs, b => Equals(b.Content, "协助码") && Equals(b.Tag, "active"));
+            Assert.Contains(tabs, b => Equals(b.Content, "IP 直连"));
             Assert.All(tabs, tab => Assert.Equal(20, tab.Height));
             var dividers = controls.OfType<Border>().Where(b => b.Height == 1).ToArray();
             Assert.Equal(2, dividers.Count(d => d.Margin == new Thickness(0, 8, 0, 12)));
@@ -549,6 +556,32 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         {
             page.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
+    });
+
+    [Fact]
+    public void DirectModeRejectsMalformedEndpointsAndCodeOnlyCardSupportsRelay() => AvaloniaUi.Run(() =>
+    {
+        var page = new TalosLinkView();
+        try
+        {
+            var controls = page.GetLogicalDescendants().OfType<Control>().ToArray();
+            var input = Assert.Single(controls.OfType<TextBox>(), t => t.Name == "ConnectInput");
+            void Click(string text) => Assert.Single(controls.OfType<Button>(), b => Equals(b.Content, text))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var requests = new List<(string Code, string Verify, string Address)>();
+            page.ConnectRequested += (c, v, a, _) => requests.Add((c, v, a));
+            Click("IP 直连");
+            Assert.Equal("IP 或域名，可附端口", input.PlaceholderText);
+            input.Text = "[::1]:99999";
+            Click("连接");
+            Assert.Empty(requests);
+            Assert.Equal("请输入有效的地址", page.ConnectStatusText);
+            Click("协助码");
+            input.Text = TalosLinkView.FormatShareCardText("", "ABCD2345EFGH", "ABC123");
+            Click("连接");
+            Assert.Equal(("ABCD2345EFGH", "ABC123", ""), Assert.Single(requests));
+        }
+        finally { page.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
     });
 
     [Fact]
@@ -1076,6 +1109,101 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         while (!predicate()) await Task.Delay(10, timeout.Token);
+    }
+
+    [Fact]
+    public async Task ExplicitAddressSkipsDiscoveryAndDenialNeverCaptures()
+    {
+        using var host = TalosIdentity.Create();
+        using var identity = TalosIdentity.Create();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var desktop = new FakeDesktop();
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback,
+            approve: (_, _, _, _) => Task.FromResult(false));
+        var confirmed = false;
+        var error = await Assert.ThrowsAsync<AuthenticationException>(() => TalosConnector.Connect("",
+            $"127.0.0.1:{server.Port}", server.VerifyCode, TalosMode.Control, identity, null,
+            (fingerprint, _) => Task.FromResult(confirmed = fingerprint == host.Fingerprint), timeout.Token,
+            discover: (_, _) => throw new InvalidOperationException("direct mode discovered a peer")));
+        Assert.True(confirmed);
+        Assert.Equal("协助方未授权", error.Message);
+        Assert.Equal(0, desktop.Captures);
+        Assert.False(server.Connected);
+    }
+
+    [Fact]
+    public async Task InvitationPrefersLanAndRejectsWrongIdentityBeforeSendingProof()
+    {
+        using var host = TalosIdentity.Create();
+        using var other = TalosIdentity.Create();
+        using var identity = TalosIdentity.Create();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var desktop = new FakeDesktop();
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
+        var verify = server.VerifyCode;
+        Task<TalosClient> Connect(string code, string? pin = null) => TalosConnector.Connect(code, "127.0.0.1:1",
+            verify, TalosMode.View, identity, null, (_, _) => throw new InvalidOperationException(), timeout.Token, pin,
+            discover: (_, _) => Task.FromResult<TalosDiscoveredPeer?>(new("test", IPAddress.Loopback, server.Port)));
+        await Assert.ThrowsAsync<AuthenticationException>(() => Connect(other.AssistCode));
+        await Wait(() => !server.HasPeer);
+        await Assert.ThrowsAsync<AuthenticationException>(() => Connect(host.AssistCode, other.Fingerprint));
+        await Wait(() => !server.HasPeer);
+        Assert.Equal(0, desktop.Captures);
+        using var client = await Connect(TalosAssistCode.Format(host.AssistCode));
+        Assert.Equal(TalosRoute.Lan, client.Route);
+        Assert.Equal(host.Fingerprint, client.Fingerprint);
+    }
+
+    [Fact]
+    public async Task RelayPairsOutboundConnectionsAndDeliversApprovedFramesOverMutualTls()
+    {
+        using var broker = TalosIdentity.Create();
+        using var host = TalosIdentity.Create();
+        using var identity = TalosIdentity.Create();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var settings = new TalosRelaySettings(listener.LocalEndpoint.ToString()!, Guid.NewGuid().ToString("N"))
+            { TestCertificateFingerprint = broker.Fingerprint };
+        var hub = new RelayHub(broker.Certificate, settings.AccessToken).Run(listener, timeout.Token);
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => TalosRelay.Open(
+                settings with { AccessToken = Guid.NewGuid().ToString("N") }, host.AssistCode, false, timeout.Token));
+            var requests = new ConcurrentQueue<TalosMode>();
+            var desktop = new FakeDesktop();
+            await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback, allowPublic: true,
+                relay: settings, approve: (route, fingerprint, mode, _) =>
+                {
+                    requests.Enqueue(mode);
+                    return Task.FromResult(route == TalosRoute.Relay && fingerprint == identity.Fingerprint && mode == TalosMode.View);
+                });
+            while (!server.RelayReady) await Task.Delay(10, timeout.Token);
+            using var client = await TalosConnector.Connect(host.AssistCode, "127.0.0.1:1", server.VerifyCode,
+                TalosMode.View, identity, settings, (_, _) => Task.FromResult(false), timeout.Token,
+                discover: (_, _) => Task.FromResult<TalosDiscoveredPeer?>(null));
+            Assert.Equal(TalosRoute.Relay, client.Route);
+            Assert.Equal(host.Fingerprint, client.Fingerprint);
+            var frame = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            client.Frame += f => frame.TrySetResult(f.ScreenWidth == 128);
+            client.RequestFullUpdate();
+            Assert.True(await frame.Task.WaitAsync(timeout.Token));
+            var response = new TaskCompletionSource<TalosMode>(TaskCreationOptions.RunContinuationsAsynchronously);
+            client.ModeChanged += mode => response.TrySetResult(mode);
+            client.RequestMode(TalosMode.Control);
+            Assert.Equal(TalosMode.View, await response.Task.WaitAsync(timeout.Token));
+            Assert.Equal([TalosMode.View, TalosMode.Control], requests.ToArray());
+            Assert.False(client.VideoOverUdp);
+            Assert.Equal(0, server.UdpFramesSent);
+            Assert.InRange(server.Performance.TargetFramesPerSecond, 1, 60);
+            Assert.InRange(server.TargetBitrate, 8_000_000, 24_000_000);
+            Assert.False(server.IsClipboardEnabled);
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            await hub.WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     private sealed class FakeDesktop : ITalosDesktop

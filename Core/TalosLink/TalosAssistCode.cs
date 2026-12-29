@@ -14,9 +14,12 @@ public static class TalosAssistCode
     private const string Alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
     /// <summary>由设备身份证书派生 12 位固定协助码;字母表 32 个字符正好整除 256。</summary>
-    public static string FromIdentity(X509Certificate2 certificate)
+    public static string FromIdentity(X509Certificate2 certificate) => FromFingerprint(TalosIdentity.FingerprintOf(certificate));
+
+    public static string FromFingerprint(string fingerprint)
     {
-        var hash = SHA256.HashData(certificate.GetRawCertData());
+        var hash = Convert.FromHexString(fingerprint);
+        if (hash.Length != 32) throw new ArgumentException("设备指纹无效", nameof(fingerprint));
         var chars = new char[Length];
         for (var i = 0; i < chars.Length; i++) chars[i] = Alphabet[hash[i] % Alphabet.Length];
         return new string(chars);

@@ -5,7 +5,7 @@ using TalosDesk.Platform;
 namespace TalosDesk.TalosLink;
 
 /// <summary>远程协助连接历史条目:只记真正连成功过的主机,协助码去重、最新在前。</summary>
-public sealed record TalosHistoryEntry(string Code, string VerifyCode, string Address, DateTimeOffset LastUsedUtc);
+public sealed record TalosHistoryEntry(string Code, string VerifyCode, string Address, DateTimeOffset LastUsedUtc, bool Direct = false);
 
 /// <summary>
 /// TalosLink 连接历史加密落盘(taloslink-history.dat),由平台凭据保护器整体加密。
@@ -38,7 +38,7 @@ public static class TalosHistoryStore
         lock (Gate) return _snapshot.ToList();
     }
 
-    public static void Record(string code, string verifyCode, string address)
+    public static void Record(string code, string verifyCode, string address, bool direct = false)
     {
         try
         {
@@ -48,7 +48,7 @@ public static class TalosHistoryStore
             List<TalosHistoryEntry> merged;
             lock (Gate)
             {
-                merged = Merge(LoadFrom(path, secrets), new TalosHistoryEntry(code, verifyCode, address, DateTimeOffset.UtcNow));
+                merged = Merge(LoadFrom(path, secrets), new TalosHistoryEntry(code, verifyCode, address, DateTimeOffset.UtcNow, direct));
                 SaveTo(path, merged, secrets);
                 _snapshot = merged.ToList();
             }
@@ -122,7 +122,7 @@ public static class TalosHistoryStore
                 if (!TalosVerifyCode.IsValid(verify)) verify = "";
                 var address = (item.Address ?? "").Trim();
                 if (address.Length > 128) address = address[..128];
-                clean.Add(new TalosHistoryEntry(code, verify, address, item.LastUsedUtc));
+                clean.Add(new TalosHistoryEntry(code, verify, address, item.LastUsedUtc, item.Direct));
                 if (clean.Count >= MaxEntries) break;
             }
         }

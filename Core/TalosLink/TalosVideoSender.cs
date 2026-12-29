@@ -5,7 +5,7 @@ namespace TalosDesk.TalosLink;
 
 /// <summary>对标低延迟串流：H.264 常驻（无小面积 Brotli 往返与 300ms 切回延迟）；每次新流从 IDR/SPS/PPS 开始。</summary>
 internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled, int fps,
-    TalosQuality quality = TalosQuality.Auto) : IDisposable
+    TalosQuality quality = TalosQuality.Auto, TalosRoute route = TalosRoute.Lan) : IDisposable
 {
     private TalosFrames _lossless = new();
     private ITalosVideoEncoder? _encoder;
@@ -15,7 +15,7 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
     private TalosCodec _codec = enabled ? TalosCodec.H264 : TalosCodec.Bgra;
     private const long CooldownMicroseconds = 30_000_000; // 冷却 30 秒后可自动重试 H.264，不再整场会话永久锁死。
     private long _retryAfter = long.MinValue;
-    private int _softFailures, _confirmedBitrate = TalosQualityLimits.For(quality).InitialBitrate;
+    private int _softFailures, _confirmedBitrate = TalosQualityLimits.For(quality, route).InitialBitrate;
     private ITalosDynamicBitrate? _dynamic;
     private int? _requestedBitrate;
     private TalosBitrateAdjustmentStatus _bitrateStatus;
@@ -24,9 +24,10 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
     // 拒绝/无法确认后的动态调参冷却（微秒），避免在硬件 MFT 每次拒绝时逐帧重试。
     internal const long BitrateRetryCooldownMicroseconds = 5_000_000;
     private bool _keyPending;
-    private readonly TalosQualityLimits _limits = TalosQualityLimits.For(quality);
-    private int _bitrate = TalosQualityLimits.For(quality).InitialBitrate, _badBudget, _goodBudget;
+    private readonly TalosQualityLimits _limits = TalosQualityLimits.For(quality, route);
+    private int _bitrate = TalosQualityLimits.For(quality, route).InitialBitrate, _badBudget, _goodBudget;
     private int _minimumBitrate = 12_000_000;
+    private int _networkBad;
     public int TargetBitrate => _bitrate;
     /// <summary>当前编码器实例上最后一次向动态调参接口发起的请求值（尚未请求过为 null）。</summary>
     public int? RequestedBitrate => _requestedBitrate;
@@ -36,17 +37,25 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
     public string BitrateAdjustmentDetail => _bitrateDetail;
     public TalosCodec Codec => _codec;
     public string EncoderBackend { get; private set; } = "无损";
-    // 先调低帧率；最低帧率仍拥塞时才降低码率。余量持续三个窗口再提高质量。只原地调参，绝不重建编码器或递增代次。
+    // 编码压力先降帧率，已确认的网络压力独立调节码率。只原地调参，不重建编码器或递增代次。
     // 无样本窗口（sampleCount=0）只清连续预算，不把缺失样本当成 0ms 健康窗口或拥塞样本。
-    public void ObserveWindow(double milliseconds, bool congested, int rate, int sampleCount = 1)
+    public void ObserveWindow(double milliseconds, bool congested, int rate, int sampleCount = 1, bool networkPressure = false)
     {
         var changedRate = fps != rate; fps = rate;
-        if (sampleCount <= 0) { _badBudget = _goodBudget = 0; return; }
+        if (sampleCount <= 0) { _networkBad = _badBudget = _goodBudget = 0; return; }
+        // 网络连续丢帧或阻塞与本机编码过载分开计数。网络受限时允许低于像素清晰度目标。
+        _networkBad = networkPressure ? _networkBad + 1 : 0;
+        congested |= networkPressure;
         var bad = !changedRate && (congested || milliseconds > 1000d / rate) && rate <= 30;
         var good = !changedRate && !congested && milliseconds < 700d / rate;
         _badBudget = bad ? _badBudget + 1 : 0; _goodBudget = good ? _goodBudget + 1 : 0;
         var next = _bitrate;
-        if (_badBudget >= 2) next = ComputeCongestedBitrate(_bitrate, _minimumBitrate, _limits.MaximumBitrate);
+        if (_networkBad >= 2)
+        {
+            next = ComputeCongestedBitrate(_bitrate, 8_000_000, _limits.MaximumBitrate);
+            _networkBad = 0;
+        }
+        else if (_badBudget >= 2) next = ComputeCongestedBitrate(_bitrate, _minimumBitrate, _limits.MaximumBitrate);
         else if (_goodBudget >= 3) next = Math.Min(_limits.MaximumBitrate, _bitrate + 4000000);
         if (next != _bitrate) { _bitrate = next; _badBudget = _goodBudget = 0; }
     }

@@ -25,24 +25,40 @@ internal static class TalosUdpPacket
         ushort fragmentIndex, ushort fragmentCount, int totalLength, ReadOnlySpan<byte> payload)
     {
         var packet = new byte[HeaderSize + payload.Length + TagSize];
+        SealInto(aes, kind, keyFrame, sessionId, sequence, fragmentIndex, fragmentCount, totalLength, payload, packet);
+        return packet;
+    }
+
+    internal static void SealInto(AesGcm aes, byte kind, bool keyFrame, uint sessionId, long sequence,
+        ushort fragmentIndex, ushort fragmentCount, int totalLength, ReadOnlySpan<byte> payload, Span<byte> packet)
+    {
         packet[0] = (byte)'T'; packet[1] = (byte)'U';
         packet[2] = kind; packet[3] = keyFrame ? (byte)1 : (byte)0;
-        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(4), sessionId);
-        BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(8), sequence);
-        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(16), fragmentIndex);
-        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(18), fragmentCount);
-        BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(20), totalLength);
+        BinaryPrimitives.WriteUInt32LittleEndian(packet[4..], sessionId);
+        BinaryPrimitives.WriteInt64LittleEndian(packet[8..], sequence);
+        BinaryPrimitives.WriteUInt16LittleEndian(packet[16..], fragmentIndex);
+        BinaryPrimitives.WriteUInt16LittleEndian(packet[18..], fragmentCount);
+        BinaryPrimitives.WriteInt32LittleEndian(packet[20..], totalLength);
         Span<byte> nonce = stackalloc byte[12];
         Nonce(nonce, kind, fragmentIndex, sequence);
-        aes.Encrypt(nonce, payload, packet.AsSpan(HeaderSize, payload.Length), packet.AsSpan(HeaderSize + payload.Length, TagSize), packet.AsSpan(0, HeaderSize));
-        return packet;
+        aes.Encrypt(nonce, payload, packet.Slice(HeaderSize, payload.Length), packet.Slice(HeaderSize + payload.Length, TagSize), packet[..HeaderSize]);
     }
 
     internal static bool Open(AesGcm aes, byte[] packet, int length, uint expectedSession, out byte kind, out bool keyFrame,
         out long sequence, out ushort fragmentIndex, out ushort fragmentCount, out int totalLength, out byte[] payload)
     {
-        kind = 0; keyFrame = false; sequence = 0; fragmentIndex = 0; fragmentCount = 0; totalLength = 0; payload = [];
-        if (length < HeaderSize + TagSize || packet[0] != 'T' || packet[1] != 'U') return false;
+        Span<byte> buffer = stackalloc byte[ChunkSize];
+        var ok = OpenInto(aes, packet, length, expectedSession, out kind, out keyFrame, out sequence, out fragmentIndex,
+            out fragmentCount, out totalLength, buffer, out var written);
+        payload = ok ? buffer[..written].ToArray() : [];
+        return ok;
+    }
+
+    internal static bool OpenInto(AesGcm aes, byte[] packet, int length, uint expectedSession, out byte kind, out bool keyFrame,
+        out long sequence, out ushort fragmentIndex, out ushort fragmentCount, out int totalLength, Span<byte> buffer, out int written)
+    {
+        kind = 0; keyFrame = false; sequence = 0; fragmentIndex = 0; fragmentCount = 0; totalLength = 0; written = 0;
+        if (length < HeaderSize + TagSize || length > packet.Length || packet[0] != 'T' || packet[1] != 'U') return false;
         kind = packet[2]; keyFrame = (packet[3] & 1) != 0;
         if ((packet[3] & ~1) != 0) return false;
         if (BinaryPrimitives.ReadUInt32LittleEndian(packet.AsSpan(4)) != expectedSession) return false;
@@ -64,12 +80,13 @@ internal static class TalosUdpPacket
             if (fragmentIndex != 0 || fragmentCount != 1 || totalLength != 0 || bodyLength != 0) return false;
         }
         else return false;
-        payload = new byte[bodyLength];
+        if (bodyLength > buffer.Length) return false;
         Span<byte> nonce = stackalloc byte[12];
         Nonce(nonce, kind, fragmentIndex, sequence);
         try
         {
-            aes.Decrypt(nonce, packet.AsSpan(HeaderSize, bodyLength), packet.AsSpan(HeaderSize + bodyLength, TagSize), payload, packet.AsSpan(0, HeaderSize));
+            aes.Decrypt(nonce, packet.AsSpan(HeaderSize, bodyLength), packet.AsSpan(HeaderSize + bodyLength, TagSize), buffer[..bodyLength], packet.AsSpan(0, HeaderSize));
+            written = bodyLength;
             return true;
         }
         catch (CryptographicException)
@@ -116,7 +133,7 @@ internal static class TalosUdpPacket
 
 /// <summary>
 /// v3 服务端 UDP 视频通道：只发送不阻塞等 ACK，丢包不重传 P 帧（由客户端跳号请求 IDR）；
-/// 最新未确认关键帧按 20ms 间隔补发最多 20 次，收到更新的 ACK 即停止补旧关键帧。
+/// 最新未确认关键帧退避补发至多三次，单向断流后本次会话锁定 TLS。
 /// </summary>
 internal sealed class TalosUdpServerChannel : IDisposable
 {
@@ -134,6 +151,20 @@ internal sealed class TalosUdpServerChannel : IDisposable
     private byte[][]? _keyDatagrams;
     private long _keySequence, _keyLastSent;
     private int _keyRetries, _disposed;
+    private readonly TalosDelivery _delivery = new();
+    private int _failed;
+    public event Action? Fallback;
+    public bool? TakeWindow()
+    {
+        lock (_sendLock) return _delivery.TakeWindow(Environment.TickCount64);
+    }
+    private void FallBack()
+    {
+        _delivery.Fail();
+        if (Interlocked.Exchange(ref _failed, 1) != 0) return;
+        _keyDatagrams = null;
+        Fallback?.Invoke();
+    }
     public long UdpFramesSent { get; private set; }
     internal long TxDatagrams, TxErrors, RxHello, LastSendError;
 
@@ -157,32 +188,32 @@ internal sealed class TalosUdpServerChannel : IDisposable
     {
         get
         {
-            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _client) is null) return false;
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _failed) != 0 || Volatile.Read(ref _client) is null) return false;
             return Environment.TickCount64 - Interlocked.Read(ref _lastRxTicks) < 5000;
         }
     }
 
     public bool SendFrame(long sequence, byte[] frame, bool keyFrame)
     {
-        if (Volatile.Read(ref _disposed) != 0) return false;
+        if (!Active || sequence <= 0 || frame.Length is 0 or > TalosUdpPacket.MaxFrameBytes) return false;
         var count = (frame.Length + TalosUdpPacket.ChunkSize - 1) / TalosUdpPacket.ChunkSize;
-        var datagrams = new byte[count][];
+        var datagrams = keyFrame ? new byte[count][] : null;
         lock (_sendLock)
         {
             var target = Volatile.Read(ref _client);
             if (target is null || !Active) return false;
-            for (var i = 0; i < count; i++)
-            {
-                var offset = i * TalosUdpPacket.ChunkSize;
-                var size = Math.Min(TalosUdpPacket.ChunkSize, frame.Length - offset);
-                datagrams[i] = TalosUdpPacket.Seal(_sendAes, TalosUdpPacket.KindFrame, keyFrame, _sessionId, sequence,
-                    (ushort)i, (ushort)count, frame.Length, frame.AsSpan(offset, size));
-            }
             try
             {
-                foreach (var datagram in datagrams)
+                Span<byte> scratch = stackalloc byte[TalosUdpPacket.HeaderSize + TalosUdpPacket.ChunkSize + TalosUdpPacket.TagSize];
+                for (var i = 0; i < count; i++)
                 {
-                    _udp.Client.SendTo(datagram, target);
+                    var offset = i * TalosUdpPacket.ChunkSize;
+                    var size = Math.Min(TalosUdpPacket.ChunkSize, frame.Length - offset);
+                    var datagram = scratch[..(TalosUdpPacket.HeaderSize + size + TalosUdpPacket.TagSize)];
+                    TalosUdpPacket.SealInto(_sendAes, TalosUdpPacket.KindFrame, keyFrame, _sessionId, sequence,
+                        (ushort)i, (ushort)count, frame.Length, frame.AsSpan(offset, size), datagram);
+                    if (datagrams is not null) datagrams[i] = datagram.ToArray();
+                    _udp.Client.SendTo(datagram, SocketFlags.None, target);
                     TxDatagrams++;
                 }
             }
@@ -190,9 +221,10 @@ internal sealed class TalosUdpServerChannel : IDisposable
             {
                 TxErrors++;
                 if (ex is SocketException se) LastSendError = (long)se.SocketErrorCode;
-                // 套接字缓冲拥塞时立刻放弃本帧剩余分片，绝不排队积压制造延迟。
-                return true;
+                FallBack();
+                return false;
             }
+            _delivery.Sent(sequence, Environment.TickCount64);
             if (keyFrame)
             {
                 _keyDatagrams = datagrams; _keySequence = sequence;
@@ -212,18 +244,23 @@ internal sealed class TalosUdpServerChannel : IDisposable
                 await Task.Delay(60, _stop.Token).ConfigureAwait(false);
                 lock (_sendLock)
                 {
-                    if (_keyDatagrams is null || _keyRetries >= 30 || !Active) continue;
                     var now = Environment.TickCount64;
-                    if (now - _keyLastSent < 60) continue;
+                    if (_delivery.CheckTimeout(now)) { FallBack(); continue; }
+                    if (_keyDatagrams is null || _keyRetries >= 3 || !Active) continue;
+                    if (now - _keyLastSent < (120 << _keyRetries)) continue;
                     var target = _client;
                     if (target is null) continue;
                     try
                     {
                         foreach (var datagram in _keyDatagrams)
+                        {
                             _udp.Client.SendTo(datagram, target);
-                        _keyLastSent = now; _keyRetries++;
+                            TxDatagrams++;
+                        }
+                        _keyLastSent = now;
+                        if (++_keyRetries >= 3) _keyDatagrams = null;
                     }
-                    catch (SocketException) { _keyRetries++; }
+                    catch (SocketException) { TxErrors++; FallBack(); }
                     catch (ObjectDisposedException) { return; }
                 }
             }
@@ -247,7 +284,7 @@ internal sealed class TalosUdpServerChannel : IDisposable
             catch (InvalidOperationException) { continue; }
             try
             {
-                if (!TalosUdpPacket.Open(_recvAes, buffer, read, _sessionId, out var kind, out _, out var sequence, out _, out _, out _, out _))
+                if (!TalosUdpPacket.OpenInto(_recvAes, buffer, read, _sessionId, out var kind, out _, out var sequence, out _, out _, out _, Span<byte>.Empty, out _))
                     continue;
                 if (kind == TalosUdpPacket.KindHello)
                 {
@@ -258,9 +295,13 @@ internal sealed class TalosUdpServerChannel : IDisposable
                 }
                 else if (kind == TalosUdpPacket.KindAck)
                 {
-                    Interlocked.Exchange(ref _lastRxTicks, Environment.TickCount64);
                     lock (_sendLock)
-                        if (_keyDatagrams is not null && sequence >= _keySequence) _keyDatagrams = null;
+                    {
+                        var now = Environment.TickCount64;
+                        if (!_delivery.Confirm(sequence, now)) continue;
+                        Interlocked.Exchange(ref _lastRxTicks, now);
+                        if (sequence == _keySequence) _keyDatagrams = null;
+                    }
                 }
             }
             // 原生接收线程上的未捕获异常会直接终止整个进程，释放竞态一律退出循环。
@@ -371,6 +412,7 @@ internal sealed class TalosUdpClientChannel : IDisposable
     private void ReceiveLoop()
     {
         var buffer = new byte[2048];
+        Span<byte> payload = stackalloc byte[TalosUdpPacket.ChunkSize];
         EndPoint remote = new IPEndPoint(_server.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
         while (!_stop.IsCancellationRequested)
         {
@@ -389,8 +431,8 @@ internal sealed class TalosUdpClientChannel : IDisposable
                 if (System.Threading.Interlocked.Increment(ref _diagDrops) <= 5) AppLog.Write($"TalosLink UDP 客户端忽略来源不符报文：{remote}，期望 {_server}");
                 continue;
             }
-            if (!TalosUdpPacket.Open(_recvAes, buffer, read, _sessionId, out var kind, out var keyFlag, out var sequence,
-                    out var fragmentIndex, out var fragmentCount, out var totalLength, out var payload))
+            if (!TalosUdpPacket.OpenInto(_recvAes, buffer, read, _sessionId, out var kind, out var keyFlag, out var sequence,
+                    out var fragmentIndex, out var fragmentCount, out var totalLength, payload, out var written))
             { RxGcmFail++; if (System.Threading.Interlocked.Increment(ref _diagDrops) <= 5) AppLog.Write($"TalosLink UDP 客户端 GCM/边界校验拒绝报文：长度 {read}"); continue; }
             RxOpened++;
             if (kind != TalosUdpPacket.KindFrame) continue;
@@ -400,22 +442,22 @@ internal sealed class TalosUdpClientChannel : IDisposable
             {
                 var now = Environment.TickCount64;
                 // 定期清理过期残片并限制并发重组帧数，防止乱序/丢包导致内存无界增长。
-                if (_partials.Count >= 12 || sequence % 32 == 0)
+                if (!_partials.TryGetValue(sequence, out var part))
                 {
                     List<long>? stale = null;
+                    var bytes = totalLength;
                     foreach (var entry in _partials)
                         if (now - entry.Value.FirstSeen > 60) (stale ??= []).Add(entry.Key);
+                        else bytes += entry.Value.Data.Length;
                     if (stale is not null) foreach (var key in stale) _partials.Remove(key);
-                    while (_partials.Count >= 12)
+                    while (_partials.Count >= 12 || bytes > 2 * TalosUdpPacket.MaxFrameBytes)
                     {
                         long oldestKey = 0, oldestTime = long.MaxValue;
                         foreach (var entry in _partials)
                             if (entry.Value.FirstSeen < oldestTime) { oldestTime = entry.Value.FirstSeen; oldestKey = entry.Key; }
+                        bytes -= _partials[oldestKey].Data.Length;
                         _partials.Remove(oldestKey);
                     }
-                }
-                if (!_partials.TryGetValue(sequence, out var part))
-                {
                     part = new Partial
                     {
                         Data = new byte[totalLength],
@@ -428,7 +470,7 @@ internal sealed class TalosUdpClientChannel : IDisposable
                 if (!part.Seen[fragmentIndex])
                 {
                     part.Seen[fragmentIndex] = true; part.Count++;
-                    payload.CopyTo(part.Data, fragmentIndex * TalosUdpPacket.ChunkSize);
+                    payload[..written].CopyTo(part.Data.AsSpan(fragmentIndex * TalosUdpPacket.ChunkSize));
                 }
                 if (part.Count == fragmentCount)
                 {
@@ -440,11 +482,11 @@ internal sealed class TalosUdpClientChannel : IDisposable
             if (complete && frameBytes is not null)
             {
                 RxCompleted++;
-                SendControl(TalosUdpPacket.KindAck, sequence);
                 try
                 {
                     var parsed = TalosVideoFrame.Parse(frameBytes);
-                    if ((keyFlag && !parsed.KeyFrame) || (!keyFlag && parsed.KeyFrame)) continue;
+                    if (parsed.Sequence != sequence || keyFlag != parsed.KeyFrame) continue;
+                    SendControl(TalosUdpPacket.KindAck, sequence);
                     RxCallback++;
                     _onFrame(parsed);
                 }

@@ -24,7 +24,7 @@ public sealed class TalosClient : IRemoteSession
     private int _decoderGeneration, _failedGeneration, _decoderWidth, _decoderHeight;
     private long _lastKeyFrameRequest = -1000, _lastSubmitted;
     // v3：UDP 与 TCP 回退帧统一汇入有界解码队列，单 DecodeLoop 串行解码，TLS 收包循环永不被解码阻塞。
-    private readonly Channel<TalosVideoFrame> _videoQueue = Channel.CreateBounded<TalosVideoFrame>(
+    private readonly Channel<(TalosVideoFrame Video, bool Udp)> _videoQueue = Channel.CreateBounded<(TalosVideoFrame, bool)>(
         new BoundedChannelOptions(2) { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.DropOldest });
     private Task _decodeLoop = Task.CompletedTask;
     private TalosUdpClientChannel? _udp;
@@ -34,6 +34,9 @@ public sealed class TalosClient : IRemoteSession
     private readonly SemaphoreSlim _pointerSignal = new(0, 1);
     private PointerMove? _pendingPointer;
     public int ProtocolVersion => _wire.Version;
+    public TalosRoute Route { get; private init; }
+    public bool VideoOverUdp { get; private set; }
+    public event Action? TransportChanged;
     public int StreamGeneration { get; private set; }
     public long FrameSequence { get; private set; }
     /// <summary>最近一次上抛画面帧头的服务端采集时间戳（服务端 Stopwatch 微秒时钟），供延迟测量对齐使用。</summary>
@@ -66,21 +69,29 @@ public sealed class TalosClient : IRemoteSession
     private TalosClient(TcpClient tcp, TalosWire wire, string fingerprint, TalosMode requestedMode, byte[] permission)
     { _tcp = tcp; _wire = wire; Fingerprint = fingerprint; _requestedMode = requestedMode; ApplyPermission(permission); }
 
-    /// <summary>先核验 TLS 设备指纹，再用验证码发送认证证明；调用方可直接放行指纹回调。</summary>
+    /// <summary>先由调用方核验 TLS 设备指纹，再用验证码或续期凭据发送认证证明。</summary>
     /// <param name="resumeKey">非空时作为会话续期凭据发送证明(替代短期验证码,凭据本身不上送);为空走常规验证码认证。</param>
     public static async Task<TalosClient> Connect(IPAddress address, int port, string verifyCode, TalosMode mode,
         TalosIdentity identity, Func<string, CancellationToken, Task<bool>> verifyFingerprint, CancellationToken token, string? resumeKey = null)
     {
         if (mode is not (TalosMode.View or TalosMode.Control)) throw new ArgumentException("连接模式非法");
         if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
-        var tcp = new TcpClient(address.AddressFamily) { NoDelay = true };
+        var tcp = await TalosConnector.Dial(address, port, TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+        return await Authenticate(tcp, null, verifyCode, mode, identity, verifyFingerprint, token, resumeKey).ConfigureAwait(false);
+    }
+
+    internal static async Task<TalosClient> Authenticate(TcpClient tcp, Stream? relay, string verifyCode, TalosMode mode,
+        TalosIdentity identity, Func<string, CancellationToken, Task<bool>> verifyFingerprint, CancellationToken token, string? resumeKey)
+    {
         TalosWire? wire = null;
         try
         {
+            if (mode is not (TalosMode.View or TalosMode.Control)) throw new ArgumentException("连接模式非法");
+            var route = relay is not null ? TalosRoute.Relay :
+                TalosWire.IsLan(((IPEndPoint)tcp.Client.RemoteEndPoint!).Address) ? TalosRoute.Lan : TalosRoute.Wan;
             using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             connectTimeout.CancelAfter(TimeSpan.FromSeconds(10));
-            await tcp.ConnectAsync(address, port, connectTimeout.Token).ConfigureAwait(false);
-            var tls = new SslStream(tcp.GetStream(), false, (_, cert, _, _) => TalosIdentity.ValidCertificate(cert));
+            var tls = new SslStream(relay ?? tcp.GetStream(), false, (_, cert, _, _) => TalosIdentity.ValidCertificate(cert));
             wire = new TalosWire(tls);
             await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
@@ -133,7 +144,7 @@ public sealed class TalosClient : IRemoteSession
                 if (decoder is null) capabilities = capabilities with { EncodeCodecs = 1 };
             }
             return new(tcp, wire, fingerprint, mode, permission.Data)
-            { _peerCapabilities = capabilities, CodecFallbackReason = fallback, ResumeKey = TalosWire.ResumeKey(challenge.Data) };
+            { Route = route, _peerCapabilities = capabilities, CodecFallbackReason = fallback, ResumeKey = TalosWire.ResumeKey(challenge.Data) };
         }
         catch { wire?.Dispose(); tcp.Dispose(); throw; }
     }
@@ -165,8 +176,8 @@ public sealed class TalosClient : IRemoteSession
     {
         try
         {
-            await foreach (var video in _videoQueue.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
-                await ProcessV3Video(video).ConfigureAwait(false);
+            await foreach (var (video, udp) in _videoQueue.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
+                await ProcessV3Video(video, udp).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -187,16 +198,16 @@ public sealed class TalosClient : IRemoteSession
                 switch (packet.Type)
                 {
                     case TalosPacket.Frame:
-                        if (_wire.Version >= 3) _videoQueue.Writer.TryWrite(TalosVideoFrame.Parse(packet.Data));
+                        if (_wire.Version >= 3) _videoQueue.Writer.TryWrite((TalosVideoFrame.Parse(packet.Data), false));
                         else await ReceiveFrame(packet.Data).ConfigureAwait(false);
                         break;
-                    case TalosPacket.UdpOffer when _wire.Version >= 3:
+                    case TalosPacket.UdpOffer when _wire.Version >= 3 && Route != TalosRoute.Relay:
                     {
                         if (!TalosUdpClientChannel.TryParseOffer(packet.Data, out var udpPort, out var udpSession, out var udpKey))
                             throw new InvalidDataException("UDP 通道参数非法");
                         var serverAddress = ((IPEndPoint)_tcp.Client.RemoteEndPoint!).Address;
                         var nextUdp = new TalosUdpClientChannel(serverAddress, udpPort, udpSession, udpKey,
-                            video => _videoQueue.Writer.TryWrite(video));
+                            video => _videoQueue.Writer.TryWrite((video, true)));
                         var oldUdp = Interlocked.Exchange(ref _udp, nextUdp);
                         oldUdp?.Dispose();
                         break;
@@ -346,7 +357,7 @@ public sealed class TalosClient : IRemoteSession
     /// v3 视频帧处理（仅在 DecodeLoop 上串行调用）：宽松世代切换 + 跳号/待恢复时丢弃 P 帧防花屏，
     /// 关键帧到达立即恢复解码；ACK 走 _wire 直发不挤占输入 FIFO。
     /// </summary>
-    private async Task ProcessV3Video(TalosVideoFrame video)
+    private async Task ProcessV3Video(TalosVideoFrame video, bool udp)
     {
         var started = Stopwatch.GetTimestamp();
         if (_peerCapabilities?.CanEncode(video.Codec) != true) return;
@@ -414,6 +425,7 @@ public sealed class TalosClient : IRemoteSession
                 Source = pixels, SourceStride = video.Width * 4, Resized = fresh || video.Width != Width || video.Height != Height };
         }
         _v3Sequence = video.Sequence; Volatile.Write(ref _waitingKeyFrame, 0);
+        if (VideoOverUdp != udp) { VideoOverUdp = udp; TransportChanged?.Invoke(); }
         StreamGeneration = video.Generation; FrameSequence = video.Sequence; ActiveCodec = video.Codec; LastCapturedMicroseconds = video.CapturedMicroseconds;
         _diagnostics.Measure("decoding", started); Interlocked.Increment(ref _diagnostics.Decoded);
         Width = frame.ScreenWidth; Height = frame.ScreenHeight;

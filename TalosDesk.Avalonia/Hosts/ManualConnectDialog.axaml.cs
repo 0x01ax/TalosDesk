@@ -652,9 +652,10 @@ public partial class ManualConnectDialog : Window
     private void ConfirmTalosLink()
     {
         var code = TalosLinkView.ReadCode(TalosCodeBox.Text);
-        if (code.Length == 0)
+        if (code.Length != TalosAssistCode.Length &&
+            (!string.IsNullOrWhiteSpace(TalosCodeBox.Text) || string.IsNullOrWhiteSpace(TalosAddressBox.Text)))
         {
-            Fail(Loc.T("请输入协助码"));
+            Fail(Loc.T("协助码应为 12 位"));
             TalosCodeBox.Focus();
             return;
         }

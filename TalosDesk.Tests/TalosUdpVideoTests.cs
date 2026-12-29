@@ -10,6 +10,50 @@ namespace TalosDesk.Tests;
 public sealed class TalosUdpVideoTests
 {
     [Fact]
+    public void DeliveryIgnoresStaleAcksAndTimesOutEvenOnAStaticDesktop()
+    {
+        var delivery = new TalosDelivery();
+        Assert.False(delivery.CheckTimeout(10_000));
+        for (var sequence = 1; sequence <= 10; sequence++) delivery.Sent(sequence, 10_000);
+        Assert.False(delivery.Confirm(11, 10_010));
+        for (var sequence = 9; sequence > 0; sequence--) Assert.True(delivery.Confirm(sequence, 10_050));
+        Assert.Null(delivery.TakeWindow(10_100));
+        Assert.True(delivery.TakeWindow(10_501));
+        Assert.False(delivery.Confirm(9, 11_000));
+        Assert.False(delivery.CheckTimeout(11_549));
+        Assert.True(delivery.CheckTimeout(11_550));
+        Assert.False(delivery.CheckTimeout(11_560));
+        Assert.False(delivery.Confirm(10, 11_600));
+    }
+
+    [Fact]
+    public async Task HelloWithoutFrameAckTriggersSinglePermanentFallback()
+    {
+        using var server = new TalosUdpServerChannel(0);
+        Assert.True(TalosUdpClientChannel.TryParseOffer(server.Offer(), out var port, out var id, out var key));
+        using var aes = new AesGcm(key, TalosUdpPacket.TagSize);
+        using var udp = new UdpClient(AddressFamily.InterNetwork);
+        var target = new IPEndPoint(IPAddress.Loopback, port);
+        var switches = 0;
+        server.Fallback += () => Interlocked.Increment(ref switches);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        long hello = 0;
+        async Task KeepAlive()
+        {
+            var bytes = TalosUdpPacket.Seal(aes, TalosUdpPacket.KindHello, false, id, ++hello, 0, 1, 0, []);
+            await udp.SendAsync(bytes, target, timeout.Token);
+            await Task.Delay(100, timeout.Token);
+        }
+        while (!server.Active) await KeepAlive();
+        Assert.True(server.SendFrame(1, [1, 2, 3], false));
+        while (Volatile.Read(ref switches) == 0) await KeepAlive();
+        await KeepAlive();
+        Assert.False(server.Active);
+        Assert.False(server.SendFrame(2, [1, 2], true));
+        Assert.Equal(1, switches);
+    }
+
+    [Fact]
     public void UdpSealOpenRoundTripsAndRejectsTampering()
     {
         var key = RandomNumberGenerator.GetBytes(32);

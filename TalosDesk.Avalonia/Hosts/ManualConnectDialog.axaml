@@ -114,7 +114,7 @@
         <StackPanel x:Name="TalosLinkPanel" IsVisible="False" Margin="0,18,0,0">
           <TextBlock Text="{loc:T '协助码'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,0,0,7"
                      Foreground="{DynamicResource TextDimBrush}" />
-          <TextBox x:Name="TalosCodeBox" Classes="field" TextChanged="OnTalosInputChanged" />
+          <TextBox x:Name="TalosCodeBox" Classes="field" PlaceholderText="{loc:T '填写地址后可留空'}" TextChanged="OnTalosInputChanged" />
 
           <TextBlock Text="{loc:T '验证码'}" FontSize="10.5" FontWeight="SemiBold" Margin="0,14,0,7"
                      Foreground="{DynamicResource TextDimBrush}" />
