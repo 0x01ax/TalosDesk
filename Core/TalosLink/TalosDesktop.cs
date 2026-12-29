@@ -56,6 +56,8 @@ public interface ITalosDesktop : IDisposable
     void Pointer(int x, int y, int buttons);
     void Wheel(int delta, bool horizontal);
     void ReleaseAll();
+    /// <summary>确保断开的会话可自动切回可用桌面（Windows 预授权任务）；allowPrompt 仅限本地用户主动开启协助时传入。</summary>
+    Task EnsureSessionRecoveryAsync(bool allowPrompt) => Task.CompletedTask;
 }
 
 /// <summary>可选实现：读取显示器当前刷新率（Hz），未知返回 0。</summary>

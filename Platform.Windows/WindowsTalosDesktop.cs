@@ -329,7 +329,8 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
     /// RDP 正常关闭窗口后 Windows 会把会话置为「已断开」并切到 Winlogon 锁屏，导致自研协议无画面。
     /// 仅对处于已断开状态(WTSDisconnected=4)的会话，在进程已提升权限时调用系统自带 tscon 把会话交回物理控制台（实测切回后解锁 Default 桌面），
     /// 绝不触碰活动会话的手动锁屏与 UAC 安全桌面；仍由 EnsureDesktop 保证切回 Default 后才捕屏。
-    /// 非提升进程 tscon 必报错误 5，不在后台反复空跑或弹 UAC，交由 TalosServer 捕获退避保活等待桌面可用。
+    /// 非提升进程直接 tscon 必报错误 5；这里改走预授权 S4U 任务（schtasks /Run）切回控制台，全程不弹 UAC，
+    /// 仅在预授权任务尚未注册时保活退避等待桌面可用（不在捕获路径弹安全桌面 UAC）。
     /// </summary>
     private static void TryReattachDisconnectedSession()
     {
@@ -346,43 +347,34 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
             Interlocked.Exchange(ref _lastReattachTick, now);
             if (!IsProcessElevated())
             {
-                if (now - Interlocked.Read(ref _lastUnprivilegedLogTick) >= 60_000)
+                if (TalosSessionReattach.TryRunScheduledReattach())
+                {
+                    if (now - Interlocked.Read(ref _lastUnprivilegedLogTick) >= 60_000)
+                    {
+                        Interlocked.Exchange(ref _lastUnprivilegedLogTick, now);
+                        AppLog.Write("TalosLink 会话已断开，已通过预授权任务请求切回控制台");
+                    }
+                }
+                else if (now - Interlocked.Read(ref _lastUnprivilegedLogTick) >= 60_000)
                 {
                     Interlocked.Exchange(ref _lastUnprivilegedLogTick, now);
                     AppLog.Write("TalosLink 会话已断开且进程未提升权限，保持连接等待桌面解锁（tscon 需管理员权限）");
                 }
                 return;
             }
-            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tscon.exe"),
-                Arguments = $"{sessionId} /dest:console",
-                UseShellExecute = false, CreateNoWindow = true
-            });
-            if (proc is null) return;
-            if (!proc.WaitForExit(5000))
-            {
-                try { proc.Kill(); } catch (InvalidOperationException) { }
-                AppLog.Write("TalosLink tscon 切回控制台超时");
-                return;
-            }
-            AppLog.Write($"TalosLink 检测到 RDP 会话已断开，执行 tscon 切回控制台（exit={proc.ExitCode}）");
+            _ = TalosSessionReattach.EnsureTaskRegisteredAsync(false); // 提权运行时顺手补齐预授权任务，后续普通权限运行也能自动切回
+            if (TalosSessionReattach.RunTscon(sessionId, out var exitCode))
+                AppLog.Write($"TalosLink 检测到 RDP 会话已断开，执行 tscon 切回控制台（exit={exitCode}）");
+            else
+                AppLog.Write($"TalosLink tscon 切回控制台未完成（exit={exitCode}）");
         }
         catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or PlatformNotSupportedException)
         { AppLog.Write("TalosLink tscon 切回控制台失败：" + ex.Message); }
     }
 
-    private static bool IsProcessElevated()
-    {
-        if (!OpenProcessToken(GetCurrentProcess(), 8, out var token)) return false; // TOKEN_QUERY = 0x0008
-        try
-        {
-            var buffer = new byte[4];
-            if (!GetTokenInformation(token, 20, buffer, buffer.Length, out var returned) || returned != 4) return false; // TokenElevation = 20
-            return BitConverter.ToInt32(buffer, 0) != 0;
-        }
-        finally { CloseHandle(token); }
-    }
+    public Task EnsureSessionRecoveryAsync(bool allowPrompt) => TalosSessionReattach.EnsureTaskRegisteredAsync(allowPrompt);
+
+    private static bool IsProcessElevated() => TalosSessionReattach.IsProcessElevated();
 
     private static void Send(Input input)
     {
@@ -494,9 +486,6 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetCursorPos(int x, int y);
     [DllImport("wtsapi32.dll", SetLastError = true)] private static extern bool WTSQuerySessionInformation(nint server, int sessionId, int infoClass, out nint buffer, out int bytesReturned);
     [DllImport("wtsapi32.dll")] private static extern void WTSFreeMemory(nint memory);
-    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
-    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool GetTokenInformation(nint tokenHandle, int infoClass, [Out] byte[] info, int infoLength, out int returnLength);
-    [DllImport("kernel32.dll")] private static extern nint GetCurrentProcess();
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(nint handle);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

@@ -134,7 +134,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private TalosDiscovery? _discovery;
     private ITalosDesktop? _desktop;
     private TalosDdnsUpdater? _ddns;
-    private bool _loaded, _disposed, _changingShare, _loadingDdns, _syncingAssist;
+    private bool _loaded, _disposed, _changingShare, _loadingDdns, _syncingAssist, _userToggledShare;
     private readonly DispatcherTimer _clipboardTimer;
     private readonly SemaphoreSlim _clipboardGate = new(1, 1);
     private string? _lastClipboard, _hostClipboardText;
@@ -585,7 +585,9 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         var enable = _allowAssist.IsChecked == true;
         AppPreferences.Instance.AllowAssist = enable;
         AppPreferences.Instance.Save();
-        await RunShareChangeAsync(enable ? StartSharing : StopSharing);
+        _userToggledShare = enable;
+        try { await RunShareChangeAsync(enable ? StartSharing : StopSharing); }
+        finally { _userToggledShare = false; }
     }
 
     private void SetVerifyText(string text)
@@ -976,7 +978,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         {
             if (_desktop is null) await LoadDesktop();
             if (_desktop is null) return;
-            var monitor = _desktop.Monitors.FirstOrDefault();
+            var desktop = _desktop;
+            var monitor = desktop.Monitors.FirstOrDefault();
             if (monitor is null) { SetShareStatus("共享显示器不存在"); return; }
             var identity = await _identity.Value;
             if (_disposed || _server is not null) return;
@@ -1036,6 +1039,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             UpdateShareUi();
             UpdateClipboardTimer();
             SetShareStatus("协助已开启");
+            // 非阻塞补齐断会话切回授权：手动开启时若缺任务允许一次 UAC；自动启动/捕获期间绝不弹 UAC。
+            _ = desktop.EnsureSessionRecoveryAsync(_userToggledShare);
             AppLog.Write($"TalosLink 开始协助：端口 {server.Port}，出口 {SelectedExitIp()}，允许外网 {server.AllowPublic}，长期验证码 {_verifyLongTerm}");
             SharingChanged?.Invoke(true);
         }

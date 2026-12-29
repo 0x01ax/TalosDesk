@@ -1024,6 +1024,7 @@
   "正在拉模型清单…": "Fetching model list…",
   "正在拉取订阅…": "Fetching subscription…",
   "正在连接…": "Connecting…",
+  "已连接，等待远端画面…": "Connected, waiting for remote picture…",
   "正在上传 {0}": "Uploading {0}",
   "正在上传 {0}…": "Uploading {0}…",
   "正在上传(续传) {0}": "Uploading (resume) {0}",

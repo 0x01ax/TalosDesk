@@ -242,6 +242,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// <summary>画面尺寸变了,状态栏据此刷新。</summary>
     public event Action<RemotePane>? GridChanged;
 
+    /// <summary>会话挂接等连接状态变化（早于首帧）,状态栏据此刷新生死状态。</summary>
+    public event Action<RemotePane>? StatusChanged;
+
     /// <summary>用户点进这个窗格。</summary>
     public event Action<RemotePane>? Activated;
 
@@ -562,6 +565,14 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }, AutoReconnectHealthy);
 
         session.RequestFullUpdate();
+
+        // 挂接完成但首帧未上屏时：会话其实已活着，立刻通知状态栏撤掉「已断开」，遮罩改为等待画面而非一直「正在连接…」。
+        if (_overlay.IsVisible)
+        {
+            _status.Text = Loc.T("已连接，等待远端画面…");
+            _status.Foreground = ThemeLookup.Brush("TextDimBrush");
+        }
+        StatusChanged?.Invoke(this);
 
         // 断开时 OnSessionClosed 已经释放过键盘托管:重连成功后焦点还在窗格上就补挂回来,
         // 不然用户得再点一下窗格,键盘才重新交给远程。

@@ -195,6 +195,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             _preOverlay.IsVisible = false;
             pane.Closed += (_, _) => Dispatcher.UIThread.Post(() => OnPaneClosed(pane));
             pane.GridChanged += _ => StatusUpdated?.Invoke();
+            pane.StatusChanged += _ => StatusUpdated?.Invoke();
             pane.Restored += _ => StatusUpdated?.Invoke();
             BindClient(client);
         }
