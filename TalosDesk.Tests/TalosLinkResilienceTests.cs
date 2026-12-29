@@ -37,8 +37,9 @@ public sealed class TalosLinkResilienceTests
         var beforeUnlock = Volatile.Read(ref frames);
         desktop.Locked = false;
         client.SendKey(true, 0x42);
-        await WaitAsync(() => Volatile.Read(ref frames) >= beforeUnlock + 2, timeout.Token);
-        await WaitAsync(() => desktop.Writes.Contains("key:True:66"), timeout.Token);
+        using var resumeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await WaitAsync(() => Volatile.Read(ref frames) >= beforeUnlock + 2, resumeTimeout.Token);
+        await WaitAsync(() => desktop.Writes.Contains("key:True:66"), resumeTimeout.Token);
         Assert.True(client.IsAlive);
     }
 
@@ -118,11 +119,13 @@ public sealed class TalosLinkResilienceTests
         }
         public TalosCapture Capture(string monitorId)
         {
-            Interlocked.Increment(ref CaptureAttempts);
+            var attempt = Interlocked.Increment(ref CaptureAttempts);
             if (Locked) throw new InvalidOperationException("锁屏或安全桌面不能共享");
             int w, h;
             lock (this) { w = _width; h = _height; }
             var pixels = new byte[w * h * 4];
+            // 模拟真实桌面存在细微像素更新，避免无损差分编码因零变化跳帧导致恢复后断言空等。
+            pixels[0] = (byte)(attempt & 0xFF); pixels[1] = (byte)((attempt >> 8) & 0xFF);
             for (var i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
             return new TalosCapture(pixels, w, h);
         }
