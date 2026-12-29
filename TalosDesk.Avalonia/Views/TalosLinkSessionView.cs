@@ -5,7 +5,6 @@ using Avalonia.Input.Platform;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
-using TalosDesk.Controls;
 using TalosDesk.Remote;
 using TalosDesk.TalosLink;
 using TalosDesk.Theming;
@@ -174,7 +173,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             _relay = _code.Length == 0 ? null : (await Task.Run(TalosDdnsStore.Load, connecting.Token)).Relay;
             var identity = await _identity.Value;
             var client = await TalosConnector.Connect(_code, address, _verify, _mode, identity, _relay,
-                ConfirmPeer, connecting.Token);
+                connecting.Token);
             AppLog.Write($"TalosLink 已建立连接（{client.Route}，协议 v{client.ProtocolVersion}）");
             _lastFailureIsVerify = false;
             if (_disposed || connecting.IsCancellationRequested || !ReferenceEquals(_connecting, connecting))
@@ -225,17 +224,6 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         if (promptVerify && !_disposed) await PromptVerifyAndReconnectAsync();
     }
 
-    private async Task<bool> ConfirmPeer(string fingerprint, CancellationToken token)
-    {
-        return await Dispatcher.UIThread.InvokeAsync(async () =>
-        {
-            if (_disposed || OwnerWindow is not { } owner) return false;
-            var code = TalosAssistCode.Format(TalosAssistCode.FromFingerprint(fingerprint));
-            return await ConfirmDialog.AskAsync(owner, Loc.T("确认对方设备"),
-                _address + "\n" + Loc.T("请与对方核对协助码，一致后再继续。") + "\n\n" + code, token);
-        });
-    }
-
     /// <summary>把底层网络/认证异常映射成可读中文提示;原始异常文本只进日志。</summary>
     private static string DescribeConnectError(Exception ex) => ex switch
     {
@@ -273,7 +261,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         {
             // 优先用会话续期凭据重连:短期验证码首次连接后已轮换,旧短码重发必被服务端拒绝。
             client = TalosConnector.Connect(_code, _address, verifyCode, mode, identity, _relay,
-                ConfirmPeer, linked.Token, fingerprint, resumeKey).GetAwaiter().GetResult();
+                linked.Token, fingerprint, resumeKey).GetAwaiter().GetResult();
         }
         catch (OperationCanceledException) when (linked.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is IOException or InvalidDataException or SocketException or InvalidOperationException or OperationCanceledException or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException)

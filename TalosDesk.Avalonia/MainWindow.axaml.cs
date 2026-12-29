@@ -63,6 +63,13 @@ public partial class MainWindow : Window
         // 语言切换后菜单/工具栏等代码构筑的入口重新按新语言生成(其余文本由 LocWalker 原地刷)。
         Loc.Changed += OnLocaleChanged;
 
+        // 默认允许被连接:软件启动即初始化协助页并开始共享,不强制弹出标签页,也不改动默认首页。
+        Opened += (_, _) => Dispatcher.UIThread.Post(async () =>
+        {
+            try { await EnsureTalosLinkView().InitializeAsync(); }
+            catch (Exception ex) { AppLog.Write($"启动 TalosLink 自动协助失败: {ex.Message}"); }
+        }, DispatcherPriority.ApplicationIdle);
+
         Closed += async (_, _) =>
         {
             Loc.Changed -= OnLocaleChanged;
@@ -207,18 +214,27 @@ public partial class MainWindow : Window
             return;
         }
 
+        var link = EnsureTalosLinkView();
+        var tab = new SessionTab(Loc.T("远程协助"), link);
+        _talosLinkTab = tab;
+        ShowLeftPane(LeftPane.Sessions);
+        AddTab(tab);
+    }
+
+    private TalosLinkView EnsureTalosLinkView()
+    {
+        if (_talosLinkView is { IsDisposed: false } current)
+            return current;
+
         var link = new TalosLinkView();
         link.SharingChanged += sharing =>
         {
             if (!ReferenceEquals(_talosLinkView, link)) return;
             ApplyTalosLinkSharing(sharing);
         };
-        _talosLinkView = link;
         link.ConnectRequested += OpenTalosLinkConnectSession;
-        var tab = new SessionTab(Loc.T("远程协助"), link);
-        _talosLinkTab = tab;
-        ShowLeftPane(LeftPane.Sessions);
-        AddTab(tab);
+        _talosLinkView = link;
+        return link;
     }
 
     /// <summary>协助页的「远控伙伴设备」区:直接新开一个连接会话标签。</summary>

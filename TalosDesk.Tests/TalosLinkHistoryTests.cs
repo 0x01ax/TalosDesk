@@ -155,7 +155,7 @@ public sealed class TalosLinkHistoryTests
         finally
         {
             window.Close();
-            page.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            AvaloniaUi.PumpUntil(page.DisposeAsync().AsTask());
         }
     });
 
@@ -194,7 +194,7 @@ public sealed class TalosLinkHistoryTests
         }
         finally
         {
-            page.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            AvaloniaUi.PumpUntil(page.DisposeAsync().AsTask());
         }
     });
 

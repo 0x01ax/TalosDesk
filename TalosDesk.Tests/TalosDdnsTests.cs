@@ -1032,7 +1032,7 @@ public class TalosDdnsTests
         }
         finally
         {
-            page.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            AvaloniaUi.PumpUntil(page.DisposeAsync().AsTask());
         }
     });
 

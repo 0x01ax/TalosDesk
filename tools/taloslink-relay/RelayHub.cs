@@ -15,6 +15,8 @@ internal sealed class RelayHub(X509Certificate2 certificate, string token)
         internal Stream Host => stream;
         internal TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        // 同房间新注册顶替旧注册时立即取消,不等 45s 租约到期。
+        internal CancellationTokenSource Kick { get; } = new();
     }
 
     internal async Task Run(TcpListener listener, CancellationToken stop)
@@ -88,21 +90,32 @@ internal sealed class RelayHub(X509Certificate2 certificate, string token)
     private async Task Register(Stream stream, Socket socket, string room, CancellationToken setup, CancellationToken stop)
     {
         var owner = new Registration(stream);
-        bool added;
-        lock (_rooms) added = _rooms.Count < 120 && _rooms.TryAdd(room, owner);
+        Registration? replaced = null;
+        bool added = false;
+        lock (_rooms)
+        {
+            if (_rooms.TryGetValue(room, out var stale)) { replaced = stale; _rooms[room] = owner; added = true; }
+            else if (_rooms.Count < 120) { _rooms.Add(room, owner); added = true; }
+        }
+        if (replaced is not null)
+        {
+            try { replaced.Kick.Cancel(); } catch (ObjectDisposedException) { }
+        }
         if (!added)
         {
             await Reply(stream, TalosRelayProtocol.Unavailable, setup);
             return;
         }
+        var kicked = Task.Delay(Timeout.Infinite, owner.Kick.Token);
         try
         {
             await Reply(stream, TalosRelayProtocol.Waiting, setup);
             owner.Ready.TrySetResult();
             var expires = Environment.TickCount64 + 45_000;
-            while (!owner.Done.Task.IsCompleted)
+            while (!owner.Done.Task.IsCompleted && !owner.Kick.IsCancellationRequested)
             {
-                await Task.WhenAny(owner.Done.Task, Task.Delay(1000, stop));
+                await Task.WhenAny(owner.Done.Task, kicked, Task.Delay(1000, stop));
+                if (owner.Kick.IsCancellationRequested) return;
                 stop.ThrowIfCancellationRequested();
                 lock (_rooms)
                 {

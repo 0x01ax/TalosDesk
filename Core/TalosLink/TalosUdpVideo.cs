@@ -245,7 +245,9 @@ internal sealed class TalosUdpServerChannel : IDisposable
                 lock (_sendLock)
                 {
                     var now = Environment.TickCount64;
-                    if (_delivery.CheckTimeout(now)) { FallBack(); continue; }
+                    if (_delivery.TakeStaleRefresh(now)) Fallback?.Invoke();
+                    // 断流判据只看 UDP 上行活性(Hello/有效 ACK):5s 无任何上行包才永久回退 TLS 一次。
+                    if (Volatile.Read(ref _client) is not null && now - Interlocked.Read(ref _lastRxTicks) >= 5000) { FallBack(); continue; }
                     if (_keyDatagrams is null || _keyRetries >= 3 || !Active) continue;
                     if (now - _keyLastSent < (120 << _keyRetries)) continue;
                     var target = _client;

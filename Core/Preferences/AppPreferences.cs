@@ -58,6 +58,9 @@ public sealed partial class AppPreferences
     /// <summary>界面语言:"zh" 中文,"en" 英文。默认中文。</summary>
     public string Language { get; set; } = Loc.Chinese;
 
+    /// <summary>允许他人协助本机:默认开启,软件启动即开始共享;用户手动关闭后记为 false,下次启动尊重其选择。</summary>
+    public bool AllowAssist { get; set; } = true;
+
     /// <summary>
     /// 快捷键覆盖表:动作 id → 键位文本(比如 "Ctrl+Shift+F")。
     ///

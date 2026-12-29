@@ -28,6 +28,24 @@ internal static class AvaloniaUi
     public static T Run<T>(Func<T> func) =>
         Session.Dispatch(func, CancellationToken.None).GetAwaiter().GetResult();
 
+    /// <summary>等待异步任务期间持续泵 UI 队列,避免在 UI 线程同步阻塞导致续体回不去上下文的死锁。</summary>
+    public static void PumpUntil(Task task, int timeoutMs = 15000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (!task.IsCompleted)
+        {
+            if (Environment.TickCount64 >= deadline)
+                throw new TimeoutException("异步任务超时未完成");
+            if (Dispatcher.UIThread.CheckAccess())
+                Dispatcher.UIThread.RunJobs(null);
+            else
+                Run(() => Dispatcher.UIThread.RunJobs(null));
+            if (task.IsCompleted) break;
+            Thread.Sleep(10);
+        }
+        task.GetAwaiter().GetResult();
+    }
+
     /// <summary>把派发到 UI 线程的队列(Post/InvokeAsync)跑干净,用于等异步事件落定。</summary>
     public static void Flush() => Run(() => Dispatcher.UIThread.RunJobs(null));
 

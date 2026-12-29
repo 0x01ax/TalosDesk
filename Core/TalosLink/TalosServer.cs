@@ -25,7 +25,6 @@ public sealed class TalosServer : IAsyncDisposable
     private readonly TalosPermission _permission;
     private readonly Task _acceptTask;
     private readonly Task _relayTask;
-    private readonly Func<TalosRoute, string, TalosMode, CancellationToken, Task<bool>>? _approve;
     public event Action<bool>? RelayAvailabilityChanged;
     private volatile bool _relayReady;
     public bool RelayReady => _relayReady;
@@ -82,7 +81,7 @@ public sealed class TalosServer : IAsyncDisposable
     public string Fingerprint => _identity.Fingerprint;
     public bool Connected => Volatile.Read(ref _wire) is not null;
     public bool HasPeer => Volatile.Read(ref _busy) != 0;
-    /// <summary>是否允许非局域网来源连接(显式开启;逐次审批与限速仍然生效)。</summary>
+    /// <summary>是否允许非局域网来源直连入站(显式开启;中继出方向不受此开关限制)。</summary>
     public bool AllowPublic
     {
         get => Volatile.Read(ref _allowPublic) != 0;
@@ -106,14 +105,13 @@ public sealed class TalosServer : IAsyncDisposable
     public TalosServer(TalosIdentity identity, ITalosDesktop desktop, string monitorId,
         int port = DefaultPort, IPAddress? bind = null,
         TalosQuality quality = TalosQuality.Auto, bool allowPublic = false, string? verifyCode = null, bool rotateVerifyOnUse = false,
-        TalosRelaySettings? relay = null, Func<TalosRoute, string, TalosMode, CancellationToken, Task<bool>>? approve = null)
+        TalosRelaySettings? relay = null)
     {
         var limits = TalosQualityLimits.For(quality); Quality = quality;
         _targetRate = limits.FramesPerSecond; TargetBitrate = limits.InitialBitrate;
         if (!desktop.Monitors.Any(m => m.Id == monitorId)) throw new ArgumentException("共享显示器不存在", nameof(monitorId));
         _identity = identity; _desktop = desktop; _monitor = monitorId;
         _allowPublic = allowPublic ? 1 : 0;
-        _approve = approve;
         _rotateVerifyOnUse = rotateVerifyOnUse ? 1 : 0;
         _permission = new(desktop);
         AssistCode = identity.AssistCode;
@@ -123,7 +121,7 @@ public sealed class TalosServer : IAsyncDisposable
         if (bind is null && Socket.OSSupportsIPv6) _listener.Server.DualMode = true;
         _listener.Start(4);
         _acceptTask = AcceptLoop();
-        _relayTask = allowPublic && relay is { Valid: true } ? RelayLoop(relay) : Task.CompletedTask;
+        _relayTask = relay is { Valid: true } ? RelayLoop(relay) : Task.CompletedTask;
     }
     private void SetRelayReady(bool ready)
     {
@@ -136,16 +134,22 @@ public sealed class TalosServer : IAsyncDisposable
     {
         var token = _stop.Token;
         var delay = 1;
-        while (!token.IsCancellationRequested && AllowPublic)
+        while (!token.IsCancellationRequested)
         {
             try
             {
                 using var pair = await TalosRelay.Open(settings, AssistCode, true, token, () => SetRelayReady(true)).ConfigureAwait(false);
                 SetRelayReady(false);
                 var ip = ((IPEndPoint)pair.Socket.Client.RemoteEndPoint!).Address;
-                if (!AllowPublic || Interlocked.CompareExchange(ref _busy, 1, 0) != 0) continue;
-                // 与直连共用 _busy，故 AllowAttempt 也不会并发修改计数器。
-                if (!AllowAttempt(ip)) { Volatile.Write(ref _busy, 0); continue; }
+                if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
+                {
+                    // 本机忙时立即关闭配对连接(对端马上收到断开而非挂起),并做最小退避防止连续配对空转。
+                    pair.Dispose();
+                    try { await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                    continue;
+                }
+                // 中继会话的限流在拿到客户端 mTLS 指纹后按指纹计数,不能把共享中继服务器 IP 当成客户端。
                 delay = 1;
                 await Serve(pair.Socket, ip, pair.Transport).ConfigureAwait(false);
             }
@@ -164,14 +168,6 @@ public sealed class TalosServer : IAsyncDisposable
         SetRelayReady(false);
     }
 
-    private async Task<bool> Approve(TalosRoute route, string fingerprint, TalosMode mode, CancellationToken token)
-    {
-        if (_approve is null) return route == TalosRoute.Lan;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(25));
-        try { return await _approve(route, fingerprint, mode, timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return false; }
-    }
     private bool AllowAttempt(IPAddress ip)
     {
         var now = Environment.TickCount64;
@@ -181,6 +177,18 @@ public sealed class TalosServer : IAsyncDisposable
         var next = now - old.Since >= 60000 ? (now, 1) : (old.Since, old.Count + 1);
         _attempts[ip] = next;
         return next.Item2 <= MaxAttemptsPerIp;
+    }
+    private readonly Dictionary<string, (long Since, int Count)> _relayAttempts = [];
+    private bool AllowRelayAttempt(string fingerprint)
+    {
+        lock (_relayAttempts)
+        {
+            var now = Environment.TickCount64;
+            var old = _relayAttempts.GetValueOrDefault(fingerprint);
+            var next = now - old.Since >= 60000 ? (now, 1) : (old.Since, old.Count + 1);
+            _relayAttempts[fingerprint] = next;
+            return next.Item2 <= MaxAttemptsPerIp;
+        }
     }
     private void Reject(TcpClient tcp, IPAddress ip, string reason)
     {
@@ -253,6 +261,7 @@ public sealed class TalosServer : IAsyncDisposable
                 }
                 if (tls.RemoteCertificate is null) throw new AuthenticationException("对方没有设备身份");
                 var fingerprint = TalosIdentity.FingerprintOf(tls.RemoteCertificate);
+                if (relay is not null && !AllowRelayAttempt(fingerprint)) throw new AuthenticationException("中继来源尝试过于频繁");
                 using var wire = new TalosWire(tls, TalosWire.NegotiatedVersion(tls.NegotiatedApplicationProtocol));
                 var mode = TalosMode.View;
                 var isResume = false;
@@ -285,9 +294,7 @@ public sealed class TalosServer : IAsyncDisposable
                             isResume = true;
                         }
                     }
-                    if (!isResume && !await Approve(route, fingerprint, mode, token).ConfigureAwait(false))
-                        throw new AuthenticationException("协助方未授权");
-                    if ((route != TalosRoute.Lan && !AllowPublic) || (!isResume && verify != VerifyCode))
+                    if ((relay is null && route != TalosRoute.Lan && !AllowPublic) || (!isResume && verify != VerifyCode))
                         throw new AuthenticationException("协助方未授权");
                     token.ThrowIfCancellationRequested();
                 }
@@ -431,9 +438,6 @@ public sealed class TalosServer : IAsyncDisposable
                         var requested = TalosWire.Mode(packet.Data[0]);
                         int revision;
                         lock (_state) revision = _revision;
-                        if (requested == TalosMode.Control && Mode != TalosMode.Control
-                            && !await Approve(route, fingerprint, requested, token).ConfigureAwait(false))
-                            requested = TalosMode.View;
                         lock (_state)
                         {
                             if (revision != _revision || token.IsCancellationRequested) requested = TalosMode.View;

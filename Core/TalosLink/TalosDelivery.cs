@@ -4,7 +4,7 @@ namespace TalosDesk.TalosLink;
 internal sealed class TalosDelivery
 {
     private readonly (long Sequence, long Sent, bool Delivered)[] _window = new (long, long, bool)[512];
-    private long _latest, _confirmed, _pendingSince;
+    private long _latest, _confirmed, _pendingSince, _lastRefresh;
     private int _samples, _lost;
     public bool Failed { get; private set; }
 
@@ -31,8 +31,13 @@ internal sealed class TalosDelivery
         return true;
     }
 
-    public bool CheckTimeout(long now) =>
-        !Failed && _latest > _confirmed && now - _pendingSince >= 1500 && Fail();
+    /// <summary>最新帧 1.5s 未确认时仅请求一次限频关键帧刷新;单帧 ACK 丢失绝不判死 UDP。</summary>
+    public bool TakeStaleRefresh(long now)
+    {
+        if (Failed || _latest <= _confirmed || now - _pendingSince < 1500 || now - _lastRefresh < 1500) return false;
+        _lastRefresh = now;
+        return true;
+    }
 
     public bool Fail()
     {

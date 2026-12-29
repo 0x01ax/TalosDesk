@@ -10,24 +10,28 @@ namespace TalosDesk.Tests;
 public sealed class TalosUdpVideoTests
 {
     [Fact]
-    public void DeliveryIgnoresStaleAcksAndTimesOutEvenOnAStaticDesktop()
+    public void DeliveryStaleAckOnlyRequestsRefreshAndNeverFailsOrDropsLateAck()
     {
         var delivery = new TalosDelivery();
-        Assert.False(delivery.CheckTimeout(10_000));
+        Assert.False(delivery.TakeStaleRefresh(10_000));
         for (var sequence = 1; sequence <= 10; sequence++) delivery.Sent(sequence, 10_000);
         Assert.False(delivery.Confirm(11, 10_010));
         for (var sequence = 9; sequence > 0; sequence--) Assert.True(delivery.Confirm(sequence, 10_050));
         Assert.Null(delivery.TakeWindow(10_100));
         Assert.True(delivery.TakeWindow(10_501));
         Assert.False(delivery.Confirm(9, 11_000));
-        Assert.False(delivery.CheckTimeout(11_549));
-        Assert.True(delivery.CheckTimeout(11_550));
-        Assert.False(delivery.CheckTimeout(11_560));
-        Assert.False(delivery.Confirm(10, 11_600));
+        // 单帧 1.5s 未确认只触发限频的关键帧刷新请求,绝不判死 UDP;迟到 ACK 依然被接受。
+        Assert.False(delivery.TakeStaleRefresh(11_549));
+        Assert.True(delivery.TakeStaleRefresh(11_550));
+        Assert.False(delivery.TakeStaleRefresh(11_560));
+        Assert.False(delivery.Failed);
+        delivery.Sent(11, 11_600);
+        Assert.True(delivery.Confirm(11, 11_700));
+        Assert.False(delivery.TakeStaleRefresh(13_200));
     }
 
     [Fact]
-    public async Task HelloWithoutFrameAckTriggersSinglePermanentFallback()
+    public async Task HelloKeepAlivePreventsFallbackAndOnlyUplinkLossFallsBackOnce()
     {
         using var server = new TalosUdpServerChannel(0);
         Assert.True(TalosUdpClientChannel.TryParseOffer(server.Offer(), out var port, out var id, out var key));
@@ -36,7 +40,7 @@ public sealed class TalosUdpVideoTests
         var target = new IPEndPoint(IPAddress.Loopback, port);
         var switches = 0;
         server.Fallback += () => Interlocked.Increment(ref switches);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         long hello = 0;
         async Task KeepAlive()
         {
@@ -46,11 +50,25 @@ public sealed class TalosUdpVideoTests
         }
         while (!server.Active) await KeepAlive();
         Assert.True(server.SendFrame(1, [1, 2, 3], false));
-        while (Volatile.Read(ref switches) == 0) await KeepAlive();
-        await KeepAlive();
+        // 持续 2.2s 有 Hello 上行但故意不回帧 ACK:不得回退锁死 UDP,而应请求关键帧刷新。
+        var until = Environment.TickCount64 + 2200;
+        var seq = 1L;
+        while (Environment.TickCount64 < until)
+        {
+            Assert.True(server.Active);
+            await KeepAlive();
+        }
+        Assert.True(server.Active);
+        Assert.True(server.SendFrame(++seq, [4, 5, 6], true));
+        Assert.True(Volatile.Read(ref switches) >= 1);
+        // 上行彻底静默超过活性窗口后才回退一次,回退后不再因补发 Hello 而复活 UDP。
+        var lostDeadline = Environment.TickCount64 + 8000;
+        while (server.Active && Environment.TickCount64 < lostDeadline) await Task.Delay(50, timeout.Token);
         Assert.False(server.Active);
-        Assert.False(server.SendFrame(2, [1, 2], true));
-        Assert.Equal(1, switches);
+        Assert.False(server.SendFrame(99, [1, 2], true));
+        await Task.Delay(250, timeout.Token); // 保持静默让回退循环落定 _failed 锁,再补发 Hello 不应复活。
+        for (var i = 0; i < 5; i++) await KeepAlive();
+        Assert.False(server.Active);
     }
 
     [Fact]

@@ -21,11 +21,6 @@ internal sealed class TalosRelayDialog : Window
         Background = ThemeLookup.Brush("BgBrush");
         var body = new StackPanel { Margin = new Thickness(20), Spacing = 10 };
         Content = body;
-        body.Children.Add(new TextBlock
-        {
-            Text = Loc.T("双方填写同一台中继。共享方还需打开允许外网连接。IP 直连不会使用中继。"),
-            TextWrapping = TextWrapping.Wrap
-        });
         body.Children.Add(new TextBlock { Text = Loc.T("中继地址和端口") });
         var endpoint = new TextBox { Text = current?.Endpoint, PlaceholderText = "relay.example.com:443", Classes = { "field" } };
         body.Children.Add(endpoint);

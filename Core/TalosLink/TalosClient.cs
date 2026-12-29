@@ -69,7 +69,7 @@ public sealed class TalosClient : IRemoteSession
     private TalosClient(TcpClient tcp, TalosWire wire, string fingerprint, TalosMode requestedMode, byte[] permission)
     { _tcp = tcp; _wire = wire; Fingerprint = fingerprint; _requestedMode = requestedMode; ApplyPermission(permission); }
 
-    /// <summary>先由调用方核验 TLS 设备指纹，再用验证码或续期凭据发送认证证明。</summary>
+    /// <summary>先由调用方核验 TLS 设备指纹(协助码派生比对或重连钉死原指纹),再用验证码或续期凭据发送认证证明。</summary>
     /// <param name="resumeKey">非空时作为会话续期凭据发送证明(替代短期验证码,凭据本身不上送);为空走常规验证码认证。</param>
     public static async Task<TalosClient> Connect(IPAddress address, int port, string verifyCode, TalosMode mode,
         TalosIdentity identity, Func<string, CancellationToken, Task<bool>> verifyFingerprint, CancellationToken token, string? resumeKey = null)

@@ -25,6 +25,7 @@ public class AppPreferencesTests
             TerminalFontFamily = "Consolas",
             TerminalFontSize = 16,
             Theme = "paper",
+            AllowAssist = false,
             Shortcuts = new Dictionary<string, string> { ["tab.new"] = "Ctrl+Shift+N" },
         };
 
@@ -33,7 +34,16 @@ public class AppPreferencesTests
         Assert.Equal("Consolas", loaded.TerminalFontFamily);
         Assert.Equal(16, loaded.TerminalFontSize);
         Assert.Equal("paper", loaded.Theme);
+        Assert.False(loaded.AllowAssist);
         Assert.Equal("Ctrl+Shift+N", loaded.Shortcuts["tab.new"]);
+    }
+
+    [Fact]
+    public void AllowAssistDefaultsToTrueWhenNewOrLegacyConfigOmitsIt()
+    {
+        Assert.True(new AppPreferences().AllowAssist);
+        Assert.True(AppPreferences.FromJson("{}").AllowAssist);
+        Assert.False(AppPreferences.FromJson("""{"allowAssist":false}""").AllowAssist);
     }
 
     [Fact]
