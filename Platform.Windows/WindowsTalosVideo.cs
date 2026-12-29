@@ -468,10 +468,15 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
         finally { Marshal.ReleaseComObject(attrs); }
         var codec = (ICodecAPI)transform;
         // 所有可选编码属性必须逐项容错：任一硬件 MFT 不支持的属性绝不能中断整个 Configure。
-        try { codec.SetValue(typeof(CODECAPI_AVLowLatencyMode).GUID, true); } catch (Exception ex) when (ex is COMException or ArgumentException) { }
+        // CODECAPI_AVLowLatencyMode 规范要求 VT_UI4：传 bool 会封送成 VT_BOOL 被硬编 MFT 静默忽略。
+        try { codec.SetValue(typeof(CODECAPI_AVLowLatencyMode).GUID, (uint)1); } catch (Exception ex) when (ex is COMException or ArgumentException) { }
         try { codec.SetValue(typeof(CODECAPI_AVEncMPVDefaultBPictureCount).GUID, (uint)0); }
         catch (Exception ex) when (ex is COMException or ArgumentException) { }
-        try { codec.SetValue(typeof(CODECAPI_AVEncCommonRateControlMode).GUID, (uint)2); } catch (Exception ex) when (ex is COMException or ArgumentException) { }
+        // LowDelayVBR(3) 替代 UnconstrainedVBR(2)：无峰值约束时文字边缘质量会被压得很低。
+        try { codec.SetValue(typeof(CODECAPI_AVEncCommonRateControlMode).GUID, (uint)3); } catch (Exception ex) when (ex is COMException or ArgumentException) { }
+        try { codec.SetValue(typeof(CODECAPI_AVEncCommonQuality).GUID, (uint)95); } catch (Exception ex) when (ex is COMException or ArgumentException) { }
+        try { codec.SetValue(typeof(CODECAPI_AVEncCommonMaxBitRate).GUID, (uint)Math.Clamp((long)bitrate * 2, 32_000_000L, 240_000_000L)); }
+        catch (Exception ex) when (ex is COMException or ArgumentException) { }
         // 高刷下 GOP 用 2 秒并封顶 600（Intel/NVENC 对 GOP 上限多在 255~1024，2400 会被直接拒收抛 COMException）。
         try { codec.SetValue(typeof(CODECAPI_AVEncMPVGOPSize).GUID, (uint)Math.Clamp(fps * 2, 30, 600)); }
         catch (Exception ex) when (ex is COMException or ArgumentException) { }
@@ -482,7 +487,7 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
             // 先按真实帧率协商 H.264 level（好显卡/新编码器可原生支持 120/144/240fps 的 Level 5.1~6.x）；
             // 老编码器 level 表不覆盖高帧率时回退 60fps 类型，真实节拍仍由输入样本 SampleTime/SampleDuration 决定。
             SetType(output, PInvoke.MFVideoFormat_H264, width, height, Math.Clamp(fps, 1, 240));
-            output.SetUINT32(PInvoke.MF_MT_AVG_BITRATE, (uint)Math.Clamp(bitrate, 4000000, 240000000));
+            output.SetUINT32(PInvoke.MF_MT_AVG_BITRATE, (uint)Math.Clamp(bitrate, 8000000, 240000000));
             output.SetUINT32(PInvoke.MF_MT_MPEG2_PROFILE, (uint)profile);
             try
             {
@@ -494,7 +499,7 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
             {
                 var fallbackFps = Math.Min(Math.Clamp(fps, 1, 240), 60);
                 SetType(output, PInvoke.MFVideoFormat_H264, width, height, fallbackFps);
-                output.SetUINT32(PInvoke.MF_MT_AVG_BITRATE, (uint)Math.Clamp(bitrate, 4000000, 240000000));
+                output.SetUINT32(PInvoke.MF_MT_AVG_BITRATE, (uint)Math.Clamp(bitrate, 8000000, 240000000));
                 output.SetUINT32(PInvoke.MF_MT_MPEG2_PROFILE, (uint)profile);
                 transform.SetOutputType(0, output, 0);
                 SetType(input, PInvoke.MFVideoFormat_NV12, width, height, fallbackFps);
@@ -602,7 +607,7 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
 
     public void SetTargetBitrate(int bitrate)
     {
-        try { ((ICodecAPI)_session.Transform).SetValue(typeof(CODECAPI_AVEncCommonMeanBitRate).GUID, (uint)Math.Clamp(bitrate, 4000000, 240000000)); }
+        try { ((ICodecAPI)_session.Transform).SetValue(typeof(CODECAPI_AVEncCommonMeanBitRate).GUID, (uint)Math.Clamp(bitrate, 8000000, 240000000)); }
         catch (Exception ex) when (ex is COMException or ArgumentException) { } // 不支持动态码率的 MFT 保持建流码率，不重建编码器。
     }
     private static byte[] AnnexB(ReadOnlySpan<byte> data)

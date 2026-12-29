@@ -159,6 +159,23 @@ internal static class LiveCrossCheck
         AppLog.Shutdown();
     }
 
+    private static async Task SendRemoteRunCommand(TalosClient client, string command)
+    {
+        // 通过 TalosLink 自身键鼠注入唤起远端 Win+R 并输入 Unicode 命令，不触碰本机键鼠，也不依赖 RDP。
+        client.SendKey(true, 0xFFEB); client.SendKey(true, 0x72);
+        await Task.Delay(60).ConfigureAwait(false);
+        client.SendKey(false, 0x72); client.SendKey(false, 0xFFEB);
+        await Task.Delay(1600).ConfigureAwait(false);
+        foreach (var chunk in Enumerable.Range(0, (command.Length + 1800 - 1) / 1800)
+            .Select(i => command.Substring(i * 1800, Math.Min(1800, command.Length - i * 1800))))
+        {
+            client.SendText(chunk);
+            await Task.Delay(150).ConfigureAwait(false);
+        }
+        await Task.Delay(250).ConfigureAwait(false);
+        client.SendKey(true, 0xFF0D); client.SendKey(false, 0xFF0D);
+    }
+
     private static async Task Connect(Dictionary<string, string> options)
     {
         var logPath = Get(options, "log", Path.Combine(Path.GetTempPath(), "taloslink-live-connect.log"));
@@ -203,6 +220,24 @@ internal static class LiveCrossCheck
 
         var startedAt = Stopwatch.GetTimestamp();
         var nextReport = 1.0;
+        var nextSnap = double.PositiveInfinity;
+        var snapEvery = double.TryParse(Get(options, "snap-every", "0"), out var se) ? se : 0;
+        if (shotPrefix.Length > 0 && snapEvery > 0) nextSnap = snapEvery;
+        var steps = new List<(double At, string Cmd)>();
+        var scriptFile = Get(options, "script");
+        if (scriptFile.Length > 0)
+        {
+            foreach (var rawLine in await File.ReadAllLinesAsync(scriptFile))
+            {
+                var line = rawLine.Trim();
+                if (line.Length == 0 || line.StartsWith('#')) continue;
+                var sep = line.IndexOf('|');
+                if (sep < 1) continue;
+                if (double.TryParse(line[..sep], out var at)) steps.Add((at, line[(sep + 1)..]));
+            }
+            steps.Sort((a, b) => a.At.CompareTo(b.At));
+        }
+        var stepIndex = 0;
         var resumeDone = false; var resumedOk = false; var wrongResumeRejected = false;
         var inputStep = 0;
         while (Stopwatch.GetElapsedTime(startedAt).TotalSeconds < seconds)
@@ -212,6 +247,23 @@ internal static class LiveCrossCheck
             {
                 Emit("client", stats.Snapshot(client, elapsed));
                 nextReport += 1.0;
+            }
+            if (elapsed >= nextSnap)
+            {
+                var snapPath = $"{shotPrefix}-t{(int)Math.Round(elapsed)}.png";
+                stats.SaveLatest(snapPath);
+                Emit("snapshot", new { path = snapPath, w = client.Width, h = client.Height });
+                nextSnap += snapEvery;
+            }
+            if (stepIndex < steps.Count && elapsed >= steps[stepIndex].At)
+            {
+                var (at, cmd) = steps[stepIndex];
+                if (client.IsAlive && client.Mode == TalosMode.Control)
+                {
+                    stepIndex++;
+                    await SendRemoteRunCommand(client, cmd).ConfigureAwait(false);
+                    Emit("remote-cmd-sent", new { at, chars = cmd.Length });
+                }
             }
             if (probeInput && inputStep < 4 && elapsed >= 3 + inputStep * 1.2)
             {
@@ -253,7 +305,7 @@ internal static class LiveCrossCheck
         }
         if (shotPrefix.Length > 0) stats.SaveLatest(shotPrefix + "-last.png");
         var finalSnap = stats.Snapshot(client, seconds);
-        Emit("summary", new { stats.TotalFrames, stats.H264Frames, stats.BgraFrames, stats.GenChanges, stats.MaxGapMs, stats.MinLumaSpread, stats.MaxLumaSpread, stats.LumaHashes.Count, client.IsAlive, client.CloseReason, client.CodecFallbackReason, activeCodec = client.ActiveCodec.ToString(), finalSnap, resumedOk, wrongResumeRejected });
+        Emit("summary", new { stats.TotalFrames, stats.H264Frames, stats.BgraFrames, stats.GenChanges, stats.MaxGapMs, stats.MinLumaSpread, stats.MaxLumaSpread, stats.LumaHashes.Count, sizes = stats.Sizes.ToArray(), client.IsAlive, client.CloseReason, client.CodecFallbackReason, activeCodec = client.ActiveCodec.ToString(), finalSnap, resumedOk, wrongResumeRejected });
         client.Dispose();
         AppLog.Shutdown();
     }
@@ -347,6 +399,20 @@ internal static class LiveCrossCheck
                 if (spread < Volatile.Read(ref _minSpread)) Volatile.Write(ref _minSpread, spread);
                 if (spread > Volatile.Read(ref _maxSpread)) Volatile.Write(ref _maxSpread, spread);
                 if (samples > 0) _lumaHashes.Add(unchecked((int)(sum / samples)));
+                var szKey = w + "x" + h;
+                if (szKey != _lastSize)
+                {
+                    _lastSize = szKey;
+                    if (_firstFrameTs == 0) _firstFrameTs = now;
+                    _sizes.Add($"{szKey}@t{Stopwatch.GetElapsedTime(_firstFrameTs, now).TotalSeconds:F1}s(frame{TotalFrames})");
+                }
+                if (TotalFrames == 40 || Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastSnapCaptureTs)).TotalMilliseconds >= 400)
+                {
+                    Interlocked.Exchange(ref _lastSnapCaptureTs, Stopwatch.GetTimestamp());
+                    if (_lastPixels.Length != w * h * 4) _lastPixels = new byte[w * h * 4];
+                    for (var row = 0; row < h; row++) Array.Copy(pixels, offset + row * stride, _lastPixels, row * w * 4, w * 4);
+                    _lastW = w; _lastH = h;
+                }
                 var gen = client.StreamGeneration;
                 if (gen != _lastGen)
                 {
@@ -363,6 +429,12 @@ internal static class LiveCrossCheck
                 }
             }
         }
+
+        private string _lastSize = "";
+        private readonly List<string> _sizes = new();
+        private long _lastSnapCaptureTs;
+        private long _firstFrameTs;
+        public List<string> Sizes { get { lock (_gate) return new List<string>(_sizes); } }
 
         public void SaveLatest(string path)
         {

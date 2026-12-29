@@ -45,7 +45,10 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
 
     /// <summary>用户点了「断开 / 关闭」:宿主关掉对应标签,生命周期随标签统一释放。</summary>
     public event Action? CloseRequested;
+    /// <summary>画面尺寸、首帧上屏或连接状态变化时通知宿主刷新状态栏。</summary>
+    public event Action? StatusUpdated;
 
+    internal RemotePane? Pane => _pane;
     internal string StatusDisplay => _status.Text ?? "";
     internal bool RetryVisible => _retry.IsVisible;
     internal string ExitText => _exit.Content as string ?? "";
@@ -118,6 +121,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     {
         _status.Text = text;
         _status.Foreground = ThemeLookup.Brush(error ? "DangerBrush" : "TextDimBrush");
+        StatusUpdated?.Invoke();
     }
 
     private void Close()
@@ -205,6 +209,8 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             _remoteHost.Children.Add(pane);
             _preOverlay.IsVisible = false;
             pane.Closed += (_, _) => Dispatcher.UIThread.Post(() => OnPaneClosed(pane));
+            pane.GridChanged += _ => StatusUpdated?.Invoke();
+            pane.Restored += _ => StatusUpdated?.Invoke();
             BindClient(client);
         }
         catch (OperationCanceledException) when (connecting is { IsCancellationRequested: true } || _disposed)

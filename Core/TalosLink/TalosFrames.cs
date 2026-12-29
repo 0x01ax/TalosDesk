@@ -27,14 +27,37 @@ internal sealed class TalosFrames
             throw new InvalidDataException("桌面捕获尺寸非法");
         if (targetWidth == capture.Width && targetHeight == capture.Height) return capture;
         var pixels = new byte[targetWidth * targetHeight * 4];
-        var columns = new int[targetWidth];
-        for (var x = 0; x < targetWidth; x++) columns[x] = (int)((long)x * capture.Width / targetWidth);
-        var source = MemoryMarshal.Cast<byte, uint>(capture.Bgra.AsSpan());
-        var target = MemoryMarshal.Cast<byte, uint>(pixels.AsSpan());
+        // 双线性插值缩放：替代原先最近邻抽点（最近邻会让文字笔画断裂、锯齿发毛）。
+        // 8 位定点权重（0..256）避免逐像素浮点开销。
+        var x0 = new int[targetWidth]; var x1 = new int[targetWidth]; var wx = new int[targetWidth];
+        for (var x = 0; x < targetWidth; x++)
+        {
+            var fx = (x + 0.5) * capture.Width / targetWidth - 0.5;
+            var left = Math.Clamp((int)Math.Floor(fx), 0, capture.Width - 1);
+            x0[x] = left; x1[x] = Math.Min(left + 1, capture.Width - 1);
+            wx[x] = Math.Clamp((int)Math.Round((fx - Math.Floor(fx)) * 256), 0, 256);
+            if (fx <= 0) { x0[x] = x1[x] = 0; wx[x] = 0; }
+        }
+        var source = capture.Bgra;
+        var target = pixels;
         for (var y = 0; y < targetHeight; y++)
         {
-            var row = (int)((long)y * capture.Height / targetHeight) * capture.Width;
-            for (var x = 0; x < targetWidth; x++) target[y * targetWidth + x] = source[row + columns[x]];
+            var fy = (y + 0.5) * capture.Height / targetHeight - 0.5;
+            var top = Math.Clamp((int)Math.Floor(fy), 0, capture.Height - 1);
+            var bottom = Math.Min(top + 1, capture.Height - 1);
+            var wy = fy <= 0 ? 0 : Math.Clamp((int)Math.Round((fy - Math.Floor(fy)) * 256), 0, 256);
+            var row0 = top * capture.Width * 4; var row1 = bottom * capture.Width * 4; var outRow = y * targetWidth * 4;
+            for (var x = 0; x < targetWidth; x++)
+            {
+                var ax = wx[x]; var ay = wy; var axc = 256 - ax; var ayc = 256 - ay;
+                var p00 = row0 + x0[x] * 4; var p01 = row0 + x1[x] * 4;
+                var p10 = row1 + x0[x] * 4; var p11 = row1 + x1[x] * 4;
+                var o = outRow + x * 4;
+                target[o] = (byte)((source[p00] * axc + source[p01] * ax) * ayc / 65536 + (source[p10] * axc + source[p11] * ax) * ay / 65536);
+                target[o + 1] = (byte)((source[p00 + 1] * axc + source[p01 + 1] * ax) * ayc / 65536 + (source[p10 + 1] * axc + source[p11 + 1] * ax) * ay / 65536);
+                target[o + 2] = (byte)((source[p00 + 2] * axc + source[p01 + 2] * ax) * ayc / 65536 + (source[p10 + 2] * axc + source[p11 + 2] * ax) * ay / 65536);
+                target[o + 3] = 255;
+            }
         }
         NormalizePixels(pixels);
         return new(pixels, targetWidth, targetHeight);

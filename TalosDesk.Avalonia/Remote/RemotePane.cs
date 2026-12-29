@@ -1191,8 +1191,10 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 {
                     _bitmap?.Dispose();
                     _bitmap = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
-                    _view.Source = _bitmap; _view.Width = _width = width; _view.Height = _height = height;
+                    _view.Source = _bitmap;
                 }
+                if (_view.Width != width || _view.Height != height) { _view.Width = width; _view.Height = height; }
+                _width = width; _height = height;
                 // 直接在锁内从后备缓冲拷入位图，省掉 4K 每帧 33MB 的全屏快照拷贝与分配。
                 using (var fb = _bitmap!.Lock())
                 {
@@ -1548,11 +1550,14 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         var dpi = RenderScaling;
         var devX = scaleX * dpi;
         var devY = scaleY * dpi;
+        // TalosLink 不改远端分辨率，窗口放大时 LowQuality(近邻)会让文字发毛出锯齿，放大也用高质量插值。
         var mode = Math.Abs(devX - 1) < 0.005 && Math.Abs(devY - 1) < 0.005
             ? BitmapInterpolationMode.None
-            : devX > 1 || devY > 1
-                ? BitmapInterpolationMode.LowQuality
-                : BitmapInterpolationMode.HighQuality;
+            : IsTalosLink
+                ? BitmapInterpolationMode.HighQuality
+                : devX > 1 || devY > 1
+                    ? BitmapInterpolationMode.LowQuality
+                    : BitmapInterpolationMode.HighQuality;
 
         RenderOptions.SetBitmapInterpolationMode(_view, mode);
     }

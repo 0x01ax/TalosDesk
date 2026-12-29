@@ -191,7 +191,7 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         for (var i = 0; i < 200; i++) sender.ObserveWindow(0, false, fps);
         Assert.Equal(maximum, sender.TargetBitrate);
         for (var i = 0; i < 200; i++) sender.ObserveWindow(100, true, 30);
-        Assert.Equal(4000000, sender.TargetBitrate);
+        Assert.Equal(12_000_000, sender.TargetBitrate);
         Assert.Throws<ArgumentOutOfRangeException>(() => TalosQualityLimits.For((TalosQuality)99));
     }
 
@@ -287,7 +287,7 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         sender.ObserveWindow(100, true, 30); Assert.Equal(48000000, sender.TargetBitrate);
         sender.ObserveWindow(100, true, 30); Assert.Equal(38400000, sender.TargetBitrate);
         for (var i = 0; i < 100; i++) sender.ObserveWindow(100, true, 30);
-        Assert.Equal(4000000, sender.TargetBitrate);
+        Assert.Equal(12_000_000, sender.TargetBitrate);
         for (var i = 0; i < 200; i++) sender.ObserveWindow(1, false, 120);
         Assert.Equal(200000000, sender.TargetBitrate);
     }

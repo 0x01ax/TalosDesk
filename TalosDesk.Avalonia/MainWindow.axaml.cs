@@ -228,6 +228,7 @@ public partial class MainWindow : Window
         var view = new TalosLinkSessionView(code, verifyCode, address, mode);
         var tab = new SessionTab(title, view);
         view.CloseRequested += () => { if (_tabs.Contains(tab)) CloseTab(tab); };
+        view.StatusUpdated += () => { if (ReferenceEquals(_active, tab)) UpdateStatus(); };
         AddTab(tab);
     }
 

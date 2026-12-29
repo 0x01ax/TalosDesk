@@ -124,8 +124,10 @@ public sealed class TalosClient : IRemoteSession
                 using var decoder = candidate;
                 if (decoder is null) fallback = note;
                 var decodeCodecs = decoder is null ? (byte)1 : (byte)3;
+                // 声明本端最大可解码画幅（7680×4320 在 MaxPixels 内），不能回抄当前显示器尺寸：
+                // 否则远端显示器或分辨率一旦在握手后变化，就会被握手旧尺寸钳死。
                 var reply = wire.Version >= 3
-                    ? new TalosCapabilities(1, decodeCodecs, capabilities.Width, capabilities.Height, Math.Clamp(capabilities.FramesPerSecond, 1, 240))
+                    ? new TalosCapabilities(1, decodeCodecs, 7680, 4320, Math.Clamp(capabilities.FramesPerSecond, 1, 240))
                     : new TalosCapabilities(1, decodeCodecs);
                 await wire.Send(TalosPacket.Capabilities, reply.Pack(), capabilityTimeout.Token).ConfigureAwait(false);
                 if (decoder is null) capabilities = capabilities with { EncodeCodecs = 1 };

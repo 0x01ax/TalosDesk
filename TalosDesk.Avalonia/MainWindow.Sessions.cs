@@ -806,6 +806,7 @@ public partial class MainWindow
             var view = new TalosLinkSessionView(code, verifyCode, device.Host, device.TalosViewOnly ? TalosMode.View : TalosMode.Control);
             var linkTab = new SessionTab(linkTitle, view);
             view.CloseRequested += () => { if (_tabs.Contains(linkTab)) CloseTab(linkTab); };
+            view.StatusUpdated += () => { if (ReferenceEquals(_active, linkTab)) UpdateStatus(); };
             AddTab(linkTab);
             DeviceStore.Instance.Touch(device);
             return true;
@@ -1027,11 +1028,23 @@ public partial class MainWindow
             return;
         }
 
-        // 自定义整页会话(TalosLink):尺寸不适用,状态只显示标签名。
+        // 自定义整页会话(TalosLink):显示真实远端画幅与生死状态,不再写死 — × —。
         if (_active?.Content is not null)
         {
             StatusSession.Text = _active.Title;
             StatusSize.Text = "— × —";
+            if (_active.Content is TalosLinkSessionView linkSession && linkSession.Pane is { } linkPane)
+            {
+                var (w, h) = linkPane.ScreenSize;
+                StatusSize.Text = w > 0 && h > 0 ? $"{w} × {h}" : "— × —";
+                if (!linkPane.IsAlive)
+                {
+                    var danger = BrushOf("DangerBrush");
+                    StatusDot.Fill = danger;
+                    StatusSession.Foreground = danger;
+                    StatusSession.Text += Loc.T(" · 已断开");
+                }
+            }
             return;
         }
 

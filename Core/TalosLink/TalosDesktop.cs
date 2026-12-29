@@ -41,10 +41,13 @@ internal sealed class TalosCapturePool : IDisposable
     { lock (_gate) if (!_disposed && pixels.Length == _length && _free.Count < 3) _free.Push(pixels); }
     public void Dispose() { lock (_gate) { _disposed = true; _free.Clear(); } }
 }
-/// <summary>仅共享已登录桌面；平台实现必须在锁屏或安全桌面切换时拒绝捕屏及输入。</summary>
+/// <summary>仅捕获已登录桌面；锁屏或安全桌面期间拒绝捕屏及输入，由会话层保持连接并等待桌面恢复。</summary>
 public interface ITalosDesktop : IDisposable
 {
     IReadOnlyList<TalosMonitor> Monitors { get; }
+    /// <summary>重读显示器最新矩形与拓扑；句柄失效或拓扑变化时回退到可用显示器并返回其最新 Id。</summary>
+    TalosMonitor? RefreshMonitor(string monitorId) =>
+        Monitors.FirstOrDefault(m => m.Id == monitorId) ?? Monitors.FirstOrDefault();
     TalosCapture Capture(string monitorId);
     /// <summary>等待并捕获下一帧新桌面；桌面静止无更新时返回 null（不重复拷贝旧画面）。默认实现退化为 Capture。</summary>
     TalosCapture? CaptureIfUpdated(string monitorId) => Capture(monitorId);

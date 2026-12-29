@@ -19,7 +19,7 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
     private bool _keyPending;
     private readonly TalosQualityLimits _limits = TalosQualityLimits.For(quality);
     private int _bitrate = TalosQualityLimits.For(quality).InitialBitrate, _badBudget, _goodBudget;
-    private int _minimumBitrate = 4_000_000;
+    private int _minimumBitrate = 12_000_000;
     public int TargetBitrate => _bitrate;
     public TalosCodec Codec => _codec;
     public string EncoderBackend { get; private set; } = "无损";
@@ -42,7 +42,8 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
         var coverage = checkCoverage ? Coverage(capture) : 1;
         // v3 跳过 Coverage 瓦片扫描也必须记录当前画幅，否则 _width 恒为 0 会把每帧误判为分辨率变化并重建编码器/世代。
         _width = capture.Width; _height = capture.Height;
-        _minimumBitrate = Math.Clamp(capture.Width * capture.Height / 4, 2_000_000, 20_000_000);
+        // 最低码率按像素密度保障（1080p 约 16.6Mbps、4K 约 66Mbps）：低码率下文字边缘发虚，远高于 2Mbps 的旧下限。
+        _minimumBitrate = Math.Clamp(capture.Width * capture.Height * 8, 12_000_000, 100_000_000);
         // H.264 常驻：鼠标移动、小区域文字更新同样直接走硬编，不再等小面积阈值切 Brotli 或静止 300ms 切回。
         var useVideo = enabled && timestamp >= _retryAfter && ((capture.Width | capture.Height) & 1) == 0;
         if (fallback)

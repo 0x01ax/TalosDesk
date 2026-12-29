@@ -25,6 +25,7 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
     private int _dxgiRetry;
     private WindowsWgcCapture? _wgc;
     private string? _wgcMonitor;
+    private int _wgcWidth, _wgcHeight;
     private int _wgcRetry, _lastWgcCursorX = -1, _lastWgcCursorY = -1;
     private nint _lastWgcCursorHandle;
     private string _activeBackend = "GDI DIBSection";
@@ -32,7 +33,7 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
 #else
     internal string CaptureBackend => "GDI DIBSection";
 #endif
-    public IReadOnlyList<TalosMonitor> Monitors { get; }
+    public IReadOnlyList<TalosMonitor> Monitors { get; private set; } = [];
     /// <summary>提升进程时钟粒度到 1ms：默认 15.6ms 会让节拍等待与 1ms 轮询一次睡满整帧。</summary>
     static WindowsTalosDesktop()
     {
@@ -40,7 +41,15 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
     }
     public WindowsTalosDesktop()
     {
-        EnsureDesktop();
+        // 不在构造时检查输入桌面：锁屏或 RDP 刚断开时也允许开启协助并监听，等待切回用户桌面后自动推流。
+        var prevDpi = EnterPhysicalPixels();
+        try { EnumerateMonitors(); }
+        finally { LeavePhysicalPixels(prevDpi); }
+        _selected = _monitors[Monitors[0].Id];
+    }
+    private void EnumerateMonitors()
+    {
+        _monitors.Clear();
         var monitors = new List<TalosMonitor>();
         MonitorProc callback = (nint monitor, nint _, ref Rect rect, nint data) =>
         {
@@ -48,13 +57,47 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
             monitors.Add(new(id, $"显示器 {monitors.Count + 1} · {rect.Right - rect.Left}×{rect.Bottom - rect.Top}", rect.Right - rect.Left, rect.Bottom - rect.Top));
             return true;
         };
-        var prevDpi = EnterPhysicalPixels();
-        try
+        if (!EnumDisplayMonitors(0, 0, callback, 0) || monitors.Count == 0) throw new Win32Exception("无法枚举显示器");
+        Monitors = monitors;
+    }
+    private bool TryMonitorRect(string monitorId, out Rect rect)
+    {
+        rect = default;
+        if (!nint.TryParse(monitorId, out var handle) || handle == 0) return false;
+        var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>() };
+        if (!GetMonitorInfo(handle, ref info)) return false;
+        rect = info.Monitor;
+        return rect.Right - rect.Left > 0 && rect.Bottom - rect.Top > 0;
+    }
+    public TalosMonitor? RefreshMonitor(string monitorId)
+    {
+        lock (_gate)
         {
-            if (!EnumDisplayMonitors(0, 0, callback, 0) || monitors.Count == 0) throw new Win32Exception("无法枚举显示器");
+            if (_disposed) return null;
+            var prevDpi = EnterPhysicalPixels();
+            try
+            {
+                if (!TryMonitorRect(monitorId, out var rect))
+                {
+                    // 分辨率/拓扑切换后 HMONITOR 可能失效：重枚举并回退到可用显示器，不能守着旧句柄报错。
+                    EnumerateMonitors();
+                    var fallback = Monitors.FirstOrDefault(m => m.Id == monitorId) ?? Monitors.FirstOrDefault();
+                    if (fallback is null) return null;
+                    monitorId = fallback.Id;
+                    TryMonitorRect(monitorId, out rect);
+                }
+                var width = rect.Right - rect.Left; var height = rect.Bottom - rect.Top;
+                var current = new TalosMonitor(monitorId, $"显示器 · {width}×{height}", width, height);
+                var list = Monitors.ToList();
+                var index = list.FindIndex(m => m.Id == monitorId);
+                if (index >= 0) { current = current with { Name = $"显示器 {index + 1} · {width}×{height}" }; list[index] = current; }
+                else { list.Add(current); index = list.Count - 1; }
+                _monitors[monitorId] = rect;
+                Monitors = list;
+                return current;
+            }
+            finally { LeavePhysicalPixels(prevDpi); }
         }
-        finally { LeavePhysicalPixels(prevDpi); }
-        Monitors = monitors; _selected = _monitors[monitors[0].Id];
     }
     private static string DesktopName(nint desktop)
     {
@@ -107,8 +150,12 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
 
     private TalosCapture? CaptureCorePhysical(string monitorId, bool onlyNew)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this); EnsureDesktop();
-            if (!_monitors.TryGetValue(monitorId, out var rect)) throw new InvalidOperationException("显示器已移除");
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        TryReattachDisconnectedSession();
+        EnsureDesktop();
+        var currentMonitor = RefreshMonitor(monitorId) ?? throw new InvalidOperationException("显示器暂不可用");
+        monitorId = currentMonitor.Id;
+        if (!_monitors.TryGetValue(monitorId, out var rect)) throw new InvalidOperationException("显示器已移除");
             _selected = rect;
             var width = rect.Right - rect.Left; var height = rect.Bottom - rect.Top;
             if (width < 1 || height < 1 || (long)width * height > TalosFrames.MaxPixels) throw new InvalidOperationException("显示器尺寸超出捕获限制");
@@ -119,14 +166,14 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
 #if TALOS_WINDOWS_PLATFORM
                 // WGC 优先：不挑 GPU 归属与虚拟屏/RDP 会话，DWM 合成路径直出；DXGI 与 GDI 依次兜底，兼容所有显卡与会话形态。
                 if (_wgc is { Alive: false }) { _wgc.Dispose(); _wgc = null; _wgcRetry = 0; }
-                if (_wgcMonitor != monitorId)
+                if (_wgcMonitor != monitorId || _wgc is { Alive: true } && (_wgcWidth != width || _wgcHeight != height))
                 {
-                    _wgc?.Dispose(); _wgc = WindowsWgcCapture.TryCreate(nint.Parse(monitorId), width, height); _wgcMonitor = monitorId; _wgcRetry = 0;
+                    _wgc?.Dispose(); _wgc = WindowsWgcCapture.TryCreate(nint.Parse(monitorId), width, height); _wgcMonitor = monitorId; _wgcWidth = width; _wgcHeight = height; _wgcRetry = 0;
                 }
                 else if (_wgc is null && ++_wgcRetry >= 600)
                 {
                     // WGC 不可用或曾失效时限频重试；间隔拉大避免每帧都重建会话。
-                    _wgcRetry = 0; _wgc = WindowsWgcCapture.TryCreate(nint.Parse(monitorId), width, height);
+                    _wgcRetry = 0; _wgc = WindowsWgcCapture.TryCreate(nint.Parse(monitorId), width, height); _wgcWidth = width; _wgcHeight = height;
                 }
                 if (_wgc is { Alive: true })
                 {
@@ -273,9 +320,70 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
         _cursorDc = _cursorBitmap = _cursorPrevious = _cursorBits = 0;
 #if TALOS_WINDOWS_PLATFORM
         _dxgi?.Dispose(); _dxgi = null; _dxgiMonitor = null; _dxgiRetry = 0;
-        _wgc?.Dispose(); _wgc = null; _wgcMonitor = null; _wgcRetry = 0;
+        _wgc?.Dispose(); _wgc = null; _wgcMonitor = null; _wgcWidth = _wgcHeight = 0; _wgcRetry = 0;
 #endif
     }
+    private static long _lastReattachTick = -60_000;
+    private static long _lastUnprivilegedLogTick = -60_000;
+    /// <summary>
+    /// RDP 正常关闭窗口后 Windows 会把会话置为「已断开」并切到 Winlogon 锁屏，导致自研协议无画面。
+    /// 仅对处于已断开状态(WTSDisconnected=4)的会话，在进程已提升权限时调用系统自带 tscon 把会话交回物理控制台（实测切回后解锁 Default 桌面），
+    /// 绝不触碰活动会话的手动锁屏与 UAC 安全桌面；仍由 EnsureDesktop 保证切回 Default 后才捕屏。
+    /// 非提升进程 tscon 必报错误 5，不在后台反复空跑或弹 UAC，交由 TalosServer 捕获退避保活等待桌面可用。
+    /// </summary>
+    private static void TryReattachDisconnectedSession()
+    {
+        var now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastReattachTick) < 10_000) return;
+        try
+        {
+            var sessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            if (!WTSQuerySessionInformation(0, sessionId, 8, out var buffer, out var bytes)) return; // 8 = WTSConnectState
+            int state;
+            try { state = bytes >= 4 ? Marshal.ReadInt32(buffer) : -1; }
+            finally { if (buffer != 0) WTSFreeMemory(buffer); }
+            if (state != 4) return; // 4 = WTSDisconnected
+            Interlocked.Exchange(ref _lastReattachTick, now);
+            if (!IsProcessElevated())
+            {
+                if (now - Interlocked.Read(ref _lastUnprivilegedLogTick) >= 60_000)
+                {
+                    Interlocked.Exchange(ref _lastUnprivilegedLogTick, now);
+                    AppLog.Write("TalosLink 会话已断开且进程未提升权限，保持连接等待桌面解锁（tscon 需管理员权限）");
+                }
+                return;
+            }
+            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tscon.exe"),
+                Arguments = $"{sessionId} /dest:console",
+                UseShellExecute = false, CreateNoWindow = true
+            });
+            if (proc is null) return;
+            if (!proc.WaitForExit(5000))
+            {
+                try { proc.Kill(); } catch (InvalidOperationException) { }
+                AppLog.Write("TalosLink tscon 切回控制台超时");
+                return;
+            }
+            AppLog.Write($"TalosLink 检测到 RDP 会话已断开，执行 tscon 切回控制台（exit={proc.ExitCode}）");
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or PlatformNotSupportedException)
+        { AppLog.Write("TalosLink tscon 切回控制台失败：" + ex.Message); }
+    }
+
+    private static bool IsProcessElevated()
+    {
+        if (!OpenProcessToken(GetCurrentProcess(), 8, out var token)) return false; // TOKEN_QUERY = 0x0008
+        try
+        {
+            var buffer = new byte[4];
+            if (!GetTokenInformation(token, 20, buffer, buffer.Length, out var returned) || returned != 4) return false; // TokenElevation = 20
+            return BitConverter.ToInt32(buffer, 0) != 0;
+        }
+        finally { CloseHandle(token); }
+    }
+
     private static void Send(Input input)
     {
         if (SendInput(1, [input], Marshal.SizeOf<Input>()) != 1) throw new Win32Exception(Marshal.GetLastWin32Error(), "键鼠输入被系统拒绝");
@@ -384,6 +492,12 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
     [DllImport("user32.dll")] private static extern bool DrawIconEx(nint dc, int x, int y, nint icon, int width, int height, uint step, nint brush, uint flags);
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, Input[] inputs, int size);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("wtsapi32.dll", SetLastError = true)] private static extern bool WTSQuerySessionInformation(nint server, int sessionId, int infoClass, out nint buffer, out int bytesReturned);
+    [DllImport("wtsapi32.dll")] private static extern void WTSFreeMemory(nint memory);
+    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
+    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool GetTokenInformation(nint tokenHandle, int infoClass, [Out] byte[] info, int infoLength, out int returnLength);
+    [DllImport("kernel32.dll")] private static extern nint GetCurrentProcess();
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(nint handle);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct MonitorInfoEx

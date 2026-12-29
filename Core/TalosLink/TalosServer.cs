@@ -44,6 +44,7 @@ public sealed class TalosServer : IAsyncDisposable
     public int TargetBitrate { get; private set; } = 24000000;
     public event Action<TalosPerformance>? PerformanceUpdated;
     private (int W, int H, int NativeW, int NativeH) _size;
+    private string? _activeMonitor;
     private string _verifyCode;
     private readonly object _codeLock = new();
     private int _rotateVerifyOnUse;
@@ -255,7 +256,9 @@ public sealed class TalosServer : IAsyncDisposable
                 TalosCapabilities? peerCapabilities = null;
                 if (wire.Version >= 2)
                 {
-                    var monitor = _desktop.Monitors.First(m => m.Id == _monitor);
+                    var monitor = _desktop.RefreshMonitor(_monitor) ?? _desktop.Monitors.FirstOrDefault(m => m.Id == _monitor) ?? _desktop.Monitors.FirstOrDefault();
+                    if (monitor is null) throw new InvalidDataException("共享显示器不可用");
+                    _activeMonitor = monitor.Id;
                     int w, h;
                     if (wire.Version >= 3)
                     {
@@ -301,7 +304,7 @@ public sealed class TalosServer : IAsyncDisposable
                 Interlocked.Exchange(ref _videoFallback, 0);
                 Status?.Invoke(mode == TalosMode.View ? "已连接：仅观看" : "已连接：远程操作");
                 ModeChanged?.Invoke(mode);
-                frames = CaptureLoop(wire, sessionStop, peerCapabilities, window, udpChannel);
+                frames = CaptureLoop(wire, sessionStop, peerCapabilities, window, udpChannel, _activeMonitor ?? _monitor);
                 heartbeat = Heartbeat(wire, sessionStop);
                 clipboardLoop = ClipboardLoop(wire, sessionStop);
                 var inputWindow = Environment.TickCount64;
@@ -395,6 +398,12 @@ public sealed class TalosServer : IAsyncDisposable
             }
         }
     }
+    /// <summary>桌面锁定/切换瞬间拒绝注入属正常瞬态：丢弃该次输入但绝不能把异常抛到会话主循环杀掉整条连接。</summary>
+    private bool SafeExecute(int epoch, Action action, bool clipboard = false)
+    {
+        try { return _permission.Execute(epoch, action, clipboard); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException or ObjectDisposedException) { return false; }
+    }
     private void ProcessInput(TalosPacket type, byte[] data)
     {
         using var reader = TalosWire.Reader(data);
@@ -404,11 +413,11 @@ public sealed class TalosServer : IAsyncDisposable
             case TalosPacket.Key:
                 var down = reader.ReadBoolean(); var keysym = reader.ReadInt32();
                 TalosWire.End(reader);
-                _permission.Execute(epoch, () => _desktop.Key(down, keysym)); break;
+                SafeExecute(epoch, () => _desktop.Key(down, keysym)); break;
             case TalosPacket.Text:
                 var text = TalosWire.ReadText(reader, 8192); TalosWire.End(reader);
                 foreach (var rune in text.EnumerateRunes())
-                    if (!_permission.Execute(epoch, () => _desktop.Text(rune.ToString()))) break;
+                    if (!SafeExecute(epoch, () => _desktop.Text(rune.ToString()))) break;
                 break;
             case TalosPacket.Pointer:
                 var x = reader.ReadInt32(); var y = reader.ReadInt32(); var buttons = reader.ReadInt32(); TalosWire.End(reader);
@@ -417,14 +426,14 @@ public sealed class TalosServer : IAsyncDisposable
                 if (buttons is < 0 or > 7) throw new InvalidDataException("鼠标按键数据非法");
                 // 分辨率切换或窗口缩放过渡期坐标可能短暂越界:忽略该点,不能因此踢掉整条会话。
                 if (size.W <= 0 || size.H <= 0 || x < 0 || y < 0 || x >= size.W || y >= size.H) break;
-                _permission.Execute(epoch, () => _desktop.Pointer((int)((long)x * size.NativeW / size.W), (int)((long)y * size.NativeH / size.H), buttons)); break;
+                SafeExecute(epoch, () => _desktop.Pointer((int)((long)x * size.NativeW / size.W), (int)((long)y * size.NativeH / size.H), buttons)); break;
             case TalosPacket.Wheel:
                 var delta = reader.ReadInt32(); var horizontal = reader.ReadBoolean(); TalosWire.End(reader);
                 if (delta is < -1200 or > 1200) throw new InvalidDataException("滚轮数据非法");
-                _permission.Execute(epoch, () => _desktop.Wheel(delta, horizontal)); break;
+                SafeExecute(epoch, () => _desktop.Wheel(delta, horizontal)); break;
             case TalosPacket.Clipboard:
                 var clip = TalosWire.ReadText(reader, 32768); TalosWire.End(reader);
-                _permission.Execute(epoch, () =>
+                SafeExecute(epoch, () =>
                 {
                     Volatile.Write(ref _lastRemoteClipboard, clip);
                     SetClipboardText?.Invoke(clip, epoch);
@@ -485,7 +494,7 @@ public sealed class TalosServer : IAsyncDisposable
     }
     private sealed record Captured(TalosCapture Native, long Timestamp);
     private async Task CaptureLoop(TalosWire wire, CancellationTokenSource stop, TalosCapabilities? peer, TalosFrameWindow window,
-        TalosUdpServerChannel? udpChannel)
+        TalosUdpServerChannel? udpChannel, string monitorId)
     {
         var isV3 = wire.Version >= 3;
         var frames = new TalosFrames();
@@ -493,7 +502,7 @@ public sealed class TalosServer : IAsyncDisposable
         if (isV3 && _desktop is ITalosRefreshRate refreshSource)
         {
             // 仅按真实物理刷新率限速；RDP/无头虚拟适配器常虚报 1~32Hz，不能据此压制高刷采集。
-            var refresh = refreshSource.RefreshRateFor(_monitor);
+            var refresh = refreshSource.RefreshRateFor(monitorId);
             if (refresh >= 59) maxRate = Math.Clamp(Math.Min(maxRate, refresh), 1, 240);
         }
         var rate = new TalosRateController(maxRate);
@@ -515,18 +524,27 @@ public sealed class TalosServer : IAsyncDisposable
                     {
                         try
                         {
+                            var mon = _desktop.RefreshMonitor(monitorId);
+                            if (mon is null) throw new InvalidOperationException("显示器暂不可用");
+                            monitorId = mon.Id;
                             // v3 桌面无变化且无需关键帧时不重复搬运旧画面；有刷新/IDR 请求时必须抓完整画面。
                             capturedNative = isV3 && Volatile.Read(ref _refresh) == 0
-                                ? _desktop.CaptureIfUpdated(_monitor)
-                                : _desktop.Capture(_monitor);
+                                ? _desktop.CaptureIfUpdated(monitorId)
+                                : _desktop.Capture(monitorId);
+                            if (attempt > 0)
+                            {
+                                // 桌面恢复后立即补一帧全量/IDR，确保客户端从干净基线续画。
+                                AppLog.Write($"TalosLink 桌面捕获已恢复（重试 {attempt} 次后）");
+                                Interlocked.Exchange(ref _refresh, 1);
+                            }
                             break;
                         }
-                        catch (Exception ex) when ((ex is System.ComponentModel.Win32Exception or IOException) && !stop.IsCancellationRequested)
+                        catch (Exception ex) when ((ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) && !stop.IsCancellationRequested)
                         {
-                            // GDI BitBlt/桌面切换偶发瞬时失败不应直接杀死整条会话；连续 5 次失败才向上抛出。
-                            if (attempt >= 4) throw;
-                            AppLog.Write($"TalosLink 桌面捕获瞬时异常，50ms 后重试（{attempt + 1}/4）：{ex.Message}");
-                            Thread.Sleep(50);
+                            // 锁屏/安全桌面/RDP 断开切换会抛 InvalidOperationException：必须无限退避保活，绝不杀会话。
+                            if (attempt == 0 || (attempt + 1) % 60 == 0)
+                                AppLog.Write($"TalosLink 桌面暂不可捕（锁屏或桌面切换），保持连接退避重试：{ex.Message}");
+                            Thread.Sleep(Math.Min(1000, 100 + attempt * 50));
                         }
                     }
                     if (capturedNative is null)
@@ -561,9 +579,17 @@ public sealed class TalosServer : IAsyncDisposable
                 if (!latest.Reader.TryRead(out var captured)) continue;
                 using var native = captured.Native;
                 var started = Stopwatch.GetTimestamp();
-                // v3 原生分辨率零缩放零拷贝（仅奇数宽高裁剪末行/列）。
-                var targetW = isV3 ? Math.Min(native.Width & ~1, peer?.Width ?? native.Width) & ~1 : 0;
-                var targetH = isV3 ? Math.Min(native.Height & ~1, peer?.Height ?? native.Height) & ~1 : 0;
+                // v3 原生分辨率零缩放零拷贝（仅奇数宽高裁剪末行/列）；仅超出对端声明的最大解码画幅时才等比缩小。
+                var maxW = Math.Min(peer?.Width ?? native.Width, TalosFrames.MaxDimension) & ~1;
+                var maxH = Math.Min(peer?.Height ?? native.Height, TalosFrames.MaxDimension) & ~1;
+                var targetW = isV3 ? Math.Min(native.Width & ~1, maxW) & ~1 : 0;
+                var targetH = isV3 ? Math.Min(native.Height & ~1, maxH) & ~1 : 0;
+                if (isV3 && targetW > 2 && targetH > 2 && (long)targetW * targetH > TalosFrames.MaxPixels)
+                {
+                    var fitRatio = Math.Sqrt((double)TalosFrames.MaxPixels / ((long)targetW * targetH));
+                    targetW = Math.Max(2, (int)(targetW * fitRatio) & ~1);
+                    targetH = Math.Max(2, (int)(targetH * fitRatio) & ~1);
+                }
                 using var frame = isV3 ? TalosFrames.Fit(native, Math.Max(2, targetW), Math.Max(2, targetH)) : TalosFrames.Scale(native, false);
                 _diagnostics.Measure("conversion", started);
                 var localProcessing = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
