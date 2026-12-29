@@ -443,13 +443,359 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.True(window.Acknowledge(new TalosAck(1, 2, 4))); Assert.Equal(0, window.Pending);
     }
 
+    [Fact]
+    public void FourKAutoCongestionNeverRaisesTargetBitrate()
+    {
+        var backend = new FakeVideoBackend();
+        using var sender = new TalosVideoSender(backend, true, 240, TalosQuality.Auto);
+        using var capture = new TalosCapture(new byte[3840 * 2160 * 4], 3840, 2160);
+        var first = sender.Encode(capture, 0, true, false, checkCoverage: false)!;
+        Assert.Equal(48_000_000, sender.TargetBitrate); Assert.Equal(1, first.Generation);
+        // 帧率先降到 30 FPS（帧率变化窗口不计拥塞预算），再进入连续拥塞窗口。
+        sender.ObserveWindow(100, true, 60); sender.ObserveWindow(100, true, 30);
+        var tick = 1_000_000L; var budgetBefore = sender.TargetBitrate;
+        for (var i = 0; i < 200; i++)
+        {
+            AssertCongestedEncodeStep(sender, capture, backend, 200_000_000, ref tick);
+            Assert.True(sender.TargetBitrate <= 48_000_000);
+        }
+        Assert.Equal(budgetBefore, sender.TargetBitrate); // 像素下限 66.3552M 高于当前码率时允许维持当前码率。
+        Assert.True(backend.DynamicBitrateCalls == 0, "目标码率未变化时不应调用 SetTargetBitrate");
+    }
+
+    [Fact]
+    public void FourKResponsiveCongestionNeverExceedsModeMaximumOrOscillates()
+    {
+        var backend = new FakeVideoBackend();
+        using var sender = new TalosVideoSender(backend, true, 120, TalosQuality.Responsive);
+        using var capture = new TalosCapture(new byte[3840 * 2160 * 4], 3840, 2160);
+        sender.Encode(capture, 0, true, false, checkCoverage: false);
+        Assert.Equal(20_000_000, sender.TargetBitrate);
+        sender.ObserveWindow(100, true, 30); sender.ObserveWindow(100, true, 30);
+        var tick = 1_000_000L;
+        for (var i = 0; i < 100; i++)
+        {
+            AssertCongestedEncodeStep(sender, capture, backend, 60_000_000, ref tick);
+            Assert.Equal(20_000_000, sender.TargetBitrate); // 不因拥塞跳到 66.3552M 或发生振荡。
+        }
+        // 健康恢复逐步 +4Mbps 直至 60M 上限；恢复后再拥塞也不得突破 60M。
+        for (var i = 0; i < 60; i++) sender.ObserveWindow(1, false, 30);
+        Assert.Equal(60_000_000, sender.TargetBitrate);
+        for (var i = 0; i < 20; i++) AssertCongestedEncodeStep(sender, capture, backend, 60_000_000, ref tick);
+        Assert.Equal(60_000_000, sender.TargetBitrate);
+    }
+
+    [Fact]
+    public void FourKDetailCongestionNeverRisesToPixelFloorAndRecovers()
+    {
+        var backend = new FakeVideoBackend();
+        using var sender = new TalosVideoSender(backend, true, 120, TalosQuality.Detail);
+        using var capture = new TalosCapture(new byte[3840 * 2160 * 4], 3840, 2160);
+        sender.Encode(capture, 0, true, false, checkCoverage: false);
+        Assert.Equal(60_000_000, sender.TargetBitrate);
+        sender.ObserveWindow(100, true, 30); sender.ObserveWindow(100, true, 30);
+        var tick = 1_000_000L;
+        for (var i = 0; i < 50; i++)
+        {
+            AssertCongestedEncodeStep(sender, capture, backend, 240_000_000, ref tick);
+            Assert.Equal(60_000_000, sender.TargetBitrate);
+        }
+        // 健康窗口仍按原规则每次 +4Mbps 渐进恢复，不被像素下限卡死也不超上限。
+        for (var i = 0; i < 3; i++) sender.ObserveWindow(1, false, 30);
+        Assert.Equal(64_000_000, sender.TargetBitrate);
+        for (var i = 0; i < 300; i++) sender.ObserveWindow(1, false, 30);
+        Assert.Equal(240_000_000, sender.TargetBitrate);
+    }
+
+    [Fact]
+    public void FullHdAutoCongestionFirstStepAndPixelFloorRegression()
+    {
+        var backend = new FakeVideoBackend();
+        using var sender = new TalosVideoSender(backend, true, 120, TalosQuality.Auto);
+        using var capture = new TalosCapture(new byte[1920 * 1080 * 4], 1920, 1080);
+        sender.Encode(capture, 0, true, false, checkCoverage: false);
+        sender.ObserveWindow(100, true, 30); // 120 -> 30 帧率变化窗口，不降码率。
+        Assert.Equal(48_000_000, sender.TargetBitrate);
+        sender.ObserveWindow(100, true, 30); // 第 1 个拥塞窗口，预算未达 2。
+        Assert.Equal(48_000_000, sender.TargetBitrate);
+        sender.ObserveWindow(100, true, 30); // 第 2 个拥塞窗口，首次有效降档。
+        Assert.Equal(38_400_000, sender.TargetBitrate);
+        var tick = 1_000_000L;
+        for (var i = 0; i < 200; i++) AssertCongestedEncodeStep(sender, capture, backend, 200_000_000, ref tick);
+        Assert.Equal(1920 * 1080 * 8, sender.TargetBitrate); // 16.5888M 文字清晰度下限保持有效。
+        Assert.True(backend.DynamicBitrateCalls > 0, "码率变化应通过 ITalosDynamicBitrate 原地生效");
+        Assert.Equal(sender.TargetBitrate, backend.LastDynamicBitrate);
+    }
+
+    [Fact]
+    public void TwoKResponsiveCongestionNeverJumpsToPixelFloor()
+    {
+        var backend = new FakeVideoBackend();
+        using var sender = new TalosVideoSender(backend, true, 120, TalosQuality.Responsive);
+        using var capture = new TalosCapture(new byte[2560 * 1440 * 4], 2560, 1440);
+        sender.Encode(capture, 0, true, false, checkCoverage: false);
+        Assert.Equal(20_000_000, sender.TargetBitrate);
+        sender.ObserveWindow(100, true, 30); sender.ObserveWindow(100, true, 30);
+        var tick = 1_000_000L;
+        for (var i = 0; i < 50; i++)
+        {
+            AssertCongestedEncodeStep(sender, capture, backend, 60_000_000, ref tick);
+            Assert.Equal(20_000_000, sender.TargetBitrate); // 不跳到 29.4912M。
+        }
+        // 恢复到像素下限之上后，拥塞降档仍受像素清晰度下限保护。
+        for (var i = 0; i < 12; i++) sender.ObserveWindow(1, false, 30); // 20M -> 36M（4 次 +4Mbps）
+        Assert.Equal(36_000_000, sender.TargetBitrate);
+        for (var i = 0; i < 30; i++) AssertCongestedEncodeStep(sender, capture, backend, 60_000_000, ref tick);
+        Assert.Equal(29_491_200, sender.TargetBitrate);
+    }
+
+    [Fact]
+    public void EightKRealEncodeCapsPixelMinimumAtOneHundredMbps()
+    {
+        // 单块 8K 缓冲顺序复用于三个档位，checkCoverage=false 不分配 Coverage 基线，控制峰值内存。
+        using var capture = new TalosCapture(new byte[7680 * 4320 * 4], 7680, 4320);
+        foreach (var (quality, maximum) in new[] { (TalosQuality.Auto, 200_000_000), (TalosQuality.Responsive, 60_000_000), (TalosQuality.Detail, 240_000_000) })
+        {
+            var backend = new FakeVideoBackend();
+            using var sender = new TalosVideoSender(backend, true, 120, quality);
+            sender.Encode(capture, 0, true, false, checkCoverage: false);
+            var initial = sender.TargetBitrate;
+            sender.ObserveWindow(100, true, 30); sender.ObserveWindow(100, true, 30);
+            var tick = 1_000_000L;
+            for (var i = 0; i < 20; i++) AssertCongestedEncodeStep(sender, capture, backend, maximum, ref tick);
+            Assert.True(sender.TargetBitrate <= initial);
+        }
+    }
+
+    [Fact]
+    public void DynamicResolutionSwitchesKeepCongestionBoundsAndEncoderLifecycle()
+    {
+        var backend = new FakeVideoBackend();
+        using var sender = new TalosVideoSender(backend, true, 120, TalosQuality.Responsive);
+        using var hd = new TalosCapture(new byte[1920 * 1080 * 4], 1920, 1080);
+        using var qhd = new TalosCapture(new byte[2560 * 1440 * 4], 2560, 1440);
+        using var uhd = new TalosCapture(new byte[3840 * 2160 * 4], 3840, 2160);
+        using var low = new TalosCapture(new byte[1280 * 720 * 4], 1280, 720);
+        long tick = 1_000_000;
+        var generation = sender.Encode(hd, tick, true, false, checkCoverage: false)!.Generation;
+        Assert.Equal(1, backend.Created);
+
+        // 1) 1080p -> 4K（低码率切高分辨率：像素下限高于当前码率）。
+        var resized = sender.Encode(uhd, tick += 100_000, true, false, checkCoverage: false)!;
+        Assert.Equal(generation + 1, resized.Generation); Assert.Equal(2, backend.Created); Assert.Equal(1, backend.Disposed);
+        generation = resized.Generation; var created = backend.Created; var disposed = backend.Disposed;
+        for (var i = 0; i < 20; i++) AssertCongestedStepKeepsEncoder(sender, uhd, backend, 60_000_000, generation, created, disposed, ref tick);
+
+        // 2) 4K -> 1080p（恢复正常码率后切换，像素下限回落后重新具备降码空间）。
+        resized = sender.Encode(hd, tick += 100_000, true, false, checkCoverage: false)!;
+        generation = resized.Generation; created = backend.Created; disposed = backend.Disposed;
+        for (var i = 0; i < 30; i++) AssertCongestedStepKeepsEncoder(sender, hd, backend, 60_000_000, generation, created, disposed, ref tick);
+
+        // 3) 1080p -> 2K -> 4K。
+        resized = sender.Encode(qhd, tick += 100_000, true, false, checkCoverage: false)!;
+        generation = resized.Generation; created = backend.Created; disposed = backend.Disposed;
+        for (var i = 0; i < 20; i++) AssertCongestedStepKeepsEncoder(sender, qhd, backend, 60_000_000, generation, created, disposed, ref tick);
+        resized = sender.Encode(uhd, tick += 100_000, true, false, checkCoverage: false)!;
+        generation = resized.Generation; created = backend.Created; disposed = backend.Disposed;
+        for (var i = 0; i < 20; i++) AssertCongestedStepKeepsEncoder(sender, uhd, backend, 60_000_000, generation, created, disposed, ref tick);
+
+        // 4) 高码率状态（先恢复到 60M）切到低分辨率 720p，拥塞可跌破 720p 像素下限但不破 12M。
+        for (var i = 0; i < 90; i++) sender.ObserveWindow(1, false, 30);
+        Assert.Equal(60_000_000, sender.TargetBitrate);
+        resized = sender.Encode(low, tick += 100_000, true, false, checkCoverage: false)!;
+        generation = resized.Generation; created = backend.Created; disposed = backend.Disposed;
+        for (var i = 0; i < 30; i++) AssertCongestedStepKeepsEncoder(sender, low, backend, 60_000_000, generation, created, disposed, ref tick);
+        Assert.Equal(12_000_000, sender.TargetBitrate);
+
+        // 5) 低码率状态（720p 降到 12M）切到 4K，拥塞不得借像素下限抬升码率。
+        resized = sender.Encode(uhd, tick += 100_000, true, false, checkCoverage: false)!;
+        generation = resized.Generation; created = backend.Created; disposed = backend.Disposed;
+        for (var i = 0; i < 20; i++) AssertCongestedStepKeepsEncoder(sender, uhd, backend, 60_000_000, generation, created, disposed, ref tick);
+        Assert.Equal(12_000_000, sender.TargetBitrate);
+    }
+
+    [Fact]
+    public void SustainedCongestionAndRepeatedRecoveryNeverExceedBoundsOrRecreateEncoder()
+    {
+        foreach (var (quality, fps, maximum) in new[]
+        {
+            (TalosQuality.Auto, 240, 200_000_000),
+            (TalosQuality.Responsive, 120, 60_000_000),
+            (TalosQuality.Detail, 120, 240_000_000)
+        })
+        {
+            var backend = new FakeVideoBackend();
+            using var sender = new TalosVideoSender(backend, true, fps, quality);
+            using var capture = new TalosCapture(new byte[3840 * 2160 * 4], 3840, 2160);
+            var generation = sender.Encode(capture, 0, true, false, checkCoverage: false)!.Generation;
+            long tick = 1_000_000;
+            for (var cycle = 0; cycle < 3; cycle++)
+            {
+                // 健康网络：高帧率下良好窗口恢复码率。
+                for (var i = 0; i < 15; i++) sender.ObserveWindow(1, false, fps);
+                Assert.InRange(sender.TargetBitrate, 1, maximum);
+                // 帧率逐级下调后进入长拥塞。
+                for (var rate = 90; rate >= 30; rate -= 30)
+                    for (var w = 0; w < 3; w++)
+                    {
+                        var before = sender.TargetBitrate;
+                        sender.ObserveWindow(100, true, rate);
+                        Assert.InRange(sender.TargetBitrate, 1, Math.Min(before, maximum));
+                    }
+                for (var i = 0; i < 600; i++)
+                {
+                    AssertCongestedStepKeepsEncoder(sender, capture, backend, maximum, generation, 1, 0, ref tick);
+                }
+                // 渐进恢复：每次有效升档不超过 +4Mbps，且不超档位上限。
+                for (var i = 0; i < 90; i++)
+                {
+                    var before = sender.TargetBitrate;
+                    sender.ObserveWindow(1, false, 30);
+                    Assert.True(sender.TargetBitrate >= before, "健康窗口不应降低码率");
+                    Assert.True(sender.TargetBitrate <= before + 4_000_000, "单次恢复增量不得超过 4Mbps");
+                    Assert.True(sender.TargetBitrate <= maximum);
+                }
+            }
+            Assert.Equal(1, backend.Created); Assert.Equal(0, backend.Disposed);
+            Assert.Equal(generation, sender.Encode(capture, tick += 100_000, true, false, checkCoverage: false)!.Generation);
+        }
+    }
+
+    [Fact]
+    public void NormalBitrateAdjustmentsUpdateEncoderInPlaceWithoutGenerationChange()
+    {
+        var backend = new FakeVideoBackend();
+        using var sender = new TalosVideoSender(backend, true, 120, TalosQuality.Auto);
+        using var capture = new TalosCapture(new byte[1920 * 1080 * 4], 1920, 1080);
+        var first = sender.Encode(capture, 0, true, false, checkCoverage: false)!;
+        Assert.Equal(48_000_000, sender.TargetBitrate);
+        // 原地降码率并下发给编码器。
+        sender.ObserveWindow(100, true, 30);
+        sender.ObserveWindow(100, true, 30);
+        sender.ObserveWindow(100, true, 30);
+        Assert.Equal(38_400_000, sender.TargetBitrate);
+        var tuned = sender.Encode(capture, 1_000_000, true, false, checkCoverage: false)!;
+        Assert.Equal(first.Generation, tuned.Generation);
+        Assert.Equal(1, backend.Created); Assert.Equal(0, backend.Disposed);
+        Assert.Equal(1, backend.DynamicBitrateCalls); Assert.Equal(38_400_000, backend.LastDynamicBitrate);
+        // 原地升码率同样不重建编码器、不改 generation。
+        for (var i = 0; i < 3; i++) sender.ObserveWindow(1, false, 30);
+        Assert.Equal(42_400_000, sender.TargetBitrate);
+        var raised = sender.Encode(capture, 2_000_000, true, false, checkCoverage: false)!;
+        Assert.Equal(first.Generation, raised.Generation);
+        Assert.Equal(1, backend.Created); Assert.Equal(0, backend.Disposed);
+        Assert.Equal(2, backend.DynamicBitrateCalls); Assert.Equal(42_400_000, backend.LastDynamicBitrate);
+        // 编码器回退冷却与恢复行为不受普通调参影响。
+        var fallback = sender.Encode(capture, 3_000_000, true, true, checkCoverage: false)!;
+        Assert.Equal(TalosCodec.Bgra, fallback.Codec);
+        Assert.Equal(TalosCodec.Bgra, sender.Encode(capture, 4_000_000, true, false, checkCoverage: false)!.Codec);
+        var recovered = sender.Encode(capture, 34_000_000, true, false, checkCoverage: false)!;
+        Assert.Equal(TalosCodec.H264, recovered.Codec);
+    }
+
+    [Theory]
+    [InlineData(1280, 720, TalosQuality.Auto)]
+    [InlineData(1280, 720, TalosQuality.Responsive)]
+    [InlineData(1280, 720, TalosQuality.Detail)]
+    [InlineData(1920, 1080, TalosQuality.Auto)]
+    [InlineData(1920, 1080, TalosQuality.Responsive)]
+    [InlineData(1920, 1080, TalosQuality.Detail)]
+    [InlineData(2560, 1440, TalosQuality.Auto)]
+    [InlineData(2560, 1440, TalosQuality.Responsive)]
+    [InlineData(2560, 1440, TalosQuality.Detail)]
+    [InlineData(3440, 1440, TalosQuality.Auto)]
+    [InlineData(3440, 1440, TalosQuality.Responsive)]
+    [InlineData(3440, 1440, TalosQuality.Detail)]
+    [InlineData(3840, 2160, TalosQuality.Auto)]
+    [InlineData(3840, 2160, TalosQuality.Responsive)]
+    [InlineData(3840, 2160, TalosQuality.Detail)]
+    [InlineData(5120, 1440, TalosQuality.Auto)]
+    [InlineData(5120, 1440, TalosQuality.Responsive)]
+    [InlineData(5120, 1440, TalosQuality.Detail)]
+    [InlineData(7680, 4320, TalosQuality.Auto)]
+    [InlineData(7680, 4320, TalosQuality.Responsive)]
+    [InlineData(7680, 4320, TalosQuality.Detail)]
+    public void AllResolutionsAndQualitiesCongestionRecoveryMathStaysBounded(int width, int height, TalosQuality quality)
+    {
+        var limits = TalosQualityLimits.For(quality);
+        var minimum = TalosVideoSender.ComputeMinimumBitrate(width, height);
+        Assert.Equal((int)Math.Clamp((long)width * height * 8, 12_000_000L, 100_000_000L), minimum);
+        Assert.InRange(minimum, 12_000_000, 100_000_000);
+        var current = limits.InitialBitrate;
+        // 第一轮拥塞：每一步单调不增、不超上限、保持正数，最终收敛于 min(initial, 像素下限)。
+        for (var i = 0; i < 100; i++)
+        {
+            var next = TalosVideoSender.ComputeCongestedBitrate(current, minimum, limits.MaximumBitrate);
+            Assert.InRange(next, 1, Math.Min(current, limits.MaximumBitrate));
+            current = next;
+        }
+        Assert.Equal(Math.Min(limits.InitialBitrate, minimum), current);
+        // 网络恢复：原有 +4Mbps/3 好窗口规则可恢复到档位上限。
+        for (var i = 0; i < 200; i++) current = Math.Min(limits.MaximumBitrate, current + 4_000_000);
+        Assert.Equal(limits.MaximumBitrate, current);
+        // 再次拥塞：收敛于 min(像素下限, 档位上限)，既不丢失文字清晰度下限也不突破上限。
+        for (var i = 0; i < 100; i++)
+        {
+            var next = TalosVideoSender.ComputeCongestedBitrate(current, minimum, limits.MaximumBitrate);
+            Assert.InRange(next, 1, Math.Min(current, limits.MaximumBitrate));
+            current = next;
+        }
+        Assert.Equal(Math.Min(minimum, limits.MaximumBitrate), current);
+    }
+
+    [Theory]
+    [InlineData(48_000_000, 66_355_200, 200_000_000, 48_000_000)] // 4K Auto：像素下限高于当前值时维持当前值。
+    [InlineData(20_000_000, 66_355_200, 60_000_000, 20_000_000)]  // 4K Responsive：不反向升也不超上限。
+    [InlineData(60_000_000, 66_355_200, 240_000_000, 60_000_000)] // 4K Detail：不跳到像素下限。
+    [InlineData(48_000_000, 16_588_800, 200_000_000, 38_400_000)] // 1080p Auto：首次 0.8 倍降档。
+    [InlineData(16_588_800, 16_588_800, 200_000_000, 16_588_800)] // 恰好等于像素下限时不再下降。
+    [InlineData(80_000_000, 66_355_200, 200_000_000, 66_355_200)] // 高于像素下限时触底于像素下限。
+    [InlineData(20_000_000, 29_491_200, 60_000_000, 20_000_000)]  // 2K Responsive：不跳到 29.4912M。
+    [InlineData(12_000_000, 100_000_000, 60_000_000, 12_000_000)] // 8K 像素下限高于 Responsive 上限时仍不破上限。
+    public void CongestedBitratePureMathHandlesBoundaryRelationships(int current, int minimum, int maximum, int expected)
+    {
+        var next = TalosVideoSender.ComputeCongestedBitrate(current, minimum, maximum);
+        Assert.Equal(expected, next);
+        Assert.InRange(next, 1, Math.Min(current, maximum));
+    }
+
+    [Fact]
+    public void PixelMinimumMathClampsAndDoesNotOverflow()
+    {
+        Assert.Equal(12_000_000, TalosVideoSender.ComputeMinimumBitrate(1280, 720));
+        Assert.Equal(16_588_800, TalosVideoSender.ComputeMinimumBitrate(1920, 1080));
+        Assert.Equal(29_491_200, TalosVideoSender.ComputeMinimumBitrate(2560, 1440));
+        Assert.Equal(66_355_200, TalosVideoSender.ComputeMinimumBitrate(3840, 2160));
+        Assert.Equal(100_000_000, TalosVideoSender.ComputeMinimumBitrate(7680, 4320));
+        Assert.Equal(100_000_000, TalosVideoSender.ComputeMinimumBitrate(TalosFrames.MaxDimension, TalosFrames.MaxDimension));
+    }
+
+    private static void AssertCongestedEncodeStep(TalosVideoSender sender, TalosCapture capture, FakeVideoBackend backend, int maximum, ref long tick)
+        => AssertCongestedStepKeepsEncoder(sender, capture, backend, maximum, 1, 1, 0, ref tick);
+
+    private static void AssertCongestedStepKeepsEncoder(TalosVideoSender sender, TalosCapture capture, FakeVideoBackend backend,
+        int maximum, int generation, int created, int disposed, ref long tick)
+    {
+        var before = sender.TargetBitrate;
+        sender.ObserveWindow(100, true, 30);
+        Assert.True(sender.TargetBitrate > 0, "目标码率必须为正");
+        Assert.True(sender.TargetBitrate <= before, $"拥塞降档反向升码率：{before} -> {sender.TargetBitrate}");
+        Assert.True(sender.TargetBitrate <= maximum, $"码率 {sender.TargetBitrate} 突破档位上限 {maximum}");
+        tick += 33_333;
+        var frame = sender.Encode(capture, tick, true, false, checkCoverage: false)!;
+        Assert.Equal(TalosCodec.H264, frame.Codec);
+        Assert.Equal(generation, frame.Generation);
+        Assert.Equal(created, backend.Created); Assert.Equal(disposed, backend.Disposed);
+        Assert.Equal(sender.TargetBitrate, backend.LastDynamicBitrate);
+    }
+
     private sealed class FakeVideoBackend : ITalosVideoBackend
     {
-        public int Created, Disposed, NullRemaining; public bool Fail, LastKeyRequested;
+        public int Created, Disposed, NullRemaining, DynamicBitrateCalls, LastDynamicBitrate; public bool Fail, LastKeyRequested;
         public ITalosVideoEncoder? TryCreateEncoder(int width, int height, int framesPerSecond, int bitrate, out string note)
-        { Created++; note = "fake"; return new Encoder(this); }
+        { Created++; LastDynamicBitrate = bitrate; note = "fake"; return new Encoder(this); }
         public ITalosVideoDecoder? TryCreateDecoder(int width, int height, out string note) { note = "fake"; return null; }
-        private sealed class Encoder(FakeVideoBackend owner) : ITalosVideoEncoder
+        private sealed class Encoder(FakeVideoBackend owner) : ITalosVideoEncoder, ITalosDynamicBitrate
         {
             public TalosVideoPacket? Encode(ReadOnlySpan<byte> bgra, long timestampMicroseconds, bool requestKeyFrame)
             {
@@ -458,6 +804,7 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
                 if (owner.Fail) throw new InvalidOperationException("模拟编码失败");
                 return new([0, 0, 1, 7, 1, 0, 0, 1, 8, 1, 0, 0, 1, 5, 1], true);
             }
+            public void SetTargetBitrate(int bitrate) { owner.DynamicBitrateCalls++; owner.LastDynamicBitrate = bitrate; }
             public void Dispose() => owner.Disposed++;
         }
     }
