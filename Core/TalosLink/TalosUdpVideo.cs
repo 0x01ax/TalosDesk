@@ -138,6 +138,7 @@ internal static class TalosUdpPacket
 internal sealed class TalosUdpServerChannel : IDisposable
 {
     private readonly UdpClient _udp;
+    private readonly Socket _socket;
     private readonly int _port;
     private readonly uint _sessionId;
     private readonly byte[] _key;
@@ -171,7 +172,9 @@ internal sealed class TalosUdpServerChannel : IDisposable
     public TalosUdpServerChannel(int tcpPort)
     {
         _udp = TalosUdpPacket.CreateServerSocket(tcpPort);
-        _port = ((IPEndPoint)_udp.Client.LocalEndPoint!).Port;
+        // UdpClient.Dispose 会清空 Client；保留 Socket 引用让并发操作按已释放异常退出。
+        _socket = _udp.Client;
+        _port = ((IPEndPoint)_socket.LocalEndPoint!).Port;
         _sessionId = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
         _key = RandomNumberGenerator.GetBytes(32);
         _sendAes = new AesGcm(_key, TalosUdpPacket.TagSize);
@@ -213,7 +216,7 @@ internal sealed class TalosUdpServerChannel : IDisposable
                     TalosUdpPacket.SealInto(_sendAes, TalosUdpPacket.KindFrame, keyFrame, _sessionId, sequence,
                         (ushort)i, (ushort)count, frame.Length, frame.AsSpan(offset, size), datagram);
                     if (datagrams is not null) datagrams[i] = datagram.ToArray();
-                    _udp.Client.SendTo(datagram, SocketFlags.None, target);
+                    _socket.SendTo(datagram, SocketFlags.None, target);
                     TxDatagrams++;
                 }
             }
@@ -258,7 +261,7 @@ internal sealed class TalosUdpServerChannel : IDisposable
                     {
                         foreach (var datagram in _keyDatagrams)
                         {
-                            _udp.Client.SendTo(datagram, target);
+                            _socket.SendTo(datagram, target);
                             TxDatagrams++;
                         }
                         _keyLastSent = now;
@@ -280,7 +283,7 @@ internal sealed class TalosUdpServerChannel : IDisposable
         while (!_stop.IsCancellationRequested)
         {
             int read;
-            try { read = _udp.Client.ReceiveFrom(buffer, ref remote); }
+            try { read = _socket.ReceiveFrom(buffer, ref remote); }
             catch (SocketException) when (_stop.IsCancellationRequested) { break; }
             catch (ObjectDisposedException) { break; }
             catch (SocketException) { continue; }
@@ -339,6 +342,7 @@ internal sealed class TalosUdpClientChannel : IDisposable
     }
 
     private readonly UdpClient _udp;
+    private readonly Socket _socket;
     private readonly IPEndPoint _server;
     private readonly uint _sessionId;
     private readonly Action<TalosVideoFrame> _onFrame;
@@ -359,9 +363,10 @@ internal sealed class TalosUdpClientChannel : IDisposable
         _server = new IPEndPoint(serverAddress, port);
         _sessionId = sessionId; _onFrame = onFrame;
         _udp = new UdpClient(serverAddress.AddressFamily);
-        _udp.Client.Bind(new IPEndPoint(serverAddress.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+        _socket = _udp.Client;
+        _socket.Bind(new IPEndPoint(serverAddress.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
         TalosUdpPacket.TryIncreaseReceiveBuffer(_udp);
-        try { _udp.Client.SendBufferSize = 1024 * 1024; } catch (SocketException) { }
+        try { _socket.SendBufferSize = 1024 * 1024; } catch (SocketException) { }
         _sendAes = new AesGcm(key, TalosUdpPacket.TagSize);
         _recvAes = new AesGcm(key, TalosUdpPacket.TagSize);
         _rxThread = new Thread(ReceiveLoop) { IsBackground = true, Name = "TalosLink UDP 客户端接收" };
@@ -388,7 +393,7 @@ internal sealed class TalosUdpClientChannel : IDisposable
         try
         {
             var packet = TalosUdpPacket.Seal(_sendAes, kind, false, _sessionId, sequence, 0, 1, 0, ReadOnlySpan<byte>.Empty);
-            _udp.Client.SendTo(packet, _server);
+            _socket.SendTo(packet, _server);
         }
         catch (Exception ex) when (ex is SocketException or ObjectDisposedException or CryptographicException) { }
     }
@@ -421,7 +426,7 @@ internal sealed class TalosUdpClientChannel : IDisposable
         while (!_stop.IsCancellationRequested)
         {
             int read;
-            try { read = _udp.Client.ReceiveFrom(buffer, ref remote); }
+            try { read = _socket.ReceiveFrom(buffer, ref remote); }
             catch (SocketException) when (_stop.IsCancellationRequested) { break; }
             catch (ObjectDisposedException) { break; }
             catch (SocketException ex) { if (System.Threading.Interlocked.Increment(ref _diagErrors) <= 5) AppLog.Write($"TalosLink UDP 客户端收包 Socket 异常：{ex.SocketErrorCode} {ex.Message}"); continue; }

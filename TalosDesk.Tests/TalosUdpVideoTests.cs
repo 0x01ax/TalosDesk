@@ -255,6 +255,20 @@ public sealed class TalosUdpVideoTests
         }
     }
 
+    [Fact]
+    public void ClientControlSendSurvivesSocketCloseBeforeChannelCancellation()
+    {
+        using var server = new TalosUdpServerChannel(0);
+        Assert.True(TalosUdpClientChannel.TryParseOffer(server.Offer(), out var port, out var id, out var key));
+        using var channel = new TalosUdpClientChannel(IPAddress.Loopback, port, id, key, _ => { });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var udp = (UdpClient)typeof(TalosUdpClientChannel).GetField("_udp", flags)!.GetValue(channel)!;
+        // 确定性重现：关闭已清空 UdpClient.Client，但接收线程仍可能正在回 ACK。
+        udp.Dispose();
+        typeof(TalosUdpClientChannel).GetMethod("SendControl", flags)!
+            .Invoke(channel, [TalosUdpPacket.KindAck, 1L]);
+    }
+
     private sealed class LargeFakeDesktop(int width, int height, int refresh) : ITalosDesktop, ITalosRefreshRate
     {
         private readonly byte[] _pixels = new byte[width * height * 4];
