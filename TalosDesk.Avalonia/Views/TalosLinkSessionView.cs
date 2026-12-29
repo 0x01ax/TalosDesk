@@ -30,10 +30,11 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private readonly Button _exit = new() { Content = Loc.T("断开"), Classes = { "outline" } };
 
     private readonly DispatcherTimer _clipboardTimer;
+    private readonly SemaphoreSlim _clipboardGate = new(1, 1);
     private CancellationTokenSource? _connecting;
     private RemotePane? _pane;
     private TalosClient? _client;
-    private bool _started, _disposed, _clipboardBusy, _lastFailureIsVerify, _askingVerify;
+    private bool _started, _disposed, _lastFailureIsVerify, _askingVerify;
     private string? _lastClipboard;
     private readonly object _sessionGate = new();
     private IPEndPoint? _sessionEndpoint;
@@ -103,7 +104,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             else await ConnectAsync();
         };
         _exit.Click += (_, _) => Close();
-        _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(750) };
+        _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _clipboardTimer.Tick += async (_, _) => await PollClipboard();
         AttachedToVisualTree += async (_, _) =>
         {
@@ -294,9 +295,17 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         client.ModeChanged += next => Dispatcher.UIThread.Post(() => RefreshClientMode(client, next));
         client.ClipboardFromRemote += (text, epoch) => Dispatcher.UIThread.Post(async () =>
         {
-            if (!ReferenceEquals(_client, client) || client.Mode != TalosMode.Control || client.PermissionVersion != epoch || !client.ClipboardEnabled || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
-            _lastClipboard = text;
-            try { await clipboard.SetTextAsync(text); } catch (Exception ex) { AppLog.Write("TalosLink 剪贴板写入失败: " + ex.Message); }
+            if (!ReferenceEquals(_client, client) || client.Mode != TalosMode.Control || client.PermissionVersion != epoch || !client.ClipboardEnabled) return;
+            await _clipboardGate.WaitAsync();
+            try
+            {
+                if (_disposed || !ReferenceEquals(_client, client) || client.Mode != TalosMode.Control || client.PermissionVersion != epoch || !client.ClipboardEnabled || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
+                if (_lastClipboard is not null && string.Equals(TalosServer.NormalizeClipboard(text), TalosServer.NormalizeClipboard(_lastClipboard), StringComparison.Ordinal)) return;
+                _lastClipboard = text;
+                await clipboard.SetTextAsync(text);
+            }
+            catch (Exception ex) { AppLog.Write("TalosLink 剪贴板写入失败: " + ex.Message); }
+            finally { _clipboardGate.Release(); }
         });
         RefreshClientMode(client, client.Mode);
         UpdateClipboardTimer();
@@ -346,20 +355,21 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
 
     private async Task PollClipboard()
     {
-        if (_clipboardBusy || _disposed || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
-        if (_client is not { Mode: TalosMode.Control, ClipboardEnabled: true }) return;
-        _clipboardBusy = true;
-        var client = _client;
-        var epoch = client?.PermissionVersion;
+        if (_disposed || _client is not { Mode: TalosMode.Control, ClipboardEnabled: true } client) return;
+        await _clipboardGate.WaitAsync();
         try
         {
+            if (_disposed || !ReferenceEquals(_client, client) || client.Mode != TalosMode.Control || !client.ClipboardEnabled || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
+            var epoch = client.PermissionVersion;
             var text = await clipboard.TryGetTextAsync();
-            if (_disposed || text is null || text == _lastClipboard) return;
+            if (_disposed || text is null) return;
+            if (_lastClipboard is not null && string.Equals(TalosServer.NormalizeClipboard(text), TalosServer.NormalizeClipboard(_lastClipboard), StringComparison.Ordinal)) return;
+            if (!ReferenceEquals(_client, client) || client.PermissionVersion != epoch) return;
             _lastClipboard = text;
-            if (client is not null && ReferenceEquals(_client, client) && client is { Mode: TalosMode.Control } && client.PermissionVersion == epoch) client.OfferClipboardText(text);
+            client.OfferClipboardText(text);
         }
         catch (Exception ex) { AppLog.Write("TalosLink 剪贴板同步失败: " + ex.Message); }
-        finally { _clipboardBusy = false; }
+        finally { _clipboardGate.Release(); }
     }
 
     public ValueTask DisposeAsync()

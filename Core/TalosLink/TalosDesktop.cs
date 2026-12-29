@@ -72,13 +72,13 @@ internal sealed class TalosPermission(ITalosDesktop desktop)
     {
         get { lock (_gate) return (_mode, _epoch, _clipboard); }
     }
-    public int Set(TalosMode mode)
+    public int Set(TalosMode mode, bool clipboard = false)
     {
         lock (_gate)
         {
             desktop.ReleaseAll();
             _mode = mode;
-            _clipboard = false;
+            _clipboard = clipboard && mode == TalosMode.Control;
             return ++_epoch;
         }
     }

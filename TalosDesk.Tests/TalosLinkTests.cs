@@ -196,23 +196,57 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task RealTlsControlClipboardRequiresLocalOptInAndEpoch()
+    public async Task RealTlsControlClipboardAutoEnabledAndRevokedOnDowngrade()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
         var clipboard = new ConcurrentQueue<string>();
         await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
         server.SetClipboardText = (text, _) => clipboard.Enqueue(text);
         using var peer = await Peer.Connect(server, identity, TalosMode.Control);
+        Assert.True(peer.ClipboardAllowed);
+        Assert.True(server.IsClipboardEnabled);
         await peer.Read(TalosPacket.Frame);
-        await peer.Clipboard("blocked", peer.Epoch);
-        server.SetClipboardEnabled(true); await peer.Permission();
-        var allowed = peer.Epoch;
-        await peer.Clipboard("ok", allowed); await Wait(() => clipboard.Count == 1);
+        await peer.Clipboard("stale", peer.Epoch - 1);
+        await peer.Clipboard("ok", peer.Epoch); await Wait(() => clipboard.Count == 1);
         server.SetClipboardEnabled(false); await peer.Permission();
-        await peer.Clipboard("late", allowed);
+        await peer.Clipboard("late", peer.Epoch);
+        await peer.Wire.Send(TalosPacket.ModeRequest, [(byte)TalosMode.Control], peer.Token); await peer.Permission();
+        Assert.True(peer.ClipboardAllowed);
         await peer.Wire.Send(TalosPacket.ModeRequest, [(byte)TalosMode.View], peer.Token); await peer.Permission();
+        Assert.False(peer.ClipboardAllowed);
         Assert.Equal(new[] { "ok" }, clipboard.ToArray());
-        Assert.False(server.IsClipboardAuthorized(allowed));
+        Assert.False(server.IsClipboardAuthorized(peer.Epoch));
+    }
+
+    [Fact]
+    public async Task RealTlsClipboardAutoSyncsWhenDesktopIdleWithoutEcho()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop { Static = true };
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
+        string? hostClip = "host-before-connect";
+        var hostReceived = new ConcurrentQueue<string>();
+        server.GetClipboardText = () => Volatile.Read(ref hostClip);
+        server.SetClipboardText = (text, _) => { Volatile.Write(ref hostClip, text); hostReceived.Enqueue(text); };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.Control, identity, (_, _) => Task.FromResult(true), timeout.Token);
+        var fromRemote = new ConcurrentQueue<string>();
+        client.ClipboardFromRemote += (text, _) => fromRemote.Enqueue(text);
+        client.RequestFullUpdate();
+        Assert.True(client.ClipboardEnabled);
+        // 首基线不推旧剪贴板,桌面静止下也照常推送后续变化。
+        await Task.Delay(1000, timeout.Token);
+        Assert.Empty(fromRemote);
+        Volatile.Write(ref hostClip, "远端第一行\r\n远端第二行");
+        await Wait(() => fromRemote.Count == 1);
+        Assert.Equal("远端第一行\r\n远端第二行", fromRemote.Single());
+        // 客户端上行 -> 服务端写入 -> 本机剪贴板出现 \r\n 归一化形式也不应回发给客户端。
+        client.OfferClipboardText("from-client\n中文");
+        await Wait(() => hostReceived.Count == 1);
+        Assert.Equal("from-client\n中文", hostReceived.Single());
+        Volatile.Write(ref hostClip, "from-client\r\n中文");
+        await Task.Delay(1200, timeout.Token);
+        Assert.Single(fromRemote);
+        Assert.Equal("from-client\n中文", Volatile.Read(ref hostClip) is { } current ? TalosServer.NormalizeClipboard(current) : null);
     }
 
     [Theory]
@@ -1049,7 +1083,9 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         public IReadOnlyList<TalosMonitor> Monitors { get; } = [new("test", "isolated fake", 128, 72)];
         public readonly ConcurrentQueue<string> Writes = new();
         public int Releases, Captures;
+        public bool Static;
         public TalosCapture Capture(string monitorId) { Interlocked.Increment(ref Captures); return new(new byte[128 * 72 * 4], 128, 72); }
+        public TalosCapture? CaptureIfUpdated(string monitorId) => Static ? null : Capture(monitorId);
         public void Key(bool down, int keysym) => Writes.Enqueue($"key:{down}:{keysym}");
         public void Text(string text) => Writes.Enqueue("text:" + text);
         public void Pointer(int x, int y, int buttons) => Writes.Enqueue($"pointer:{x}:{y}:{buttons}");
@@ -1065,6 +1101,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         public int Epoch { get; private set; }
         public TalosMode Mode { get; private set; }
         public byte[] Proof { get; private set; } = [];
+        public bool ClipboardAllowed { get; private set; }
         public static async Task<Peer> Connect(TalosServer server, TalosIdentity identity, TalosMode mode, byte[]? replay = null)
         {
             var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -1093,7 +1130,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         public async Task Permission()
         {
             using var reader = TalosWire.Reader(await Read(TalosPacket.Permission));
-            Mode = TalosWire.Mode(reader.ReadByte()); Epoch = reader.ReadInt32(); reader.ReadBoolean(); TalosWire.End(reader);
+            Mode = TalosWire.Mode(reader.ReadByte()); Epoch = reader.ReadInt32(); ClipboardAllowed = reader.ReadBoolean(); TalosWire.End(reader);
         }
         public Task Clipboard(string text, int epoch) => wire.Send(TalosPacket.Clipboard, TalosWire.Pack(w => { w.Write(epoch); TalosWire.Text(w, text); }), Token);
         public async Task SendWrites(int epoch)

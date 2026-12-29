@@ -103,7 +103,6 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         Classes = { "caption" },
         Margin = new Thickness(0, 10, 0, 0),
     };
-    private readonly CheckBox _hostClipboard = new() { Content = Loc.T("文本剪贴板"), IsEnabled = false, IsVisible = false, Classes = { "checkItem" } };
     private readonly Button _copyShare = new() { Content = Loc.T("复制"), IsEnabled = false, Classes = { "outline" }, Width = ActionWidth, Height = ControlHeight, FontSize = 10.5, Padding = new Thickness(0), Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
     private readonly Button _downgrade = new() { Content = Loc.T("降为仅观看"), IsEnabled = false, IsVisible = false, Height = 32, Classes = { "outline" } };
     private readonly Button _disconnectPeer = new() { Content = Loc.T("断开对方"), IsEnabled = false, IsVisible = false, Height = 32, Classes = { "outline" } };
@@ -135,7 +134,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private TalosDdnsUpdater? _ddns;
     private bool _loaded, _disposed, _changingShare, _loadingDdns, _syncingAssist;
     private readonly DispatcherTimer _clipboardTimer;
-    private bool _clipboardBusy;
+    private readonly SemaphoreSlim _clipboardGate = new(1, 1);
     private string? _lastClipboard, _hostClipboardText;
     private int _copyShareVersion;
     private Task? _disposeTask;
@@ -244,7 +243,6 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _peerActions.Children.Add(_disconnectPeer);
         Grid.SetColumn(_disconnectPeer, 1);
         _peerBar.Children.Add(_peerActions);
-        _peerBar.Children.Add(_hostClipboard);
         _peerBar.Margin = new Thickness(0, 12, 0, 0);
         _shareDetails.Children.Add(_peerBar);
         shareCard.Children.Add(_shareDetails);
@@ -315,18 +313,13 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         ApplySettingsLock(false);
         _downgrade.Click += (_, _) => _server?.Downgrade();
         _disconnectPeer.Click += (_, _) => _server?.Disconnect();
-        _hostClipboard.IsCheckedChanged += (_, _) =>
-        {
-            _lastClipboard = null; Volatile.Write(ref _hostClipboardText, null);
-            _server?.SetClipboardEnabled(_hostClipboard.IsChecked == true);
-        };
         AttachedToVisualTree += async (_, _) =>
         {
             if (_loaded || _disposed) return;
             _loaded = true;
             await Task.WhenAll(LoadDesktop(), LoadIdentityAsync(), LoadVerifySettingsAsync(), LoadDdnsSettingsAsync(), LoadHistoryAsync());
         };
-        _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(750) };
+        _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _clipboardTimer.Tick += async (_, _) => await PollClipboard();
     }
 
@@ -955,9 +948,17 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             });
             server.SetClipboardText = (text, epoch) => Dispatcher.UIThread.Post(async () =>
             {
-                if (_disposed || !ReferenceEquals(_server, server) || !server.IsClipboardAuthorized(epoch) || _hostClipboard.IsChecked != true || OwnerWindow?.Clipboard is not { } clipboard) return;
-                _lastClipboard = text;
-                try { await clipboard.SetTextAsync(text); } catch (Exception ex) { AppLog.Write("TalosLink 剪贴板写入失败: " + ex.Message); }
+                if (_disposed || !ReferenceEquals(_server, server) || !server.IsClipboardAuthorized(epoch)) return;
+                await _clipboardGate.WaitAsync();
+                try
+                {
+                    if (_disposed || !ReferenceEquals(_server, server) || !server.IsClipboardAuthorized(epoch) || OwnerWindow?.Clipboard is not { } clipboard) return;
+                    _lastClipboard = text;
+                    Volatile.Write(ref _hostClipboardText, text);
+                    await clipboard.SetTextAsync(text);
+                }
+                catch (Exception ex) { AppLog.Write("TalosLink 剪贴板写入失败: " + ex.Message); }
+                finally { _clipboardGate.Release(); }
             });
             server.GetClipboardText = () => Volatile.Read(ref _hostClipboardText);
             _discovery = null;
@@ -1011,8 +1012,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
                     _shareDetails.IsVisible = false;
                     ApplySettingsLock(false);
                     _peerBar.IsVisible = false;
-                    _downgrade.IsVisible = false; _disconnectPeer.IsVisible = false; _hostClipboard.IsVisible = false;
-                    _hostClipboard.IsChecked = false; _hostClipboard.IsEnabled = false;
+                    _downgrade.IsVisible = false; _disconnectPeer.IsVisible = false;
                     _downgrade.IsEnabled = _disconnectPeer.IsEnabled = false;
                     Volatile.Write(ref _hostClipboardText, null);
                     _copyShare.IsEnabled = false;
@@ -1039,9 +1039,6 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _disconnectPeer.IsEnabled = active;
         Grid.SetColumn(_disconnectPeer, control ? 1 : 0);
         Grid.SetColumnSpan(_disconnectPeer, control ? 1 : 2);
-        _hostClipboard.IsVisible = control;
-        _hostClipboard.IsEnabled = control;
-        if (!control) _hostClipboard.IsChecked = false;
         // 权限可被共享方降级、也可被对端申请升级,状态文字随实际权限同步。
         if (connected) SetShareStatus(server!.Mode == TalosMode.Control ? "已连接：远程操作" : "已连接：仅观看");
     }
@@ -1092,19 +1089,19 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private async Task PollClipboard()
     {
-        if (_clipboardBusy || _disposed || OwnerWindow?.Clipboard is not { } clipboard) return;
-        if (_hostClipboard.IsChecked != true) return;
-        _clipboardBusy = true;
-        var server = _server;
+        if (_disposed || _server is not { IsClipboardEnabled: true } server) return;
+        await _clipboardGate.WaitAsync();
         try
         {
+            if (_disposed || !ReferenceEquals(_server, server) || !server.IsClipboardEnabled || OwnerWindow?.Clipboard is not { } clipboard) return;
             var text = await clipboard.TryGetTextAsync();
-            if (_disposed || text is null || text == _lastClipboard) return;
+            if (_disposed || text is null) return;
+            if (_lastClipboard is not null && string.Equals(TalosServer.NormalizeClipboard(text), TalosServer.NormalizeClipboard(_lastClipboard), StringComparison.Ordinal)) return;
             _lastClipboard = text;
-            if (server is not null && ReferenceEquals(_server, server) && _hostClipboard.IsChecked == true) Volatile.Write(ref _hostClipboardText, text);
+            Volatile.Write(ref _hostClipboardText, text);
         }
         catch (Exception ex) { AppLog.Write("TalosLink 剪贴板同步失败: " + ex.Message); }
-        finally { _clipboardBusy = false; }
+        finally { _clipboardGate.Release(); }
     }
 
     public ValueTask DisposeAsync()

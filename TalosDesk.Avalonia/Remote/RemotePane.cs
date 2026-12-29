@@ -1557,7 +1557,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         RenderOptions.SetBitmapInterpolationMode(_view, mode);
     }
 
-    /// <summary>TalosLink 不改远端分辨率,固定整窗自适应铺满,不进 1:1 居中留白模式。</summary>
+    /// <summary>TalosLink 不改远端分辨率,等比缩放居中留白(不拉伸变形),不进 1:1 平移模式。</summary>
     private bool IsTalosLink => Protocol == "taloslink" || _session is TalosClient;
 
     /// <summary>1:1 下画面是否比窗格大(大了才需要平移)。</summary>
@@ -1588,7 +1588,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
     /// <summary>
     /// 画面在窗格里的缩放比例和留白(摆放、鼠标、光标共用同一套口径)。
-    /// VNC 默认整窗适配,横纵轴各自缩放;RDP 仍等比缩放并居中留白。
+    /// VNC 默认整窗适配,横纵轴各自缩放;RDP 与 TalosLink 等比缩放并居中留白。
     /// </summary>
     private bool TryGetScale(out double scaleX, out double scaleY, out double offsetX, out double offsetY)
     {
@@ -1597,8 +1597,15 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         var hostH = _host.Bounds.Height;
 
         if (IsTalosLink)
-            return RemoteFit.TryComputeStretch(hostW, hostH, _width, _height,
-                out scaleX, out scaleY, out offsetX, out offsetY);
+        {
+            if (!RemoteFit.TryCompute(hostW, hostH, _width, _height, out var linkScale, out offsetX, out offsetY, dpi))
+            {
+                scaleX = scaleY = 0;
+                return false;
+            }
+            scaleX = scaleY = linkScale;
+            return true;
+        }
 
         if (_actualPixels)
         {

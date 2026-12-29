@@ -83,6 +83,10 @@ public sealed class TalosServer : IAsyncDisposable
         set => Volatile.Write(ref _allowPublic, value ? 1 : 0);
     }
     public TalosMode Mode => _permission.Snapshot.Mode;
+    public bool IsClipboardEnabled => _permission.Snapshot.Clipboard;
+    private string? _lastRemoteClipboard;
+    /// <summary>剪贴板文本比对基线:系统剪贴板常把 \n 归一为 \r\n,比对时统一换行防乒乓回环。</summary>
+    internal static string NormalizeClipboard(string text) => text.Replace("\r\n", "\n");
     public bool IsClipboardAuthorized(int epoch)
     {
         var permission = _permission.Snapshot;
@@ -170,6 +174,7 @@ public sealed class TalosServer : IAsyncDisposable
             ModeChanged?.Invoke(TalosMode.View);
             Task frames = Task.CompletedTask;
             Task heartbeat = Task.CompletedTask;
+            Task clipboardLoop = Task.CompletedTask;
             TalosUdpServerChannel? udpChannel = null;
             string? endStatus = null, sessionResumeKey = null;
             using var window = new TalosFrameWindow();
@@ -240,7 +245,8 @@ public sealed class TalosServer : IAsyncDisposable
                 // 验证码/续期凭据认证通过即按请求模式直接授权,无需本机弹窗确认。
                 lock (_state)
                 {
-                    _permission.Set(mode);
+                    _permission.Set(mode, clipboard: mode == TalosMode.Control);
+                    _lastRemoteClipboard = null;
                     _wire = wire; _sessionStop = sessionStop; _refresh = 1;
                     sessionResumeKey = TalosWire.ResumeKey(nonce);
                     _resumeKey = sessionResumeKey; _resumeFingerprint = fingerprint; _resumeMode = mode; _resumeUntil = long.MaxValue;
@@ -297,6 +303,7 @@ public sealed class TalosServer : IAsyncDisposable
                 ModeChanged?.Invoke(mode);
                 frames = CaptureLoop(wire, sessionStop, peerCapabilities, window, udpChannel);
                 heartbeat = Heartbeat(wire, sessionStop);
+                clipboardLoop = ClipboardLoop(wire, sessionStop);
                 var inputWindow = Environment.TickCount64;
                 var inputCount = 0;
                 var textBytes = 0;
@@ -343,7 +350,7 @@ public sealed class TalosServer : IAsyncDisposable
                     {
                         if (packet.Data.Length != 1) throw new InvalidDataException("权限请求长度非法");
                         var requested = TalosWire.Mode(packet.Data[0]);
-                        lock (_state) { ++_revision; _permission.Set(requested); }
+                        lock (_state) { ++_revision; _permission.Set(requested, clipboard: requested == TalosMode.Control); }
                         await NotifyPermission(wire, token).ConfigureAwait(false);
                         lock (_state) _resumeMode = Mode;
                         ModeChanged?.Invoke(Mode);
@@ -380,7 +387,7 @@ public sealed class TalosServer : IAsyncDisposable
                         _resumeUntil = Environment.TickCount64 + ResumeWindowMs;
                 }
                 // 收尾异常不能逃逸:否则 _busy 永远停在 1,后续连接会被永久静默拒绝。
-                try { await Task.WhenAll(frames, heartbeat).ConfigureAwait(false); }
+                try { await Task.WhenAll(frames, heartbeat, clipboardLoop).ConfigureAwait(false); }
                 catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 会话收尾失败：{ex.GetType().Name} {ex.Message}"); }
                 Volatile.Write(ref _busy, 0);
                 ModeChanged?.Invoke(TalosMode.View);
@@ -417,7 +424,12 @@ public sealed class TalosServer : IAsyncDisposable
                 _permission.Execute(epoch, () => _desktop.Wheel(delta, horizontal)); break;
             case TalosPacket.Clipboard:
                 var clip = TalosWire.ReadText(reader, 32768); TalosWire.End(reader);
-                _permission.Execute(epoch, () => SetClipboardText?.Invoke(clip, epoch), clipboard: true); break;
+                _permission.Execute(epoch, () =>
+                {
+                    Volatile.Write(ref _lastRemoteClipboard, clip);
+                    SetClipboardText?.Invoke(clip, epoch);
+                }, clipboard: true);
+                break;
             default: throw new InvalidDataException("客户端消息不允许");
         }
     }
@@ -427,12 +439,56 @@ public sealed class TalosServer : IAsyncDisposable
         return wire.Send(TalosPacket.Permission, TalosWire.Pack(w =>
         { w.Write((byte)snapshot.Mode); w.Write(snapshot.Epoch); w.Write(snapshot.Clipboard); }), token);
     }
+    /// <summary>
+    /// 独立剪贴板推送:不挂在画面帧循环上(桌面静止无新帧时也必须能同步)。
+    /// 只推授权后的新变化;本机当前值若等于刚收到的远端值则不回发,避免双向乒乓。
+    /// </summary>
+    private async Task ClipboardLoop(TalosWire wire, CancellationTokenSource stop)
+    {
+        string? previous = null;
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                await Task.Delay(400, stop.Token).ConfigureAwait(false);
+                var permission = _permission.Snapshot;
+                if (permission.Mode != TalosMode.Control || !permission.Clipboard)
+                {
+                    previous = null;
+                    continue;
+                }
+                string? text = null;
+                if (!_permission.Execute(permission.Epoch, () => text = GetClipboardText?.Invoke(), clipboard: true) || text is null)
+                    continue;
+                if (System.Text.Encoding.UTF8.GetByteCount(text) > 32768) continue;
+                if (previous is null)
+                {
+                    // 首次进入授权只建基线,不用被控端残留旧剪贴板覆盖主控。
+                    previous = text;
+                    continue;
+                }
+                if (string.Equals(NormalizeClipboard(text), NormalizeClipboard(previous), StringComparison.Ordinal))
+                    continue;
+                var remote = Volatile.Read(ref _lastRemoteClipboard);
+                if (remote is not null && string.Equals(NormalizeClipboard(text), NormalizeClipboard(remote), StringComparison.Ordinal))
+                {
+                    previous = text;
+                    continue;
+                }
+                previous = text;
+                await wire.Send(TalosPacket.Clipboard, TalosWire.Pack(w => { w.Write(permission.Epoch); TalosWire.Text(w, text); }), stop.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or InvalidOperationException)
+        { AppLog.Write($"TalosLink 剪贴板发送中断：{ex.GetType().Name} {ex.Message}"); stop.Cancel(); }
+    }
     private sealed record Captured(TalosCapture Native, long Timestamp);
     private async Task CaptureLoop(TalosWire wire, CancellationTokenSource stop, TalosCapabilities? peer, TalosFrameWindow window,
         TalosUdpServerChannel? udpChannel)
     {
         var isV3 = wire.Version >= 3;
-        var frames = new TalosFrames(); string? previousClipboard = null;
+        var frames = new TalosFrames();
         var maxRate = Math.Clamp(Math.Min(peer?.FramesPerSecond ?? 120, _qualityLimits.FramesPerSecond), 1, 240);
         if (isV3 && _desktop is ITalosRefreshRate refreshSource)
         {
@@ -546,18 +602,6 @@ public sealed class TalosServer : IAsyncDisposable
                 // v3 采用容量 1 DropOldest 最新帧队列，本地编码偶发超帧预算只会自然限制吞吐，不会积压增延；
                 // 只有网络发送本身阻塞（非 UDP 直发或发送耗时远超预算）才视为拥塞。
                 if (isV3 && sendBlocked) congested = true;
-                var permission = _permission.Snapshot;
-                if (permission.Mode == TalosMode.Control && permission.Clipboard)
-                {
-                    string? text = null;
-                    _permission.Execute(permission.Epoch, () => text = GetClipboardText?.Invoke(), clipboard: true);
-                    if (text is not null && text != previousClipboard && System.Text.Encoding.UTF8.GetByteCount(text) <= 32768)
-                    {
-                        previousClipboard = text;
-                        await wire.Send(TalosPacket.Clipboard, TalosWire.Pack(w => { w.Write(permission.Epoch); TalosWire.Text(w, text); }), stop.Token).ConfigureAwait(false);
-                    }
-                }
-                else previousClipboard = null;
                 // 只统计本地缩放+编码耗时；窗口等槽位与 wire.Send 网络耗时由 congested 单独表达，避免误判编码过载。
                 processingMax = Math.Max(processingMax, localProcessing);
                 processingSum += localProcessing; processedCount++;
