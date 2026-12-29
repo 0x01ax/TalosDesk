@@ -142,6 +142,7 @@ public class RdpDiagnosticsTests(ITestOutputHelper output)
             .GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(client, [bytes]);
         Set("<Performance>k__BackingField", performance);
         Set("_log", (Action<string>)logs.Add);
+        Set("_sendLock", new object());
         Set("_frame", new RdpFramebuffer(64, 64));
         Set("_gfxWire", new RdpGfxWire());
         Set("_decodeWindowTicks", Stopwatch.GetTimestamp());

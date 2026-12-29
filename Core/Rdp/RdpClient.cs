@@ -307,6 +307,7 @@ public sealed partial class RdpClient : IRemoteSession
     private Thread? _loop;
     private int _firstFrame;
     private int _fullUpdateRequested;
+    private RdpFramebuffer? _firstImageRefreshTarget;
 
     /// <summary>
     /// 「一段画面更新之后突然静止」的判定器:命中就按这一波改过的区域补一条
@@ -971,15 +972,20 @@ public sealed partial class RdpClient : IRemoteSession
     public void RequestFullUpdate()
     {
         Interlocked.Exchange(ref _fullUpdateRequested, 1);
-        RequestRefresh(new GfxRect(0, 0, _frame.Width, _frame.Height));
+        lock (_sendLock)
+        {
+            var target = _frame;
+            if (RequestRefresh(new GfxRect(0, 0, target.Width, target.Height)))
+                Interlocked.Exchange(ref _firstImageRefreshTarget, target);
+        }
     }
 
     /// <summary>请求服务端重绘指定区域(局部 Refresh Rect;整屏走 <see cref="RequestFullUpdate"/>)。</summary>
-    private void RequestRefresh(GfxRect rect)
+    private bool RequestRefresh(GfxRect rect)
     {
         if (!_alive || _shareId == 0 || _frame.Width <= 0 || _frame.Height <= 0 ||
             rect.Width <= 0 || rect.Height <= 0)
-            return;
+            return false;
 
         try
         {
@@ -990,10 +996,12 @@ public sealed partial class RdpClient : IRemoteSession
             SendRefreshRect(
                 (ushort)Math.Min(left, ushort.MaxValue), (ushort)Math.Min(top, ushort.MaxValue),
                 (ushort)Math.Min(right, ushort.MaxValue), (ushort)Math.Min(bottom, ushort.MaxValue));
+            return true;
         }
         catch (Exception ex)
         {
             _log($"RDP 请求重绘失败: {ex.Message}");
+            return false;
         }
     }
 

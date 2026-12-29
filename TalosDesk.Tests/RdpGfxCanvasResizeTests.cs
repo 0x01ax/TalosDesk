@@ -292,6 +292,57 @@ public class RdpGfxCanvasResizeTests
         Assert.True(renderer.CompleteImage); // 右半像素未变，覆盖确认仍必须传递。
     }
 
+    [Theory]
+    [InlineData(0x000000u)]
+    [InlineData(0xffffffu)]
+    [InlineData(0x0078d7u)]
+    public void SolidDesktopNeedsFreshCoverageAndCommittedFrameAfterRefresh(uint color)
+    {
+        var renderer = new RdpGfxRenderer(new byte[64 * 64 * 4], 64, 64);
+        byte[] Part(int x, int width) => GfxCommand(RdpGfxWire.CmdSolidFill,
+            new RdpWriter().UInt16(1).UInt32(color).UInt16(1)
+                .UInt16(x).UInt16(0).UInt16(x + width).UInt16(64).ToArray());
+        renderer.Process(Frame(CreateSurface(1, 64, 64), MapToOutput(1, 0, 0),
+            StartFrame(1), Part(0, 64), EndFrame(1)), out _, out _);
+        Assert.False(renderer.CompleteImage);
+        renderer.Process(Frame(StartFrame(2), Part(0, 64), EndFrame(2)), out _, out _);
+        Assert.False(renderer.CompleteImage); // 没有主动请求，重复纯色帧不能自行解锁。
+        renderer.BeginFirstImageRefresh();
+        renderer.Process(Frame(StartFrame(3), EndFrame(3)), out _, out _);
+        Assert.False(renderer.CompleteImage); // 空 END_FRAME 不算重绘。
+        renderer.Process(Frame(StartFrame(4), Part(0, 32), EndFrame(4)), out _, out _);
+        Assert.False(renderer.CompleteImage);
+        renderer.Process(Frame(StartFrame(5), Part(32, 32)), out _, out _);
+        Assert.False(renderer.CompleteImage); // 新的完整像素仍需等待帧提交。
+        renderer.Process(EndFrame(5), out var dirty, out _);
+        Assert.False(dirty.IsEmpty);
+        Assert.True(renderer.CompleteImage);
+        Assert.False(renderer.LastFlushChanged); // 纯色未变化，也必须发布新的完成确认。
+
+        renderer.Process(Frame(ResetGraphics(), CreateSurface(1, 64, 64), MapToOutput(1, 0, 0),
+            StartFrame(6), Part(0, 64), EndFrame(6)), out _, out _);
+        Assert.False(renderer.CompleteImage); // 重置画布使之前的复核失效。
+    }
+
+    [Fact]
+    public void CachedPlaceholderCannotConfirmRefreshWithoutNewPixels()
+    {
+        var renderer = new RdpGfxRenderer(new byte[64 * 64 * 4], 64, 64);
+        var store = GfxCommand(RdpGfxWire.CmdSurfaceToCache,
+            new RdpWriter().UInt16(1).UInt64(0).UInt16(7)
+                .UInt16(0).UInt16(0).UInt16(64).UInt16(64).ToArray());
+        var replay = GfxCommand(RdpGfxWire.CmdCacheToSurface,
+            new RdpWriter().UInt16(7).UInt16(1).UInt16(1).UInt16(0).UInt16(0).ToArray());
+        renderer.Process(Frame(CreateSurface(1, 64, 64), MapToOutput(1, 0, 0),
+            StartFrame(1), Fill(1, 64, 64), store, EndFrame(1)), out _, out _);
+        Assert.False(renderer.CompleteImage);
+        renderer.BeginFirstImageRefresh();
+        renderer.Process(Frame(StartFrame(2), replay, EndFrame(2)), out _, out _);
+        Assert.False(renderer.CompleteImage);
+        renderer.Process(Frame(StartFrame(3), Fill(1, 64, 64), EndFrame(3)), out _, out _);
+        Assert.True(renderer.CompleteImage);
+    }
+
     // ---- 报文拼装 ----
 
     private static byte[] Frame(params byte[][] parts)

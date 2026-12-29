@@ -108,8 +108,23 @@ public sealed class RdpGfxRenderer
     /// <summary>渲染目标是哪块画布。窗格外换帧缓冲(改分辨率)时靠它判断要不要挂新画布。</summary>
     public byte[] Canvas => _canvas;
     private RdpPixelCoverage? _initializedOutput;
-    private bool _firstImageAccepted;
+    private RdpFirstImageConfirmation _firstImage = new();
     internal bool CompleteImage => _initializedOutput?.Complete == true;
+
+    internal void BeginFirstImageRefresh()
+    {
+        if (!_firstImage.BeginRefresh()) return;
+        ResetFirstImageCoverage();
+    }
+
+    private void ResetFirstImageCoverage()
+    {
+        _initializedOutput = null;
+        foreach (var surface in _surfaces.Values) surface.ResetInitialization();
+        // 保留像素和缓存槽以供协议正常使用，但旧缓存不能证明刷新后的像素覆盖。
+        foreach (var slot in _cache.Keys.ToArray())
+            _cache[slot] = _cache[slot] with { Initialized = false };
+    }
 
     /// <summary>
     /// 换一块画布(帧缓冲被 ConfirmActive 换掉时用)。surface 与输出尺寸作废,
@@ -126,7 +141,7 @@ public sealed class RdpGfxRenderer
         _canvasHeight = height;
         _surfaces.Clear();
         _initializedOutput = null;
-        _firstImageAccepted = false;
+        _firstImage = new();
         _outputWidth = 0;
         _outputHeight = 0;
     }
@@ -300,7 +315,7 @@ public sealed class RdpGfxRenderer
         if (!ReferenceEquals(previousCanvas, _canvas))
         {
             _initializedOutput = null;
-            _firstImageAccepted = false;
+            _firstImage = new();
             dirty = GfxRect.Empty;
             changed = false;
         }
@@ -322,16 +337,10 @@ public sealed class RdpGfxRenderer
         }
         // 后续空帧/相同像素重绘不能抹掉本报文先前已提交的变化。
         changed |= LastFlushChanged;
-        if (CompleteImage && !_firstImageAccepted)
+        if (CompleteImage && !_firstImage.Commit(_canvas, _canvasWidth, _canvasHeight))
         {
-            if (PlaceholderDetector.IsUniformPlaceholder(_canvas, _canvasWidth, _canvasHeight))
-            {
-                // 整屏占位填充不能替后续内容补齐覆盖，必须等下一轮真实绘制。
-                foreach (var surface in _surfaces.Values)
-                    if (surface.MappedToOutput) surface.ResetInitialization();
-                _initializedOutput = null;
-            }
-            else _firstImageAccepted = true;
+            // 初始填充与新一轮像素覆盖分开；纯色可由主动刷新后的完整重绘确认。
+            ResetFirstImageCoverage();
         }
     }
 
@@ -461,7 +470,7 @@ public sealed class RdpGfxRenderer
 
             case RdpGfxWire.CmdResetGraphics:
                 _initializedOutput = null;
-                _firstImageAccepted = false;
+                _firstImage = new();
                 // 服务端重启动画管线(典型场景:改分辨率)。规范(MS-RDPEGFX
                 // Processing an RDPGFX_RESET_GRAPHICS_PDU)只要求客户端调整 Graphics
                 // Output Buffer 尺寸,参考实现 gdi_ResetGraphics 也**保留** GFX 缓存槽 ——

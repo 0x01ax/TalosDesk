@@ -149,16 +149,16 @@ public sealed class RdpFramebuffer
 
     public byte[] Pixels { get; }
     private RdpPixelCoverage _initialized;
-    private bool _firstImageAccepted;
+    private readonly RdpFirstImageConfirmation _firstImage = new();
     internal bool CompleteImage => _initialized.Complete;
+    internal void BeginFirstImageRefresh()
+    {
+        if (_firstImage.BeginRefresh()) _initialized = new(Width, Height);
+    }
     internal bool CommitImage()
     {
-        if (_initialized.Complete && !_firstImageAccepted)
-        {
-            if (PlaceholderDetector.IsUniformPlaceholder(Pixels, Width, Height))
-                _initialized = new(Width, Height);
-            else _firstImageAccepted = true;
-        }
+        if (_initialized.Complete && !_firstImage.Commit(Pixels, Width, Height))
+            _initialized = new(Width, Height);
         return _initialized.Complete;
     }
 

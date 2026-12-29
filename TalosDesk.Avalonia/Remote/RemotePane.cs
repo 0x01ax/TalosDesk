@@ -54,6 +54,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
     /// <summary>首屏等待的兜底上限。</summary>
     private static readonly TimeSpan FirstFrameTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan RdpFirstImageTimeout = TimeSpan.FromSeconds(8);
 
     private static readonly bool _kbdTrace = Environment.GetEnvironmentVariable("TALOS_KBD_TRACE") == "1";
 
@@ -123,6 +124,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private bool _sawFrame;
     private DateTime _firstFrameSince;
     private bool _rdpAwaitingImage, _rdpFirstImageReady;
+    private bool _rdpFirstImageFailed;
     private int _rdpFirstImageRefreshes;
     private bool IsRdp => Protocol == "rdp" || _session is RdpClient;
     private bool _drainScheduled;
@@ -783,6 +785,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         {
             _coverage = null;
             _rdpAwaitingImage = _rdpFirstImageReady = false;
+            _rdpFirstImageFailed = false;
             _rdpFirstImageRefreshes = 0;
             _drainScheduled = false;
             _back = null; _dirty.Clear(); _talosGeneration = 0; _talosSequence = 0;
@@ -963,14 +966,14 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 {
                     _rdpAwaitingImage = true;
                     _rdpFirstImageReady = false;
+                    _rdpFirstImageFailed = false;
                     _rdpFirstImageRefreshes = 0;
                     _firstFrameSince = DateTime.UtcNow;
                     Dispatcher.UIThread.Post(StartFirstScreenWatch, DispatcherPriority.Render);
                 }
                 // 完整 Source 数组可以包含尚未解码的黑洞，必须使用协议层的初始化确认。
                 _rdpFirstImageReady = frame.CompleteImage
-                    && (copiedWhole || copiedBytes == (long)frame.Width * frame.Height * 4)
-                    && !PlaceholderDetector.IsUniformPlaceholder(_back!, _backW, _backH);
+                    && (copiedWhole || copiedBytes == (long)frame.Width * frame.Height * 4);
                 if (!_rdpFirstImageReady)
                 {
                     _framesBlocked++;
@@ -1074,6 +1077,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private void StartFirstScreenWatch()
     {
         _firstScreenTimer.Stop();
+        if (IsRdp && (!_rdpAwaitingImage || _rdpFirstImageFailed)) return;
         _firstScreenTimer.Start();
     }
 
@@ -1130,6 +1134,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private void TickRdpFirstScreen()
     {
         IRemoteSession? refresh = null;
+        var failed = false;
         lock (_gate)
         {
             if (_disposed || _closed || !_rdpAwaitingImage)
@@ -1145,13 +1150,21 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             {
                 // 超时只请求修复，不能把缺像素或占位屏强行上屏。最多两次，不形成刷新风暴。
                 var age = (DateTime.UtcNow - _firstFrameSince).TotalMilliseconds;
-                if (_rdpFirstImageRefreshes < 2 && age >= 500 + _rdpFirstImageRefreshes * 1000)
+                if (age >= RdpFirstImageTimeout.TotalMilliseconds)
+                {
+                    failed = !_rdpFirstImageFailed;
+                    _rdpFirstImageFailed = true;
+                    _firstScreenTimer.Stop();
+                }
+                else if (_rdpFirstImageRefreshes < 2 && age >= 500 + _rdpFirstImageRefreshes * 1000)
                 {
                     _rdpFirstImageRefreshes++;
                     refresh = _session;
                 }
             }
         }
+        if (failed)
+            ShowDisconnectOverlay(-1, reason: "尚未收到完整桌面画面，请重新连接；有效画面到达后将自动恢复。");
         if (refresh is not null)
         {
             var source = refresh;
@@ -1345,6 +1358,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         var rebuilt = false;
         var presented = false;
+        var firstImagePresented = false;
         var waitStarted = performance?.Start() ?? 0;
         lock (_gate)
         {
@@ -1414,7 +1428,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 _batchOldestTicks = _batchLatestTicks = 0;
                 Presents++;
                 presented = true;
+                firstImagePresented = IsRdp && _rdpAwaitingImage;
                 _rdpAwaitingImage = false;
+                _rdpFirstImageFailed = false;
             }
             finally
             {
@@ -1427,6 +1443,11 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         if (presented)
         {
             _view.InvalidateVisual();
+        }
+        if (firstImagePresented)
+        {
+            _firstScreenTimer.Stop();
+            if (_sawFrame) HideOverlay();
         }
 
         if (rebuilt)

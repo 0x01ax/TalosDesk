@@ -179,6 +179,7 @@ public sealed partial class RdpClient : IRemoteSession
     /// </summary>
     private void ApplyBitmap(byte[] data)
     {
+        BeginRequestedFirstImageRefresh();
         var startedAt = Stopwatch.GetTimestamp();
 
         List<RdpBitmapRect> rects;
@@ -383,6 +384,17 @@ public sealed partial class RdpClient : IRemoteSession
 
     private RdpFramebuffer? _publishedFramebuffer;
     private bool _publishedCompleteImage;
+    private void BeginRequestedFirstImageRefresh()
+    {
+        // UI 线程只投递标记；覆盖图和 GFX surface 始终由接收线程修改。
+        // 旧分辨率的请求不能解锁新画布，发送失败也不会产生标记。
+        RdpFramebuffer? target;
+        // 与发送共用锁，防止重绘响应快于 UI 线程投递标记而丢失这一轮确认。
+        lock (_sendLock) target = Interlocked.Exchange(ref _firstImageRefreshTarget, null);
+        if (target is null || !ReferenceEquals(target, _frame)) return;
+        target.BeginFirstImageRefresh();
+        _gfx?.BeginFirstImageRefresh();
+    }
     private void Emit(int x, int y, int width, int height, bool resized = false, bool changed = true, bool? completeImage = null)
     {
         var frame = _frame;

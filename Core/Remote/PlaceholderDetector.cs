@@ -1,39 +1,20 @@
 namespace TalosDesk.Remote;
 
 /// <summary>
-/// 判断一块画面是不是「服务端还没画完的占位屏」。
-///
-/// 【为什么需要它】
-///
-/// 实测 198.51.100.59:服务端连上之后会先把整屏铺成**纯色块**(纯黑、Windows accent 蓝),
-/// 然后才把真实内容一块块盖回来。
-///
-/// 光靠「画面静止了多久」来判首屏完成,是**赌**:
-///   · 纯色块铺完到真实内容开始盖,中间的空档实测有 170ms、280ms、476ms、568ms 各种长度,
-///     还随服务端当时的调度变;
-///   · 固定一个静默期,赌输了就会在空档刚过时误判成「画完了」,
-///     把一整片纯色底放给用户 —— 也就是「画面一块一块往上爬」的那个观感。
-///
-/// 而「画面是不是一整片纯色」跟时间无关:
-///   · 占位屏永远是纯色(100% 同一个颜色);
-///   · 真实画面永远不是(有壁纸渐变、窗口、图标、文字)。
-///
-/// 所以这条判据不赌,是结构性的。
+/// 画面的颜色统计。纯色也可能是真实桌面，不能单凭颜色证明是占位屏。
+/// RDP 使用精确覆盖和主动重绘复核；旧协议的占比启发式单独保留。
 /// </summary>
 internal static class PlaceholderDetector
 {
     /// <summary>
     /// 占位屏的判定阈值:画面里最多的那个颜色占比达到这个比例,就算占位屏。
     ///
-    /// 阈值定 98% 是实测出来的:
-    ///   · 占位屏是 100%;
-    ///   · 真实桌面最大的同色块只有 1~2%(大面积纯白窗口也才 40% 左右)。
-    /// 两者中间空得很远,阈值怎么取都对。
+    /// 这是旧协议路径的启发式阈值，不适用于确认真实纯色桌面。
     /// </summary>
     internal const double PlaceholderRatio = 0.98;
 
-    /// <summary>已确认完整的 RDP 画面只过滤近纯色占位；少量文字的白底窗口也应立即显示。</summary>
-    internal static bool IsUniformPlaceholder(byte[] pixels, int width, int height)
+    /// <summary>检查是否近纯色；结果不代表画面无效。忽略 alpha，容忍两级量化误差。</summary>
+    internal static bool IsUniformColor(byte[] pixels, int width, int height)
     {
         var length = (long)width * height * 4;
         if (width <= 0 || height <= 0 || length > pixels.Length) return true;

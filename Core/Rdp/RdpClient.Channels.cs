@@ -229,6 +229,8 @@ public sealed partial class RdpClient : IRemoteSession
     /// </summary>
     private void ProcessGfx(byte[] message)
     {
+        // TCP 与 UDP 隧道的图形报文都从这里进入，统一在解码前开始新覆盖轮次。
+        BeginRequestedFirstImageRefresh();
         if (_gfx is null)
         {
             _gfx = new RdpGfxRenderer(_frame.Pixels, _frame.Width, _frame.Height) { Performance = Performance };
