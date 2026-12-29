@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.ExceptionServices;
 using System.Security.Authentication;
+using TalosDesk.Net;
 
 namespace TalosDesk.TalosLink;
 
@@ -74,21 +75,8 @@ internal static class TalosConnector
         {
             await Task.Delay(TimeSpan.FromMilliseconds(300), raceToken).ConfigureAwait(false);
             if (!TalosAddress.TryParse(address, out var host, out var port)) throw new ArgumentException("请输入有效的地址");
-            using var dns = CancellationTokenSource.CreateLinkedTokenSource(raceToken);
-            dns.CancelAfter(TimeSpan.FromSeconds(4));
-            IPAddress[] addresses = IPAddress.TryParse(host, out var literal)
-                ? [literal] : await Dns.GetHostAddressesAsync(host, dns.Token).ConfigureAwait(false);
-            Exception? lastDial = null;
-            foreach (var ip in addresses.Distinct().Take(4))
-            {
-                TcpClient? tcp;
-                try { tcp = await DialOnce(new(ip, port), 3).ConfigureAwait(false); }
-                catch (Exception ex) when (ex is SocketException or OperationCanceledException)
-                { lastDial = ex; continue; }
-                if (tcp is not null) return await ConnectTcp(tcp).ConfigureAwait(false);
-            }
-            if (lastDial is not null) ExceptionDispatchInfo.Capture(lastDial).Throw();
-            return null;
+            var tcp = await TcpConnector.ConnectAsync(host, port, TimeSpan.FromSeconds(8), raceToken, AppLog.Write).ConfigureAwait(false);
+            return await ConnectTcp(tcp).ConfigureAwait(false);
         }
         async Task<TalosClient?> RelayCandidate()
         {
@@ -152,22 +140,7 @@ internal static class TalosConnector
         TalosIdentity identity, Func<string, CancellationToken, Task<bool>> check, CancellationToken token, string? resumeKey)
     {
         if (!TalosAddress.TryParse(address, out var host, out var port)) throw new ArgumentException("请输入有效的地址");
-        using var dns = CancellationTokenSource.CreateLinkedTokenSource(token);
-        dns.CancelAfter(TimeSpan.FromSeconds(4));
-        var addresses = IPAddress.TryParse(host, out var literal)
-            ? [literal] : await Dns.GetHostAddressesAsync(host, dns.Token).ConfigureAwait(false);
-        Exception? failure = null;
-        foreach (var ip in addresses.Distinct().Take(4))
-        {
-            TcpClient? tcp;
-            try { tcp = await Dial(ip, port, TimeSpan.FromSeconds(addresses.Length > 1 ? 3 : 8), token).ConfigureAwait(false); }
-            catch (Exception ex) when (!token.IsCancellationRequested && ex is SocketException or OperationCanceledException)
-            { failure = ex; continue; }
-            // 纯地址直连一旦拨通即只做这一次认证，不拿同一连接向其他候选重放凭据。
-            return await TalosClient.Authenticate(tcp, null, verify, mode, identity, check, token, resumeKey).ConfigureAwait(false);
-        }
-        token.ThrowIfCancellationRequested();
-        if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
-        throw new InvalidOperationException("未找到该协助码对应的设备");
+        var tcp = await TcpConnector.ConnectAsync(host, port, TimeSpan.FromSeconds(8), token, AppLog.Write).ConfigureAwait(false);
+        return await TalosClient.Authenticate(tcp, null, verify, mode, identity, check, token, resumeKey).ConfigureAwait(false);
     }
 }

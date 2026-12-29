@@ -463,6 +463,7 @@ public sealed partial class RdpClient : IRemoteSession
         string? serialPort = null, bool multiMonitor = false, uint performanceFlags = 0)
     {
         RdpConnection? conn = null;
+        var timing = Stopwatch.StartNew();
         CancellationTokenRegistration interrupt = default;
         try
         {
@@ -509,8 +510,10 @@ public sealed partial class RdpClient : IRemoteSession
             // 否则第一个 MCS 报文就会被服务端直接断掉。
             if (nla)
             {
+                timing.Restart();
                 log($"RDP 服务端要求 NLA,开始 CredSSP 身份验证(账户 {credentials.Display})");
                 RdpCredSsp.Authenticate(conn, credentials.User, credentials.Domain, password, log);
+                log($"[rdp-timing] nla={timing.ElapsedMilliseconds}ms");
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
@@ -523,7 +526,9 @@ public sealed partial class RdpClient : IRemoteSession
             client._rdpdrSerialPort = string.IsNullOrWhiteSpace(serialPort) ? null : serialPort.Trim();
             client._multiMonitorEnabled = multiMonitor;
             client._performanceFlags = performanceFlags;
+            timing.Restart();
             client.Handshake(credentials, password, nla);
+            log($"[rdp-timing] mcs+activation={timing.ElapsedMilliseconds}ms");
             cancellationToken.ThrowIfCancellationRequested();
 
             // 握手完成:取消注册到此为止,之后关闭会话不再受建连令牌影响。
@@ -633,20 +638,7 @@ public sealed partial class RdpClient : IRemoteSession
         targets.AddRange(info.VirtualChannels);
         if (info.MessageChannelId != 0)
             targets.Add(info.MessageChannelId);
-        foreach (var channel in targets)
-        {
-            _conn.WriteTpkt(RdpMcs.BuildChannelJoinRequest(_userId, channel));
-            var confirm = RdpConnection.ReadTpkt(_conn.Stream, _log);
-
-            // T.125 ChannelJoinConfirm:首字节 0x3E(APPLICATION 15)、紧跟 result(0=成功),
-            // 失败时末尾没有 channelId 字段、只剩 requested,所以只比末尾通道号会把失败当成功。
-            var isConfirm = confirm.Length >= 9 && (confirm[7] & 0xFC) == 0x3C;
-            var result = isConfirm ? confirm[8] : 0xFF;
-            if (!isConfirm || result != 0)
-                _log($"RDP 通道 {channel} 加入失败(result={result}, 原文 {Convert.ToHexString(confirm)})");
-            else if (((confirm[^2] << 8) | confirm[^1]) != channel)
-                _log($"RDP 通道 {channel} 的加入回执通道号对不上({Convert.ToHexString(confirm)}),先继续");
-        }
+        JoinChannels(_userId, targets, packet => _conn.WriteTpkt(packet), () => RdpConnection.ReadTpkt(_conn.Stream, _log), _log);
         _log($"RDP 通道已加入 {targets.Count} 个(含虚拟通道 {string.Join(",", info.VirtualChannels)})");
 
         var clientInfo = RdpClientInfo.Build(credentials.Domain, credentials.User, password,
@@ -661,20 +653,30 @@ public sealed partial class RdpClient : IRemoteSession
         _alive = true;
         _log($"RDP 会话就绪 shareId=0x{_shareId:X8} 桌面 {_frame.Width}x{_frame.Height}");
 
-        // 把本机锁键状态作为第一条输入同步给服务端,免得远端 CapsLock/NumLock 指示灯
-        // 和本地状态错位(首键被误判大小写/小键盘失效)。
         var lockState = RdpKeyboardState.Read();
         SendRaw(RdpInput.BuildFastPathSync(lockState.NumLock, lockState.CapsLock, lockState.ScrollLock));
         _log($"RDP 初始键盘同步事件已发(NumLock={lockState.NumLock} CapsLock={lockState.CapsLock} ScrollLock={lockState.ScrollLock})");
+        if (!RdpDiagnostics.CliprdrLateCaps) SendClipCapabilities(ownIntent: true);
+    }
 
-        // 能力交换的第一步由客户端开头:通道一开就主动报本端能力集,而不是等服务端那句
-        // Monitor Ready(3 ms 前它的能力集刚到,回得再快也已经在人家后面了)。
-        // 系统自带远程桌面和 FreeRDP 都是这个摆法:客户端 CAPS → 服务端 CAPS → 客户端 CAPS_RESPONSE →
-        // 服务端 Monitor Ready。服务端那两句几乎同时发出,说明它根本没等我们,
-        // 那么它的收包状态机多半是在「客户端 CAPS 应当已经在库里」的前提下跑的 ——
-        // 我们直到 Monitor Ready 才补第一句,前面那轮就没人认领。
-        if (!RdpDiagnostics.CliprdrLateCaps)
-            SendClipCapabilities(ownIntent: true);
+    // MS-RDPBCGR 1.3.1.1 允许批量发送 Join 请求，全部确认后才发 Client Info。
+    internal static void JoinChannels(ushort user, IReadOnlyList<ushort> channels, Action<byte[]> send,
+        Func<byte[]> receive, Action<string> log)
+    {
+        foreach (var channel in channels) send(RdpMcs.BuildChannelJoinRequest(user, channel));
+        foreach (var channel in channels)
+        {
+            var confirm = receive();
+
+            // T.125 ChannelJoinConfirm:首字节 0x3E(APPLICATION 15)、紧跟 result(0=成功),
+            // 失败时末尾没有 channelId 字段、只剩 requested,所以只比末尾通道号会把失败当成功。
+            var isConfirm = confirm.Length >= 9 && (confirm[7] & 0xFC) == 0x3C;
+            var result = isConfirm ? confirm[8] : 0xFF;
+            if (!isConfirm || result != 0)
+                log($"RDP 通道 {channel} 加入失败(result={result}, 原文 {Convert.ToHexString(confirm)})");
+            else if (((confirm[^2] << 8) | confirm[^1]) != channel)
+                log($"RDP 通道 {channel} 的加入回执通道号对不上({Convert.ToHexString(confirm)}),先继续");
+        }
     }
 
     /// <summary>

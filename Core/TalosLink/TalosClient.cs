@@ -84,6 +84,8 @@ public sealed class TalosClient : IRemoteSession
         TalosIdentity identity, Func<string, CancellationToken, Task<bool>> verifyFingerprint, CancellationToken token, string? resumeKey)
     {
         TalosWire? wire = null;
+        ITalosVideoDecoder? preparedDecoder = null;
+        var timing = Stopwatch.StartNew();
         try
         {
             if (mode is not (TalosMode.View or TalosMode.Control)) throw new ArgumentException("连接模式非法");
@@ -101,6 +103,8 @@ public sealed class TalosClient : IRemoteSession
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck
             }, connectTimeout.Token).ConfigureAwait(false);
             wire.Version = TalosWire.NegotiatedVersion(tls.NegotiatedApplicationProtocol);
+            AppLog.Write($"[talos-timing] tls={timing.ElapsedMilliseconds}ms");
+            timing.Restart();
             if (tls.RemoteCertificate is null) throw new AuthenticationException("协助方没有设备身份");
             var fingerprint = TalosIdentity.FingerprintOf(tls.RemoteCertificate);
             using var approvalTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -118,6 +122,8 @@ public sealed class TalosClient : IRemoteSession
                 throw new AuthenticationException(reason == "验证码错误" ? "验证码错误" : "协助方未授权");
             }
             if (permission.Type != TalosPacket.Permission) throw new AuthenticationException("协助方未授权");
+            AppLog.Write($"[talos-timing] identity+auth={timing.ElapsedMilliseconds}ms");
+            timing.Restart();
             TalosCapabilities? capabilities = null;
             var fallback = "";
             if (wire.Version >= 2)
@@ -132,7 +138,8 @@ public sealed class TalosClient : IRemoteSession
                 var probeHeight = wire.Version >= 3 ? capabilities.Height : 1080;
                 try { candidate = PlatformServices.TalosVideo?.TryCreateDecoder(probeWidth, probeHeight, out note); }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Runtime.InteropServices.COMException) { note = ex.Message; }
-                using var decoder = candidate;
+                preparedDecoder = candidate;
+                var decoder = candidate;
                 if (decoder is null) fallback = note;
                 var decodeCodecs = decoder is null ? (byte)1 : (byte)3;
                 // 声明本端最大可解码画幅（7680×4320 在 MaxPixels 内），不能回抄当前显示器尺寸：
@@ -143,10 +150,15 @@ public sealed class TalosClient : IRemoteSession
                 await wire.Send(TalosPacket.Capabilities, reply.Pack(), capabilityTimeout.Token).ConfigureAwait(false);
                 if (decoder is null) capabilities = capabilities with { EncodeCodecs = 1 };
             }
+            if (wire.Version < 3) { preparedDecoder?.Dispose(); preparedDecoder = null; }
+            AppLog.Write($"[talos-timing] capabilities+decoder={timing.ElapsedMilliseconds}ms");
             return new(tcp, wire, fingerprint, mode, permission.Data)
-            { Route = route, _peerCapabilities = capabilities, CodecFallbackReason = fallback, ResumeKey = TalosWire.ResumeKey(challenge.Data) };
+            {
+                Route = route, _peerCapabilities = capabilities, CodecFallbackReason = fallback, ResumeKey = TalosWire.ResumeKey(challenge.Data),
+                _decoder = preparedDecoder, _decoderWidth = capabilities?.Width ?? 0, _decoderHeight = capabilities?.Height ?? 0
+            };
         }
-        catch { wire?.Dispose(); tcp.Dispose(); throw; }
+        catch { preparedDecoder?.Dispose(); wire?.Dispose(); tcp.Dispose(); throw; }
     }
     internal void ApplyPermission(byte[] data)
     {
@@ -368,7 +380,9 @@ public sealed class TalosClient : IRemoteSession
             if (!video.KeyFrame) { RequestKeyFrameThrottled(80); return; }
             fresh = true;
             _v3Generation = video.Generation; _v3Sequence = 0; _waitingKeyFrame = 0; _failedGeneration = 0;
-            _decoderGeneration = -1; _decoderWidth = 0; _decoderHeight = 0;
+            var prepared = _decoderGeneration == 0 && _decoder is not null
+                && _decoderWidth == video.Width && _decoderHeight == video.Height;
+            _decoderGeneration = prepared ? video.Generation : -1;
             _frames = new();
         }
         if (video.Sequence <= _v3Sequence) return; // UDP 重传或 TCP/UDP 切换产生的重复帧
@@ -390,7 +404,7 @@ public sealed class TalosClient : IRemoteSession
         else
         {
             if (_failedGeneration == video.Generation) return;
-            var needDecoder = fresh || _decoder is null || _decoderGeneration != video.Generation
+            var needDecoder = _decoder is null || _decoderGeneration != video.Generation
                 || _decoderWidth != video.Width || _decoderHeight != video.Height;
             byte[]? pixels;
             try
@@ -540,6 +554,7 @@ public sealed class TalosClient : IRemoteSession
         Interlocked.Exchange(ref _localDispose, 1);
         if (Interlocked.Exchange(ref _closed, 1) != 0) return;
         _stop.Cancel(); _output.Writer.TryComplete(); Interlocked.Exchange(ref _udp, null)?.Dispose(); _tcp.Dispose(); _wire.Dispose();
+        if (Volatile.Read(ref _started) == 0) Interlocked.Exchange(ref _decoder, null)?.Dispose();
         // 接收循环负责完成清理；不在 UI 线程同步等待网络。
         _ = _run;
     }

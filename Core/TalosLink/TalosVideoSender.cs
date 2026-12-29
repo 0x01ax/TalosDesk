@@ -3,6 +3,15 @@ using TalosDesk.Platform;
 
 namespace TalosDesk.TalosLink;
 
+internal sealed class TalosEncoderLease : IDisposable
+{
+    internal ITalosVideoEncoder? Encoder;
+    internal int Width, Height;
+    internal string Note = "";
+    internal ITalosVideoEncoder? Take() => Interlocked.Exchange(ref Encoder, null);
+    public void Dispose() => Take()?.Dispose();
+}
+
 /// <summary>对标低延迟串流：H.264 常驻（无小面积 Brotli 往返与 300ms 切回延迟）；每次新流从 IDR/SPS/PPS 开始。</summary>
 internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled, int fps,
     TalosQuality quality = TalosQuality.Auto, TalosRoute route = TalosRoute.Lan) : IDisposable
@@ -37,6 +46,14 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
     public string BitrateAdjustmentDetail => _bitrateDetail;
     public TalosCodec Codec => _codec;
     public string EncoderBackend { get; private set; } = "无损";
+    internal void Adopt(TalosEncoderLease lease)
+    {
+        _encoder = lease.Take();
+        if (_encoder is null) return;
+        _width = lease.Width; _height = lease.Height; EncoderBackend = lease.Note;
+        _dynamic = _encoder as ITalosDynamicBitrate;
+        _bitrateStatus = _dynamic is null ? TalosBitrateAdjustmentStatus.Unsupported : TalosBitrateAdjustmentStatus.NotRequested;
+    }
     // 编码压力先降帧率，已确认的网络压力独立调节码率。只原地调参，不重建编码器或递增代次。
     // 无样本窗口（sampleCount=0）只清连续预算，不把缺失样本当成 0ms 健康窗口或拥塞样本。
     public void ObserveWindow(double milliseconds, bool congested, int rate, int sampleCount = 1, bool networkPressure = false)

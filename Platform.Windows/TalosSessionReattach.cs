@@ -9,13 +9,13 @@ namespace TalosDesk.PlatformSupport;
 /// <summary>
 /// RDP 正常关窗后会话进入「已断开」(WTSDisconnected=4)，输入桌面切到 Winlogon，非提权的 TalosDesk 捕不到画面。
 /// 系统自带的 tscon 可把断开会话切回物理控制台，但非提权调用必报错误 5，而捕获过程中绝不能弹 UAC（安全桌面远端点不到）。
-/// 这里把 tscon 固化进「预授权 S4U 计划任务 + 自身 exe 固定参数（--talos-reattach）」：
+/// 恢复逻辑保存在 S4U 任务定义中，由系统目录的 PowerShell 执行，不加载便携版程序或其依赖。
 /// 授权一次（本地用户主动开启协助时一次 UAC，或进程本就提权时静默注册）后，非提权进程只需 schtasks /Run 即可恢复桌面。
-/// 任务动作不落地任何脚本文件、不接受外部命令行参数，只由提权助手枚举当前用户自己的断开会话执行 tscon，杜绝参数注入与脚本篡改提权。
+/// 任务按用户 SID 命名并验证完整定义，只恢复所属 SID 的已断开会话。
 /// </summary>
 internal static class TalosSessionReattach
 {
-    internal const string TaskName = "TalosDeskReattach";
+    internal static string TaskName => "TalosDeskReattach-" + WindowsIdentity.GetCurrent().User!.Value;
     internal const string Switch = "--talos-reattach";
     internal const string RegisterSwitch = "--talos-register-reattach";
     private const int WTSDisconnected = 4; // 与 WindowsTalosDesktop 一致，实测 WTSConnectState infoClass=8
@@ -49,7 +49,9 @@ internal static class TalosSessionReattach
     {
         if (string.IsNullOrWhiteSpace(exePath)) throw new ArgumentException("exePath 不能为空", nameof(exePath));
         if (!IsValidSid(userSid)) throw new ArgumentException("用户 SID 格式不合法", nameof(userSid));
-        var cmd = System.Security.SecurityElement.Escape(exePath) ?? "";
+        var cmd = System.Security.SecurityElement.Escape(TalosRecoveryTask.Command) ?? "";
+        var arguments = System.Security.SecurityElement.Escape(TalosRecoveryTask.Arguments(userSid)) ?? "";
+        var workingDirectory = System.Security.SecurityElement.Escape(Environment.GetFolderPath(Environment.SpecialFolder.System)) ?? "";
         var sid = System.Security.SecurityElement.Escape(userSid) ?? "";
         return $"""
             <?xml version="1.0" encoding="UTF-16"?>
@@ -80,7 +82,7 @@ internal static class TalosSessionReattach
                 </IdleSettings>
                 <AllowStartOnDemand>true</AllowStartOnDemand>
                 <Enabled>true</Enabled>
-                <Hidden>true</Hidden>
+                <Hidden>false</Hidden>
                 <RunOnlyIfIdle>false</RunOnlyIfIdle>
                 <WakeToRun>false</WakeToRun>
                 <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>
@@ -89,7 +91,8 @@ internal static class TalosSessionReattach
               <Actions Context="Author">
                 <Exec>
                   <Command>{cmd}</Command>
-                  <Arguments>{Switch}</Arguments>
+                  <Arguments>{arguments}</Arguments>
+                  <WorkingDirectory>{workingDirectory}</WorkingDirectory>
                 </Exec>
               </Actions>
             </Task>
@@ -133,7 +136,7 @@ internal static class TalosSessionReattach
                 return;
             }
 
-            if (!allowPrompt || TaskExists()) return;
+            if (!allowPrompt || TaskMatchesExe(exe)) return;
             var psi = new ProcessStartInfo
             {
                 FileName = exe,
@@ -246,7 +249,21 @@ internal static class TalosSessionReattach
         try
         {
             File.WriteAllText(xmlPath, xml, new UnicodeEncoding(false, true));
-            return RunProcess(QuietStartInfo(SchtasksPath(), $"/Create /TN \"{TaskName}\" /XML \"{xmlPath}\" /F"), 15000) == 0;
+            var registered = RunProcess(QuietStartInfo(SchtasksPath(), $"/Create /TN \"{TaskName}\" /XML \"{xmlPath}\" /F"), 15000) == 0;
+            // 迁移旧任务时只删除当前账号、旧助手参数完全匹配的遗留定义。
+            if (registered && ReadTaskXml("TalosDeskReattach") is { } legacy)
+            {
+                try
+                {
+                    var doc = System.Xml.Linq.XDocument.Parse(legacy);
+                    System.Xml.Linq.XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+                    if (doc.Descendants(ns + "UserId").Any(x => x.Value == sid)
+                        && doc.Descendants(ns + "Arguments").Any(x => x.Value == Switch))
+                        RunProcess(QuietStartInfo(SchtasksPath(), "/Delete /TN TalosDeskReattach /F"), 8000);
+                }
+                catch (System.Xml.XmlException) { }
+            }
+            return registered;
         }
         finally
         {
@@ -258,21 +275,26 @@ internal static class TalosSessionReattach
 
     private static bool TaskMatchesExe(string exe)
     {
-        if (!TaskExists()) return false;
-        var psi = QuietStartInfo(SchtasksPath(), $"/Query /TN \"{TaskName}\" /XML");
+        var sid = WindowsIdentity.GetCurrent().User?.Value;
+        return sid is not null && ReadTaskXml(TaskName) is { } xml && TalosRecoveryTask.Matches(xml, sid);
+    }
+
+    private static string? ReadTaskXml(string name)
+    {
+        var psi = QuietStartInfo(SchtasksPath(), $"/Query /TN \"{name}\" /XML");
         psi.RedirectStandardOutput = true;
         psi.StandardOutputEncoding = Encoding.Unicode;
         try
         {
             using var proc = Process.Start(psi);
-            if (proc is null) return false;
+            if (proc is null) return null;
             var textTask = proc.StandardOutput.ReadToEndAsync();
-            if (!proc.WaitForExit(8000)) { try { proc.Kill(); } catch (InvalidOperationException) { } return false; }
+            if (!proc.WaitForExit(8000)) { try { proc.Kill(); } catch (InvalidOperationException) { } return null; }
             textTask.Wait(TimeSpan.FromSeconds(5));
             var output = textTask.IsCompletedSuccessfully ? textTask.Result : "";
-            return output.IndexOf(exe, StringComparison.OrdinalIgnoreCase) >= 0 && output.IndexOf(Switch, StringComparison.Ordinal) >= 0;
+            return proc.ExitCode == 0 ? output : null;
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or Win32Exception) { return false; }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or Win32Exception) { return null; }
     }
 
     private static ProcessStartInfo QuietStartInfo(string file, string args) => new()

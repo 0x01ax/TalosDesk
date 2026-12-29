@@ -17,6 +17,39 @@ public class TalosSessionReattachTests
 {
 #if TALOS_WINDOWS
     [Fact]
+    public async Task RecoveryScriptParsesAndItsNativeApiDeclarationsCompileWithoutRunningRecovery()
+    {
+        var args = TalosRecoveryTask.Arguments("S-1-5-21-100-200-300-500");
+        var script = System.Text.Encoding.Unicode.GetString(Convert.FromBase64String(args.Split(' ')[^1]));
+        // 仅解析脚本并编译 Add-Type 声明，绝不调用 Targets、tscon 或注册任务。
+        var validation = """
+            $source = [Console]::In.ReadToEnd()
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) { $errors | Out-String | Write-Output; exit 2 }
+            $match = [regex]::Match($source, "(?s)@'\r?\n(.*?)\r?\n'@")
+            if (-not $match.Success) { exit 3 }
+            Add-Type -TypeDefinition $match.Groups[1].Value -ErrorAction Stop
+            """;
+        var psi = new System.Diagnostics.ProcessStartInfo(TalosRecoveryTask.Command)
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        psi.ArgumentList.Add("-NoProfile"); psi.ArgumentList.Add("-NonInteractive"); psi.ArgumentList.Add("-EncodedCommand");
+        psi.ArgumentList.Add(Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(validation)));
+        using var process = System.Diagnostics.Process.Start(psi)!;
+        await process.StandardInput.WriteAsync(script);
+        process.StandardInput.Close();
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        catch (OperationCanceledException) { process.Kill(); throw; }
+        Assert.True(process.ExitCode == 0, (await output) + (await error));
+    }
+
+    [Fact]
     public void SelectDisconnectedSessions_OnlyMatchesOwnDisconnectedNonZeroSessions()
     {
         var sessions = new (int SessionId, int State, string? UserName)[]
@@ -60,7 +93,7 @@ public class TalosSessionReattachTests
     }
 
     [Fact]
-    public void BuildTaskXml_IsS4UHighestTaskRunningOwnExeWithoutTriggers()
+    public void BuildTaskXmlUsesSystemExecutableAndValidatesItsCompleteDefinition()
     {
         var xml = TalosSessionReattach.BuildTaskXml(@"C:\Apps\A&B\TalosDesk.Avalonia.exe", "S-1-5-21-100-200-300-500");
         var doc = System.Xml.Linq.XDocument.Parse(xml);
@@ -78,8 +111,16 @@ public class TalosSessionReattachTests
         Assert.Equal("false", settings.Element(ns + "StopIfGoingOnBatteries")!.Value);
 
         var exec = doc.Root.Element(ns + "Actions")!.Element(ns + "Exec")!;
-        Assert.Equal(@"C:\Apps\A&B\TalosDesk.Avalonia.exe", exec.Element(ns + "Command")!.Value);
-        Assert.Equal("--talos-reattach", exec.Element(ns + "Arguments")!.Value);
+        Assert.Equal(TalosRecoveryTask.Command, exec.Element(ns + "Command")!.Value);
+        Assert.Equal(TalosRecoveryTask.Arguments("S-1-5-21-100-200-300-500"), exec.Element(ns + "Arguments")!.Value);
+        Assert.True(TalosRecoveryTask.Matches(xml, "S-1-5-21-100-200-300-500"));
+        Assert.False(TalosRecoveryTask.Matches(xml, "S-1-5-21-100-200-300-501"));
+        settings.Element(ns + "Enabled")!.Value = "false";
+        Assert.False(TalosRecoveryTask.Matches(doc.ToString(), "S-1-5-21-100-200-300-500"));
+        settings.Element(ns + "Enabled")!.Value = "true";
+        exec.Element(ns + "Command")!.Value = @"C:\Apps\TalosDesk.Avalonia.exe";
+        Assert.False(TalosRecoveryTask.Matches(doc.ToString(), "S-1-5-21-100-200-300-500"));
+        Assert.Equal(xml, TalosSessionReattach.BuildTaskXml(@"D:\NewVersion\TalosDesk.exe", "S-1-5-21-100-200-300-500"));
     }
 #endif
 

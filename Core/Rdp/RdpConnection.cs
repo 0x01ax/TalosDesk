@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -96,6 +97,7 @@ public sealed class RdpConnection : IDisposable
     {
         var log = options.Log ?? (_ => { });
         var token = options.CancellationToken;
+        var timing = Stopwatch.StartNew();
         HostLink? link = null;
         CancellationTokenRegistration interrupt = default;
         try
@@ -105,6 +107,8 @@ public sealed class RdpConnection : IDisposable
                 TimeSpan.FromSeconds(options.TimeoutSeconds), options.Proxy, log, token);
             token.ThrowIfCancellationRequested();
             log($"连路 {link.Route} → {options.Host}:{options.Port}");
+            log($"[rdp-timing] transport={timing.ElapsedMilliseconds}ms");
+            timing.Restart();
 
             var stream = link.Stream;
 
@@ -148,6 +152,8 @@ public sealed class RdpConnection : IDisposable
             token.ThrowIfCancellationRequested();
 
             var result = RdpNegotiation.ParseConnectionConfirm(confirm);
+            log($"[rdp-timing] x224={timing.ElapsedMilliseconds}ms");
+            timing.Restart();
             if (result.Failure is { } failure)
                 throw new RdpException($"服务端拒绝了协商:{RdpNegotiation.Describe(failure)}(失败码 {(int)failure})");
 
@@ -159,6 +165,8 @@ public sealed class RdpConnection : IDisposable
                     "请在服务端开启「要求使用网络级别身份验证」或用 TLS/Hybrid 的策略。");
 
             var (tls, certificate, fingerprint) = StartTls(stream, options.Host, log);
+            log($"[rdp-timing] tls={timing.ElapsedMilliseconds}ms");
+            timing.Restart();
             token.ThrowIfCancellationRequested();
 
             // 和 SSH 的主机密钥一样做 TOFU:首次记录,之后一致放行,变化时人工确认。
@@ -166,6 +174,7 @@ public sealed class RdpConnection : IDisposable
             {
                 RdpCertificateVerifier.Verify(options.Host, options.Port, fingerprint, certificate.Subject,
                     options.ExpectedFingerprint, options.CertificateAcceptor, log);
+                log($"[rdp-timing] certificate={timing.ElapsedMilliseconds}ms");
             }
             catch
             {

@@ -56,6 +56,7 @@ public sealed class TalosServer : IAsyncDisposable
     private string? _resumeKey, _resumeFingerprint;
     private long _resumeUntil;
     private TalosMode _resumeMode;
+    private bool _controlRevoked;
     private bool _resumeClipboard;
     /// <summary>本机固定协助码,用于识别设备与发现查询;认证只认验证码。</summary>
     public string AssistCode { get; }
@@ -242,6 +243,7 @@ public sealed class TalosServer : IAsyncDisposable
             TalosUdpServerChannel? udpChannel = null;
             string? endStatus = null, sessionResumeKey = null;
             using var window = new TalosFrameWindow();
+            using var preparedEncoder = new TalosEncoderLease();
             try
             {
                 tcp.NoDelay = true;
@@ -319,6 +321,7 @@ public sealed class TalosServer : IAsyncDisposable
                     if (isResume ? candidateKey != _resumeKey : verify != VerifyCode)
                         throw new AuthenticationException("协助方未授权");
                     if (isResume && _resumeMode != TalosMode.Control) mode = TalosMode.View;
+                    if (!isResume) _controlRevoked = false;
                     _resumeClipboard = mode == TalosMode.Control && (!isResume || _resumeClipboard);
                     _permission.Set(mode, clipboard: _resumeClipboard);
                     _lastRemoteClipboard = null;
@@ -349,7 +352,8 @@ public sealed class TalosServer : IAsyncDisposable
                     ITalosVideoEncoder? candidate = null; var note = "编码器不可用";
                     try { if (((w | h) & 1) == 0) candidate = PlatformServices.TalosVideo?.TryCreateEncoder(w, h, limits.FramesPerSecond, limits.InitialBitrate, out note); }
                     catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Runtime.InteropServices.COMException) { note = ex.Message; }
-                    using var encoder = candidate;
+                    var encoder = candidate;
+                    preparedEncoder.Encoder = candidate; preparedEncoder.Width = w; preparedEncoder.Height = h; preparedEncoder.Note = note;
                     CodecFallbackReason = encoder is null ? note : "";
                     var fpsCap = Math.Clamp(limits.FramesPerSecond, 1, 240);
                     await wire.Send(TalosPacket.Capabilities, new TalosCapabilities((byte)(encoder is null ? 1 : 3), 1, w, h, fpsCap).Pack(), token).ConfigureAwait(false);
@@ -387,7 +391,7 @@ public sealed class TalosServer : IAsyncDisposable
                 Interlocked.Exchange(ref _videoFallback, 0);
                 Status?.Invoke(mode == TalosMode.View ? "已连接：仅观看" : "已连接：远程操作");
                 ModeChanged?.Invoke(mode);
-                frames = CaptureLoop(wire, sessionStop, peerCapabilities, window, udpChannel, _activeMonitor ?? _monitor, route);
+                frames = CaptureLoop(wire, sessionStop, peerCapabilities, window, udpChannel, _activeMonitor ?? _monitor, route, preparedEncoder);
                 heartbeat = Heartbeat(wire, sessionStop);
                 clipboardLoop = ClipboardLoop(wire, sessionStop);
                 var inputWindow = Environment.TickCount64;
@@ -440,7 +444,7 @@ public sealed class TalosServer : IAsyncDisposable
                         lock (_state) revision = _revision;
                         lock (_state)
                         {
-                            if (revision != _revision || token.IsCancellationRequested) requested = TalosMode.View;
+                            if (_controlRevoked || revision != _revision || token.IsCancellationRequested) requested = TalosMode.View;
                             ++_revision;
                             // 重复的控制请求不能重新开启共享方已关闭的剪贴板。
                             _resumeClipboard = requested == TalosMode.Control && (Mode != TalosMode.Control || IsClipboardEnabled);
@@ -586,7 +590,7 @@ public sealed class TalosServer : IAsyncDisposable
     }
     private sealed record Captured(TalosCapture Native, long Timestamp);
     private async Task CaptureLoop(TalosWire wire, CancellationTokenSource stop, TalosCapabilities? peer, TalosFrameWindow window,
-        TalosUdpServerChannel? udpChannel, string monitorId, TalosRoute route)
+        TalosUdpServerChannel? udpChannel, string monitorId, TalosRoute route, TalosEncoderLease preparedEncoder)
     {
         var isV3 = wire.Version >= 3;
         var frames = new TalosFrames();
@@ -600,6 +604,8 @@ public sealed class TalosServer : IAsyncDisposable
         var rate = new TalosRateController(maxRate);
         Volatile.Write(ref _targetRate, rate.Rate);
         using var video = new TalosVideoSender(PlatformServices.TalosVideo, peer?.CanDecode(TalosCodec.H264) == true, rate.Rate, Quality, route);
+        if (peer?.CanDecode(TalosCodec.H264) == true) video.Adopt(preparedEncoder);
+        else preparedEncoder.Dispose();
         var latest = Channel.CreateBounded<Captured>(new BoundedChannelOptions(1)
         { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.DropOldest }, item =>
         { item.Native.Dispose(); Interlocked.Increment(ref _diagnostics.ReplacedCaptures); });
@@ -774,7 +780,11 @@ public sealed class TalosServer : IAsyncDisposable
     }
     public void Downgrade()
     {
-        lock (_state) { ++_revision; _permission.Set(TalosMode.View); _resumeMode = TalosMode.View; }
+        lock (_state)
+        {
+            ++_revision; _controlRevoked = true;
+            _permission.Set(TalosMode.View); _resumeMode = TalosMode.View; _resumeClipboard = false;
+        }
         ModeChanged?.Invoke(TalosMode.View);
         NotifyCurrent();
     }

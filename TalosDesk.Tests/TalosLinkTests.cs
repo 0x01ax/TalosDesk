@@ -1133,7 +1133,12 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         server.Downgrade(); await peer.Permission();
         Assert.Equal(TalosMode.View, peer.Mode);
         await peer.Wire.Send(TalosPacket.Key, TalosWire.Pack(w => { w.Write(oldEpoch); w.Write(true); w.Write(65); }), peer.Token);
-        await peer.Wire.Send(TalosPacket.ModeRequest, [(byte)TalosMode.View], peer.Token);
+        await peer.Wire.Send(TalosPacket.ModeRequest, [(byte)TalosMode.Control], peer.Token);
+        await peer.Permission();
+        Assert.Equal(TalosMode.View, peer.Mode);
+        Assert.False(peer.ClipboardAllowed);
+        await peer.SendWrites(peer.Epoch);
+        await peer.Wire.Send(TalosPacket.ModeRequest, [(byte)TalosMode.Control], peer.Token);
         await peer.Permission();
         Assert.Empty(desktop.Writes); Assert.True(server.Connected);
     }

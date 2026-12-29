@@ -399,10 +399,13 @@ public sealed class SshConnection : IDisposable
             var handshakeMs = sw.ElapsedMilliseconds;
 
             var hostKey = transport.HostKey ?? throw new SshException("服务端没有提供主机密钥");
+            var verifyStarted = Stopwatch.GetTimestamp();
             transport.Endpoint = HostKeyVerifier.Verify(options, hostKey);
+            log?.Invoke($"[ssh-timing] hostkey={Stopwatch.GetElapsedTime(verifyStarted).TotalMilliseconds:F0}ms");
 
+            var authStarted = Stopwatch.GetTimestamp();
             Authenticate(transport, options, output, log, token);
-            log?.Invoke($"[ssh-timing] tcp={tcpMs}ms auth={sw.ElapsedMilliseconds - handshakeMs}ms");
+            log?.Invoke($"[ssh-timing] transport={tcpMs}ms handshake={handshakeMs - tcpMs}ms auth={Stopwatch.GetElapsedTime(authStarted).TotalMilliseconds:F0}ms");
             return (link, transport);
         }
         catch

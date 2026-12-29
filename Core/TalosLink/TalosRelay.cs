@@ -1,6 +1,7 @@
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using TalosDesk.Net;
 
 namespace TalosDesk.TalosLink;
 
@@ -14,9 +15,9 @@ public sealed record TalosRelaySettings(string Endpoint, string AccessToken)
 
 internal sealed class TalosRelay : IDisposable
 {
-    private readonly TcpClient _tcp = new() { NoDelay = true };
+    private TcpClient? _tcp;
     private SslStream? _outer;
-    internal TcpClient Socket => _tcp;
+    internal TcpClient Socket => _tcp ?? throw new InvalidOperationException();
     internal Stream Transport => _outer ?? throw new InvalidOperationException();
     internal static async Task<TalosRelay> Open(TalosRelaySettings settings, string code, bool register,
         CancellationToken token, Action? waiting = null)
@@ -29,7 +30,7 @@ internal sealed class TalosRelay : IDisposable
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
-            await connection._tcp.ConnectAsync(host, port, timeout.Token).ConfigureAwait(false);
+            connection._tcp = await TcpConnector.ConnectAsync(host, port, TimeSpan.FromSeconds(10), timeout.Token).ConfigureAwait(false);
             var tls = connection._outer = new SslStream(connection._tcp.GetStream(), false,
                 settings.TestCertificateFingerprint is { } pin
                     ? (_, cert, _, _) => cert is not null && TalosIdentity.FingerprintOf(cert) == pin
@@ -56,5 +57,5 @@ internal sealed class TalosRelay : IDisposable
     }
 
     internal sealed class RelayRenewException : IOException;
-    public void Dispose() { _outer?.Dispose(); _tcp.Dispose(); }
+    public void Dispose() { _outer?.Dispose(); _tcp?.Dispose(); }
 }

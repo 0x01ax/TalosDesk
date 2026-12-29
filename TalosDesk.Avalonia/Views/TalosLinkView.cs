@@ -813,6 +813,10 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         {
             // 含地址与协助码的共享信息:交给连接器在局域网/地址/中继间择优。
         }
+        else if (TalosAssistCode.IsValid(text))
+        {
+            address = ""; code = TalosAssistCode.Normalize(text); verifyCode = "";
+        }
         else if (TalosAddress.TryParse(text, out _, out _))
         {
             address = text; code = ""; verifyCode = "";

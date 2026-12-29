@@ -31,6 +31,8 @@ public sealed class SshSession : ITerminalSession
     private bool _firstOutputLogged;
     private int _connectionGeneration;
     private volatile bool _isAuthenticated;
+    private CancellationTokenSource? _connectStop = new();
+    private readonly CancellationToken _connectToken;
 
     /// <summary>
     /// 连接**认证通过**之后触发一次。
@@ -111,6 +113,7 @@ public sealed class SshSession : ITerminalSession
         _log = log;
         _cols = options.Cols;
         _rows = options.Rows;
+        _connectToken = _connectStop.Token;
 
         var thread = new Thread(Run) { IsBackground = true, Name = $"ssh-{options.Host}" };
         thread.Start();
@@ -122,7 +125,7 @@ public sealed class SshSession : ITerminalSession
         {
             _log($"连接 {_options.User}@{_options.Host}:{_options.Port}");
 
-            var connection = SshConnection.OpenDeferred(_options, Emit, _log);
+            var connection = SshConnection.OpenDeferred(_options, Emit, _log, _connectToken);
             _log($"已连接 {_options.Host}:{_options.Port} {connection.Negotiated} {connection.HostKey?.FingerprintSha256}");
 
             connection.Closed += code =>
@@ -180,12 +183,14 @@ public sealed class SshSession : ITerminalSession
         }
         catch (Exception ex)
         {
+            if (_connectToken.IsCancellationRequested) return;
             _log($"SSH 连接失败 {_options.Host}: {ex}");
             Emit(Encoding.UTF8.GetBytes($"连接失败: {ex.Message}\r\n"));
             if (MarkDisconnected())
                 Disconnected?.Invoke();
             Exited?.Invoke(1);
         }
+        finally { Interlocked.Exchange(ref _connectStop, null)?.Dispose(); }
     }
 
     private void Emit(byte[] data)
@@ -278,6 +283,12 @@ public sealed class SshSession : ITerminalSession
             _output = null;
         }
 
+        var connecting = Interlocked.Exchange(ref _connectStop, null);
+        if (connecting is not null)
+        {
+            try { connecting.Cancel(); }
+            finally { connecting.Dispose(); }
+        }
         if (MarkDisconnected())
             Disconnected?.Invoke();
         connection?.Dispose();

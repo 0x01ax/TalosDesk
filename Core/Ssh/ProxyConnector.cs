@@ -64,13 +64,13 @@ public static class ProxyConnector
         HashSet<string> chain, CancellationToken token, Func<HostKeyVerification, bool>? hostKeyAcceptor)
     {
         if (proxy is null)
-            return Direct(host, port, timeout, token);
+            return Direct(host, port, timeout, token, log);
 
         return proxy.Kind switch
         {
             ProxyKind.Jump => ViaJump(proxy, host, port, timeout, log, chain, token, hostKeyAcceptor),
-            ProxyKind.Socks5 => ViaSocks5(proxy, host, port, timeout, token),
-            ProxyKind.Http => ViaHttpProxy(proxy, host, port, timeout, token),
+            ProxyKind.Socks5 => ViaSocks5(proxy, host, port, timeout, token, log),
+            ProxyKind.Http => ViaHttpProxy(proxy, host, port, timeout, token, log),
             ProxyKind.Tunnel => ViaTunnel(proxy, host, port, timeout, token),
             _ => throw new SshException($"不认识的代理类型 {proxy.Kind}"),
         };
@@ -101,13 +101,12 @@ public static class ProxyConnector
 
     // ---- 直连 ----
 
-    private static HostLink Direct(string host, int port, TimeSpan timeout, CancellationToken token)
+    private static HostLink Direct(string host, int port, TimeSpan timeout, CancellationToken token, Action<string>? log)
     {
-        var client = new TcpClient { NoDelay = true };
+        var client = ConnectOrThrow(host, port, timeout, $"{host}:{port}", token, log);
         using var registration = token.Register(client.Dispose);
         try
         {
-            ConnectOrThrow(client, host, port, timeout, $"{host}:{port}", token);
             return new HostLink(client.GetStream(), "直连", client);
         }
         catch
@@ -119,14 +118,13 @@ public static class ProxyConnector
 
     // ---- SOCKS5 ----
 
-    private static HostLink ViaSocks5(ProxyRecord proxy, string host, int port, TimeSpan timeout, CancellationToken token)
+    private static HostLink ViaSocks5(ProxyRecord proxy, string host, int port, TimeSpan timeout, CancellationToken token, Action<string>? log)
     {
         var where = $"{proxy.Host}:{proxy.Port}";
-        var client = new TcpClient { NoDelay = true };
+        var client = ConnectOrThrow(proxy.Host, proxy.Port, timeout, $"SOCKS5 代理 {where}", token, log);
         using var registration = token.Register(client.Dispose);
         try
         {
-            ConnectOrThrow(client, proxy.Host, proxy.Port, timeout, $"SOCKS5 代理 {where}", token);
 
             var stream = client.GetStream();
             stream.ReadTimeout = TimeoutMs(timeout);
@@ -156,14 +154,13 @@ public static class ProxyConnector
 
     // ---- HTTP CONNECT ----
 
-    private static HostLink ViaHttpProxy(ProxyRecord proxy, string host, int port, TimeSpan timeout, CancellationToken token)
+    private static HostLink ViaHttpProxy(ProxyRecord proxy, string host, int port, TimeSpan timeout, CancellationToken token, Action<string>? log)
     {
         var where = $"{proxy.Host}:{proxy.Port}";
-        var client = new TcpClient { NoDelay = true };
+        var client = ConnectOrThrow(proxy.Host, proxy.Port, timeout, $"HTTP 代理 {where}", token, log);
         using var registration = token.Register(client.Dispose);
         try
         {
-            ConnectOrThrow(client, proxy.Host, proxy.Port, timeout, $"HTTP 代理 {where}", token);
 
             var stream = client.GetStream();
             stream.ReadTimeout = TimeoutMs(timeout);
@@ -286,8 +283,8 @@ public static class ProxyConnector
         ? Timeout.Infinite
         : (int)Math.Min(timeout.TotalMilliseconds, int.MaxValue);
 
-    private static void ConnectOrThrow(TcpClient client, string host, int port, TimeSpan timeout, string what,
-        CancellationToken token)
+    private static TcpClient ConnectOrThrow(string host, int port, TimeSpan timeout, string what,
+        CancellationToken token, Action<string>? log)
     {
         token.ThrowIfCancellationRequested();
         // 没设超时的调用方(TimeSpan.Zero)不能变成"立刻算超时",给一份够用的默认值。
@@ -298,21 +295,18 @@ public static class ProxyConnector
         budget.CancelAfter(timeout);
         try
         {
-            client.ConnectAsync(host, port, budget.Token).AsTask().GetAwaiter().GetResult();
+            return TcpConnector.ConnectAsync(host, port, timeout, budget.Token, log).GetAwaiter().GetResult();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            client.Dispose();
             throw;
         }
         catch (OperationCanceledException) when (budget.IsCancellationRequested)
         {
-            client.Dispose();
             throw new SshException($"连接 {what} 超时({timeout.TotalSeconds:0} 秒)");
         }
         catch (Exception) when (token.IsCancellationRequested)
         {
-            client.Dispose();
             throw new OperationCanceledException(token);
         }
         catch (Exception ex) when (ex is SocketException or AggregateException or OperationCanceledException)
