@@ -13,6 +13,10 @@ namespace TalosDesk.Tests;
 /// 覆盖「状态栏假报已断开」与「非提权 tscon 拒绝访问导致永远 0 帧」两个根因。
 /// 会话切回助手位于 Platform.Windows（Linux 不引用），相关用例仅在 TALOS_WINDOWS 下编译。
 /// </summary>
+[CollectionDefinition("Windows recovery", DisableParallelization = true)]
+public sealed class WindowsRecoveryCollection;
+
+[Collection("Windows recovery")]
 public class TalosSessionReattachTests
 {
 #if TALOS_WINDOWS
@@ -23,13 +27,17 @@ public class TalosSessionReattachTests
         var script = System.Text.Encoding.Unicode.GetString(Convert.FromBase64String(args.Split(' ')[^1]));
         // 仅解析脚本并编译 Add-Type 声明，绝不调用 Targets、tscon 或注册任务。
         var validation = """
+            Write-Output 'validation process started'
             $source = [Console]::In.ReadToEnd()
+            Write-Output 'script received'
             $tokens = $null; $errors = $null
             $null = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
             if ($errors.Count -gt 0) { $errors | Out-String | Write-Output; exit 2 }
             $match = [regex]::Match($source, "(?s)@'\r?\n(.*?)\r?\n'@")
             if (-not $match.Success) { exit 3 }
+            Write-Output 'compiling native declarations'
             Add-Type -TypeDefinition $match.Groups[1].Value -ErrorAction Stop
+            Write-Output 'validation complete'
             """;
         var psi = new System.Diagnostics.ProcessStartInfo(TalosRecoveryTask.Command)
         {
@@ -43,9 +51,15 @@ public class TalosSessionReattachTests
         process.StandardInput.Close();
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        // 外部 Windows PowerShell/编译器冷启动与本程序集其余测试隔离，保留有界超时和阶段输出。
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         try { await process.WaitForExitAsync(timeout.Token); }
-        catch (OperationCanceledException) { process.Kill(); throw; }
+        catch (OperationCanceledException)
+        {
+            process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+            throw new Xunit.Sdk.XunitException("Recovery validation timed out.\n" + (await output) + (await error));
+        }
         Assert.True(process.ExitCode == 0, (await output) + (await error));
     }
 
