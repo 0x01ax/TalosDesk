@@ -1,7 +1,8 @@
 using System.Reflection;
-using System.Xml.Linq;
 using Avalonia.Controls;
+#if TALOS_WINDOWS
 using TalosDesk.PlatformSupport;
+#endif
 using TalosDesk.Remote;
 using Xunit;
 
@@ -10,9 +11,11 @@ namespace TalosDesk.Tests;
 /// <summary>
 /// RDP 断开后 TalosLink 非提权恢复控制台会话、以及连接状态真实上报的回归测试。
 /// 覆盖「状态栏假报已断开」与「非提权 tscon 拒绝访问导致永远 0 帧」两个根因。
+/// 会话切回助手位于 Platform.Windows（Linux 不引用），相关用例仅在 TALOS_WINDOWS 下编译。
 /// </summary>
 public class TalosSessionReattachTests
 {
+#if TALOS_WINDOWS
     [Fact]
     public void SelectDisconnectedSessions_OnlyMatchesOwnDisconnectedNonZeroSessions()
     {
@@ -34,16 +37,15 @@ public class TalosSessionReattachTests
     [Fact]
     public void EnumerateSessions_DecodesUserNameWithCorrectCharSet()
     {
-        if (!OperatingSystem.IsWindows()) return;
         var sessions = TalosSessionReattach.EnumerateSessions();
         Assert.NotEmpty(sessions);
         var currentId = System.Diagnostics.Process.GetCurrentProcess().SessionId;
         var mine = sessions.FirstOrDefault(s => s.SessionId == currentId);
         Assert.Equal(currentId, mine.SessionId);
-        if (!string.IsNullOrEmpty(mine.UserName))
+        if (!string.IsNullOrEmpty(mine.UserName) && Environment.UserName.All(c => c < 128))
         {
-            // 若错绑 ANSI 版再用 UTF-16 读，英文用户名会变成“摁業…”这类 CJK 乱码，绝不会等于环境账户名
-            Assert.DoesNotContain(mine.UserName, ch => ch >= '\u4e00' && ch <= '\u9fff' && Environment.UserName.All(c => c < 128));
+            // 若错绑 ANSI 版再用 UTF-16 读，英文用户名会变成 CJK 乱码
+            Assert.DoesNotContain(mine.UserName, ch => ch >= '\u4e00' && ch <= '\u9fff');
         }
     }
 
@@ -61,8 +63,8 @@ public class TalosSessionReattachTests
     public void BuildTaskXml_IsS4UHighestTaskRunningOwnExeWithoutTriggers()
     {
         var xml = TalosSessionReattach.BuildTaskXml(@"C:\Apps\A&B\TalosDesk.Avalonia.exe", "S-1-5-21-100-200-300-500");
-        var doc = XDocument.Parse(xml);
-        XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+        var doc = System.Xml.Linq.XDocument.Parse(xml);
+        System.Xml.Linq.XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
         Assert.NotNull(doc.Root!.Element(ns + "Triggers"));
         Assert.Empty(doc.Root.Element(ns + "Triggers")!.Elements());
@@ -79,6 +81,7 @@ public class TalosSessionReattachTests
         Assert.Equal(@"C:\Apps\A&B\TalosDesk.Avalonia.exe", exec.Element(ns + "Command")!.Value);
         Assert.Equal("--talos-reattach", exec.Element(ns + "Arguments")!.Value);
     }
+#endif
 
     [Fact]
     public void AttachSession_NotifiesStatusAndStopsShowingStaleConnectingOrDisconnectedState()
