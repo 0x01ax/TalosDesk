@@ -168,6 +168,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     internal string ConnectStatusText => _connectStatus.IsVisible ? _connectStatus.Text ?? "" : "";
     internal bool ConnectViewOnly => _connectViewOnly;
     internal string ConnectInputText => _connectInput.Text ?? "";
+    internal TextBox ConnectInputBox => _connectInput;
     internal int HistoryCount => _historyList.Children.Count;
     internal bool HistoryVisible => _historyList.IsVisible;
     internal string HistoryCodeText(int index) => ((TextBlock)((Grid)((Border)_historyList.Children[index]).Child!).Children[0]).Text ?? "";
@@ -302,7 +303,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _connect.Click += async (_, _) => await TryConnectAsync();
         _connectInput.TextChanged += (_, _) => ClearConnectStatus();
         _connectInput.KeyDown += OnConnectKeyDown;
-        _connectInput.AddHandler(TextBox.PastingFromClipboardEvent, OnConnectPasting, RoutingStrategies.Tunnel);
+        // Avalonia 12 的 PastingFromClipboardEvent 仅以 Bubble 路由派发，必须用 Bubble 才能拦到
+        _connectInput.AddHandler(TextBox.PastingFromClipboardEvent, OnConnectPasting, RoutingStrategies.Bubble);
         TalosHistoryStore.Changed += OnHistoryChanged;
         RefreshVerifyUi();
         if (TalosIdentity.CachedAssistCode is { Length: > 0 } cached)

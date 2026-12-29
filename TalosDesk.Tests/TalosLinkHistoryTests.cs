@@ -1,6 +1,10 @@
 using System.Security.Cryptography;
 using System.Text;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Layout;
+using Avalonia.Threading;
 using TalosDesk.Controls;
 using TalosDesk.Platform;
 using TalosDesk.TalosLink;
@@ -122,6 +126,37 @@ public sealed class TalosLinkHistoryTests
         Assert.Equal(400, dialog.Width);
         Assert.True(double.IsNaN(dialog.Input.Width));
         Assert.Equal(HorizontalAlignment.Stretch, dialog.Input.HorizontalAlignment);
+    });
+
+    [Fact]
+    public void ConnectInputPasteBubbleRouteConsumesMultilineClipboard() => AvaloniaUi.Run(() =>
+    {
+        var page = new TalosLinkView();
+        var window = new Window { Content = page };
+        try
+        {
+            // 不 Show 窗口，避免触发 Loaded 写真实用户目录的协助身份文件；视觉树父子关系已可完成 Bubble 路由
+            var clipboard = window.Clipboard ?? throw new InvalidOperationException("测试剪贴板不可用");
+            clipboard.SetTextAsync(TalosLinkView.FormatShareCardText("192.168.185.131:36971", "NTJ6C4SVKRDM", "G5FSMQ")).GetAwaiter().GetResult();
+            var args = new PastingFromClipboardEventArgs(TextBox.PastingFromClipboardEvent, clipboard);
+            page.ConnectInputBox.RaiseEvent(args);
+            Assert.True(args.Handled);
+            for (var i = 0; i < 50 && page.ConnectInputText.Length == 0; i++)
+            {
+                Dispatcher.UIThread.RunJobs(null);
+                Thread.Sleep(10);
+            }
+            Assert.DoesNotContain('\n', page.ConnectInputText);
+            Assert.True(TalosLinkView.TryParseSharedInfo(page.ConnectInputText, out var address, out var code, out var verify));
+            Assert.Equal("192.168.185.131:36971", address);
+            Assert.Equal("NTJ6C4SVKRDM", code);
+            Assert.Equal("G5FSMQ", verify);
+        }
+        finally
+        {
+            window.Close();
+            page.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
     });
 
     [Fact]

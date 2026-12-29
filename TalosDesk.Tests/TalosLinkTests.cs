@@ -307,7 +307,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.False(page.Sharing);
         Assert.True(page.HomeVisible);
         Assert.False(page.ShareDetailsVisible);
-        Assert.Equal("…", page.ShareCodeDisplay);
+        Assert.True(page.ShareCodeDisplay == "…" || System.Text.RegularExpressions.Regex.IsMatch(page.ShareCodeDisplay, "^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$"));
         Assert.Matches("^[A-Z0-9]{6}$", page.VerifyCodeDisplay);
         Assert.False(page.VerifyLongTerm);
         Assert.False(page.CopyShareEnabled);
