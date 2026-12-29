@@ -177,6 +177,8 @@ internal abstract class LinuxTalosSession : IDisposable
     }
 }
 
+// 码率 b 只在 Open 前写入 AVOptions；libopenh264 未确认 Open 后改 b 能生效，故刻意不实现 ITalosDynamicBitrate，
+// 由 TalosVideoSender 如实标记 Unsupported，而不是把设置值当作编码器已采纳。
 internal sealed class LinuxTalosEncoder : LinuxTalosSession, ITalosVideoEncoder
 {
     private readonly byte[] _nv12;

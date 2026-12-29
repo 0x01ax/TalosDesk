@@ -605,10 +605,28 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
         if (found.Length > 0) _parameters = found.ToArray();
     }
 
-    public void SetTargetBitrate(int bitrate)
+    public TalosBitrateAdjustmentResult SetTargetBitrate(int bitrate)
     {
-        try { ((ICodecAPI)_session.Transform).SetValue(typeof(CODECAPI_AVEncCommonMeanBitRate).GUID, (uint)Math.Clamp(bitrate, 8000000, 240000000)); }
-        catch (Exception ex) when (ex is COMException or ArgumentException) { } // 不支持动态码率的 MFT 保持建流码率，不重建编码器。
+        var target = (uint)Math.Clamp(bitrate, 8000000, 240000000);
+        var key = typeof(CODECAPI_AVEncCommonMeanBitRate).GUID;
+        ICodecAPI codec;
+        try { codec = (ICodecAPI)_session.Transform; }
+        catch (Exception ex) when (ex is COMException or InvalidCastException)
+        { return new(TalosBitrateAdjustmentStatus.Unsupported, ex.Message); }
+        // 不支持动态码率的 MFT 保持建流码率、如实上报拒绝，绝不重建编码器或吞掉失败后谎报已生效。
+        try { codec.SetValue(key, target); }
+        catch (Exception ex) when (ex is COMException or ArgumentException)
+        { return new(TalosBitrateAdjustmentStatus.Rejected, $"SetValue 0x{ex.HResult:X8}: {ex.Message}"); }
+        try
+        {
+            codec.GetValue(key, out var value);
+            if (value is not uint applied) return new(TalosBitrateAdjustmentStatus.Unconfirmed, $"回读类型非 VT_UI4：{value?.GetType().Name ?? "null"}");
+            return applied == target
+                ? new(TalosBitrateAdjustmentStatus.Accepted)
+                : new(TalosBitrateAdjustmentStatus.Rejected, $"回读 {applied} 与请求 {target} 不一致");
+        }
+        catch (Exception ex) when (ex is COMException or ArgumentException)
+        { return new(TalosBitrateAdjustmentStatus.Unconfirmed, $"SetValue 成功但回读失败 0x{ex.HResult:X8}"); }
     }
     private static byte[] AnnexB(ReadOnlySpan<byte> data)
     {

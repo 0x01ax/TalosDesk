@@ -19,8 +19,22 @@ public interface ITalosVideoDecoder : IDisposable
     byte[]? Decode(ReadOnlySpan<byte> annexB, long timestampMicroseconds);
 }
 
+public enum TalosBitrateAdjustmentStatus
+{
+    /// <summary>当前编码器实例尚未发起动态调参（建流初始值已随媒体类型/选项配置）。</summary>
+    NotRequested,
+    Accepted,
+    /// <summary>SetValue 未抛错，但后端无法回读确认设置值。</summary>
+    Unconfirmed,
+    Rejected,
+    Unsupported
+}
+
+/// <summary>一次动态调参的结果；Detail 只记录诊断原因，不表示实测输出码率。</summary>
+public readonly record struct TalosBitrateAdjustmentResult(TalosBitrateAdjustmentStatus Status, string? Detail = null);
+
 /// <summary>可选实现：在不销毁重建编码器的前提下原地更新目标码率（bps）。</summary>
 public interface ITalosDynamicBitrate
 {
-    void SetTargetBitrate(int bitrate);
+    TalosBitrateAdjustmentResult SetTargetBitrate(int bitrate);
 }

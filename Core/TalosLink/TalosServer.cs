@@ -637,8 +637,7 @@ public sealed class TalosServer : IAsyncDisposable
                     var processingAvg = processedCount > 0 ? processingSum / processedCount : 0;
                     // v3 编码吞吐低于采集刷新率时由容量 1 DropOldest 队列自然丢帧跟随最新画面；
                     // 若按本地编码耗时降档，pacer 会把采集本身压到 30Hz 并触发 30↔60 振荡。仅真实网络拥塞才降档。
-                    rate.Observe(isV3 ? 0 : processingAvg, congested);
-                    video.ObserveWindow(processingAvg, congested, rate.Rate);
+                    ObserveCaptureWindow(rate, video, processingAvg, congested, isV3, processedCount);
                     Volatile.Write(ref _targetRate, rate.Rate);
                     PerformanceUpdated?.Invoke(_diagnostics.Snapshot(window.Pending, rate.Rate));
                     statisticsAt = Stopwatch.GetTimestamp(); processingMax = 0; processingSum = 0; processedCount = 0; congested = false;
@@ -661,6 +660,13 @@ public sealed class TalosServer : IAsyncDisposable
             catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 捕获收尾失败：{ex.GetType().Name} {ex.Message}"); }
             while (latest.Reader.TryRead(out var captured)) captured.Native.Dispose();
         }
+    }
+    // 顺序即契约：先调帧率，再把调整后的 rate.Rate 传给码率策略；帧率刚变的窗口不会同窗触发码率升降。
+    internal static void ObserveCaptureWindow(TalosRateController rate, TalosVideoSender video,
+        double processingMilliseconds, bool congested, bool isV3, int sampleCount)
+    {
+        if (sampleCount > 0) rate.Observe(isV3 ? 0 : processingMilliseconds, congested);
+        video.ObserveWindow(processingMilliseconds, congested, rate.Rate, sampleCount);
     }
     internal static async Task Heartbeat(TalosWire wire, CancellationTokenSource stop)
     {

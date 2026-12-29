@@ -15,18 +15,33 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
     private TalosCodec _codec = enabled ? TalosCodec.H264 : TalosCodec.Bgra;
     private const long CooldownMicroseconds = 30_000_000; // 冷却 30 秒后可自动重试 H.264，不再整场会话永久锁死。
     private long _retryAfter = long.MinValue;
-    private int _softFailures, _encoderBitrate;
+    private int _softFailures, _confirmedBitrate = TalosQualityLimits.For(quality).InitialBitrate;
+    private ITalosDynamicBitrate? _dynamic;
+    private int? _requestedBitrate;
+    private TalosBitrateAdjustmentStatus _bitrateStatus;
+    private string _bitrateDetail = "";
+    private long _bitrateRetryAfter = long.MinValue;
+    // 拒绝/无法确认后的动态调参冷却（微秒），避免在硬件 MFT 每次拒绝时逐帧重试。
+    internal const long BitrateRetryCooldownMicroseconds = 5_000_000;
     private bool _keyPending;
     private readonly TalosQualityLimits _limits = TalosQualityLimits.For(quality);
     private int _bitrate = TalosQualityLimits.For(quality).InitialBitrate, _badBudget, _goodBudget;
     private int _minimumBitrate = 12_000_000;
     public int TargetBitrate => _bitrate;
+    /// <summary>当前编码器实例上最后一次向动态调参接口发起的请求值（尚未请求过为 null）。</summary>
+    public int? RequestedBitrate => _requestedBitrate;
+    /// <summary>最后一次确认生效的设置码率（新建编码器时为建流码率）；不是实测输出码率。</summary>
+    public int ConfirmedBitrate => _confirmedBitrate;
+    public TalosBitrateAdjustmentStatus BitrateAdjustmentStatus => _bitrateStatus;
+    public string BitrateAdjustmentDetail => _bitrateDetail;
     public TalosCodec Codec => _codec;
     public string EncoderBackend { get; private set; } = "无损";
     // 先调低帧率；最低帧率仍拥塞时才降低码率。余量持续三个窗口再提高质量。只原地调参，绝不重建编码器或递增代次。
-    public void ObserveWindow(double milliseconds, bool congested, int rate)
+    // 无样本窗口（sampleCount=0）只清连续预算，不把缺失样本当成 0ms 健康窗口或拥塞样本。
+    public void ObserveWindow(double milliseconds, bool congested, int rate, int sampleCount = 1)
     {
         var changedRate = fps != rate; fps = rate;
+        if (sampleCount <= 0) { _badBudget = _goodBudget = 0; return; }
         var bad = !changedRate && (congested || milliseconds > 1000d / rate) && rate <= 30;
         var good = !changedRate && !congested && milliseconds < 700d / rate;
         _badBudget = bad ? _badBudget + 1 : 0; _goodBudget = good ? _goodBudget + 1 : 0;
@@ -65,6 +80,7 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
         if (useVideo && (resized || _encoder is null))
         {
             _encoder?.Dispose();
+            _dynamic = null;
             var note = "编码器不可用";
             _encoder = null;
             try { _encoder = backend?.TryCreateEncoder(capture.Width, capture.Height, fps, _bitrate, out note); }
@@ -74,7 +90,13 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
             {
                 useVideo = false; _retryAfter = timestamp + CooldownMicroseconds; FallbackReason = note;
             }
-            else { EncoderBackend = note; _encoderBitrate = _bitrate; }
+            else
+            {
+                EncoderBackend = note; _confirmedBitrate = _bitrate;
+                _dynamic = _encoder as ITalosDynamicBitrate; _requestedBitrate = null; _bitrateRetryAfter = long.MinValue;
+                _bitrateStatus = _dynamic is null ? TalosBitrateAdjustmentStatus.Unsupported : TalosBitrateAdjustmentStatus.NotRequested;
+                _bitrateDetail = _dynamic is null ? "编码器未实现动态调码接口" : "";
+            }
         }
         var next = useVideo ? TalosCodec.H264 : TalosCodec.Bgra;
         // generation 只在 Bgra↔H264 切换或分辨率变化时递增；首帧永远是首个世代（Generation=1），码率/帧率微调不改世代。
@@ -84,14 +106,17 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
             _generation++; force = true; _lossless = new(); _keyPending = false;
         }
         _codec = next;
-        if (!useVideo) { _encoder?.Dispose(); _encoder = null; }
+        if (!useVideo) { _encoder?.Dispose(); _encoder = null; _dynamic = null; }
         byte[]? payload; var key = force || _sequence == 0 || _keyPending;
         if (_codec == TalosCodec.H264)
         {
-            if (_encoder is ITalosDynamicBitrate dynamic && _encoderBitrate != _bitrate)
+            if (_dynamic is null)
             {
-                dynamic.SetTargetBitrate(_bitrate); _encoderBitrate = _bitrate;
+                if (_bitrateStatus != TalosBitrateAdjustmentStatus.Unsupported)
+                { _bitrateStatus = TalosBitrateAdjustmentStatus.Unsupported; _bitrateDetail = "编码器未实现动态调码接口"; }
             }
+            else if (_bitrate != _confirmedBitrate && timestamp >= _bitrateRetryAfter)
+                ApplyTargetBitrate(timestamp);
             if (coverage == 0 && !key) return null;
             TalosVideoPacket? packet = null; Exception? error = null;
             var start = Stopwatch.GetTimestamp();
@@ -109,7 +134,7 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
             if (error is not null)
             {
                 FallbackReason = error.Message; _retryAfter = timestamp + CooldownMicroseconds; _softFailures = 0;
-                _encoder?.Dispose(); _encoder = null;
+                _encoder?.Dispose(); _encoder = null; _dynamic = null;
                 // 尚未发送的新世代可以直接改为完整无损；不能制造空的中间世代。
                 if (!switched && _sequence > 0) _generation++;
                 _codec = TalosCodec.Bgra; _lossless = new(); key = true;
@@ -147,5 +172,31 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
             }
         return dirty / (double)(_width * _height);
     }
-    public void Dispose() { _encoder?.Dispose(); _encoder = null; _previous = []; }
+    private void ApplyTargetBitrate(long timestamp)
+    {
+        var target = _bitrate; _requestedBitrate = target;
+        TalosBitrateAdjustmentResult result;
+        try { result = _dynamic!.SetTargetBitrate(target); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        { result = new(TalosBitrateAdjustmentStatus.Rejected, $"{ex.GetType().Name}: {ex.Message}"); }
+        switch (result.Status)
+        {
+            case TalosBitrateAdjustmentStatus.Accepted:
+                _confirmedBitrate = target; _bitrateRetryAfter = long.MinValue;
+                break;
+            case TalosBitrateAdjustmentStatus.Unsupported:
+                _bitrateRetryAfter = long.MaxValue;
+                break;
+            case TalosBitrateAdjustmentStatus.Rejected:
+            case TalosBitrateAdjustmentStatus.Unconfirmed:
+                _bitrateRetryAfter = timestamp + BitrateRetryCooldownMicroseconds;
+                break;
+            default:
+                result = new(TalosBitrateAdjustmentStatus.Unconfirmed, result.Detail ?? "后端返回未知状态");
+                _bitrateRetryAfter = timestamp + BitrateRetryCooldownMicroseconds;
+                break;
+        }
+        _bitrateStatus = result.Status; _bitrateDetail = result.Detail ?? "";
+    }
+    public void Dispose() { _encoder?.Dispose(); _encoder = null; _dynamic = null; _previous = []; }
 }
