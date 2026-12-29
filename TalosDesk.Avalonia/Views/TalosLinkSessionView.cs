@@ -13,8 +13,8 @@ using TalosDesk.Theming;
 namespace TalosDesk.Views;
 
 /// <summary>
-/// TalosLink 连接会话页:进入即按「协助码 + 验证码」(+可选地址)建连,连上后直接显示远程画面;
-/// 顶栏保留状态、申请操作/仅观看、文本剪贴板、实际像素与断开。关闭标签统一释放。
+/// TalosLink 连接会话页:进入即按「协助码 + 验证码」(+可选地址)建连,连上后画面零边距铺满整个标签;
+/// 不设顶栏、不做降级仅观看,仅在建连失败时于画面区居中给出原因与重试。关闭标签统一释放。
 /// </summary>
 public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
 {
@@ -24,10 +24,8 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lazy<Task<TalosIdentity>> _identity = new(() => Task.Run(TalosIdentity.Load));
     private readonly Grid _remoteHost = new();
+    private readonly Border _preOverlay;
     private readonly TextBlock _status = new();
-    private readonly Button _switchMode = new() { Content = Loc.T("申请操作"), IsEnabled = false, IsVisible = false, Classes = { "outline" } };
-    private readonly CheckBox _clientClipboard = new() { Content = Loc.T("文本剪贴板"), IsEnabled = false, IsVisible = false, Classes = { "checkItem" } };
-    private readonly CheckBox _actualPixels = new() { Content = Loc.T("实际像素"), IsVisible = false, Classes = { "checkItem" } };
     private readonly Button _retry = new() { Content = Loc.T("重试"), IsVisible = false, Classes = { "primary" } };
     private readonly Button _exit = new() { Content = Loc.T("断开"), Classes = { "outline" } };
 
@@ -35,7 +33,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private CancellationTokenSource? _connecting;
     private RemotePane? _pane;
     private TalosClient? _client;
-    private bool _started, _disposed, _clipboardBusy, _syncingActualPixels, _lastFailureIsVerify, _askingVerify;
+    private bool _started, _disposed, _clipboardBusy, _lastFailureIsVerify, _askingVerify;
     private string? _lastClipboard;
     private readonly object _sessionGate = new();
     private IPEndPoint? _sessionEndpoint;
@@ -57,37 +55,47 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         _verify = verifyCode;
         _address = address;
         _mode = mode;
-        _status.VerticalAlignment = VerticalAlignment.Center;
-        _status.FontSize = 11.5;
-        _status.TextTrimming = TextTrimming.CharacterEllipsis;
+        _status.FontSize = 12;
+        _status.TextAlignment = TextAlignment.Center;
+        _status.TextWrapping = TextWrapping.Wrap;
+        _status.MaxWidth = 520;
         SetStatus(Loc.T("正在连接…"));
 
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        foreach (var control in new Control[] { _switchMode, _clientClipboard, _actualPixels, _retry, _exit })
+        var actions = new StackPanel
         {
-            if (control is Button button) button.Height = 28;
-            actions.Children.Add(control);
-        }
-        var barGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-        barGrid.Children.Add(_status);
-        Grid.SetColumn(actions, 1);
-        barGrid.Children.Add(actions);
-        var bar = new Border { Classes = { "card" }, Padding = new Thickness(12, 8), Margin = new Thickness(0, 0, 0, 10), Child = barGrid };
-
-        var root = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), Margin = new Thickness(16) };
-        Grid.SetRow(bar, 0);
-        root.Children.Add(bar);
-        Grid.SetRow(_remoteHost, 1);
-        root.Children.Add(_remoteHost);
-        Content = root;
-
-        _switchMode.Click += (_, _) => _client?.RequestMode(_client.Mode == TalosMode.View ? TalosMode.Control : TalosMode.View);
-        _clientClipboard.IsCheckedChanged += (_, _) => _lastClipboard = null;
-        _actualPixels.IsCheckedChanged += (_, _) =>
-        {
-            if (_syncingActualPixels) return;
-            _pane?.SetActualPixels(_actualPixels.IsChecked == true);
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Center,
         };
+        foreach (var button in new[] { _retry, _exit })
+        {
+            button.Height = 28;
+            actions.Children.Add(button);
+        }
+        var statusPanel = new StackPanel
+        {
+            Spacing = 14,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        statusPanel.Children.Add(_status);
+        statusPanel.Children.Add(actions);
+        _preOverlay = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Padding = new Thickness(22, 16),
+            CornerRadius = new CornerRadius(12),
+            Background = ThemeLookup.Brush("BgElevBrush"),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            BorderThickness = new Thickness(1),
+            Child = statusPanel,
+        };
+
+        _remoteHost.Background = ThemeLookup.Brush("BgInsetBrush");
+        _remoteHost.Children.Add(_preOverlay);
+        Content = _remoteHost;
+
         _retry.Click += async (_, _) =>
         {
             if (_connecting is not null || _pane is not null || _disposed) return;
@@ -149,6 +157,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             connecting = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
             _connecting = connecting;
             SetStatus(Loc.T("正在连接…"));
+            _preOverlay.IsVisible = true;
             _retry.IsVisible = false;
             _exit.Content = Loc.T("断开");
 
@@ -193,8 +202,8 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             var pane = new RemotePane("TalosLink", key, (_, _, token) => OpenSession(slot, token)) { Protocol = "taloslink" };
             _pane = pane;
             _remoteHost.Children.Add(pane);
+            _preOverlay.IsVisible = false;
             pane.Closed += (_, _) => Dispatcher.UIThread.Post(() => OnPaneClosed(pane));
-            pane.ScaleModeChanged += _ => { if (!_disposed && ReferenceEquals(_pane, pane)) SyncActualPixels(); };
             BindClient(client);
         }
         catch (OperationCanceledException) when (connecting is { IsCancellationRequested: true } || _disposed)
@@ -208,6 +217,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             promptVerify = _lastFailureIsVerify && allowVerifyPrompt;
             if (!_disposed)
             {
+                _preOverlay.IsVisible = true;
                 SetStatus(DescribeConnectError(ex), error: true);
                 _retry.IsVisible = true;
                 _exit.Content = Loc.T("关闭");
@@ -284,7 +294,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         client.ModeChanged += next => Dispatcher.UIThread.Post(() => RefreshClientMode(client, next));
         client.ClipboardFromRemote += (text, epoch) => Dispatcher.UIThread.Post(async () =>
         {
-            if (!ReferenceEquals(_client, client) || client.Mode != TalosMode.Control || client.PermissionVersion != epoch || !client.ClipboardEnabled || _clientClipboard.IsChecked != true || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
+            if (!ReferenceEquals(_client, client) || client.Mode != TalosMode.Control || client.PermissionVersion != epoch || !client.ClipboardEnabled || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
             _lastClipboard = text;
             try { await clipboard.SetTextAsync(text); } catch (Exception ex) { AppLog.Write("TalosLink 剪贴板写入失败: " + ex.Message); }
         });
@@ -297,38 +307,17 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         if (_disposed || !ReferenceEquals(_client, client)) return;
         mode = client.Mode;
         lock (_sessionGate) _sessionMode = mode;
-        var control = mode == TalosMode.Control;
-        var clipboard = control && client.ClipboardEnabled;
-        _switchMode.IsVisible = true; _switchMode.IsEnabled = true;
-        _switchMode.Content = Loc.T(mode == TalosMode.View ? "申请操作" : "仅观看");
-        _clientClipboard.IsVisible = clipboard; _clientClipboard.IsEnabled = clipboard;
-        if (!clipboard) _clientClipboard.IsChecked = false;
-        _actualPixels.IsVisible = true;
-        SyncActualPixels();
         _retry.IsVisible = false;
         _exit.Content = Loc.T("断开");
-        if (mode == TalosMode.View && _pane is { } pane) KeyboardGrab.Detach(pane);
         SetStatus(Loc.T(mode == TalosMode.View ? "已连接：仅观看" : "已连接：远程操作"));
-    }
-
-    private void SyncActualPixels()
-    {
-        if (_syncingActualPixels) return;
-        _syncingActualPixels = true;
-        try { _actualPixels.IsChecked = _pane?.ActualPixels == true; }
-        finally { _syncingActualPixels = false; }
+        if (mode == TalosMode.View && _pane is { } pane) KeyboardGrab.Detach(pane);
     }
 
     private void OnPaneClosed(RemotePane pane)
     {
         if (_disposed || !ReferenceEquals(_pane, pane)) return;
         _client = null;
-        _switchMode.IsVisible = false;
-        _clientClipboard.IsVisible = false;
-        _clientClipboard.IsChecked = false;
-        _actualPixels.IsVisible = false;
         SetStatus(Loc.T("已断开"));
-        _exit.Content = Loc.T("关闭");
         UpdateClipboardTimer();
     }
 
@@ -340,14 +329,9 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         {
             _sessionEndpoint = null; _sessionVerifyCode = ""; _sessionResumeKey = ""; _sessionMode = TalosMode.View;
         }
-        _remoteHost.Children.Clear();
+        if (pane is not null) _remoteHost.Children.Remove(pane);
         pane?.Dispose();
         UpdateClipboardTimer();
-        if (_disposed) return;
-        _switchMode.IsVisible = false;
-        _clientClipboard.IsVisible = false;
-        _clientClipboard.IsChecked = false;
-        _actualPixels.IsVisible = false;
     }
 
     private void UpdateClipboardTimer()
@@ -363,7 +347,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private async Task PollClipboard()
     {
         if (_clipboardBusy || _disposed || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
-        if (_clientClipboard.IsChecked != true) return;
+        if (_client is not { Mode: TalosMode.Control, ClipboardEnabled: true }) return;
         _clipboardBusy = true;
         var client = _client;
         var epoch = client?.PermissionVersion;
@@ -372,7 +356,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             var text = await clipboard.TryGetTextAsync();
             if (_disposed || text is null || text == _lastClipboard) return;
             _lastClipboard = text;
-            if (client is not null && ReferenceEquals(_client, client) && _clientClipboard.IsChecked == true && client is { Mode: TalosMode.Control } && client.PermissionVersion == epoch) client.OfferClipboardText(text);
+            if (client is not null && ReferenceEquals(_client, client) && client is { Mode: TalosMode.Control } && client.PermissionVersion == epoch) client.OfferClipboardText(text);
         }
         catch (Exception ex) { AppLog.Write("TalosLink 剪贴板同步失败: " + ex.Message); }
         finally { _clipboardBusy = false; }

@@ -75,6 +75,89 @@ public class ShellBridgeTests
         Assert.Equal("err boom", reader.ReadLine());
     }
 
+    [Fact]
+    public async Task ImmediateConcurrentDisposeDoesNotLeakPipeOrHangServe()
+    {
+        for (var i = 0; i < 12; i++)
+        {
+            var name = "TalosDesk.Tests." + Guid.NewGuid().ToString("N");
+            var bridge = new ShellBridge(_ => "ok", name);
+
+            // 构造后管道可能尚未建成就并发 Dispose：既不抛异常也不能泄漏管道名或卡死服务线程。
+            var disposers = Enumerable.Range(0, 4).Select(_ => Task.Run(() => bridge.Dispose())).ToArray();
+            await Task.WhenAll(disposers).WaitAsync(TimeSpan.FromSeconds(6));
+            Assert.True(bridge.ServeThread.Join(TimeSpan.FromSeconds(2)), "服务线程未退出");
+            bridge.Dispose(); // 重复释放幂等
+
+            // 同一管道名立刻复用并跑通一次真实往返，验证旧句柄已彻底关闭。
+            using var second = new ShellBridge(_ => "ok", name);
+            using var client = CreateClient(name);
+            client.Connect(2000);
+            using var cts = new CancellationTokenSource(2000);
+            var payload = Encoding.UTF8.GetBytes("telnet 127.0.0.1\n");
+            await client.WriteAsync(payload, cts.Token);
+            await client.FlushAsync(cts.Token);
+            using var reader = new StreamReader(client, Encoding.UTF8, false, 1024, leaveOpen: true);
+            Assert.Equal("ok", await reader.ReadLineAsync(cts.Token));
+        }
+    }
+
+    [Fact]
+    public async Task DisposeDuringInFlightRequestRacesDisconnectWithoutCrashing()
+    {
+        for (var i = 0; i < 10; i++)
+        {
+            var name = "TalosDesk.Tests." + Guid.NewGuid().ToString("N");
+            using var entered = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+            var bridge = new ShellBridge(_ =>
+            {
+                entered.Set();
+                release.Wait(TimeSpan.FromMilliseconds(200));
+                return "ok";
+            }, name);
+
+            // 并发客户端猛发连接与读写，覆盖 Serve 在 Read/Write/Disconnect 中被 Dispose 的各个窗口。
+            using var stopClients = new CancellationTokenSource();
+            var clients = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+            {
+                while (!stopClients.IsCancellationRequested)
+                {
+                    try
+                    {
+                        using var client = CreateClient(name);
+                        client.Connect(200);
+                        var payload = Encoding.UTF8.GetBytes("telnet 127.0.0.1\n");
+                        client.Write(payload, 0, payload.Length);
+                        client.Flush();
+                        using var reader = new StreamReader(client, Encoding.UTF8);
+                        using var readCts = new CancellationTokenSource(500);
+                        await reader.ReadLineAsync(readCts.Token);
+                    }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException
+                                               or OperationCanceledException or TimeoutException)
+                    {
+                        // 桥被释放时客户端撞断管/超时是预期现象。
+                    }
+                }
+            })).ToArray();
+
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)), "服务未进入回调");
+            var disposers = Enumerable.Range(0, 3).Select(_ => Task.Run(() => bridge.Dispose())).ToArray();
+            await Task.Delay(10);
+            release.Set();
+            await Task.WhenAll(disposers).WaitAsync(TimeSpan.FromSeconds(4));
+            stopClients.Cancel();
+            await Task.WhenAll(clients).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.False(bridge.ServeThread.IsAlive, "Dispose 返回后服务线程仍在运行");
+        }
+    }
+
+    private static NamedPipeClientStream CreateClient(string name) =>
+        new(".", name, PipeDirection.InOut, PipeOptions.None,
+            System.Security.Principal.TokenImpersonationLevel.Anonymous, HandleInheritability.None);
+
 #if TALOS_WINDOWS
     [Fact]
     public void ProfileIsWrittenWithBomAndTelnetFunction()

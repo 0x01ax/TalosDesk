@@ -29,6 +29,8 @@ public sealed class ShellBridge : IDisposable
     private readonly Func<string, string> _handle;
     private readonly string _pipeName;
     private readonly Thread _thread;
+    private readonly object _sync = new();
+    private readonly CancellationTokenSource _cts = new();
     private NamedPipeServerStream? _server;
     private volatile bool _disposed;
 
@@ -46,11 +48,35 @@ public sealed class ShellBridge : IDisposable
     {
         try
         {
+            ServeAsync(_cts.Token).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常释放取消。
+        }
+        catch (ObjectDisposedException)
+        {
+            // 正常释放关闭句柄。
+        }
+        catch (Exception ex)
+        {
+            // 后台线程任何未处理异常都会直接终止整个进程(含测试主机),收尾兜底绝不外抛。
+            if (!_disposed)
+                AppLog.Write($"[shell桥] 退出异常: {ex.GetType().Name} {ex.Message}");
+        }
+    }
+
+    private async Task ServeAsync(CancellationToken token)
+    {
+        NamedPipeServerStream server;
+        try
+        {
             // 【★ 显式 4096 缓冲】默认 0 缓冲是「写读 rendezvous」:写方要等读方收走才返回,
             // 配上 StreamWriter 分块写 + 对端 StreamReader 预读,调度一交错就两边互等 WriteFile。
             // 给真缓冲后小报文写入立即落缓冲,这类死锁从构造上消失。
-            _server = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 1,
-                PipeTransmissionMode.Byte, PipeOptions.None, 4096, 4096);
+            // Asynchronous 让 WaitForConnectionAsync 在取消令牌触发时能真正取消 ConnectNamedPipe。
+            server = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 1,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096);
         }
         catch (Exception ex)
         {
@@ -59,65 +85,125 @@ public sealed class ShellBridge : IDisposable
             return;
         }
 
-        while (!_disposed)
+        lock (_sync)
         {
-            try
+            // 管道还没建好就被 Dispose:直接关掉,避免泄漏管道句柄。
+            if (_disposed)
             {
-                _server.WaitForConnection();
-                // leaveOpen:reader Dispose 不连带关管道,收尾统一走 Disconnect。
-                using var reader = new StreamReader(_server, Encoding.UTF8, false, 1024, leaveOpen: true);
-
-                var line = reader.ReadLine();
-                string ack;
-                try
-                {
-                    ack = line is null ? "err 空命令" : _handle(line);
-                }
-                catch (Exception ex)
-                {
-                    ack = "err " + ex.Message;
-                }
-
-                // 回执整行一次写,不分块。
-                var ackBytes = Encoding.UTF8.GetBytes(ack + "\n");
-                _server.Write(ackBytes, 0, ackBytes.Length);
-                _server.Flush();
-                // 等客户端把回执读走再断,不然它 ReadLine 会撞上半截管道。
-                // WaitForPipeDrain 只有 Windows 实现(Linux 上命名管道走域套接字,不需要扫尾)。
-                if (OperatingSystem.IsWindows())
-                    _server.WaitForPipeDrain();
-            }
-            catch (ObjectDisposedException)
-            {
+                server.Dispose();
                 return;
             }
-            catch (IOException)
-            {
-                // 客户端中途挂了,收拾一下接下一个。
-            }
-            catch (Exception ex)
-            {
-                AppLog.Write($"[shell桥] {ex.Message}");
-            }
-            finally
+            _server = server;
+        }
+
+        try
+        {
+            while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    if (_server.IsConnected)
-                        _server.Disconnect();
+                    await server.WaitForConnectionAsync(token);
+                    // leaveOpen:reader Dispose 不连带关管道,收尾统一走 Disconnect。
+                    using var reader = new StreamReader(server, Encoding.UTF8, false, 1024, leaveOpen: true);
+
+                    var line = await reader.ReadLineAsync(token);
+                    string ack;
+                    try
+                    {
+                        ack = line is null ? "err 空命令" : _handle(line);
+                    }
+                    catch (Exception ex)
+                    {
+                        ack = "err " + ex.Message;
+                    }
+
+                    // 回执整行一次写,不分块。
+                    var ackBytes = Encoding.UTF8.GetBytes(ack + "\n");
+                    await server.WriteAsync(ackBytes, token);
+                    await server.FlushAsync(token);
+                    // 等客户端把回执读走再断,不然它 ReadLine 会撞上半截管道。
+                    // WaitForPipeDrain 只有 Windows 实现(Linux 上命名管道走域套接字,不需要扫尾)。
+                    if (OperatingSystem.IsWindows())
+                        server.WaitForPipeDrain();
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
                 }
                 catch (IOException)
                 {
+                    // 客户端中途挂了或桥被释放,回到循环头由取消令牌决定去留。
+                }
+                catch (Exception ex)
+                {
+                    if (token.IsCancellationRequested)
+                        return;
+                    AppLog.Write($"[shell桥] {ex.Message}");
+                }
+                finally
+                {
+                    DisconnectQuietly(server);
                 }
             }
+        }
+        finally
+        {
+            DisconnectQuietly(server);
+            try { server.Dispose(); } catch { }
+        }
+    }
+
+    private static void DisconnectQuietly(NamedPipeServerStream server)
+    {
+        try
+        {
+            if (server.IsConnected)
+                server.Disconnect();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Dispose 与 Serve 的 finally 并发时句柄已关闭,属正常收尾。
+        }
+        catch (IOException)
+        {
+            // 客户端先断开导致管道状态失效。
+        }
+        catch (InvalidOperationException)
+        {
+            // 连接已不在,无需重复断。
         }
     }
 
     public void Dispose()
     {
-        _disposed = true;
-        _server?.Dispose();
+        NamedPipeServerStream? server;
+        lock (_sync)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            server = _server;
+        }
+        try
+        {
+            _cts.Cancel();
+            server?.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        // 等管道线程退出收尾,避免 Dispose 后后台仍在访问已释放句柄;限时防回调卡 UI 时拖死关闭。
+        if (!ReferenceEquals(Thread.CurrentThread, _thread) && _thread.IsAlive)
+            _thread.Join(TimeSpan.FromSeconds(2));
     }
+
+    /// <summary>测试用:确认管道服务线程已退出。</summary>
+    internal Thread ServeThread => _thread;
 
     /// <summary>
     /// 解析 shell 送来的命令。目前只有 telnet:

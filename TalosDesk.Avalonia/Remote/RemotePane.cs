@@ -1557,10 +1557,13 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         RenderOptions.SetBitmapInterpolationMode(_view, mode);
     }
 
+    /// <summary>TalosLink 不改远端分辨率,固定整窗自适应铺满,不进 1:1 居中留白模式。</summary>
+    private bool IsTalosLink => Protocol == "taloslink" || _session is TalosClient;
+
     /// <summary>1:1 下画面是否比窗格大(大了才需要平移)。</summary>
     private bool HasOverflow()
     {
-        if (!_actualPixels || _width <= 0)
+        if (IsTalosLink || !_actualPixels || _width <= 0)
             return false;
 
         return RemoteFit.TryComputeActualPixels(_host.Bounds.Width, _host.Bounds.Height,
@@ -1571,7 +1574,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// <summary>切适应/1:1。切回时平移归零,画面重新居中。</summary>
     public void SetActualPixels(bool on)
     {
-        if (_actualPixels == on)
+        if (IsTalosLink || _actualPixels == on)
             return;
 
         _actualPixels = on;
@@ -1592,6 +1595,10 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         var dpi = RenderScaling;
         var hostW = _host.Bounds.Width;
         var hostH = _host.Bounds.Height;
+
+        if (IsTalosLink)
+            return RemoteFit.TryComputeStretch(hostW, hostH, _width, _height,
+                out scaleX, out scaleY, out offsetX, out offsetY);
 
         if (_actualPixels)
         {
@@ -2506,9 +2513,12 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }
 
         entries.Add(("", null, false));
-        entries.Add((_actualPixels ? Loc.T("✓ 实际像素") : Loc.T("实际像素"),
-            () => SetActualPixels(!_actualPixels), true));
-        entries.Add(("", null, false));
+        if (!IsTalosLink)
+        {
+            entries.Add((_actualPixels ? Loc.T("✓ 实际像素") : Loc.T("实际像素"),
+                () => SetActualPixels(!_actualPixels), true));
+            entries.Add(("", null, false));
+        }
         entries.Add((Loc.T("自定义…"), () => RemoteKeyDialog.Edit(TopLevel.GetTopLevel(this) as Window), true));
 
         PopupMenu.Show(this, this, entries, 210);
