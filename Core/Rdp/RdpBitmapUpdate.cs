@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using TalosDesk.Remote;
 
 namespace TalosDesk.Rdp;
 
@@ -137,6 +138,7 @@ public sealed class RdpFramebuffer
         Width = width;
         Height = height;
         Pixels = new byte[width * height * 4];
+        _initialized = new(width, height);
         for (var i = 3; i < Pixels.Length; i += 4)
             Pixels[i] = 0xFF;
     }
@@ -146,6 +148,19 @@ public sealed class RdpFramebuffer
     public int Height { get; }
 
     public byte[] Pixels { get; }
+    private RdpPixelCoverage _initialized;
+    private bool _firstImageAccepted;
+    internal bool CompleteImage => _initialized.Complete;
+    internal bool CommitImage()
+    {
+        if (_initialized.Complete && !_firstImageAccepted)
+        {
+            if (PlaceholderDetector.IsUniformPlaceholder(Pixels, Width, Height))
+                _initialized = new(Width, Height);
+            else _firstImageAccepted = true;
+        }
+        return _initialized.Complete;
+    }
 
     public int RectCount { get; private set; }
 
@@ -172,6 +187,7 @@ public sealed class RdpFramebuffer
     /// </summary>
     public void Apply(RdpBitmapRect rect, byte[]? palette)
     {
+        var anomalies = DecodeAnomalies;
         if (rect.BitsPerPixel is not (8 or 15 or 16 or 24 or 32))
             throw new RdpException($"不支持的位深:{rect.BitsPerPixel}");
         if (rect.BitsPerPixel == 8 && (palette is null || palette.Length < RdpPaletteUpdate.MaxColors * RdpPaletteUpdate.BytesPerEntry))
@@ -196,6 +212,7 @@ public sealed class RdpFramebuffer
                 if (!RdpPlanarDecoder.TryDecompress(rect.Data, rect.Width, rect.Height, out source))
                 {
                     DecodeAnomalies++;
+                    _initialized = new(Width, Height);
                     return;
                 }
 
@@ -213,7 +230,10 @@ public sealed class RdpFramebuffer
                 // 宁可留下一块旧内容,也不要把整个会话打断。异常只用计数,不抛。
                 if (RdpRleDecoder.LastPixelsWritten != rect.Width * rect.Height ||
                     RdpRleDecoder.LastBytesConsumed != rect.Data.Length)
+                {
                     DecodeAnomalies++;
+                    _initialized = new(Width, Height);
+                }
 
                 // 交错 RLE 的像素流和未压缩位图一样是自下而上的。
                 stride = rect.Width * bytesPerPixel;
@@ -232,6 +252,8 @@ public sealed class RdpFramebuffer
         }
 
         Blit(source, rect, palette, bytesPerPixel, stride, topDown, alphaIsOpaque, ref _pixelBytes);
+        if (DecodeAnomalies == anomalies)
+            _initialized.Mark(new GfxRect(rect.DestLeft, rect.DestTop, rect.Width, rect.Height));
 
         RectCount++;
     }

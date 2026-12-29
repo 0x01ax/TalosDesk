@@ -413,7 +413,7 @@ public sealed partial class RdpClient : IRemoteSession
             _gfxLoggedFrame = _gfx.Frames;
         }
 
-        Emit(dirty.X, dirty.Y, dirty.Width, dirty.Height, resized, _gfx.LastFlushChanged);
+        Emit(dirty.X, dirty.Y, dirty.Width, dirty.Height, resized, _gfx.LastFlushChanged, _gfx.CompleteImage);
     }
 
     /// <summary>

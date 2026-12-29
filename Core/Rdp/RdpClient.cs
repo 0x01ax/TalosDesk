@@ -306,6 +306,7 @@ public sealed partial class RdpClient : IRemoteSession
     private bool _disposed;
     private Thread? _loop;
     private int _firstFrame;
+    private int _fullUpdateRequested;
 
     /// <summary>
     /// 「一段画面更新之后突然静止」的判定器:命中就按这一波改过的区域补一条
@@ -969,6 +970,7 @@ public sealed partial class RdpClient : IRemoteSession
 
     public void RequestFullUpdate()
     {
+        Interlocked.Exchange(ref _fullUpdateRequested, 1);
         RequestRefresh(new GfxRect(0, 0, _frame.Width, _frame.Height));
     }
 

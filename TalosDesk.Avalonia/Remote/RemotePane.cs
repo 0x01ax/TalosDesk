@@ -122,6 +122,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private RdpScreenCoverage? _coverage;
     private bool _sawFrame;
     private DateTime _firstFrameSince;
+    private bool _rdpAwaitingImage, _rdpFirstImageReady;
+    private int _rdpFirstImageRefreshes;
+    private bool IsRdp => Protocol == "rdp" || _session is RdpClient;
     private bool _drainScheduled;
     private long _lastPresentTicks;
 
@@ -779,6 +782,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         lock (_gate)
         {
             _coverage = null;
+            _rdpAwaitingImage = _rdpFirstImageReady = false;
+            _rdpFirstImageRefreshes = 0;
             _drainScheduled = false;
             _back = null; _dirty.Clear(); _talosGeneration = 0; _talosSequence = 0;
         }
@@ -931,7 +936,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             // 只按脏矩形贴的话,剩下的区域就停在「零」上,而脏盒已经整屏标了、照样上屏 ——
             // 屏幕上就是一片片 64 对齐的黑块。帧里带着整幅缓冲时直接整屏抄一遍最省事。
             var copyStarted = performance?.Start() ?? 0;
-            if (rebuilt && BlitWhole(frame))
+            var copiedWhole = rebuilt && BlitWhole(frame);
+            if (copiedWhole)
                 copiedBytes = (long)_backW * _backH * 4;
             else
                 copiedBytes = Blit(frame);
@@ -951,7 +957,28 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             // 首屏覆盖图只服务于首屏闸门:放行之后就不必再每帧维护 405 个格子+计时,
             // 也不需要每帧取 Stopwatch —— 那都是白做在上屏热路径上的开销。
             if (_session is TalosClient) _sawFrame = true;
-            if (!_sawFrame)
+            if (IsRdp && (rebuilt || _rdpAwaitingImage))
+            {
+                if (rebuilt)
+                {
+                    _rdpAwaitingImage = true;
+                    _rdpFirstImageReady = false;
+                    _rdpFirstImageRefreshes = 0;
+                    _firstFrameSince = DateTime.UtcNow;
+                    Dispatcher.UIThread.Post(StartFirstScreenWatch, DispatcherPriority.Render);
+                }
+                // 完整 Source 数组可以包含尚未解码的黑洞，必须使用协议层的初始化确认。
+                _rdpFirstImageReady = frame.CompleteImage
+                    && (copiedWhole || copiedBytes == (long)frame.Width * frame.Height * 4)
+                    && !PlaceholderDetector.IsUniformPlaceholder(_back!, _backW, _backH);
+                if (!_rdpFirstImageReady)
+                {
+                    _framesBlocked++;
+                    return;
+                }
+                _framesPassed++;
+            }
+            else if (!_sawFrame)
             {
                 var tick = Stopwatch.GetTimestamp();
                 var quietTicks = (long)(FirstScreenQuiet.TotalSeconds * Stopwatch.Frequency);
@@ -1053,6 +1080,11 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     /// <summary>守望者每一拍:画面静止了就放行,太久没静止就强制放行。</summary>
     private void TickFirstScreen()
     {
+        if (IsRdp)
+        {
+            TickRdpFirstScreen();
+            return;
+        }
         if (_sawFrame || _disposed || _closed)
         {
             _firstScreenTimer.Stop();
@@ -1093,6 +1125,45 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         SchedulePresent("watcher");
         _firstScreenTimer.Stop();
+    }
+
+    private void TickRdpFirstScreen()
+    {
+        IRemoteSession? refresh = null;
+        lock (_gate)
+        {
+            if (_disposed || _closed || !_rdpAwaitingImage)
+            {
+                _firstScreenTimer.Stop();
+                return;
+            }
+            if (_rdpFirstImageReady)
+            {
+                _drainScheduled = true;
+            }
+            else
+            {
+                // 超时只请求修复，不能把缺像素或占位屏强行上屏。最多两次，不形成刷新风暴。
+                var age = (DateTime.UtcNow - _firstFrameSince).TotalMilliseconds;
+                if (_rdpFirstImageRefreshes < 2 && age >= 500 + _rdpFirstImageRefreshes * 1000)
+                {
+                    _rdpFirstImageRefreshes++;
+                    refresh = _session;
+                }
+            }
+        }
+        if (refresh is not null)
+        {
+            var source = refresh;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (_disposed || _closed || !ReferenceEquals(_session, source)) return;
+                try { source.RequestFullUpdate(); }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+                { AppLog.Write($"RDP 首屏刷新请求未完成 ({ex.GetType().Name})"); }
+            });
+        }
+        if (_rdpFirstImageReady) SchedulePresent("complete-first-image");
     }
 
     /// <summary>
@@ -1286,6 +1357,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             {
                 if (_back is not { } back)
                     return;
+                if (IsRdp && _rdpAwaitingImage && !_rdpFirstImageReady)
+                    return;
 
                 var bw = _backW;
                 var bh = _backH;
@@ -1341,6 +1414,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 _batchOldestTicks = _batchLatestTicks = 0;
                 Presents++;
                 presented = true;
+                _rdpAwaitingImage = false;
             }
             finally
             {
@@ -1351,7 +1425,9 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         // 像素是直接写进 WriteableBitmap 的,Image 不会因为位图变化自动重绘 ——
         // 不主动失效的话,局部脏区可能停在旧画面上直到下次别的布局刷新。
         if (presented)
+        {
             _view.InvalidateVisual();
+        }
 
         if (rebuilt)
         {

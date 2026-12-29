@@ -381,7 +381,9 @@ public sealed partial class RdpClient : IRemoteSession
         }
     }
 
-    private void Emit(int x, int y, int width, int height, bool resized = false, bool changed = true)
+    private RdpFramebuffer? _publishedFramebuffer;
+    private bool _publishedCompleteImage;
+    private void Emit(int x, int y, int width, int height, bool resized = false, bool changed = true, bool? completeImage = null)
     {
         var frame = _frame;
         var screenWidth = frame.Width;
@@ -394,6 +396,9 @@ public sealed partial class RdpClient : IRemoteSession
         height = Math.Clamp(height, 0, screenHeight - y);
         if (width <= 0 || height <= 0)
             return;
+        var complete = completeImage ?? frame.CommitImage();
+        var becameComplete = complete && (!ReferenceEquals(_publishedFramebuffer, frame) || !_publishedCompleteImage);
+        _publishedFramebuffer = frame; _publishedCompleteImage = complete;
 
         // 【自愈节拍只跟真正的画面更新走】Pump 每读一条 RDP 报文(含输入事件确认、
         // 指针位置、通道数据)都算一帧的话,打字也会被误当成「画面在动」;
@@ -412,7 +417,8 @@ public sealed partial class RdpClient : IRemoteSession
         }
 
         // 像素没变、也不是换尺寸/首帧:窗格那边看到的还是同一张画面,不必再推一次。
-        if (!changed && !resized && !first)
+        var requested = Interlocked.Exchange(ref _fullUpdateRequested, 0) != 0;
+        if (!changed && !resized && !first && !becameComplete && !requested)
             return;
 
         // 【不再为每块脏矩形拷一份】:帧缓冲本来就是整幅的,窗格要的也就是这块矩形,
@@ -435,6 +441,7 @@ public sealed partial class RdpClient : IRemoteSession
             ScreenWidth = screenWidth,
             ScreenHeight = screenHeight,
             Resized = resized,
+            CompleteImage = complete,
         });
     }
 

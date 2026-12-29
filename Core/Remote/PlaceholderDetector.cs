@@ -32,6 +32,18 @@ internal static class PlaceholderDetector
     /// </summary>
     internal const double PlaceholderRatio = 0.98;
 
+    /// <summary>已确认完整的 RDP 画面只过滤近纯色占位；少量文字的白底窗口也应立即显示。</summary>
+    internal static bool IsUniformPlaceholder(byte[] pixels, int width, int height)
+    {
+        var length = (long)width * height * 4;
+        if (width <= 0 || height <= 0 || length > pixels.Length) return true;
+        var b = pixels[0]; var g = pixels[1]; var r = pixels[2];
+        for (var i = 4; i < length; i += 4)
+            if (Math.Abs(pixels[i] - b) > 2 || Math.Abs(pixels[i + 1] - g) > 2 || Math.Abs(pixels[i + 2] - r) > 2)
+                return false;
+        return true;
+    }
+
     /// <summary>
     /// 画面里「最多的那个颜色」占的比例。1.0 表示整屏一个颜色。
     ///

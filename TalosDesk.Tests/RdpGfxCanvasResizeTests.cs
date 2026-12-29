@@ -254,6 +254,44 @@ public class RdpGfxCanvasResizeTests
         Assert.Equal((byte)0xFF, renderer.Canvas[2]);
     }
 
+    [Fact]
+    public void CompleteImageRequiresCommittedPixelsAndResetsWithNewGraphics()
+    {
+        var renderer = new RdpGfxRenderer(new byte[64 * 64 * 4], 64, 64)
+        { CanvasResize = (w, h) => new byte[w * h * 4] };
+        byte[] Part(int x, int y, int width, int height) => GfxCommand(RdpGfxWire.CmdSolidFill,
+            new RdpWriter().UInt16(1).UInt32(x == 0 ? 0xff0000u : 0x0000ffu).UInt16(1)
+                .UInt16((ushort)x).UInt16((ushort)y).UInt16((ushort)(x + width)).UInt16((ushort)(y + height)).ToArray());
+        Assert.False(renderer.Process(Frame(CreateSurface(1, 64, 64), MapToOutput(1, 0, 0),
+            StartFrame(1), Part(0, 0, 32, 64)), out _, out _));
+        Assert.False(renderer.CompleteImage);
+        Assert.True(renderer.Process(EndFrame(1), out _, out _));
+        Assert.False(renderer.CompleteImage);
+        Assert.False(renderer.Process(Frame(StartFrame(2), Part(32, 0, 32, 64)), out _, out _));
+        Assert.False(renderer.CompleteImage);
+        Assert.True(renderer.Process(EndFrame(2), out _, out _));
+        Assert.True(renderer.CompleteImage);
+        Assert.True(renderer.Process(Frame(ResetGraphics(), CreateSurface(1, 64, 64), MapToOutput(1, 0, 0),
+            StartFrame(3), Part(0, 0, 32, 64), EndFrame(3)), out _, out _));
+        Assert.False(renderer.CompleteImage);
+    }
+
+    [Fact]
+    public void PlaceholderPassDoesNotFillHolesInTheFollowingContentPass()
+    {
+        var renderer = new RdpGfxRenderer(new byte[64 * 64 * 4], 64, 64);
+        byte[] Part(int x, int width, uint color) => GfxCommand(RdpGfxWire.CmdSolidFill,
+            new RdpWriter().UInt16(1).UInt32(color).UInt16(1)
+                .UInt16((ushort)x).UInt16(0).UInt16((ushort)(x + width)).UInt16(64).ToArray());
+        renderer.Process(Frame(CreateSurface(1, 64, 64), MapToOutput(1, 0, 0),
+            StartFrame(1), Fill(1, 64, 64), EndFrame(1)), out _, out _);
+        Assert.False(renderer.CompleteImage); // 完整纯色仍是占位屏。
+        renderer.Process(Frame(StartFrame(2), Part(0, 32, 0x0000ff), EndFrame(2)), out _, out _);
+        Assert.False(renderer.CompleteImage); // 左半已有真实内容，右半只有上一轮占位色。
+        renderer.Process(Frame(StartFrame(3), Part(32, 32, 0xff0000), EndFrame(3)), out _, out _);
+        Assert.True(renderer.CompleteImage); // 右半像素未变，覆盖确认仍必须传递。
+    }
+
     // ---- 报文拼装 ----
 
     private static byte[] Frame(params byte[][] parts)

@@ -171,4 +171,7 @@ public sealed class RemoteFrame
 
     /// <summary>会话换了分辨率,画布要重建位图。</summary>
     public bool Resized { get; init; }
+
+    /// <summary>解码层确认整个画布已有有效像素。完整数组或脏区包围框本身不构成确认。</summary>
+    public bool CompleteImage { get; init; }
 }

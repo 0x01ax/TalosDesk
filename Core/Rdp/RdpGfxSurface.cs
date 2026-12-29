@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -43,7 +43,10 @@ public readonly record struct GfxRect(int X, int Y, int Width, int Height)
 }
 
 /// <summary>缓存槽里的位图:整块 BGRA、行距 = Width×4。</summary>
-public sealed record GfxCachedBitmap(int Width, int Height, byte[] Bgra);
+public sealed record GfxCachedBitmap(int Width, int Height, byte[] Bgra)
+{
+    internal bool Initialized { get; init; } = true;
+}
 
 /// <summary>
 /// GFX 渲染的累计计数器。日志只在第一次和出错时才打,平时靠这些数字说话。
@@ -333,6 +336,7 @@ public sealed class RdpGfxSurface
         Id = id;
         Width = width;
         Height = height;
+        _initialized = new(width, height);
         Pixels = new byte[width * height * 4];
 
         var cells = ((width + TileSize - 1) / TileSize) * ((height + TileSize - 1) / TileSize) * 3;
@@ -378,13 +382,19 @@ public sealed class RdpGfxSurface
 
     /// <summary>自上次 flush 之后动过的像素区域(surface 本地坐标)。</summary>
     public GfxRect Dirty { get; set; }
+    private RdpPixelCoverage _initialized;
+    internal bool Initialized => _initialized.Complete;
+    internal void ResetInitialization() => _initialized = new(Width, Height);
 
     /// <summary>把一块矩形并入脏区(裁到 surface 内)。ClearCodec 直写像素后靠它标脏。</summary>
     public void MarkDirty(GfxRect rect)
     {
         var area = rect.Clip(Width, Height);
         if (!area.IsEmpty)
+        {
+            _initialized.Mark(area);
             Dirty = Dirty.Union(area);
+        }
     }
 
     private int GridWidth => (Width + TileSize - 1) / TileSize;
@@ -533,7 +543,7 @@ public sealed class RdpGfxSurface
             // SOLID_FILL / ClearCodec / 缓存贴片写同一块像素,不存在跨层覆盖。
             // 只并 tile 自己的矩形,不并外包围盒 —— 两个不相邻 tile 之间的缝隙
             // 绝不能被顺带拷走(之前就是这里把黑缝拷上了记事本)。
-            Dirty = Dirty.Union(rects[i]);
+            MarkDirty(rects[i]);
             applied = true;
         }
 
@@ -920,7 +930,7 @@ public sealed class RdpGfxSurface
             }
         }
 
-        Dirty = Dirty.Union(area);
+        MarkDirty(area);
     }
 
     /// <summary>把一块矩形抄进缓存槽(SURFACE_TO_CACHE)。</summary>
@@ -935,7 +945,7 @@ public sealed class RdpGfxSurface
             Buffer.BlockCopy(
                 Pixels, ((area.Y + y) * Width + area.X) * 4, bgra, y * area.Width * 4, area.Width * 4);
 
-        return new GfxCachedBitmap(area.Width, area.Height, bgra);
+        return new GfxCachedBitmap(area.Width, area.Height, bgra) { Initialized = _initialized.Contains(area) };
     }
 
     /// <summary>把缓存里的位图贴到 (x,y)(CACHE_TO_SURFACE)。超出 surface 的部分裁掉。</summary>
@@ -950,6 +960,8 @@ public sealed class RdpGfxSurface
             Buffer.BlockCopy(bitmap.Bgra, row * bitmap.Width * 4, Pixels, ((y + row) * Width + x) * 4, width * 4);
 
         Dirty = Dirty.Union(new GfxRect(x, y, width, height));
+        if (bitmap.Initialized) _initialized.Mark(new GfxRect(x, y, width, height));
+        else _initialized = new(Width, Height);
     }
 
     /// <summary>
@@ -995,7 +1007,7 @@ public sealed class RdpGfxSurface
             bgra.Slice(src, area.Width * 4).CopyTo(Pixels.AsSpan(dst));
         }
 
-        Dirty = Dirty.Union(area);
+        MarkDirty(area);
     }
 
     /// <summary>
@@ -1041,7 +1053,7 @@ public sealed class RdpGfxSurface
             bgra.Slice(src, area.Width * 4).CopyTo(Pixels.AsSpan(dst));
         }
 
-        Dirty = Dirty.Union(area);
+        MarkDirty(area);
     }
 
     /// <summary>
@@ -1066,7 +1078,7 @@ public sealed class RdpGfxSurface
             bgra.Slice(((srcY + row) * width + srcX) * 4, area.Width * 4)
                 .CopyTo(Pixels.AsSpan(((area.Y + row) * Width + area.X) * 4));
 
-        Dirty = Dirty.Union(area);
+        MarkDirty(area);
     }
 
     /// <summary>
@@ -1103,7 +1115,7 @@ public sealed class RdpGfxSurface
                 Pixels[dst + i] = 0xFF;
         }
 
-        Dirty = Dirty.Union(area);
+        MarkDirty(area);
     }
 
     /// <summary>S2S 自拷贝用的快照缓冲(见 <see cref="BlitFrom"/>)。跨调用留着,省得每次重分配。</summary>
@@ -1143,6 +1155,7 @@ public sealed class RdpGfxSurface
 
         var sx = area.X + shiftX;
         var sy = area.Y + shiftY;
+        var initialized = source._initialized.Contains(new GfxRect(sx, sy, width, height));
 
         if (ReferenceEquals(source, this))
         {
@@ -1170,6 +1183,8 @@ public sealed class RdpGfxSurface
         }
 
         Dirty = Dirty.Union(new GfxRect(tx, ty, width, height));
+        if (initialized) _initialized.Mark(new GfxRect(tx, ty, width, height));
+        else _initialized = new(Width, Height);
         return true;
     }
 

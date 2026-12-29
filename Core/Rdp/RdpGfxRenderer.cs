@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using TalosDesk.Remote;
 
 namespace TalosDesk.Rdp;
 
@@ -106,6 +107,9 @@ public sealed class RdpGfxRenderer
 
     /// <summary>渲染目标是哪块画布。窗格外换帧缓冲(改分辨率)时靠它判断要不要挂新画布。</summary>
     public byte[] Canvas => _canvas;
+    private RdpPixelCoverage? _initializedOutput;
+    private bool _firstImageAccepted;
+    internal bool CompleteImage => _initializedOutput?.Complete == true;
 
     /// <summary>
     /// 换一块画布(帧缓冲被 ConfirmActive 换掉时用)。surface 与输出尺寸作废,
@@ -121,6 +125,8 @@ public sealed class RdpGfxRenderer
         _canvasWidth = width;
         _canvasHeight = height;
         _surfaces.Clear();
+        _initializedOutput = null;
+        _firstImageAccepted = false;
         _outputWidth = 0;
         _outputHeight = 0;
     }
@@ -293,13 +299,40 @@ public sealed class RdpGfxRenderer
         SyncCanvasToOutput();
         if (!ReferenceEquals(previousCanvas, _canvas))
         {
+            _initializedOutput = null;
+            _firstImageAccepted = false;
             dirty = GfxRect.Empty;
             changed = false;
         }
 
         dirty = dirty.Union(Flush());
+        if (!CompleteImage)
+        {
+            var mapped = _surfaces.Values.Where(s => s.MappedToOutput).ToArray();
+            if (mapped.Any(s => !s.Initialized))
+                _initializedOutput = null;
+            else
+            {
+                _initializedOutput ??= new(_canvasWidth, _canvasHeight);
+                foreach (var surface in mapped)
+                    _initializedOutput.Mark(new GfxRect(surface.OutputX, surface.OutputY,
+                        surface.ScaleWidth > 0 ? surface.ScaleWidth : surface.Width,
+                        surface.ScaleHeight > 0 ? surface.ScaleHeight : surface.Height));
+            }
+        }
         // 后续空帧/相同像素重绘不能抹掉本报文先前已提交的变化。
         changed |= LastFlushChanged;
+        if (CompleteImage && !_firstImageAccepted)
+        {
+            if (PlaceholderDetector.IsUniformPlaceholder(_canvas, _canvasWidth, _canvasHeight))
+            {
+                // 整屏占位填充不能替后续内容补齐覆盖，必须等下一轮真实绘制。
+                foreach (var surface in _surfaces.Values)
+                    if (surface.MappedToOutput) surface.ResetInitialization();
+                _initializedOutput = null;
+            }
+            else _firstImageAccepted = true;
+        }
     }
 
     private static RenderStage CommandStage(ushort cmd, ReadOnlySpan<byte> body)
@@ -427,6 +460,8 @@ public sealed class RdpGfxRenderer
                 return;
 
             case RdpGfxWire.CmdResetGraphics:
+                _initializedOutput = null;
+                _firstImageAccepted = false;
                 // 服务端重启动画管线(典型场景:改分辨率)。规范(MS-RDPEGFX
                 // Processing an RDPGFX_RESET_GRAPHICS_PDU)只要求客户端调整 Graphics
                 // Output Buffer 尺寸,参考实现 gdi_ResetGraphics 也**保留** GFX 缓存槽 ——
@@ -1309,6 +1344,7 @@ public sealed class RdpGfxRenderer
             if (!surface.MappedToOutput)
                 continue;
 
+            if (!surface.Dirty.IsEmpty && !surface.Initialized) _initializedOutput = null;
             surface.FlushTo(_canvas, _canvasWidth, _canvasHeight, ref result, ref changed);
         }
 
