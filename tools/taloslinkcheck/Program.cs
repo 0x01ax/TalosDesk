@@ -10,7 +10,7 @@ PlatformServices.TalosVideo = new WindowsTalosVideo();
 #else
 PlatformServices.TalosVideo = new LinuxTalosVideo();
 #endif
-if (args.Length > 0 && args[0] is "--serve" or "--connect" or "--motion-window")
+if (args.Length > 0 && args[0] is "--serve" or "--connect" or "--motion-window" or "--capture-bench" or "--pipe-probe" or "--enc-info" or "--raw-check")
 {
     await LiveCrossCheck.Run(args);
     return;

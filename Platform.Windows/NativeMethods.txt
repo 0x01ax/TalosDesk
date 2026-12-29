@@ -120,5 +120,7 @@ Windows.Win32.Media.MediaFoundation.CODECAPI_AVEncMPVDefaultBPictureCount
 Windows.Win32.Media.MediaFoundation.CODECAPI_AVEncMPVGOPSize
 Windows.Win32.Media.MediaFoundation.CODECAPI_AVEncCommonMeanBitRate
 Windows.Win32.Media.MediaFoundation.CODECAPI_AVEncVideoForceKeyFrame
+Windows.Win32.Media.MediaFoundation.CODECAPI_AVEncCommonRateControlMode
+Windows.Win32.Media.MediaFoundation.CODECAPI_AVEncCommonMaxBitRate
 Windows.Win32.Media.MediaFoundation.MF_MT_MPEG_SEQUENCE_HEADER
 Windows.Win32.Media.MediaFoundation.MF_MT_DEFAULT_STRIDE

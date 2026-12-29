@@ -114,7 +114,7 @@ internal sealed class LinuxTalosDesktop : ITalosDesktop
             EnsureUnlocked();
             if (!_monitors.TryGetValue(monitorId, out var m)) throw new InvalidOperationException("显示器不存在");
             _selected = m;
-            if (m.W < 1 || m.H < 1 || (long)m.W * m.H > 16777216) throw new InvalidOperationException("显示器尺寸超出捕获限制");
+            if (m.W < 1 || m.H < 1 || (long)m.W * m.H > TalosFrames.MaxPixels) throw new InvalidOperationException("显示器尺寸超出捕获限制");
             if (_captureSize != (m.W, m.H))
             {
                 _shared?.Dispose(); _shared = X11SharedCapture.TryCreate(_display, m.W, m.H);

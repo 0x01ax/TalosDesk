@@ -29,7 +29,7 @@ internal sealed class WindowsTalosVideo : ITalosVideoBackend
             if (!Started.Value) { note = "Media Foundation 不可用"; return null; }
             return MfTalosEncoder.TryCreate(width, height, framesPerSecond, bitrate, out note);
         }
-        catch (Exception ex) when (ex is COMException or InvalidOperationException or DllNotFoundException or ArgumentException)
+        catch (Exception ex) when (ex is COMException or InvalidOperationException or DllNotFoundException or ArgumentException or OutOfMemoryException)
         { note = ex.Message; return null; }
     }
     public ITalosVideoDecoder? TryCreateDecoder(int width, int height, out string note)
@@ -38,26 +38,38 @@ internal sealed class WindowsTalosVideo : ITalosVideoBackend
         try
         {
             if (!Started.Value) { note = "Media Foundation 不可用"; return null; }
-            var transform = CreateDecoderTransform(out note);
-            if (transform is null) return null;
-            try { return new MfTalosDecoder(transform, width, height); }
-            catch (Exception ex) when (ex is COMException or InvalidOperationException or InvalidDataException)
-            { Marshal.ReleaseComObject(transform); note = ex.Message; return null; }
+            MfTalosDecoder? decoder = null;
+            var acceptNote = "";
+            // 在候选循环内直接试建会话：单个硬件 MFT 因并发会话数/显存压力 OOM 时继续尝试下一个硬件或软件 MFT。
+            var transform = CreateDecoderTransform(out note, candidate =>
+            {
+                try { decoder = new MfTalosDecoder(candidate, width, height); return true; }
+                catch (Exception ex) when (ex is COMException or InvalidOperationException or InvalidDataException or OutOfMemoryException)
+                { acceptNote = ex.Message; return false; }
+            });
+            if (transform is null || decoder is null)
+            {
+                if (transform is not null) Marshal.ReleaseComObject(transform);
+                if (acceptNote.Length > 0) note = acceptNote;
+                return null;
+            }
+            return decoder;
         }
-        catch (Exception ex) when (ex is COMException or InvalidOperationException or DllNotFoundException or ArgumentException)
+        catch (Exception ex) when (ex is COMException or InvalidOperationException or DllNotFoundException or ArgumentException or OutOfMemoryException)
         { note = ex.Message; return null; }
     }
 
-    private static unsafe IMFTransform? CreateDecoderTransform(out string note)
+    private static unsafe IMFTransform? CreateDecoderTransform(out string note, Func<IMFTransform, bool> accept)
     {
         note = "";
         var inputType = new MFT_REGISTER_TYPE_INFO { guidMajorType = PInvoke.MFMediaType_Video, guidSubtype = PInvoke.MFVideoFormat_H264 };
         var lastNote = "";
         for (var attempt = 0; attempt < 2; attempt++)
         {
+            // 优先硬件解码（4K 高刷软解 CPU 占用极高），不可用时回退系统软件 MFT。
             var flags = attempt == 0
-                ? MFT_ENUM_FLAG.MFT_ENUM_FLAG_SORTANDFILTER
-                : MFT_ENUM_FLAG.MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG.MFT_ENUM_FLAG_SORTANDFILTER;
+                ? MFT_ENUM_FLAG.MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG.MFT_ENUM_FLAG_SORTANDFILTER
+                : MFT_ENUM_FLAG.MFT_ENUM_FLAG_SORTANDFILTER;
             var hr = PInvoke.MFTEnumEx(PInvoke.MFT_CATEGORY_VIDEO_DECODER, flags, inputType, null, out var activates, out var count);
             if (hr.Failed || count == 0 || activates == null) continue;
             try
@@ -71,10 +83,13 @@ internal sealed class WindowsTalosVideo : ITalosVideoBackend
                         if (raw == null) continue;
                         try { transform = (IMFTransform)Marshal.GetObjectForIUnknown((nint)raw); }
                         finally { Marshal.Release((nint)raw); }
-                        if (PrepareDecoder(transform)) return transform;
-                        lastNote = "H.264 解码器类型配置失败";
+                        if (PrepareDecoder(transform))
+                        {
+                            if (accept(transform)) return transform;
+                        }
+                        else lastNote = "H.264 解码器类型配置失败";
                     }
-                    catch (Exception ex) when (ex is COMException or InvalidCastException or InvalidOperationException)
+                    catch (Exception ex) when (ex is COMException or InvalidCastException or InvalidOperationException or OutOfMemoryException)
                     { lastNote = ex.Message; }
                     // 仅释放未选中的候选:返回给调用方的 RCW 不能 ReleaseComObject,否则句柄分离。
                     if (transform is not null) { Marshal.ReleaseComObject(transform); transform = null; }
@@ -279,32 +294,67 @@ internal sealed class MfTalosSession : IDisposable
     }
     public unsafe bool TryTake(Span<byte> destination, out int length)
     {
-        length = 0; PollEvents();
+        length = 0;
+        if (!TryGetOutput(out var buffer, out var pointer, out var current)) return false;
+        try
+        {
+            if (current > destination.Length || pointer == null) throw new InvalidDataException("MFT 输出长度非法");
+            length = (int)current; new ReadOnlySpan<byte>((void*)pointer, length).CopyTo(destination);
+            return length > 0;
+        }
+        finally { buffer.Unlock(); Marshal.ReleaseComObject(buffer); }
+    }
+
+    /// <summary>直接把 MFT 锁定的 NV12 输出转成目标 BGRA，省去 _raw 与 _nv12 两次全尺寸拷贝。</summary>
+    public unsafe bool TryTakeNv12ToBgra(int width, int height, Span<byte> bgra)
+    {
+        if (!TryGetOutput(out var buffer, out var pointer, out var current)) return false;
+        try
+        {
+            if (pointer == null) throw new InvalidDataException("MFT 输出指针为空");
+            Transform.GetOutputCurrentType(0, out var type);
+            int stride, outWidth, outHeight;
+            try
+            {
+                type.GetUINT64(PInvoke.MF_MT_FRAME_SIZE, out var size);
+                outWidth = (int)(size >> 32); outHeight = (int)(size & 0xffffffff);
+                if (outWidth < width || outHeight < height || (outHeight & 1) != 0)
+                    throw new InvalidDataException($"MFT 解码画幅不符（输出 {outWidth}×{outHeight}，期望至少 {width}×{height}）");
+                try { type.GetUINT32(PInvoke.MF_MT_DEFAULT_STRIDE, out var value); stride = checked((int)value); } catch (COMException) { stride = outWidth; }
+                if (stride <= 0) stride = outWidth;
+            }
+            finally { Marshal.ReleaseComObject(type); }
+            if (stride < width || (long)stride * outHeight * 3 / 2 > current)
+                throw new InvalidDataException("MFT NV12 行跨度非法");
+            TalosYuv.ToBgra(new nint(pointer), bgra, width, height, stride, outHeight);
+            return true;
+        }
+        finally { buffer.Unlock(); Marshal.ReleaseComObject(buffer); }
+    }
+
+    private unsafe bool TryGetOutput(out IMFMediaBuffer buffer, out byte* pointer, out uint current)
+    {
+        buffer = null!; pointer = null; current = 0;
+        PollEvents();
         if (_async && !_haveOutput) return false;
         _outputBuffer?.SetCurrentLength(0);
         _outputs[0] = new MFT_OUTPUT_DATA_BUFFER { dwStreamID = 0, pSample = _output! };
-        // 无论 ProcessOutput 成功还是抛流变化/需更多输入,本次事件额度都已消费,不能残留 _haveOutput。
         _haveOutput = false;
         try
         {
             Transform.ProcessOutput(0, 1, _outputs, out _);
             var sample = _outputs[0].pSample;
             if (sample is null) return false;
-            sample.ConvertToContiguousBuffer(out var buffer);
-            try
-            {
-                buffer.Lock(out var pointer, out _, out var current);
-                try
-                {
-                    if (current > destination.Length || pointer == null) throw new InvalidDataException("MFT 输出长度非法");
-                    length = (int)current; new ReadOnlySpan<byte>(pointer, length).CopyTo(destination);
-                }
-                finally { buffer.Unlock(); }
-            }
-            finally { Marshal.ReleaseComObject(buffer); }
-            return length > 0;
+            sample.ConvertToContiguousBuffer(out buffer);
+            buffer.Lock(out pointer, out _, out current);
+            if (pointer == null) { buffer.Unlock(); Marshal.ReleaseComObject(buffer); return false; }
+            return true;
         }
-        catch (COMException ex) when (ex.HResult == unchecked((int)0xc00d6d72)) { return false; }
+        catch (COMException ex) when (ex.HResult == unchecked((int)0xc00d6d72))
+        {
+            if (buffer is not null) Marshal.ReleaseComObject(buffer);
+            return false;
+        }
         finally
         {
             if (_outputs[0].pEvents is not null) Marshal.ReleaseComObject(_outputs[0].pEvents);
@@ -329,15 +379,15 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
 {
     private readonly MfTalosSession _session;
     private readonly int _width, _height, _fps;
-    private readonly byte[] _output = new byte[TalosWire.MaxPayload];
+    private readonly byte[] _output = new byte[16 * 1024 * 1024];
     private long _frames;
     private byte[] _parameters = [];
     private MfTalosEncoder(IMFTransform transform, int width, int height, int fps)
-    { _width = width; _height = height; _fps = fps; _session = new(transform, checked(width * height * 3 / 2), TalosWire.MaxPayload); }
+    { _width = width; _height = height; _fps = fps; _session = new(transform, checked(width * height * 3 / 2), 16 * 1024 * 1024); }
     public static unsafe MfTalosEncoder? TryCreate(int width, int height, int fps, int bitrate, out string note)
     {
         TalosFrames.ValidateSize(width, height); note = "";
-        if (((width | height) & 1) != 0 || fps is < 1 or > 120 || !WindowsTalosVideo.MediaFoundationAvailable) return null;
+        if (((width | height) & 1) != 0 || fps is < 1 or > 240 || !WindowsTalosVideo.MediaFoundationAvailable) return null;
         var output = new MFT_REGISTER_TYPE_INFO { guidMajorType = PInvoke.MFMediaType_Video, guidSubtype = PInvoke.MFVideoFormat_H264 };
         for (var hardware = 1; hardware >= 0; hardware--)
         {
@@ -348,24 +398,37 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
             {
                 for (uint i = 0; i < count; i++)
                 {
-                    IMFTransform? transform = null;
-                    try
+                    var activateName = FriendlyName(activates[i]);
+                    // High(100) 支持 CABAC 压缩效率显著更高；MFT 不支持时回退 Constrained Baseline(66)。
+                    foreach (var profile in new[] { 100, 66 })
                     {
-                        var activateName = FriendlyName(activates[i]);
-                        var raw = activates[i]->ActivateObject(typeof(IMFTransform).GUID);
-                        if (raw == null) continue;
-                        try { transform = (IMFTransform)Marshal.GetObjectForIUnknown((nint)raw); } finally { Marshal.Release((nint)raw); }
-                        Configure(transform, width, height, fps, bitrate);
-                        var result = new MfTalosEncoder(transform, width, height, fps);
-                        try { result.Verify(); } catch { result.Dispose(); transform = null; throw; }
-                        transform = null;
-                        var label = hardware == 1 ? "Media Foundation 硬件 MFT" : "Media Foundation 系统软件 MFT";
-                        if (activateName.Length == 0) activateName = FriendlyName(result._session.Transform);
-                        note = activateName.Length > 0 ? $"{label} · {activateName}" : label;
-                        return result;
+                        IMFTransform? transform = null;
+                        MfTalosEncoder? candidate = null;
+                        try
+                        {
+                            var raw = activates[i]->ActivateObject(typeof(IMFTransform).GUID);
+                            if (raw == null) break;
+                            try { transform = (IMFTransform)Marshal.GetObjectForIUnknown((nint)raw); } finally { Marshal.Release((nint)raw); }
+                            Configure(transform, width, height, fps, bitrate, profile);
+                            candidate = new MfTalosEncoder(transform, width, height, fps);
+                            transform = null; // 所有权移交给 session
+                            candidate.Verify();
+                            var result = candidate;
+                            candidate = null;
+                            var label = hardware == 1 ? "Media Foundation 硬件 MFT" : "Media Foundation 系统软件 MFT";
+                            var backend = activateName.Length > 0 ? activateName : FriendlyName(result._session.Transform);
+                            var profileLabel = profile == 100 ? "High" : "Baseline";
+                            note = (backend.Length > 0 ? $"{label} · {backend}" : label) + $" · {profileLabel}";
+                            return result;
+                        }
+                        catch (Exception ex) when (ex is COMException or InvalidCastException or InvalidOperationException or ArgumentException or OutOfMemoryException)
+                        {
+                            note = ex.Message;
+                            candidate?.Dispose();
+                            if (candidate is not null) transform = null; // Dispose 已释放 transform
+                            if (transform is not null) Marshal.ReleaseComObject(transform);
+                        }
                     }
-                    catch (Exception ex) when (ex is COMException or InvalidCastException or InvalidOperationException or ArgumentException) { note = ex.Message; }
-                    finally { if (transform is not null) Marshal.ReleaseComObject(transform); }
                 }
             }
             finally { for (uint i = 0; i < count; i++) activates[i]->Release(); Marshal.FreeCoTaskMem((nint)activates); }
@@ -394,7 +457,7 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
         attrs.GetString(&key, buffer, 128, null);
         return new string(buffer).TrimEnd('\0');
     }
-    private static void Configure(IMFTransform transform, int width, int height, int fps, int bitrate)
+    private static void Configure(IMFTransform transform, int width, int height, int fps, int bitrate, int profile)
     {
         transform.GetAttributes(out var attrs);
         try
@@ -404,21 +467,39 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
         }
         finally { Marshal.ReleaseComObject(attrs); }
         var codec = (ICodecAPI)transform;
-        codec.SetValue(typeof(CODECAPI_AVLowLatencyMode).GUID, true);
-        // baseline 本身禁止 B 帧；系统软件 MFT 不暴露此可选属性。
+        // 所有可选编码属性必须逐项容错：任一硬件 MFT 不支持的属性绝不能中断整个 Configure。
+        try { codec.SetValue(typeof(CODECAPI_AVLowLatencyMode).GUID, true); } catch (Exception ex) when (ex is COMException or ArgumentException) { }
         try { codec.SetValue(typeof(CODECAPI_AVEncMPVDefaultBPictureCount).GUID, (uint)0); }
         catch (Exception ex) when (ex is COMException or ArgumentException) { }
-        codec.SetValue(typeof(CODECAPI_AVEncMPVGOPSize).GUID, (uint)fps);
+        try { codec.SetValue(typeof(CODECAPI_AVEncCommonRateControlMode).GUID, (uint)2); } catch (Exception ex) when (ex is COMException or ArgumentException) { }
+        // 高刷下 GOP 用 2 秒并封顶 600（Intel/NVENC 对 GOP 上限多在 255~1024，2400 会被直接拒收抛 COMException）。
+        try { codec.SetValue(typeof(CODECAPI_AVEncMPVGOPSize).GUID, (uint)Math.Clamp(fps * 2, 30, 600)); }
+        catch (Exception ex) when (ex is COMException or ArgumentException) { }
         PInvoke.MFCreateMediaType(out var output).ThrowOnFailure();
         PInvoke.MFCreateMediaType(out var input).ThrowOnFailure();
         try
         {
-            SetType(output, PInvoke.MFVideoFormat_H264, width, height, fps);
-            output.SetUINT32(PInvoke.MF_MT_AVG_BITRATE, (uint)Math.Clamp(bitrate, 8000000, 80000000));
-            output.SetUINT32(PInvoke.MF_MT_MPEG2_PROFILE, 66); // baseline，无 B 帧。
-            transform.SetOutputType(0, output, 0);
-            SetType(input, PInvoke.MFVideoFormat_NV12, width, height, fps);
-            transform.SetInputType(0, input, 0);
+            // 先按真实帧率协商 H.264 level（好显卡/新编码器可原生支持 120/144/240fps 的 Level 5.1~6.x）；
+            // 老编码器 level 表不覆盖高帧率时回退 60fps 类型，真实节拍仍由输入样本 SampleTime/SampleDuration 决定。
+            SetType(output, PInvoke.MFVideoFormat_H264, width, height, Math.Clamp(fps, 1, 240));
+            output.SetUINT32(PInvoke.MF_MT_AVG_BITRATE, (uint)Math.Clamp(bitrate, 4000000, 240000000));
+            output.SetUINT32(PInvoke.MF_MT_MPEG2_PROFILE, (uint)profile);
+            try
+            {
+                transform.SetOutputType(0, output, 0);
+                SetType(input, PInvoke.MFVideoFormat_NV12, width, height, Math.Clamp(fps, 1, 240));
+                transform.SetInputType(0, input, 0);
+            }
+            catch (COMException)
+            {
+                var fallbackFps = Math.Min(Math.Clamp(fps, 1, 240), 60);
+                SetType(output, PInvoke.MFVideoFormat_H264, width, height, fallbackFps);
+                output.SetUINT32(PInvoke.MF_MT_AVG_BITRATE, (uint)Math.Clamp(bitrate, 4000000, 240000000));
+                output.SetUINT32(PInvoke.MF_MT_MPEG2_PROFILE, (uint)profile);
+                transform.SetOutputType(0, output, 0);
+                SetType(input, PInvoke.MFVideoFormat_NV12, width, height, fallbackFps);
+                transform.SetInputType(0, input, 0);
+            }
         }
         finally { Marshal.ReleaseComObject(input); Marshal.ReleaseComObject(output); }
     }
@@ -452,7 +533,10 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
     }
     public TalosVideoPacket? Encode(ReadOnlySpan<byte> bgra, long timestampMicroseconds, bool requestKeyFrame)
     {
-        if (requestKeyFrame || _frames % _fps == 0) ((ICodecAPI)_session.Transform).SetValue(typeof(CODECAPI_AVEncVideoForceKeyFrame).GUID, (uint)1);
+        // 首帧必 IDR；之后按需强制关键帧（丢包恢复/刷新请求），仅 10 秒一次周期兜底，消除每秒 IDR 码率尖峰。
+        var periodicIdr = Math.Max(10, _fps) * 10L;
+        if (requestKeyFrame || _frames % periodicIdr == 0)
+            ((ICodecAPI)_session.Transform).SetValue(typeof(CODECAPI_AVEncVideoForceKeyFrame).GUID, (uint)1);
         _session.PushBgra(bgra, _width, _height, timestampMicroseconds, _fps);
         var started = Stopwatch.GetTimestamp(); int length;
         while (true)
@@ -460,21 +544,65 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
             try { if (_session.TryTake(_output, out length)) break; }
             catch (COMException ex) when (ex.HResult == unchecked((int)0xc00d6d61))
             { if (!WindowsTalosVideo.TrySetOutputType(_session.Transform, out var typeNote)) throw new InvalidOperationException(typeNote); }
-            if (Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 200) return null;
-            Thread.Sleep(1);
+            if (Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 120) return null;
+            Thread.Sleep(0); // 高帧率编码不睡满 1ms 时钟片
         }
         _frames++;
         var bytes = AnnexB(_output.AsSpan(0, length));
-        var nals = WindowsTalosVideo.SplitAnnexBNals(bytes);
-        var parameters = nals.Where(n => n.Type is 7 or 8).SelectMany(n => n.Data).ToArray();
-        if (parameters.Length > 0) _parameters = parameters;
-        var key = nals.Any(n => n.Type == 5);
-        if (key && !TalosVideoFrame.HasIdrAndParameters(bytes) && _parameters.Length > 0) bytes = [.. _parameters, .. bytes];
+        ExtractParameters(bytes);
+        var key = HasNalType(bytes, 5);
+        if (key && !TalosVideoFrame.HasIdrAndParameters(bytes) && _parameters.Length > 0)
+        {
+            var merged = new byte[_parameters.Length + bytes.Length];
+            _parameters.CopyTo(merged, 0); bytes.CopyTo(merged, _parameters.Length);
+            bytes = merged;
+        }
         return new(bytes, key);
     }
+
+    private static bool HasNalType(ReadOnlySpan<byte> annexB, byte wanted)
+    {
+        for (var i = 0; i + 4 < annexB.Length; i++)
+        {
+            if (annexB[i] != 0 || annexB[i + 1] != 0) continue;
+            if (annexB[i + 2] == 1) { if ((annexB[i + 3] & 31) == wanted) return true; i += 2; }
+            else if (annexB[i + 2] == 0 && annexB[i + 3] == 1) { if ((annexB[i + 4] & 31) == wanted) return true; i += 3; }
+        }
+        return false;
+    }
+
+    // 单遍零中间切片扫描提取 SPS/PPS（仅编码器实际输出参数集时替换缓存），消除每帧 LINQ 与 NAL 切片分配。
+    private void ExtractParameters(byte[] data)
+    {
+        using var found = new MemoryStream();
+        for (var i = 0; i + 4 <= data.Length; i++)
+        {
+            if (data[i] != 0 || data[i + 1] != 0) continue;
+            int header, nal;
+            if (data[i + 2] == 1) { header = 3; nal = i + 3; }
+            else if (i + 4 < data.Length && data[i + 2] == 0 && data[i + 3] == 1) { header = 4; nal = i + 4; }
+            else continue;
+            if (nal >= data.Length) break;
+            var type = data[nal] & 31;
+            if (type is 7 or 8)
+            {
+                var end = i + header + 1;
+                while (end + 2 < data.Length)
+                {
+                    if (data[end] == 0 && data[end + 1] == 0 && (data[end + 2] == 1 || data[end + 2] == 0 && end + 3 < data.Length && data[end + 3] == 1)) break;
+                    end++;
+                }
+                if (end + 2 >= data.Length) end = data.Length;
+                found.Write(data, i, end - i);
+            }
+            i = nal - 1;
+        }
+        if (found.Length > 0) _parameters = found.ToArray();
+    }
+
     public void SetTargetBitrate(int bitrate)
     {
-        try { ((ICodecAPI)_session.Transform).SetValue(typeof(CODECAPI_AVEncCommonMeanBitRate).GUID, (uint)Math.Clamp(bitrate, 8000000, 80000000)); }
+        try { ((ICodecAPI)_session.Transform).SetValue(typeof(CODECAPI_AVEncCommonMeanBitRate).GUID, (uint)Math.Clamp(bitrate, 4000000, 240000000)); }
         catch (Exception ex) when (ex is COMException or ArgumentException) { } // 不支持动态码率的 MFT 保持建流码率，不重建编码器。
     }
     private static byte[] AnnexB(ReadOnlySpan<byte> data)
@@ -497,43 +625,25 @@ internal sealed class MfTalosDecoder : ITalosVideoDecoder
 {
     private readonly MfTalosSession _session;
     private readonly int _width, _height;
-    private readonly byte[] _raw, _nv12, _bgra;
+    private readonly byte[] _bgra;
     public MfTalosDecoder(IMFTransform transform, int width, int height)
     {
         TalosFrames.ValidateSize(width, height); _width = width; _height = height;
-        _raw = new byte[width * height * 4]; _nv12 = new byte[width * height * 3 / 2]; _bgra = new byte[width * height * 4];
-        _session = new(transform, TalosWire.MaxPayload, _raw.Length);
+        _bgra = new byte[width * height * 4];
+        _session = new(transform, 16 * 1024 * 1024, _bgra.Length);
     }
     public byte[]? Decode(ReadOnlySpan<byte> annexB, long timestampMicroseconds)
     {
-        _session.Push(annexB, timestampMicroseconds, 120);
-        var started = Stopwatch.GetTimestamp(); int length;
+        _session.Push(annexB, timestampMicroseconds, 240);
+        var started = Stopwatch.GetTimestamp();
         while (true)
         {
-            try { if (_session.TryTake(_raw, out length)) break; }
+            try { if (_session.TryTakeNv12ToBgra(_width, _height, _bgra)) return _bgra; }
             catch (COMException ex) when (ex.HResult == unchecked((int)0xc00d6d61))
             { if (!WindowsTalosVideo.TrySetOutputType(_session.Transform, out var note)) throw new InvalidOperationException(note); }
-            if (Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 200) return null;
-            Thread.Sleep(1);
+            if (Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 120) return null;
+            Thread.Sleep(0);
         }
-        _session.Transform.GetOutputCurrentType(0, out var type);
-        int stride, outWidth, outHeight;
-        try
-        {
-            type.GetUINT64(PInvoke.MF_MT_FRAME_SIZE, out var size);
-            outWidth = (int)(size >> 32); outHeight = (int)(size & 0xffffffff);
-            // MFT 常输出按 16 宏块对齐的画幅(如 1920×1080 报 1920×1088):高度补齐不能判失败,裁左上可见区即可。
-            if (outWidth < _width || outHeight < _height || (outHeight & 1) != 0)
-                throw new InvalidDataException($"MFT 解码画幅不符（输出 {outWidth}×{outHeight}，期望至少 {_width}×{_height}）");
-            try { type.GetUINT32(PInvoke.MF_MT_DEFAULT_STRIDE, out var value); stride = checked((int)value); } catch (COMException) { stride = outWidth; }
-            if (stride <= 0) stride = outWidth;
-        }
-        finally { Marshal.ReleaseComObject(type); }
-        if (stride < outWidth || (long)stride * outHeight * 3 / 2 > length) throw new InvalidDataException("MFT NV12 行跨度非法");
-        // NV12 色度平面位于 stride*outHeight,必须按输出补齐高度寻址,否则会误读到亮度尾部。
-        for (var y = 0; y < _height; y++) _raw.AsSpan(y * stride, _width).CopyTo(_nv12.AsSpan(y * _width));
-        for (var y = 0; y < _height / 2; y++) _raw.AsSpan(stride * outHeight + y * stride, _width).CopyTo(_nv12.AsSpan(_width * _height + y * _width));
-        TalosYuv.ToBgra(_nv12, _bgra, _width, _height); return _bgra;
     }
     public void Dispose() => _session.Dispose();
 }

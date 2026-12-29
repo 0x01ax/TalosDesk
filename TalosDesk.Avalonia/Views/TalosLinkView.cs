@@ -8,6 +8,7 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
@@ -49,6 +50,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private const double ControlHeight = 40;
     private const double ActionWidth = 64;
     private const double ModeTabHeight = 20;
+    private const int HistoryDisplayLimit = 10;
+    private readonly StackPanel _historyList = new() { Spacing = 4, IsVisible = false, Margin = new Thickness(0, 8, 0, 0) };
     private readonly StackPanel _shareDetails = new() { IsVisible = false };
     private readonly StackPanel _peerBar = new() { IsVisible = false, Spacing = 8 };
     private readonly Grid _peerActions = new() { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 8 };
@@ -165,6 +168,10 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     internal string ConnectStatusText => _connectStatus.IsVisible ? _connectStatus.Text ?? "" : "";
     internal bool ConnectViewOnly => _connectViewOnly;
     internal string ConnectInputText => _connectInput.Text ?? "";
+    internal int HistoryCount => _historyList.Children.Count;
+    internal bool HistoryVisible => _historyList.IsVisible;
+    internal string HistoryCodeText(int index) => ((TextBlock)((Grid)((Border)_historyList.Children[index]).Child!).Children[0]).Text ?? "";
+    internal string HistoryAddressText(int index) => ((TextBlock)((Grid)((Border)_historyList.Children[index]).Child!).Children[1]).Text ?? "";
 
     public TalosLinkView()
     {
@@ -257,6 +264,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         connectCard.Children.Add(connectHead);
         connectCard.Children.Add(Divider(new Thickness(0, 8, 0, 12)));
         connectCard.Children.Add(connectRow);
+        connectCard.Children.Add(_historyList);
         connectCard.Children.Add(_connectStatus);
 
         _homeRoot.Children.Add(Card(shareCard));
@@ -294,6 +302,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _connect.Click += async (_, _) => await TryConnectAsync();
         _connectInput.TextChanged += (_, _) => ClearConnectStatus();
         _connectInput.KeyDown += OnConnectKeyDown;
+        _connectInput.AddHandler(TextBox.PastingFromClipboardEvent, OnConnectPasting, RoutingStrategies.Tunnel);
+        TalosHistoryStore.Changed += OnHistoryChanged;
         RefreshVerifyUi();
         if (TalosIdentity.CachedAssistCode is { Length: > 0 } cached)
         {
@@ -312,7 +322,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         {
             if (_loaded || _disposed) return;
             _loaded = true;
-            await Task.WhenAll(LoadDesktop(), LoadIdentityAsync(), LoadVerifySettingsAsync(), LoadDdnsSettingsAsync());
+            await Task.WhenAll(LoadDesktop(), LoadIdentityAsync(), LoadVerifySettingsAsync(), LoadDdnsSettingsAsync(), LoadHistoryAsync());
         };
         _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(750) };
         _clipboardTimer.Tick += async (_, _) => await PollClipboard();
@@ -658,11 +668,104 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _ = TryConnectAsync();
     }
 
+    /// <summary>多行共享信息折叠为单行空白分隔,内容全保留,供单行输入框与正则拆解共同使用。</summary>
+    internal static string NormalizeConnectPaste(string? text) =>
+        string.IsNullOrWhiteSpace(text) ? "" : string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+
+    private async void OnConnectPasting(object? sender, PastingFromClipboardEventArgs e)
+    {
+        e.Handled = true;
+        try
+        {
+            var text = e.Clipboard is { } clipboard ? await clipboard.TryGetTextAsync() : null;
+            var normalized = NormalizeConnectPaste(text);
+            _connectInput.Text = normalized;
+            _connectInput.CaretIndex = normalized.Length;
+            _connectInput.Focus();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("TalosLink 粘贴连接信息失败: " + ex.Message);
+        }
+    }
+
+    private async Task LoadHistoryAsync()
+    {
+        var entries = await Task.Run(TalosHistoryStore.Load);
+        if (!_disposed) RefreshHistoryList(entries);
+    }
+
+    private void OnHistoryChanged()
+    {
+        if (_disposed) return;
+        Dispatcher.UIThread.Post(() => { if (!_disposed) RefreshHistoryList(TalosHistoryStore.Current()); });
+    }
+
+    internal void RefreshHistoryList(IReadOnlyList<TalosHistoryEntry> entries)
+    {
+        _historyList.Children.Clear();
+        foreach (var entry in entries.Take(HistoryDisplayLimit))
+        {
+            var item = entry;
+            var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(12, 0) };
+            var codeText = new TextBlock
+            {
+                Text = TalosAssistCode.Format(item.Code),
+                FontFamily = ThemeLookup.Font("MonoFont"),
+                FontSize = 12,
+                Foreground = ThemeLookup.Brush("TextBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var addressText = new TextBlock
+            {
+                Text = item.Address,
+                IsVisible = item.Address.Length > 0,
+                FontSize = 11,
+                Foreground = ThemeLookup.Brush("TextDimBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            grid.Children.Add(codeText);
+            Grid.SetColumn(addressText, 1);
+            grid.Children.Add(addressText);
+            var row = new Border
+            {
+                Height = 34,
+                CornerRadius = new CornerRadius(8),
+                Background = ThemeLookup.Brush("BgInsetBrush"),
+                BorderBrush = ThemeLookup.Brush("LineBrush"),
+                BorderThickness = new Thickness(1),
+                Cursor = new Cursor(StandardCursorType.Hand),
+                Child = grid,
+            };
+            row.PointerEntered += (_, _) => row.Background = ThemeLookup.Brush("BgElevBrush");
+            row.PointerExited += (_, _) => row.Background = ThemeLookup.Brush("BgInsetBrush");
+            row.DoubleTapped += async (_, _) => await ConnectHistoryEntryAsync(item);
+            _historyList.Children.Add(row);
+        }
+        _historyList.IsVisible = _historyList.Children.Count > 0;
+    }
+
+    internal async Task ConnectHistoryEntryAsync(TalosHistoryEntry entry)
+    {
+        if (_disposed) return;
+        var code = TalosAssistCode.Normalize(entry.Code);
+        if (code.Length is < 6 or > 64) return;
+        _connectInput.Text = TalosAssistCode.Format(code);
+        ClearConnectStatus();
+        var verify = TalosVerifyCode.Normalize(entry.VerifyCode);
+        if (!TalosVerifyCode.IsValid(verify))
+        {
+            verify = await AskVerifyCodeAsync();
+            if (_disposed || verify.Length == 0) return;
+        }
+        ConnectRequested?.Invoke(code, verify, (entry.Address ?? "").Trim(), _connectViewOnly ? TalosMode.View : TalosMode.Control);
+    }
+
     /// <summary>单框输入:整段共享信息按地址/协助码/验证码拆解;否则只取协助码与验证码,缺验证码时弹窗补输。</summary>
     private async Task TryConnectAsync()
     {
         if (_disposed) return;
-        var text = (_connectInput.Text ?? "").Trim();
+        var text = NormalizeConnectPaste(_connectInput.Text);
         if (text.Length == 0)
         {
             SetConnectStatus(Loc.T("请输入协助码"));
@@ -694,15 +797,21 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private async Task<string> AskVerifyCodeAsync()
     {
         if (_disposed || OwnerWindow is not { } owner) return "";
-        while (!_disposed)
+        return await PromptVerifyCodeAsync(owner);
+    }
+
+    /// <summary>紧凑验证码输入弹窗:窄输入框,仅输错重弹时给出格式提示。</summary>
+    internal static async Task<string> PromptVerifyCodeAsync(Window owner)
+    {
+        var hint = "";
+        while (true)
         {
-            var raw = await PromptDialog.AskAsync(owner, Loc.T("输入验证码"), Loc.T("对方验证码"));
+            var raw = await PromptDialog.AskAsync(owner, Loc.T("输入验证码"), Loc.T("对方验证码"), hint: hint, inputWidth: 180);
             if (raw is null) return "";
             var code = ReadVerify(raw);
             if (code.Length > 0) return code;
-            SetConnectStatus(Loc.T("验证码需要是 6 位字母或数字"));
+            hint = Loc.T("验证码需要是 6 位字母或数字");
         }
-        return "";
     }
 
     internal static string FormatEndpoint(IPAddress address, int port) =>
@@ -1007,6 +1116,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private async Task DisposeCoreAsync()
     {
+        TalosHistoryStore.Changed -= OnHistoryChanged;
         _clipboardTimer.Stop();
         await StopSharing();
         if (_ddns is { } ddns) { _ddns = null; ddns.StatusChanged -= OnDdnsStatusChanged; ddns.Dispose(); }

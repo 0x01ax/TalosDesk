@@ -18,7 +18,8 @@ namespace TalosDesk.Views;
 /// </summary>
 public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
 {
-    private readonly string _code, _verify, _address;
+    private readonly string _code, _address;
+    private string _verify;
     private readonly TalosMode _mode;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lazy<Task<TalosIdentity>> _identity = new(() => Task.Run(TalosIdentity.Load));
@@ -34,7 +35,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
     private CancellationTokenSource? _connecting;
     private RemotePane? _pane;
     private TalosClient? _client;
-    private bool _started, _disposed, _clipboardBusy, _syncingActualPixels;
+    private bool _started, _disposed, _clipboardBusy, _syncingActualPixels, _lastFailureIsVerify, _askingVerify;
     private string? _lastClipboard;
     private readonly object _sessionGate = new();
     private IPEndPoint? _sessionEndpoint;
@@ -89,8 +90,9 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         };
         _retry.Click += async (_, _) =>
         {
-            if (_connecting is not null || _pane is not null) return;
-            await ConnectAsync();
+            if (_connecting is not null || _pane is not null || _disposed) return;
+            if (_lastFailureIsVerify) await PromptVerifyAndReconnectAsync();
+            else await ConnectAsync();
         };
         _exit.Click += (_, _) => Close();
         _clipboardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(750) };
@@ -118,9 +120,29 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         CloseRequested?.Invoke();
     }
 
-    private async Task ConnectAsync()
+    private Window? OwnerWindow =>
+        TopLevel.GetTopLevel(this) as Window
+        ?? (Avalonia.Application.Current?.ApplicationLifetime as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime)?.MainWindow;
+
+    private async Task PromptVerifyAndReconnectAsync()
+    {
+        if (_disposed || _askingVerify) return;
+        _askingVerify = true;
+        string next;
+        try
+        {
+            next = OwnerWindow is { } owner ? await TalosLinkView.PromptVerifyCodeAsync(owner) : "";
+        }
+        finally { _askingVerify = false; }
+        if (_disposed || next.Length == 0) return;
+        _verify = next;
+        await ConnectAsync(allowVerifyPrompt: false);
+    }
+
+    private async Task ConnectAsync(bool allowVerifyPrompt = true)
     {
         if (_disposed || _connecting is not null || _pane is not null) return;
+        var promptVerify = false;
         CancellationTokenSource? connecting = null;
         try
         {
@@ -154,6 +176,10 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
             var client = await TalosClient.Connect(endpoint.Address, endpoint.Port, _verify, _mode, identity,
                 (_, _) => Task.FromResult(true), connecting.Token);
             AppLog.Write($"TalosLink 已建立连接 {key}（协议 v{client.ProtocolVersion}）");
+            _lastFailureIsVerify = false;
+            var historyVerify = _verify;
+            var historyAddress = key;
+            _ = Task.Run(() => TalosHistoryStore.Record(TalosAssistCode.Normalize(_code), historyVerify, historyAddress));
             if (_disposed || connecting.IsCancellationRequested || !ReferenceEquals(_connecting, connecting))
             {
                 client.Dispose();
@@ -178,6 +204,8 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         catch (Exception ex) when (ex is IOException or SocketException or ArgumentException or OperationCanceledException or InvalidOperationException or System.Security.Authentication.AuthenticationException or System.Security.Cryptography.CryptographicException)
         {
             AppLog.Write($"TalosLink 连接失败：{ex.GetType().Name} {ex.Message}");
+            _lastFailureIsVerify = ex is System.Security.Authentication.AuthenticationException { Message: "验证码错误" };
+            promptVerify = _lastFailureIsVerify && allowVerifyPrompt;
             if (!_disposed)
             {
                 SetStatus(DescribeConnectError(ex), error: true);
@@ -191,6 +219,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
                 _connecting = null;
             connecting?.Dispose();
         }
+        if (promptVerify && !_disposed) await PromptVerifyAndReconnectAsync();
     }
 
     /// <summary>把底层网络/认证异常映射成可读中文提示;原始异常文本只进日志。</summary>
@@ -201,6 +230,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         SocketException { SocketErrorCode: SocketError.HostUnreachable or SocketError.NetworkUnreachable or SocketError.NetworkDown or SocketError.TimedOut } => Loc.T("网络不可达或超时，请检查双方网络"),
         SocketException => Loc.T("网络连接失败，请检查地址与网络"),
         OperationCanceledException => Loc.T("连接超时，请检查双方网络或地址"),
+        System.Security.Authentication.AuthenticationException { Message: "验证码错误" } => Loc.T("验证码错误"),
         System.Security.Authentication.AuthenticationException { Message: "协助方未授权" or "协助方没有设备身份" } auth => Loc.T(auth.Message),
         System.Security.Authentication.AuthenticationException => Loc.T("加密握手失败，对方可能不是 TalosDesk 或版本不兼容"),
         IOException => Loc.T("连接被对方拒绝或中断，请核对验证码并确认对方已同意"),

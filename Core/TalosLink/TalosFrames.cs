@@ -12,14 +12,36 @@ internal sealed class TalosFrames
     private const int Tile = 64;
     private byte[]? _previous, _tileBuffer, _rawBuffer;
     private int _width, _height;
+    internal const int MaxDimension = 8192;
+    internal const long MaxPixels = 36_000_000; // 覆盖 4K(8.3M)、超宽 5120×1440 与 8K(33.2M)。
     public static void ValidateSize(int width, int height)
     {
-        if (width is < 1 or > 1920 || height is < 1 or > 1080)
+        if (width is < 1 || height is < 1 || width > MaxDimension || height > MaxDimension || (long)width * height > MaxPixels)
             throw new InvalidDataException("TalosLink 画幅超出限制");
+    }
+    /// <summary>原生 2K/4K 路径不做缩放，仅偶数化边缘 1 像素；需要兼容旧画幅上限时才调用 Scale。</summary>
+    public static TalosCapture Fit(TalosCapture capture, int targetWidth, int targetHeight)
+    {
+        ValidateSize(capture.Width, capture.Height); ValidateSize(targetWidth, targetHeight);
+        if (capture.Bgra.Length != (long)capture.Width * capture.Height * 4)
+            throw new InvalidDataException("桌面捕获尺寸非法");
+        if (targetWidth == capture.Width && targetHeight == capture.Height) return capture;
+        var pixels = new byte[targetWidth * targetHeight * 4];
+        var columns = new int[targetWidth];
+        for (var x = 0; x < targetWidth; x++) columns[x] = (int)((long)x * capture.Width / targetWidth);
+        var source = MemoryMarshal.Cast<byte, uint>(capture.Bgra.AsSpan());
+        var target = MemoryMarshal.Cast<byte, uint>(pixels.AsSpan());
+        for (var y = 0; y < targetHeight; y++)
+        {
+            var row = (int)((long)y * capture.Height / targetHeight) * capture.Width;
+            for (var x = 0; x < targetWidth; x++) target[y * targetWidth + x] = source[row + columns[x]];
+        }
+        NormalizePixels(pixels);
+        return new(pixels, targetWidth, targetHeight);
     }
     public static TalosCapture Scale(TalosCapture capture, bool reduced)
     {
-        if (capture.Width < 1 || capture.Height < 1 || (long)capture.Width * capture.Height > 16777216
+        if (capture.Width < 1 || capture.Height < 1 || (long)capture.Width * capture.Height > MaxPixels
             || capture.Bgra.Length != (long)capture.Width * capture.Height * 4)
             throw new InvalidDataException("桌面捕获尺寸非法");
         var ratio = Math.Min(1, Math.Min(1920d / capture.Width, 1080d / capture.Height));

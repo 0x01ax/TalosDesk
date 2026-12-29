@@ -10,7 +10,26 @@ namespace TalosDesk.Controls;
 /// </summary>
 public partial class PromptDialog : Window
 {
+    private const double DefaultWidth = 400;
+
     public string Value => Input.Text?.Trim() ?? string.Empty;
+
+    /// <summary>收窄输入框(如 6 位验证码场景);不传则保持默认整行拉伸。</summary>
+    internal void SetInputWidth(double? inputWidth)
+    {
+        if (inputWidth is > 0)
+        {
+            Width = Math.Max(240, inputWidth.Value + 40);
+            Input.Width = inputWidth.Value;
+            Input.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left;
+        }
+        else
+        {
+            Width = DefaultWidth;
+            Input.Width = double.NaN;
+            Input.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch;
+        }
+    }
 
     public PromptDialog()
     {
@@ -33,9 +52,10 @@ public partial class PromptDialog : Window
 
     /// <summary>弹出并返回输入值;取消时返回 null。</summary>
     public static async Task<string?> AskAsync(Window owner, string title, string caption,
-        string initial = "", string? confirmText = null, string hint = "")
+        string initial = "", string? confirmText = null, string hint = "", double? inputWidth = null)
     {
         var dialog = new PromptDialog { Title = title };
+        dialog.SetInputWidth(inputWidth);
         dialog.CaptionText.Text = caption;
         dialog.Input.Text = initial;
         dialog.OkButton.Content = confirmText ?? Loc.T("确定");

@@ -124,8 +124,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private DateTime _firstFrameSince;
     private bool _drainScheduled;
     private long _lastPresentTicks;
-    private byte[]? _talosSnapshot;
-    private readonly List<(int L, int T, int R, int B)> _talosDirty = [];
+
     private int _talosGeneration;
     private long _talosSequence;
     private bool _talosShown;
@@ -136,7 +135,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private void ResetTalosPresentation()
     {
         ++_animationGeneration; _animationPending = false; _talosClock.Reset();
-        _talosShown = false; _talosSnapshot = null; _talosDirty.Clear();
+        _talosShown = false;
         _lastPresentTicks = 0;
     }
 
@@ -1119,7 +1118,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }
 
         var now = Stopwatch.GetTimestamp();
-        var intervalTicks = (long)((_session is TalosClient ? 1d / 120 : FrameInterval.TotalSeconds) * Stopwatch.Frequency);
+        var intervalTicks = (long)((_session is TalosClient ? 1d / 240 : FrameInterval.TotalSeconds) * Stopwatch.Frequency);
         var due = _lastPresentTicks + intervalTicks;
         if (due < now)
             due = now;
@@ -1180,38 +1179,28 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     {
         if (_disposed || _closed || !ReferenceEquals(_session, client)) return;
         var started = Stopwatch.GetTimestamp();
-        int width, height, generation; long sequence;
+        int width, height, generation; long sequence; bool rebuilt;
         try
         {
             lock (_gate)
             {
                 if (_back is null || _dirty.Count == 0) { _drainScheduled = false; return; }
                 width = _backW; height = _backH; generation = _talosGeneration; sequence = _talosSequence;
-                var fresh = _talosSnapshot is null || _talosSnapshot.Length != _back.Length;
-                if (fresh) _talosSnapshot = new byte[_back.Length];
-                _talosDirty.Clear();
-                if (fresh || _bitmap is null || _bitmap.PixelSize != new PixelSize(width, height))
-                    _talosDirty.Add((0, 0, width - 1, height - 1));
-                else _talosDirty.AddRange(_dirty);
-                // 快照只在 UI 线程使用；接收方的后备像素不在位图锁定期间被阻塞。
-                foreach (var (l, t, r, b) in _talosDirty)
+                rebuilt = _bitmap is null || _bitmap.PixelSize != new PixelSize(width, height);
+                if (rebuilt)
                 {
-                    var bytes = (r - l + 1) * 4;
-                    if (l == 0 && r == width - 1) Buffer.BlockCopy(_back, t * width * 4, _talosSnapshot!, t * width * 4, (b - t + 1) * bytes);
-                    else for (var row = t; row <= b; row++)
-                        Buffer.BlockCopy(_back, (row * width + l) * 4, _talosSnapshot!, (row * width + l) * 4, bytes);
+                    _bitmap?.Dispose();
+                    _bitmap = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
+                    _view.Source = _bitmap; _view.Width = _width = width; _view.Height = _height = height;
+                }
+                // 直接在锁内从后备缓冲拷入位图，省掉 4K 每帧 33MB 的全屏快照拷贝与分配。
+                using (var fb = _bitmap!.Lock())
+                {
+                    if (rebuilt) CopyRect(_back, width, height, 0, 0, width - 1, height - 1, fb);
+                    else foreach (var (l, t, r, b) in _dirty) CopyRect(_back, width, height, l, t, r, b, fb);
                 }
                 _dirty.Clear();
             }
-            var rebuilt = _bitmap is null || _bitmap.PixelSize != new PixelSize(width, height);
-            if (rebuilt)
-            {
-                _bitmap?.Dispose();
-                _bitmap = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
-                _view.Source = _bitmap; _view.Width = _width = width; _view.Height = _height = height;
-            }
-            using (var fb = _bitmap!.Lock())
-                foreach (var (l, t, r, b) in _talosDirty) CopyRect(_talosSnapshot!, width, height, l, t, r, b, fb);
             _lastPresentTicks = Stopwatch.GetTimestamp(); Presents++;
             client.FrameSubmitted(generation, sequence, started);
             _view.InvalidateVisual();

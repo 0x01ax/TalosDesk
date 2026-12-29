@@ -16,7 +16,7 @@ internal sealed class TalosPacer(long frequency, long now, int fps = 120)
     }
     public void SetRate(int rate, long timestamp)
     {
-        if (rate is < 1 or > 120) throw new ArgumentOutOfRangeException(nameof(rate));
+        if (rate is < 1 or > 240) throw new ArgumentOutOfRangeException(nameof(rate));
         if (FramesPerSecond == rate) return;
         FramesPerSecond = rate; _origin = timestamp; _index = 1;
     }
@@ -27,19 +27,22 @@ internal sealed class TalosPacer(long frequency, long now, int fps = 120)
             token.ThrowIfCancellationRequested();
             var remaining = (deadline - Stopwatch.GetTimestamp()) * 1000d / Stopwatch.Frequency;
             if (remaining <= 0) return;
-            // 短等待仍使用异步定时，不在 UI 或线程池忙等。
-            await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(0.1, remaining > 2 ? remaining - 1 : remaining)), token).ConfigureAwait(false);
+            // 先粗睡剩余预算减 2ms，再用短自旋收尾；避免 Task.Delay 在多睡 1~3ms 把 120/144Hz 节拍拖垮。
+            if (remaining > 2.5)
+                await Task.Delay(TimeSpan.FromMilliseconds(remaining - 2), token).ConfigureAwait(false);
+            else
+                Thread.SpinWait(Math.Min(20000, (int)(remaining * 2000)));
         }
     }
 }
 
-/// <summary>渲染回调可能高于 120Hz；按分数截止点限速，空闲后不追补旧提交。</summary>
+/// <summary>渲染回调可能高于 120Hz；按分数截止点限速（最高 240Hz），空闲后不追补旧提交。</summary>
 internal sealed class TalosPresentationClock(long frequency)
 {
     private TalosPacer? _pacer;
     public bool TryPresent(long timestamp)
     {
-        if (_pacer is null) { _pacer = new(frequency, timestamp); return true; }
+        if (_pacer is null) { _pacer = new(frequency, timestamp, 240); return true; }
         if (timestamp < _pacer.Deadline) return false;
         _pacer.Advance(timestamp); return true;
     }
@@ -53,9 +56,9 @@ internal sealed record TalosQualityLimits(int FramesPerSecond, int InitialBitrat
 {
     public static TalosQualityLimits For(TalosQuality quality) => quality switch
     {
-        TalosQuality.Auto => new(120, 24000000, 80000000),
-        TalosQuality.Responsive => new(60, 12000000, 24000000),
-        TalosQuality.Detail => new(60, 32000000, 80000000),
+        TalosQuality.Auto => new(240, 48000000, 200000000),
+        TalosQuality.Responsive => new(120, 20000000, 60000000),
+        TalosQuality.Detail => new(120, 60000000, 240000000),
         _ => throw new ArgumentOutOfRangeException(nameof(quality))
     };
 }
@@ -66,8 +69,8 @@ internal sealed class TalosRateController
     private int _rate, _bad, _good;
     public TalosRateController(int maximum = 120)
     {
-        if (maximum is < 1 or > 120) throw new ArgumentOutOfRangeException(nameof(maximum));
-        _rates = new[] { maximum, 90, 60, 30 }.Where(r => r <= maximum).Distinct().ToArray();
+        if (maximum is < 1 or > 240) throw new ArgumentOutOfRangeException(nameof(maximum));
+        _rates = new[] { maximum, 144, 120, 90, 60, 30 }.Where(r => r <= maximum).Distinct().ToArray();
         _rate = maximum;
     }
     public int Rate => Volatile.Read(ref _rate);

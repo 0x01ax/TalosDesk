@@ -13,7 +13,7 @@ internal sealed record TalosCapabilities(byte EncodeCodecs, byte DecodeCodecs, i
         using var r = TalosWire.Reader(data);
         var encode = r.ReadByte(); var decode = r.ReadByte(); var width = r.ReadInt32(); var height = r.ReadInt32(); var fps = r.ReadInt32();
         TalosWire.End(r); TalosFrames.ValidateSize(width, height);
-        if ((encode & 1) == 0 || (decode & 1) == 0 || (encode | decode) > 3 || fps is < 1 or > 120)
+        if ((encode & 1) == 0 || (decode & 1) == 0 || (encode | decode) > 3 || fps is < 1 or > 240)
             throw new InvalidDataException("TalosLink 能力消息非法");
         return new(encode, decode, width, height, fps);
     }

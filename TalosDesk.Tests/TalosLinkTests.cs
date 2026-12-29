@@ -260,6 +260,26 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task WrongVerifyCodeNotifiesClientWithoutRotatingShortCode()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback, verifyCode: "654321", rotateVerifyOnUse: true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var error = await Record.ExceptionAsync(() => TalosClient.Connect(IPAddress.Loopback, server.Port, "123456", TalosMode.Control, identity,
+            (_, _) => Task.FromResult(true), timeout.Token));
+        Assert.IsType<AuthenticationException>(error);
+        Assert.Equal("验证码错误", error!.Message);
+        Assert.Equal("654321", server.VerifyCode);
+        await Wait(() => !server.HasPeer);
+        Assert.Equal(0, desktop.Captures);
+
+        using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, "654321", TalosMode.Control, identity,
+            (_, _) => Task.FromResult(true), timeout.Token);
+        Assert.True(client.IsAlive);
+        await Wait(() => server.VerifyCode != "654321");
+    }
+
+    [Fact]
     public async Task LocalDisconnectReleasesSessionAndRevokesResume()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();

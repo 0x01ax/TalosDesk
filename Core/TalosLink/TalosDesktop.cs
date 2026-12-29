@@ -46,11 +46,19 @@ public interface ITalosDesktop : IDisposable
 {
     IReadOnlyList<TalosMonitor> Monitors { get; }
     TalosCapture Capture(string monitorId);
+    /// <summary>等待并捕获下一帧新桌面；桌面静止无更新时返回 null（不重复拷贝旧画面）。默认实现退化为 Capture。</summary>
+    TalosCapture? CaptureIfUpdated(string monitorId) => Capture(monitorId);
     void Key(bool down, int keysym);
     void Text(string text);
     void Pointer(int x, int y, int buttons);
     void Wheel(int delta, bool horizontal);
     void ReleaseAll();
+}
+
+/// <summary>可选实现：读取显示器当前刷新率（Hz），未知返回 0。</summary>
+internal interface ITalosRefreshRate
+{
+    int RefreshRateFor(string monitorId);
 }
 
 /// <summary>会话级权限闸门。输入与撤权串行，世代号阻止降权前的网络队列在升级后重放。</summary>

@@ -186,11 +186,11 @@ internal sealed class LinuxTalosEncoder : LinuxTalosSession, ITalosVideoEncoder
     {
         try
         {
-            if (fps is < 1 or > 120) throw new ArgumentOutOfRangeException(nameof(fps));
+            if (fps is < 1 or > 240) throw new ArgumentOutOfRangeException(nameof(fps));
             _fps = fps; _nv12 = new byte[width * height * 3 / 2];
             Set("video_size", $"{width}x{height}"); Set("pixel_format", "yuv420p"); Set("time_base", $"1/{fps}");
-            Set("b", Math.Clamp(bitrate, 8000000, 80000000).ToString(System.Globalization.CultureInfo.InvariantCulture));
-            Set("g", fps.ToString(System.Globalization.CultureInfo.InvariantCulture)); Set("bf", "0"); Set("threads", "1");
+            Set("b", Math.Clamp(bitrate, 4000000, 240000000).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Set("g", Math.Max(60, fps * 10).ToString(System.Globalization.CultureInfo.InvariantCulture)); Set("bf", "0"); Set("threads", "1");
             Set("color_range", "tv"); Set("colorspace", "bt709"); Set("color_primaries", "bt709"); Set("color_trc", "bt709");
             Open(codec);
             // libopenh264 默认不跳帧；不能用重复画面填补编码器未输出的访问单元。
@@ -211,7 +211,7 @@ internal sealed class LinuxTalosEncoder : LinuxTalosSession, ITalosVideoEncoder
         fixed (byte* nv = _nv12) SplitUv(nv + Width * Height, uPlane, uStride, vPlane, vStride, Width, Height / 2);
         var pts = Math.Max(_lastPts + 1, checked(timestampMicroseconds * _fps / 1000000)); _lastPts = pts;
         Marshal.WriteInt64(Frame, 136, pts);
-        Marshal.WriteInt32(Frame, Api.PictureOffset, requestKeyFrame || _count % _fps == 0 ? 1 : 0);
+        Marshal.WriteInt32(Frame, Api.PictureOffset, requestKeyFrame || _count % (Math.Max(10, _fps) * 10L) == 0 ? 1 : 0);
         var sent = Api.SendFrame(Context, Frame);
         if (sent == -11)
         {

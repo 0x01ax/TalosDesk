@@ -107,7 +107,7 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         { var broken = (byte[])packed.Clone(); broken[at] = 255; Assert.Throws<InvalidDataException>(() => TalosVideoFrame.Parse(broken)); }
         BinaryPrimitives.WriteInt32LittleEndian(packed.AsSpan(21), int.MaxValue);
         Assert.Throws<InvalidDataException>(() => TalosVideoFrame.Parse(packed));
-        Assert.Throws<InvalidDataException>(() => TalosCapabilities.Parse(new TalosCapabilities(1, 1, FramesPerSecond: 121).Pack()));
+        Assert.Throws<InvalidDataException>(() => TalosCapabilities.Parse(new TalosCapabilities(1, 1, FramesPerSecond: 241).Pack()));
     }
 
     [Fact]
@@ -165,6 +165,8 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
     [InlineData(75)]
     [InlineData(100)]
     [InlineData(120)]
+    [InlineData(144)]
+    [InlineData(240)]
     public void RateHonoursNonStandardPeerLimitAndRecovers(int maximum)
     {
         var rate = new TalosRateController(maximum);
@@ -174,13 +176,13 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         for (var i = 0; i < 20; i++) rate.Observe(0, false);
         Assert.Equal(maximum, rate.Rate);
         Assert.Throws<ArgumentOutOfRangeException>(() => new TalosRateController(0));
-        Assert.Throws<ArgumentOutOfRangeException>(() => new TalosRateController(121));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new TalosRateController(241));
     }
 
     [Theory]
-    [InlineData(TalosQuality.Auto, 120, 24000000, 80000000)]
-    [InlineData(TalosQuality.Responsive, 60, 12000000, 24000000)]
-    [InlineData(TalosQuality.Detail, 60, 32000000, 80000000)]
+    [InlineData(TalosQuality.Auto, 240, 48000000, 200000000)]
+    [InlineData(TalosQuality.Responsive, 120, 20000000, 60000000)]
+    [InlineData(TalosQuality.Detail, 120, 60000000, 240000000)]
     public void QualityBoundsAdaptiveBitrate(TalosQuality quality, int fps, int initial, int maximum)
     {
         Assert.Equal(fps, TalosQualityLimits.For(quality).FramesPerSecond);
@@ -189,7 +191,7 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         for (var i = 0; i < 200; i++) sender.ObserveWindow(0, false, fps);
         Assert.Equal(maximum, sender.TargetBitrate);
         for (var i = 0; i < 200; i++) sender.ObserveWindow(100, true, 30);
-        Assert.Equal(8000000, sender.TargetBitrate);
+        Assert.Equal(4000000, sender.TargetBitrate);
         Assert.Throws<ArgumentOutOfRangeException>(() => TalosQualityLimits.For((TalosQuality)99));
     }
 
@@ -266,12 +268,12 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
     [InlineData(120)]
     [InlineData(144)]
     [InlineData(240)]
-    public void PresentationFollowsDisplayButNeverExceeds120(int refresh)
+    public void PresentationFollowsDisplayButNeverExceeds240(int refresh)
     {
         var clock = new TalosPresentationClock(720000); var submitted = 0;
         for (var frame = 0; frame < refresh * 10; frame++)
             if (clock.TryPresent(frame * 720000L / refresh)) submitted++;
-        Assert.Equal(Math.Min(refresh, 120) * 10, submitted);
+        Assert.Equal(Math.Min(refresh, 240) * 10, submitted);
         Assert.True(clock.TryPresent(72000000)); Assert.False(clock.TryPresent(72000000));
         clock.Reset(); Assert.True(clock.TryPresent(0));
     }
@@ -281,13 +283,13 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
     {
         using var sender = new TalosVideoSender(null, false, 120);
         sender.ObserveWindow(100, true, 90); sender.ObserveWindow(100, true, 60);
-        sender.ObserveWindow(100, true, 30); Assert.Equal(24000000, sender.TargetBitrate);
-        sender.ObserveWindow(100, true, 30); Assert.Equal(24000000, sender.TargetBitrate);
-        sender.ObserveWindow(100, true, 30); Assert.Equal(19200000, sender.TargetBitrate);
+        sender.ObserveWindow(100, true, 30); Assert.Equal(48000000, sender.TargetBitrate);
+        sender.ObserveWindow(100, true, 30); Assert.Equal(48000000, sender.TargetBitrate);
+        sender.ObserveWindow(100, true, 30); Assert.Equal(38400000, sender.TargetBitrate);
         for (var i = 0; i < 100; i++) sender.ObserveWindow(100, true, 30);
-        Assert.Equal(8000000, sender.TargetBitrate);
+        Assert.Equal(4000000, sender.TargetBitrate);
         for (var i = 0; i < 200; i++) sender.ObserveWindow(1, false, 120);
-        Assert.Equal(80000000, sender.TargetBitrate);
+        Assert.Equal(200000000, sender.TargetBitrate);
     }
 
     [Fact]
@@ -337,6 +339,29 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         }
         Assert.NotNull(recovered); Assert.True(recovered.KeyFrame); Assert.True(receiver.Accept(recovered));
         Assert.True(recovered.Generation > fallback.Generation);
+    }
+
+    [Fact]
+    public void SkipCoverageV3KeepsEncoderAndGenerationUntilRealResize()
+    {
+        var backend = new FakeVideoBackend(); using var sender = new TalosVideoSender(backend, true, 144);
+        using var capture = new TalosCapture(new byte[256 * 144 * 4], 256, 144); var receiver = new TalosReceiveSequence();
+        for (var i = 0; i < 12; i++)
+        {
+            Array.Fill(capture.Bgra, (byte)(i + 1));
+            var frame = sender.Encode(capture, i * 6944L, false, false, checkCoverage: false)!;
+            Assert.True(receiver.Accept(frame));
+            Assert.Equal(1, frame.Generation);
+            Assert.Equal(i == 0, backend.LastKeyRequested);
+        }
+        Assert.Equal(1, backend.Created); Assert.Equal(0, backend.Disposed);
+        using var bigger = new TalosCapture(new byte[320 * 180 * 4], 320, 180);
+        var resized = sender.Encode(bigger, 100_000, false, false, checkCoverage: false)!;
+        Assert.Equal(2, resized.Generation); Assert.Equal(2, backend.Created); Assert.Equal(1, backend.Disposed);
+        Assert.True(resized.KeyFrame); Assert.True(receiver.Accept(resized));
+        // 从 v3 切回覆盖率扫描也不得因基线缓冲缺失而抛异常。
+        Array.Fill(bigger.Bgra, (byte)77);
+        Assert.NotNull(sender.Encode(bigger, 120_000, false, false, checkCoverage: true));
     }
 
     [Fact]

@@ -103,18 +103,46 @@ internal static class TalosYuv
     public static unsafe void ToBgra(ReadOnlySpan<byte> nv12, Span<byte> bgra, int width, int height)
     {
         Validate(bgra.Length, nv12.Length, width, height);
-        fixed (byte* source = nv12)
+        fixed (byte* source = nv12) fixed (byte* target = bgra)
+            ToBgraCore(source, target, width, height, width, height);
+    }
+
+    /// <summary>MFT 输出常为带 stride 与 16 宏块对齐高度的 NV12：直接从锁定的输出缓冲转 BGRA，省掉两次全屏拷贝。</summary>
+    public static unsafe void ToBgra(ReadOnlySpan<byte> nv12, Span<byte> bgra, int width, int height, int stride, int alignedHeight)
+    {
+        Validate(bgra.Length, width, height);
+        ValidateStride(nv12.Length, width, height, stride, alignedHeight);
+        fixed (byte* source = nv12) fixed (byte* target = bgra)
+            ToBgraCore(source, target, width, height, stride, alignedHeight);
+    }
+
+    public static unsafe void ToBgra(nint nv12Pointer, Span<byte> bgra, int width, int height, int stride, int alignedHeight)
+    {
+        Validate(bgra.Length, width, height);
+        if (nv12Pointer == 0) throw new InvalidDataException("MFT NV12 指针为空");
         fixed (byte* target = bgra)
+            ToBgraCore((byte*)nv12Pointer, target, width, height, stride, alignedHeight);
+    }
+
+    private static void ValidateStride(int nv12Length, int width, int height, int stride, int alignedHeight)
+    {
+        if (stride < width || alignedHeight < height || (stride & 1) != 0 || (alignedHeight & 1) != 0
+            || (long)stride * alignedHeight * 3 / 2 > nv12Length)
+            throw new InvalidDataException("TalosLink NV12 行跨度非法");
+    }
+
+    private static unsafe void ToBgraCore(byte* source, byte* target, int width, int height, int stride, int alignedHeight)
+    {
         {
             // 打包/解包的跨平台 API 不饱和，这里只在 SSE2（x64）走向量路径，其余架构保持标量。
             var vectorWidth = Sse2.IsSupported && width >= 16 ? width & ~15 : 0;
-            var chromaBase = source + (long)width * height;
+            var chromaBase = source + (long)stride * alignedHeight;
             for (var row = 0; row < height; row += 2)
             {
-                var chroma = chromaBase + (long)(row >> 1) * width;
+                var chroma = chromaBase + (long)(row >> 1) * stride;
                 for (var dy = 0; dy < 2; dy++)
                 {
-                    var luma = source + (long)(row + dy) * width;
+                    var luma = source + (long)(row + dy) * stride;
                     var output = target + (long)(row + dy) * width * 4;
                     for (var x = 0; x < vectorWidth; x += 16)
                     {
@@ -167,8 +195,13 @@ internal static class TalosYuv
     }
     private static void Validate(int bgra, int nv12, int width, int height)
     {
+        Validate(bgra, width, height);
+        if (nv12 != width * height * 3 / 2) throw new InvalidDataException("TalosLink NV12 像素长度非法");
+    }
+    private static void Validate(int bgra, int width, int height)
+    {
         TalosFrames.ValidateSize(width, height);
-        if (((width | height) & 1) != 0 || bgra != width * height * 4 || nv12 != width * height * 3 / 2)
+        if (((width | height) & 1) != 0 || bgra != (long)width * height * 4)
             throw new InvalidDataException("TalosLink NV12 像素长度非法");
     }
 }
