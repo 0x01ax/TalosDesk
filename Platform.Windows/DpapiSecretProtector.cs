@@ -8,6 +8,16 @@ namespace TalosDesk.PlatformSupport;
 internal sealed class DpapiSecretProtector : ISecretProtector
 {
     private const int UiForbidden = 0x1;
+    private const int LocalMachine = 0x4;
+    private readonly int _protectFlags;
+
+    public DpapiSecretProtector() : this(false) { }
+
+    /// <summary>machineScope=true 供系统服务使用:数据位于 ProgramData,同机服务重启后仍可解密;普通用户数据保持用户作用域。</summary>
+    public DpapiSecretProtector(bool machineScope)
+    {
+        _protectFlags = UiForbidden | (machineScope ? LocalMachine : 0);
+    }
 
     public string Protect(string text)
     {
@@ -15,7 +25,7 @@ internal sealed class DpapiSecretProtector : ISecretProtector
         var input = ToBlob(data);
         try
         {
-            if (!CryptProtectData(ref input, "TalosDesk", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, UiForbidden, out var output))
+            if (!CryptProtectData(ref input, "TalosDesk", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, _protectFlags, out var output))
                 throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
 
             try

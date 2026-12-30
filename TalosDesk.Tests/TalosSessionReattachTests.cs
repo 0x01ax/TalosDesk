@@ -136,6 +136,43 @@ public class TalosSessionReattachTests
         Assert.False(TalosRecoveryTask.Matches(doc.ToString(), "S-1-5-21-100-200-300-500"));
         Assert.Equal(xml, TalosSessionReattach.BuildTaskXml(@"D:\NewVersion\TalosDesk.exe", "S-1-5-21-100-200-300-500"));
     }
+
+    [Fact]
+    public void SelectTarget_PrefersLowestActiveSessionThenDisconnectedAndIgnoresNonInteractiveSessions()
+    {
+        var sessions = new (int SessionId, int State, string? UserName)[]
+        {
+            (0, 0, "SYSTEM"),            // 服务会话不碰
+            (1, 1, "Administrator"),     // 非活动/断开状态不选
+            (2, 0, "Administrator"),     // 最小号活动会话优先
+            (3, 0, "OtherUser"),         // 其他用户活动会话不优先
+            (4, 4, "Administrator"),     // 无活动会话时的次选：最小号断开会话
+            (5, 4, null),                // 无用户名的系统会话不选
+            (6, 4, "Administrator"),
+        };
+
+        var active = TalosSessionManager.SelectTarget(sessions);
+        Assert.NotNull(active);
+        Assert.Equal(2, active.Value.SessionId);
+        Assert.Equal("Administrator", active.Value.UserName);
+        Assert.Equal(0, active.Value.State);
+
+        var disconnected = TalosSessionManager.SelectTarget(sessions.Where(s => s.State != TalosSessionManager.WtsActive));
+        Assert.NotNull(disconnected);
+        Assert.Equal(4, disconnected.Value.SessionId);
+        Assert.Equal("Administrator", disconnected.Value.UserName);
+        Assert.Equal(4, disconnected.Value.State);
+
+        Assert.Null(TalosSessionManager.SelectTarget([(0, 0, "SYSTEM"), (1, 1, "Administrator"), (5, 4, null)]));
+    }
+
+    [Fact]
+    public void SettleMsFor_UsesShortWaitOnlyForRemoteDisconnectSoRdpTakeoverStillHasTimeToConnect()
+    {
+        Assert.Equal(TalosSessionManager.RemoteDisconnectSettleMs, TalosSessionManager.SettleMsFor(TalosSessionManager.WtsRemoteDisconnect));
+        Assert.Equal(TalosSessionManager.ConsoleDisconnectSettleMs, TalosSessionManager.SettleMsFor(TalosSessionManager.WtsConsoleDisconnect));
+        Assert.True(TalosSessionManager.RemoteDisconnectSettleMs < TalosSessionManager.ConsoleDisconnectSettleMs);
+    }
 #endif
 
     [Fact]

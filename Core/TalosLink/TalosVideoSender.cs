@@ -14,12 +14,13 @@ internal sealed class TalosEncoderLease : IDisposable
 
 /// <summary>对标低延迟串流：H.264 常驻（无小面积 Brotli 往返与 300ms 切回延迟）；每次新流从 IDR/SPS/PPS 开始。</summary>
 internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled, int fps,
-    TalosQuality quality = TalosQuality.Auto, TalosRoute route = TalosRoute.Lan) : IDisposable
+    TalosQuality quality = TalosQuality.Auto, TalosRoute route = TalosRoute.Lan, int initialGeneration = 1) : IDisposable
 {
     private TalosFrames _lossless = new();
     private ITalosVideoEncoder? _encoder;
     private byte[] _previous = [];
-    private int _width, _height, _generation = 1;
+    private int _width, _height, _generation = Math.Max(1, initialGeneration);
+    private bool _restartPending;
     private long _sequence;
     private TalosCodec _codec = enabled ? TalosCodec.H264 : TalosCodec.Bgra;
     private const long CooldownMicroseconds = 30_000_000; // 冷却 30 秒后可自动重试 H.264，不再整场会话永久锁死。
@@ -45,7 +46,13 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
     public TalosBitrateAdjustmentStatus BitrateAdjustmentStatus => _bitrateStatus;
     public string BitrateAdjustmentDetail => _bitrateDetail;
     public TalosCodec Codec => _codec;
+    public int Generation => _generation;
     public string EncoderBackend { get; private set; } = "无损";
+    /// <summary>桌面切换/恢复时开启新世代：不重置帧序号（帧窗口要求连续），下一帧强制关键帧并重建无损基线。</summary>
+    internal void RestartStream()
+    {
+        _generation++; _restartPending = true; _lossless = new(); _keyPending = false; _previous = [];
+    }
     internal void Adopt(TalosEncoderLease lease)
     {
         _encoder = lease.Take();
@@ -133,7 +140,7 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
         }
         _codec = next;
         if (!useVideo) { _encoder?.Dispose(); _encoder = null; _dynamic = null; }
-        byte[]? payload; var key = force || _sequence == 0 || _keyPending;
+        byte[]? payload; var key = force || _sequence == 0 || _keyPending || _restartPending;
         if (_codec == TalosCodec.H264)
         {
             if (_dynamic is null)
@@ -170,6 +177,7 @@ internal sealed class TalosVideoSender(ITalosVideoBackend? backend, bool enabled
         }
         else payload = _lossless.Encode(capture, key);
         if (payload is null) return null;
+        _restartPending = false;
         return new(_codec, _generation, ++_sequence, timestamp, capture.Width, capture.Height, key, payload);
     }
     private double Coverage(TalosCapture capture)

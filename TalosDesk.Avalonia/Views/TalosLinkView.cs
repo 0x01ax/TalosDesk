@@ -131,10 +131,12 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private readonly Lazy<Task<TalosIdentity>> _identity = new(() => Task.Run(TalosIdentity.Load));
     private TalosServer? _server;
+    private TalosServiceShare? _service;
     private TalosDiscovery? _discovery;
     private ITalosDesktop? _desktop;
     private TalosDdnsUpdater? _ddns;
     private bool _loaded, _disposed, _changingShare, _loadingDdns, _syncingAssist, _userToggledShare;
+    private bool _serviceSharing, _syncingAllowPublic;
     private readonly DispatcherTimer _clipboardTimer;
     private readonly SemaphoreSlim _clipboardGate = new(1, 1);
     private string? _lastClipboard, _hostClipboardText;
@@ -142,13 +144,15 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private Task? _disposeTask, _initTask;
     private string _assistCode = "", _longTermCode = "", _shortCode = TalosVerifyCode.Generate();
     private bool _verifyLongTerm, _syncingVerify, _connectViewOnly;
+    private string _serviceVerifySignature = "";
 
-    public bool Sharing => _server is not null;
+    private ITalosShareHost? ShareHost => _service is { } service ? service : _server;
+    public bool Sharing => _service is { } service ? service.Sharing : _server is not null;
     internal bool IsDisposed => _disposed;
     internal int SharePort { get; set; } = TalosServer.DefaultPort;
-    internal int ShareServerPort => _server?.Port ?? 0;
-    internal string ActiveVerifyCode => _server?.VerifyCode ?? "";
-    internal string ShareFingerprint => _server?.Fingerprint ?? "";
+    internal int ShareServerPort => _service is { } service ? service.Port : _server?.Port ?? 0;
+    internal string ActiveVerifyCode => _service is { } service ? service.VerifyCode : _server?.VerifyCode ?? "";
+    internal string ShareFingerprint => _service is { } service ? service.Fingerprint : _server?.Fingerprint ?? "";
     public event Action<bool>? SharingChanged;
 
     /// <summary>用户点了「连接」并通过校验:协助码与验证码已归一,地址可为空(走局域网发现)。</summary>
@@ -292,11 +296,18 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         _exitIp.SelectionChanged += (_, _) => UpdateAdvertise();
         _allowPublic.IsCheckedChanged += (_, _) =>
         {
-            if (_server is not null && _allowPublic.IsEnabled)
-                _server.AllowPublic = _allowPublic.IsChecked == true;
+            if (_syncingAllowPublic) return;
+            var allow = _allowPublic.IsChecked == true;
+            if (_service is { } service)
+            {
+                if (!_loadingDdns && _allowPublic.IsEnabled)
+                    _ = RunServiceOpAsync(service.SetAllowPublicAsync(allow), "切换协助状态失败，请重试");
+            }
+            else if (_server is not null && _allowPublic.IsEnabled)
+                _server.AllowPublic = allow;
             OnAllowPublicToggled();
             RefreshDdnsUi();
-            ApplySettingsLock(_server is not null);
+            ApplySettingsLock(Sharing);
         };
         _ddnsConfig.Click += async (_, _) => await OpenDdnsDialogAsync();
         _allowAssist.IsCheckedChanged += async (_, _) => await OnAllowAssistToggledAsync();
@@ -321,8 +332,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             _shareCode.Text = TalosAssistCode.Format(cached);
         }
         ApplySettingsLock(false);
-        _downgrade.Click += (_, _) => _server?.Downgrade();
-        _disconnectPeer.Click += (_, _) => _server?.Disconnect();
+        _downgrade.Click += (_, _) => ShareHost?.Downgrade();
+        _disconnectPeer.Click += (_, _) => ShareHost?.Disconnect();
         AttachedToVisualTree += async (_, _) =>
         {
             if (_loaded || _disposed) return;
@@ -338,10 +349,115 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private async Task InitializeCoreAsync()
     {
+        // 系统服务已运行时由其持有身份、监听与连接，界面走服务代理；否则保持进程内共享。
+        var serviceStatus = await TalosServiceClient.QueryAsync();
+        if (_disposed) return;
+        if (serviceStatus is { Running: true })
+        {
+            await InitializeServiceAsync(serviceStatus);
+            return;
+        }
         await Task.WhenAll(LoadDesktop(), LoadIdentityAsync(), LoadVerifySettingsAsync(), LoadDdnsSettingsAsync(), LoadHistoryAsync());
         if (_disposed) return;
         if (_allowAssist.IsChecked == true && _server is null)
             await RunShareChangeAsync(StartSharing);
+    }
+
+    /// <summary>系统服务已运行时接管共享区：身份/验证码/配置都以服务为准，不与进程内共享并行。</summary>
+    private async Task InitializeServiceAsync(TalosServiceStatus status)
+    {
+        if (_disposed || _service is not null) return;
+        var service = new TalosServiceShare(status);
+        _service = service;
+        service.SnapshotChanged += OnServiceSnapshotChanged;
+        AppLog.Write($"TalosLink 界面接入系统服务：端口 {service.Port}，共享中 {service.Sharing}");
+        await Task.WhenAll(LoadDdnsSettingsAsync(), LoadHistoryAsync());
+        if (_disposed) return;
+        SyncServiceUi();
+        if (_allowAssist.IsChecked == true && !service.Sharing)
+            await RunShareChangeAsync(StartSharing);
+    }
+
+    private void OnServiceSnapshotChanged() =>
+        Dispatcher.UIThread.Post(() => { if (!_disposed && _service is not null) SyncServiceUi(); });
+
+    /// <summary>把系统服务快照镜像到共享卡片：身份、验证码、开关与状态文案均以服务为准。</summary>
+    private void SyncServiceUi()
+    {
+        if (_disposed || _service is not { } service) return;
+        var status = service.Current;
+        var sharing = status.Sharing;
+        if (status.AssistCode.Length > 0 && !string.Equals(_assistCode, status.AssistCode, StringComparison.Ordinal))
+        {
+            _assistCode = status.AssistCode;
+            _shareCode.Text = TalosAssistCode.Format(status.AssistCode);
+        }
+        var signature = status.LongTermVerify + "|" + status.VerifyCode;
+        if (!string.Equals(_serviceVerifySignature, signature, StringComparison.Ordinal))
+        {
+            _serviceVerifySignature = signature;
+            _verifyLongTerm = status.LongTermVerify;
+            var code = TalosVerifyCode.Normalize(status.VerifyCode);
+            if (TalosVerifyCode.IsValid(code))
+            {
+                if (_verifyLongTerm) _longTermCode = code; else _shortCode = code;
+            }
+            else if (_verifyLongTerm && !TalosVerifyCode.IsValid(_longTermCode))
+            {
+                _longTermCode = TalosVerifyCode.Generate();
+            }
+            RefreshVerifyUi();
+            ClearCopyFeedback();
+        }
+        if (sharing && _allowPublic.IsChecked != status.AllowPublic)
+        {
+            _syncingAllowPublic = true;
+            try { _allowPublic.IsChecked = status.AllowPublic; }
+            finally { _syncingAllowPublic = false; }
+        }
+        RefreshDdnsUi();
+        ApplySettingsLock(sharing);
+        if (sharing != _serviceSharing)
+        {
+            _serviceSharing = sharing;
+            _copyShareVersion++;
+            SetCopyText(false);
+            Volatile.Write(ref _hostClipboardText, null);
+            _shareDetails.IsVisible = sharing;
+            if (!sharing)
+            {
+                _peerBar.IsVisible = false;
+                _downgrade.IsVisible = false; _disconnectPeer.IsVisible = false;
+                _downgrade.IsEnabled = _disconnectPeer.IsEnabled = false;
+                SetShareStatus("协助已停止");
+            }
+            _copyShare.IsEnabled = sharing;
+            UpdateClipboardTimer();
+            if (!_changingShare) SyncAssistSwitch(sharing);
+            SharingChanged?.Invoke(sharing);
+        }
+        if (!_changingShare) _allowAssist.IsEnabled = true;
+        if (sharing)
+        {
+            if (status.StatusText.Length > 0) SetShareStatus(status.StatusText);
+            UpdateShareUi();
+        }
+    }
+
+    /// <summary>下发服务操作并展示失败原因；服务未运行时给出回退文案。</summary>
+    private async Task<TalosServiceReply> RunServiceOpAsync(Task<TalosServiceReply> operation, string fallbackError)
+    {
+        TalosServiceReply reply;
+        try { reply = await operation; }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or SocketException)
+        {
+            AppLog.Write($"TalosLink 服务操作失败：{ex.GetType().Name} {ex.Message}");
+            if (!_disposed) SetShareStatus(fallbackError);
+            return new TalosServiceReply { Ok = false, Error = fallbackError };
+        }
+        if (!reply.Ok && !_disposed)
+            SetShareStatus(reply.Error.Length > 0 ? reply.Error : fallbackError);
+        return reply;
     }
 
     private static TextBlock Label(string text) =>
@@ -465,7 +581,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             finally { _loadingDdns = false; }
             ddns.UpdateConfig(config);
             RefreshDdnsUi();
-            ApplySettingsLock(_server is not null);
+            ApplySettingsLock(Sharing);
             ddns.StartWatch();
             if (config.Enabled && config.Configured)
                 _ = ddns.RefreshAsync();
@@ -557,17 +673,23 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private void RefreshRelay()
     {
+        var host = ShareHost;
         _relayConfig.Content = _ddns?.Config.Relay is null ? Loc.T("自建中继")
-            : _server is null ? Loc.T("中继已配置")
-            : _server.RelayReady ? Loc.T("中继在线") : _server.Connected ? Loc.T("中继已配置") : Loc.T("中继连接中");
+            : host is null ? Loc.T("中继已配置")
+            : host.RelayReady ? Loc.T("中继在线") : host.Connected ? Loc.T("中继已配置") : Loc.T("中继连接中");
     }
 
     private async Task ConfigureRelay()
     {
-        if (_disposed || _server is not null || _ddns is not { } ddns || OwnerWindow is not { } owner) return;
+        if (_disposed || Sharing || _ddns is not { } ddns || OwnerWindow is not { } owner) return;
         var dialog = new TalosRelayDialog(ddns.Config.Relay);
-        if (!await dialog.ShowDialog<bool>(owner) || _disposed || _server is not null) return;
+        if (!await dialog.ShowDialog<bool>(owner) || _disposed || Sharing) return;
         var config = ddns.Config with { Relay = dialog.Settings };
+        if (_service is { } service)
+        {
+            var reply = await RunServiceOpAsync(service.SetRelayAsync(dialog.Settings), "保存中继设置失败");
+            if (!reply.Ok) return;
+        }
         try
         {
             TalosDdnsStore.Save(config);
@@ -599,15 +721,31 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private void SaveVerifySettings()
     {
-        if (!TalosVerifyCode.IsValid(_longTermCode)) return;
+        if (_service is not null || !TalosVerifyCode.IsValid(_longTermCode)) return;
         try { TalosVerifyStore.Save(_verifyLongTerm, _longTermCode); }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
         { AppLog.Write("保存 TalosLink 验证码设置失败: " + ex.Message); }
     }
 
+    private void SetHostVerifyCode(string code)
+    {
+        if (_service is { } service) { _ = RunServiceOpAsync(service.SetVerifyCodeAsync(code), "切换协助状态失败，请重试"); return; }
+        _server?.SetVerifyCode(code);
+    }
+
     private void SwitchVerifyMode(bool longTerm)
     {
         if (_disposed || _verifyLongTerm == longTerm) return;
+        if (_service is { } service)
+        {
+            _verifyLongTerm = longTerm;
+            if (longTerm && !TalosVerifyCode.IsValid(_longTermCode)) _longTermCode = TalosVerifyCode.Generate();
+            if (!longTerm) _shortCode = TalosVerifyCode.Generate();
+            RefreshVerifyUi();
+            ClearCopyFeedback();
+            _ = RunServiceOpAsync(service.SetVerifyModeAsync(longTerm, longTerm ? _longTermCode : _shortCode), "切换协助状态失败，请重试");
+            return;
+        }
         _verifyLongTerm = longTerm;
         if (longTerm && !TalosVerifyCode.IsValid(_longTermCode)) _longTermCode = TalosVerifyCode.Generate();
         if (!longTerm) _shortCode = TalosVerifyCode.Generate();
@@ -624,6 +762,15 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private void RegenerateVerifyCode()
     {
         if (_disposed) return;
+        if (_service is { } service)
+        {
+            var code = TalosVerifyCode.Generate();
+            if (_verifyLongTerm) _longTermCode = code; else _shortCode = code;
+            SetVerifyText(code);
+            ClearCopyFeedback();
+            _ = RunServiceOpAsync(service.SetVerifyCodeAsync(code), "切换协助状态失败，请重试");
+            return;
+        }
         if (_verifyLongTerm)
         {
             _longTermCode = TalosVerifyCode.Generate();
@@ -656,7 +803,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         if (typed.Length != TalosVerifyCode.Length || string.Equals(typed, _longTermCode, StringComparison.Ordinal)) return;
         _longTermCode = typed;
         SaveVerifySettings();
-        _server?.SetVerifyCode(typed);
+        SetHostVerifyCode(typed);
     }
 
     private void CommitLongTermCode()
@@ -672,7 +819,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         if (string.Equals(normalized, _longTermCode, StringComparison.Ordinal)) return;
         _longTermCode = normalized;
         SaveVerifySettings();
-        _server?.SetVerifyCode(normalized);
+        SetHostVerifyCode(normalized);
     }
 
     private void SetConnectMode(bool viewOnly)
@@ -958,8 +1105,8 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             _changingShare = false;
             if (!_disposed)
             {
-                SyncAssistSwitch(_server is not null);
-                _allowAssist.IsEnabled = _server is not null || _desktop is not null;
+                SyncAssistSwitch(Sharing);
+                _allowAssist.IsEnabled = _service is not null || _server is not null || _desktop is not null;
             }
         }
     }
@@ -973,7 +1120,13 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private async Task StartSharing()
     {
-        if (_disposed || _server is not null) return;
+        if (_disposed) return;
+        if (_service is { } service)
+        {
+            await StartServiceSharingAsync(service);
+            return;
+        }
+        if (_server is not null) return;
         ClearShareStatus();
         // 开启协助前补一次检测/更新(不阻塞启动;失败也不影响局域网与认证)。
         if (_allowPublic.IsChecked == true && _ddns is { } ddns && ddns.Config.Configured)
@@ -1055,8 +1208,43 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         }
     }
 
+    /// <summary>系统服务模式开启协助：身份/监听/捕获都在服务与工作进程，界面只下发验证码、外网开关与中继设置。</summary>
+    private async Task StartServiceSharingAsync(TalosServiceShare service)
+    {
+        if (_disposed || !ReferenceEquals(_service, service) || service.Sharing) return;
+        ClearShareStatus();
+        // 开启协助前补一次检测/更新(不阻塞启动;失败也不影响局域网与认证)。
+        if (_allowPublic.IsChecked == true && _ddns is { } ddns && ddns.Config.Configured)
+            _ = ddns.RefreshAsync();
+        string verifyCode;
+        if (_verifyLongTerm)
+        {
+            CommitLongTermCode();
+            if (!TalosVerifyCode.IsValid(_longTermCode)) { SetShareStatus("验证码需要是 6 位字母或数字"); return; }
+            verifyCode = _longTermCode;
+        }
+        else
+        {
+            if (!TalosVerifyCode.IsValid(_shortCode)) _shortCode = TalosVerifyCode.Generate();
+            verifyCode = _shortCode;
+        }
+        var allowPublic = _allowPublic.IsChecked == true;
+        var reply = await RunServiceOpAsync(service.StartAsync(verifyCode, allowPublic, _verifyLongTerm, _ddns?.Config.Relay), "开启协助失败，请重试");
+        if (!reply.Ok || _disposed || !ReferenceEquals(_service, service)) return;
+        AppLog.Write($"TalosLink 请求系统服务开启协助：端口 {service.Port}，允许外网 {allowPublic}，长期验证码 {_verifyLongTerm}");
+        SyncServiceUi();
+    }
+
     private async Task StopSharing()
     {
+        if (_service is { } service)
+        {
+            if (!service.Sharing) return;
+            AppLog.Write("TalosLink 请求系统服务停止协助");
+            var reply = await RunServiceOpAsync(service.StopAsync(), "切换协助状态失败，请重试");
+            if (reply.Ok && !_disposed && ReferenceEquals(_service, service)) SyncServiceUi();
+            return;
+        }
         var server = _server;
         _server = null;
         if (server is not null) AppLog.Write("TalosLink 停止协助");
@@ -1098,10 +1286,10 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     private void UpdateShareUi()
     {
         if (_disposed) return;
-        var server = _server;
-        var active = server is not null && server.HasPeer;
-        var connected = server is not null && active && server.Connected;
-        var control = connected && server!.Mode == TalosMode.Control;
+        var host = ShareHost;
+        var active = host is not null && host.HasPeer;
+        var connected = host is not null && active && host.Connected;
+        var control = connected && host!.Mode == TalosMode.Control;
         _peerBar.IsVisible = active;
         _downgrade.IsVisible = control;
         _downgrade.IsEnabled = control;
@@ -1110,7 +1298,7 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
         Grid.SetColumn(_disconnectPeer, control ? 1 : 0);
         Grid.SetColumnSpan(_disconnectPeer, control ? 1 : 2);
         // 权限可被共享方降级、也可被对端申请升级,状态文字随实际权限同步。
-        if (connected) SetShareStatus(server!.Mode == TalosMode.Control ? "已连接：远程操作" : "已连接：仅观看");
+        if (connected) SetShareStatus(host!.Mode == TalosMode.Control ? "已连接：远程操作" : "已连接：仅观看");
     }
 
     /// <summary>共享卡片的连接端点:外网模式输出「域名:外部端口」,局域网模式输出「出口 IP:本地端口」。</summary>
@@ -1130,28 +1318,28 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
 
     private async Task CopyShareAsync()
     {
-        var server = _server;
-        if (server is null || _disposed) return;
-        var endpoint = server.AllowPublic && _ddns?.Config is { Configured: false, Relay: not null }
-            ? "" : ResolveShareEndpoint(server.Port);
+        var host = ShareHost;
+        if (host is null || _disposed) return;
+        var endpoint = host.AllowPublic && _ddns?.Config is { Configured: false, Relay: not null }
+            ? "" : ResolveShareEndpoint(host.Port);
         var clipboard = OwnerWindow?.Clipboard;
         if (clipboard is null) return;
-        var text = FormatShareCardText(endpoint, server.AssistCode, server.VerifyCode);
+        var text = FormatShareCardText(endpoint, host.AssistCode, host.VerifyCode);
         _lastClipboard = text;
         try { await clipboard.SetTextAsync(text); }
         catch (Exception ex) { SetShareStatus(ex.Message); return; }
-        if (_disposed || !ReferenceEquals(_server, server)) return;
+        if (_disposed || !ReferenceEquals(ShareHost, host)) return;
         SetCopyText(true);
         var version = ++_copyShareVersion;
         await Task.Delay(1200);
-        if (_disposed || version != _copyShareVersion || _server is null) return;
+        if (_disposed || version != _copyShareVersion || ShareHost is null) return;
         SetCopyText(false);
     }
 
     private void UpdateClipboardTimer()
     {
         if (_disposed) { _clipboardTimer.Stop(); return; }
-        if (_server is not null)
+        if (_service is null && _server is not null)
         {
             if (!_clipboardTimer.IsEnabled) _clipboardTimer.Start();
         }
@@ -1188,7 +1376,19 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
     {
         TalosHistoryStore.Changed -= OnHistoryChanged;
         _clipboardTimer.Stop();
-        await StopSharing();
+        if (_service is { } service)
+        {
+            // 系统服务持有共享与连接：关闭界面只解除代理，不停止服务端协助。
+            _service = null;
+            _serviceSharing = false;
+            service.SnapshotChanged -= OnServiceSnapshotChanged;
+            try { await service.DisposeAsync(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 服务代理释放失败：{ex.Message}"); }
+        }
+        else
+        {
+            await StopSharing();
+        }
         if (_ddns is { } ddns) { _ddns = null; ddns.StatusChanged -= OnDdnsStatusChanged; ddns.Dispose(); }
         _desktop?.Dispose(); _desktop = null;
         if (_identity.IsValueCreated) (await _identity.Value).Dispose();

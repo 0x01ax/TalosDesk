@@ -85,13 +85,16 @@ internal sealed record TalosCursorPacket(long Sequence, TalosCursorSnapshot Curs
 internal static class TalosFrameChunks
 {
     internal const int ChunkSize = 16384;
-    internal static async Task Send(TalosWire wire, byte[] frame, CancellationToken token)
+    internal static Task Send(TalosWire wire, byte[] frame, CancellationToken token) => Send(wire, frame, 0, frame.Length, token);
+    /// <summary>从缓冲指定偏移发送一段完整视频帧；服务进程转发工作进程编码帧时跳过前置的尺寸前缀，避免整帧复制。</summary>
+    internal static async Task Send(TalosWire wire, byte[] frame, int offset, int length, CancellationToken token)
     {
-        for (var offset = 0; offset < frame.Length; offset += ChunkSize)
+        if (offset < 0 || length < 0 || offset > frame.Length - length) throw new ArgumentOutOfRangeException(nameof(length));
+        for (var at = 0; at < length; at += ChunkSize)
         {
-            var start = offset;
-            var length = Math.Min(ChunkSize, frame.Length - offset);
-            var part = TalosWire.Pack(w => { w.Write(frame.Length); w.Write(start); w.Write(frame, start, length); });
+            var start = at;
+            var count = Math.Min(ChunkSize, length - at);
+            var part = TalosWire.Pack(w => { w.Write(length); w.Write(start); w.Write(frame, offset + start, count); });
             await wire.Send(TalosPacket.FrameChunk, part, token).ConfigureAwait(false);
         }
     }

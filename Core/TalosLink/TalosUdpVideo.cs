@@ -198,7 +198,7 @@ internal sealed class TalosUdpServerChannel : IDisposable
         }
     }
 
-    public bool SendFrame(long sequence, byte[] frame, bool keyFrame)
+    public bool SendFrame(long sequence, ReadOnlySpan<byte> frame, bool keyFrame)
     {
         if (!Active || sequence <= 0 || frame.Length is 0 or > TalosUdpPacket.MaxFrameBytes) return false;
         var count = (frame.Length + TalosUdpPacket.ChunkSize - 1) / TalosUdpPacket.ChunkSize;
@@ -216,7 +216,7 @@ internal sealed class TalosUdpServerChannel : IDisposable
                     var size = Math.Min(TalosUdpPacket.ChunkSize, frame.Length - offset);
                     var datagram = scratch[..(TalosUdpPacket.HeaderSize + size + TalosUdpPacket.TagSize)];
                     TalosUdpPacket.SealInto(_sendAes, TalosUdpPacket.KindFrame, keyFrame, _sessionId, sequence,
-                        (ushort)i, (ushort)count, frame.Length, frame.AsSpan(offset, size), datagram);
+                        (ushort)i, (ushort)count, frame.Length, frame.Slice(offset, size), datagram);
                     if (datagrams is not null) datagrams[i] = datagram.ToArray();
                     _socket.SendTo(datagram, SocketFlags.None, target);
                     TxDatagrams++;

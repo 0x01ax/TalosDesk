@@ -205,6 +205,7 @@ internal static class LiveCrossCheck
             { await Task.Delay(500).ConfigureAwait(false); }
         }
         Emit("connected", new { fingerprint = client.Fingerprint, protocol = client.ProtocolVersion, mode = client.Mode.ToString(), width = client.Width, height = client.Height });
+        Emit("desktop-status", new { state = client.DesktopStatus.State.ToString(), epoch = client.DesktopStatus.Epoch, generation = client.DesktopStatus.Generation, detail = client.DesktopStatus.Detail });
 
         long offsetTicks = 0; double minRttMs = -1;
         var syncPort = int.Parse(Get(options, "sync-port", "0"), CultureInfo.InvariantCulture);
@@ -215,6 +216,7 @@ internal static class LiveCrossCheck
         {
             target.Frame += frame => stats.OnFrame(target, frame, shotPrefix);
             target.Closed += code => Emit("client-closed", new { code, reason = target.CloseReason });
+            target.DesktopStatusChanged += status => Emit("desktop-status", new { state = status.State.ToString(), epoch = status.Epoch, generation = status.Generation, detail = status.Detail });
             target.RequestFullUpdate();
         }
         Attach(client);

@@ -14,6 +14,17 @@ internal static class Program
     public static void Main(string[] args)
     {
 #if TALOS_WINDOWS
+        // 系统服务与桌面工作进程分支:常驻/后台运行,不初始化 Avalonia 界面。
+        if (TalosServiceHost.HandleArgs(args) is { } serviceExit)
+        {
+            Environment.Exit(serviceExit);
+            return;
+        }
+        if (TalosWorkerHost.HandleArgs(args) is { } workerExit)
+        {
+            Environment.Exit(workerExit);
+            return;
+        }
         // 预授权会话切回任务分支:计划任务以管理员身份拉起自身执行 tscon，不建窗口。
         if (TalosSessionReattach.HandleArgs(args) is { } reattachExit)
         {

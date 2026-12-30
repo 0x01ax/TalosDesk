@@ -11,6 +11,16 @@ internal sealed class TalosCursorCache
     internal RemoteCursorUpdate? Latest => Volatile.Read(ref _latest);
     internal bool NeedsShape { get; private set; }
 
+    /// <summary>桌面/工作进程进入新世代：工作进程光标序号从 1 重新开始，必须丢弃上一代的序号与形状。</summary>
+    internal void Reset()
+    {
+        _sequence = 0;
+        _shapeId = 0;
+        _shape = TalosCursorPacket.DefaultArrow;
+        NeedsShape = false;
+        Volatile.Write(ref _latest, null);
+    }
+
     internal RemoteCursorUpdate? Accept(TalosCursorPacket packet)
     {
         if (packet.Sequence <= _sequence) return null;

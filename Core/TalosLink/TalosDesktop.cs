@@ -72,6 +72,19 @@ public interface ITalosDesktop : IDisposable
     Task EnsureSessionRecoveryAsync(bool allowPrompt) => Task.CompletedTask;
 }
 
+/// <summary>可选实现：主动探测桌面当前是否可共享（不抛异常）；没有实现时按捕获异常推断。</summary>
+internal interface ITalosDesktopStatus
+{
+    TalosDesktopState ProbeState();
+}
+
+/// <summary>宿主剪贴板文本访问；工作进程在同一交互会话内直接读写系统剪贴板，不依赖界面进程。</summary>
+public interface ITalosHostClipboard
+{
+    string? GetText();
+    void SetText(string text);
+}
+
 /// <summary>可选实现：读取显示器当前刷新率（Hz），未知返回 0。</summary>
 internal interface ITalosRefreshRate
 {

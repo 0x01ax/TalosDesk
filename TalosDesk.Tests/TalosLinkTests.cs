@@ -1567,6 +1567,18 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         public void Dispose() => Release.Set();
     }
 
+    [Fact]
+    public async Task V5PeerStillConnectsToV6ServerWithoutDesktopState()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create();
+        using var desktop = new FakeDesktop();
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
+        using var peer = await Peer.Connect(server, identity, TalosMode.View, protocols: [TalosWire.V5]);
+        Assert.Equal(5, peer.Wire.Version);
+        await peer.Read(TalosPacket.Frame);
+        Assert.False(peer.SawDesktopState);
+    }
+
     private sealed class Peer(TcpClient tcp, TalosWire wire, CancellationTokenSource timeout) : IDisposable
     {
         private readonly TalosFrameChunkReader _chunks = new();
@@ -1576,7 +1588,9 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         public TalosMode Mode { get; private set; }
         public byte[] Proof { get; private set; } = [];
         public bool ClipboardAllowed { get; private set; }
-        public static async Task<Peer> Connect(TalosServer server, TalosIdentity identity, TalosMode mode, byte[]? replay = null)
+        // v5 对端不认识桌面状态消息：记录是否收到，供 v5 兼容测试断言服务端不发。
+        public bool SawDesktopState { get; private set; }
+        public static async Task<Peer> Connect(TalosServer server, TalosIdentity identity, TalosMode mode, byte[]? replay = null, SslApplicationProtocol[]? protocols = null)
         {
             var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             var tcp = new TcpClient { NoDelay = true };
@@ -1585,17 +1599,18 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
             await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
                 TargetHost = "TalosLink", ClientCertificates = new X509CertificateCollection { identity.Certificate },
-                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13, ApplicationProtocols = TalosWire.Protocols
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13, ApplicationProtocols = protocols is null ? TalosWire.Protocols : [.. protocols]
             }, timeout.Token);
-            var wire = new TalosWire(tls); var peer = new Peer(tcp, wire, timeout);
+            var version = TalosWire.NegotiatedVersion(tls.NegotiatedApplicationProtocol);
+            var wire = new TalosWire(tls, version); var peer = new Peer(tcp, wire, timeout);
             var challenge = await peer.Read(TalosPacket.Challenge);
-            peer.Proof = replay ?? TalosWire.Proof(server.VerifyCode, challenge, mode, identity.Fingerprint, server.Fingerprint);
+            peer.Proof = replay ?? TalosWire.Proof(server.VerifyCode, challenge, mode, identity.Fingerprint, server.Fingerprint, version);
             try
             {
                 await wire.Send(TalosPacket.Authenticate, [(byte)mode, ..peer.Proof], timeout.Token);
                 await peer.Permission();
                 await peer.Read(TalosPacket.Capabilities);
-                await wire.Send(TalosPacket.Capabilities, new TalosCapabilities(1, 1, 7680, 4320).Pack(), timeout.Token);
+                await wire.Send(TalosPacket.Capabilities, new TalosCapabilities(1, 1, 7680, 4320).Pack(version), timeout.Token);
                 return peer;
             }
             catch { peer.Dispose(); throw; }
@@ -1605,6 +1620,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
             while (true)
             {
                 var packet = await wire.Read(Token);
+                if (packet.Type == TalosPacket.DesktopState) SawDesktopState = true;
                 if (packet.Type == type) return packet.Data;
                 if (packet.Type == TalosPacket.FrameChunk && _chunks.Push(packet.Data) is { } bytes)
                 {

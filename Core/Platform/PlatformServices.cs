@@ -34,4 +34,7 @@ public static class PlatformServices
 
     /// <summary>显式开启局域网共享时创建受控桌面；未注册的宿主不能共享。</summary>
     public static Func<TalosLink.ITalosDesktop>? TalosDesktop { get; set; }
+
+    /// <summary>桌面工作进程内的宿主剪贴板（同一交互会话直接读写系统剪贴板）；未注册时剪贴板同步不可用。</summary>
+    public static TalosLink.ITalosHostClipboard? TalosClipboard { get; set; }
 }

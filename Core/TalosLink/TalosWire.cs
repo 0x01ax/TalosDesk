@@ -9,19 +9,22 @@ namespace TalosDesk.TalosLink;
 internal enum TalosPacket : byte
 {
     Challenge = 1, Authenticate, Permission, Frame, Key, Text, Pointer, Wheel,
-    ModeRequest, Refresh, Clipboard, Ping, Close, Capabilities, Acknowledge, KeyFrameRequest, UdpOffer, Cursor, FrameChunk
+    ModeRequest, Refresh, Clipboard, Ping, Close, Capabilities, Acknowledge, KeyFrameRequest, UdpOffer, Cursor, FrameChunk,
+    DesktopState
 }
 
-/// <summary>TLK v5：固定版本头 + 类型 + 大端长度。TLS 内严格限制包长及消息类型。</summary>
+/// <summary>TLK v5/v6：固定版本头 + 类型 + 大端长度。TLS 内严格限制包长及消息类型。v6 增加桌面状态消息，输入/视频代次沿用既有字段。</summary>
 internal sealed class TalosWire(Stream stream, int version = 5) : IDisposable
 {
     internal static readonly SslApplicationProtocol V5 = new("taloslink/5");
-    internal const string VersionMismatchMessage = "TalosLink 版本不兼容，需要 v5，请更新连接双方";
-    internal static List<SslApplicationProtocol> Protocols => [V5];
-    internal static int NegotiatedVersion(SslApplicationProtocol protocol) => protocol == V5 ? 5
+    internal static readonly SslApplicationProtocol V6 = new("taloslink/6");
+    internal const string VersionMismatchMessage = "TalosLink 版本不兼容，需要 v5 或 v6，请更新连接双方";
+    internal static List<SslApplicationProtocol> Protocols => [V6, V5];
+    internal static int NegotiatedVersion(SslApplicationProtocol protocol) => protocol == V6 ? 6 : protocol == V5 ? 5
         : throw new InvalidDataException(VersionMismatchMessage);
+    internal static bool IsSupportedVersion(int version) => version is 5 or 6;
     public int Version { get; internal set; } = version;
-    private const TalosPacket LastPacket = TalosPacket.FrameChunk;
+    private const TalosPacket LastPacket = TalosPacket.DesktopState;
     private static int PayloadLimit(TalosPacket type) => type == TalosPacket.Frame ? MaxPayload
         : type == TalosPacket.Cursor ? TalosCursorPacket.MaxPayload : 65536;
     internal const int MaxPayload = 64 * 1024 * 1024;
@@ -30,7 +33,7 @@ internal sealed class TalosWire(Stream stream, int version = 5) : IDisposable
     private readonly byte[] _writeBuffer = new byte[9 + SmallPayload];
     public async Task Send(TalosPacket type, byte[] payload, CancellationToken token)
     {
-        if (Version != 5 || type < TalosPacket.Challenge || type > LastPacket
+        if (!IsSupportedVersion(Version) || type < TalosPacket.Challenge || type > LastPacket
             || payload.Length > PayloadLimit(type))
             throw new InvalidDataException("TalosLink 报文过大或类型非法");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -62,7 +65,7 @@ internal sealed class TalosWire(Stream stream, int version = 5) : IDisposable
         timeout.CancelAfter(TimeSpan.FromSeconds(35));
         var header = new byte[9];
         await stream.ReadExactlyAsync(header, timeout.Token).ConfigureAwait(false);
-        if (Version != 5 || header[0] != 0x54 || header[1] != 0x4c || header[2] != 0x4b || header[3] != Version
+        if (!IsSupportedVersion(Version) || header[0] != 0x54 || header[1] != 0x4c || header[2] != 0x4b || header[3] != Version
             || header[4] < 1 || header[4] > (byte)LastPacket)
             throw new InvalidDataException("TalosLink 版本或消息类型不支持");
         var count = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(5));
@@ -101,13 +104,13 @@ internal sealed class TalosWire(Stream stream, int version = 5) : IDisposable
     public static TalosMode Mode(byte value) => value <= 1 ? (TalosMode)value : throw new InvalidDataException("TalosLink 模式非法");
     public static byte[] Proof(string password, byte[] nonce, TalosMode mode, string clientFingerprint, string serverFingerprint, int version = 5)
     {
-        if (version != 5 || nonce.Length != 32) throw new InvalidDataException("TalosLink 认证版本非法");
+        if (!IsSupportedVersion(version) || nonce.Length != 32) throw new InvalidDataException("TalosLink 认证版本非法");
         var key = Rfc2898DeriveBytes.Pbkdf2(password, nonce, 100000, HashAlgorithmName.SHA256, 32);
         try
         {
             return HMACSHA256.HashData(key, Pack(w =>
             {
-                Text(w, "taloslink/5 authentication");
+                Text(w, $"taloslink/{version} authentication");
                 w.Write(nonce); w.Write((byte)mode);
                 Text(w, clientFingerprint); Text(w, serverFingerprint);
             }));

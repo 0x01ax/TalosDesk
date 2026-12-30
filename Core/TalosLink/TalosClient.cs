@@ -56,6 +56,8 @@ public sealed class TalosClient : IRemoteSession
     private TalosMode _mode, _requestedMode;
     private int _epoch;
     private bool _clipboard;
+    private TalosDesktopStatus _desktopStatus = new(TalosDesktopState.Recovering, 0, 0, "");
+    private int _desktopEpoch;
     private int _started, _closed, _localDispose;
     private Task _run = Task.CompletedTask;
     public bool IsAlive => Volatile.Read(ref _closed) == 0;
@@ -69,13 +71,19 @@ public sealed class TalosClient : IRemoteSession
     public int PermissionVersion { get { lock (_permissionGate) return _epoch; } }
     public event Action<string, int>? ClipboardFromRemote;
     public event Action<TalosMode>? ModeChanged;
+    public TalosDesktopStatus DesktopStatus => Volatile.Read(ref _desktopStatus);
+    public event Action<TalosDesktopStatus>? DesktopStatusChanged;
     public string Fingerprint { get; }
     /// <summary>最近一次异常断线的说明;正常关闭时为空。仅存内存,供界面遮罩显示。</summary>
     public string CloseReason { get; private set; } = "";
     /// <summary>本次已认证连接派生的会话续期凭据,供断线重连免重复输验证码使用。</summary>
     public string ResumeKey { get; private init; } = "";
     private TalosClient(TcpClient tcp, TalosWire wire, string fingerprint, TalosMode requestedMode, byte[] permission)
-    { _tcp = tcp; _wire = wire; Fingerprint = fingerprint; _requestedMode = requestedMode; ApplyPermission(permission); }
+    {
+        _tcp = tcp; _wire = wire; Fingerprint = fingerprint; _requestedMode = requestedMode; ApplyPermission(permission);
+        // v5 对端不发送桌面状态：不存在等待恢复语义，直接视为就绪以免界面误报。
+        if (wire.Version < 6) _desktopStatus = new TalosDesktopStatus(TalosDesktopState.Ready, 0, 0, "");
+    }
 
     /// <summary>先由调用方核验 TLS 设备指纹(协助码派生比对或重连钉死原指纹),再用验证码或续期凭据发送认证证明。</summary>
     /// <param name="resumeKey">非空时作为会话续期凭据发送证明(替代短期验证码,凭据本身不上送);为空走常规验证码认证。</param>
@@ -233,6 +241,21 @@ public sealed class TalosClient : IRemoteSession
                         break;
                     }
                     case TalosPacket.Permission: ApplyPermission(packet.Data); break;
+                    case TalosPacket.DesktopState:
+                        {
+                            var status = TalosDesktopStatus.Parse(packet.Data);
+                            if (status.Epoch != Volatile.Read(ref _desktopEpoch))
+                            {
+                                // 权限/桌面世代变化：工作进程可能已重启，光标序号与形状从 1 重新开始，先清缓存再接收新世代。
+                                Volatile.Write(ref _desktopEpoch, status.Epoch);
+                                _cursorCache.Reset();
+                                Interlocked.Exchange(ref _cursorResyncPending, 0);
+                            }
+                            Volatile.Write(ref _desktopStatus, status);
+                            try { DesktopStatusChanged?.Invoke(status); }
+                            catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 桌面状态通知异常：{ex.GetType().Name} {ex.Message}"); }
+                            break;
+                        }
                     case TalosPacket.Clipboard:
                         using (var reader = TalosWire.Reader(packet.Data))
                         {
@@ -284,7 +307,11 @@ public sealed class TalosClient : IRemoteSession
     {
         lock (_videoAdmission)
         {
-            if (video.Sequence <= Interlocked.Read(ref _videoSequence) || !_queuedVideo.Add(video.Sequence)) return;
+            // 新代次的帧序号从 1 重新开始（工作进程/编码器重建）：先按世代过滤，避免被旧代次的最后序号丢弃。
+            var generation = Volatile.Read(ref _videoGeneration);
+            if (video.Generation < generation) return;
+            if (video.Generation == generation && video.Sequence <= Interlocked.Read(ref _videoSequence)) return;
+            if (!_queuedVideo.Add(video.Sequence)) return;
             if (_videoQueue.Writer.TryWrite((video, udp))) return;
             _queuedVideo.Remove(video.Sequence);
         }
@@ -348,7 +375,8 @@ public sealed class TalosClient : IRemoteSession
         {
             if (!video.KeyFrame) { RequestKeyFrameThrottled(80); return 5; }
             fresh = true;
-            _videoGeneration = video.Generation; _videoSequence = 0; _waitingKeyFrame = 0; _failedGeneration = 0;
+            Volatile.Write(ref _videoGeneration, video.Generation);
+            _videoSequence = 0; _waitingKeyFrame = 0; _failedGeneration = 0;
             var prepared = _decoderGeneration == 0 && _decoder is not null
                 && _decoderWidth == video.Width && _decoderHeight == video.Height;
             _decoderGeneration = prepared ? video.Generation : -1;

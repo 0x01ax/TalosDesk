@@ -136,6 +136,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private int _talosGeneration;
     private long _talosSequence;
     private bool _talosShown;
+    private int _talosDesktopEpoch;
     private int _animationGeneration;
     private bool _animationPending;
     private readonly TalosPresentationClock _talosClock = new(Stopwatch.Frequency);
@@ -565,8 +566,10 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _session.Frame += frame => OnFrame(session, frame);
         _session.Status += text => Dispatcher.UIThread.Post(() =>
         {
-            if (ReferenceEquals(_session, session))
-                _status.Text = text;
+            if (!ReferenceEquals(_session, session)) return;
+            // 桌面未就绪时遮罩显示的是桌面状态（恢复中/失败原因），连接类状态不能把它盖掉。
+            if (session is TalosClient { DesktopStatus.State: not TalosDesktopState.Ready } && _overlay.IsVisible) return;
+            _status.Text = text;
         });
         _session.Closed += code => Dispatcher.UIThread.Post(() => OnSessionClosed(session, code));
         _session.Pointer += state => Dispatcher.UIThread.Post(() =>
@@ -580,10 +583,15 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         var cursorMailbox = new CursorMailbox(session);
         _cursorMailbox = cursorMailbox;
         session.CursorUpdate += update => QueueCursor(cursorMailbox, update);
-        if (session is TalosClient talos) talos.ModeChanged += _ => Dispatcher.UIThread.Post(() =>
+        if (session is TalosClient talos)
         {
-            if (ReferenceEquals(_session, session)) UpdateCursorOverlay();
-        }, DispatcherPriority.Input);
+            _talosDesktopEpoch = talos.DesktopStatus.Epoch;
+            talos.ModeChanged += _ => Dispatcher.UIThread.Post(() =>
+            {
+                if (ReferenceEquals(_session, session)) UpdateCursorOverlay();
+            }, DispatcherPriority.Input);
+            talos.DesktopStatusChanged += status => Dispatcher.UIThread.Post(() => OnTalosDesktopStatus(session, status), DispatcherPriority.Input);
+        }
         _session.ClipboardFromRemote += text => Dispatcher.UIThread.Post(() => ClipboardFromRemote?.Invoke(this, text));
         _session.ClipboardFilesFromRemote += files => Dispatcher.UIThread.Post(() => ClipboardFilesFromRemote?.Invoke(this, files));
         _session.ClipboardImageFromRemote += dib => Dispatcher.UIThread.Post(() => ClipboardImageFromRemote?.Invoke(this, dib));
@@ -617,11 +625,16 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         RequestSessionRefresh(session);
 
-        // 挂接完成但首帧未上屏时：会话其实已活着，立刻通知状态栏撤掉「已断开」，遮罩改为等待画面而非一直「正在连接…」。
+        // 挂接完成但首帧未上屏时：会话其实已活着，立刻通知状态栏撤掉「已断开」，遮罩改为等待画面/桌面状态而非一直「正在连接…」。
         if (_overlay.IsVisible)
         {
-            _status.Text = Loc.T("已连接，等待远端画面…");
-            _status.Foreground = ThemeLookup.Brush("TextDimBrush");
+            if (session is TalosClient { DesktopStatus.State: not TalosDesktopState.Ready } pendingTalos)
+                ShowDesktopStatusOverlay(pendingTalos.DesktopStatus.State);
+            else
+            {
+                _status.Text = Loc.T("已连接，等待远端画面…");
+                _status.Foreground = ThemeLookup.Brush("TextDimBrush");
+            }
         }
         StatusChanged?.Invoke(this);
 
@@ -1376,7 +1389,13 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             client.FrameSubmitted(generation, sequence, started);
             _view.InvalidateVisual();
             if (rebuilt) { GridChanged?.Invoke(this); UpdateViewTransform(); }
-            if (!_talosShown) { _talosShown = true; HideOverlay(); Restored?.Invoke(this); }
+            if (!_talosShown)
+            {
+                _talosShown = true;
+                // v6 在桌面未就绪（恢复中/失败原因）时保持遮罩，等服务端确认新桌面帧已解码后由状态回调收起。
+                if (client.DesktopStatus.State == TalosDesktopState.Ready) HideOverlay();
+                Restored?.Invoke(this);
+            }
         }
         catch
         {
@@ -2146,12 +2165,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         var keys = _downKeys.ToArray();
         var buttons = _buttons;
         var at = _localPointer ?? (0, 0);
-        _downKeys.Clear();
-        _bakedDown.Clear();
-        _buttons = 0;
-        _panning = false;
-        _vncCapsDown = false;
-        _textFromForwardedKey = false;
+        ClearInputTracking();
         if (session is null)
             return;
 
@@ -2176,6 +2190,17 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         {
             AppLog.Write($"远程释放抬鼠标键失败: {ex.Message}");
         }
+    }
+
+    /// <summary>只清本端按键/鼠标账本，不向会话补发抬键（桌面世代切换时对端已整体释放）。</summary>
+    private void ClearInputTracking()
+    {
+        _downKeys.Clear();
+        _bakedDown.Clear();
+        _buttons = 0;
+        _panning = false;
+        _vncCapsDown = false;
+        _textFromForwardedKey = false;
     }
 
     private void OnPointerWheelChanged(object? sender, PointerWheelEventArgs e)
@@ -2283,6 +2308,51 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         (_cursorImage.Source as IDisposable)?.Dispose(); _cursorImage.Source = null;
         _cursorShape = null; _cursorShapeDirty = true; _nativeCursorFailed = false;
         if (_hiddenCursor is null) _hiddenCursorTried = false;
+    }
+
+    /// <summary>远端桌面状态变化（已在 UI 线程）：新世代清旧桌面光标/输入账本；未就绪显示原因，就绪且有画面后收起遮罩。</summary>
+    private void OnTalosDesktopStatus(IRemoteSession session, TalosDesktopStatus status)
+    {
+        if (_disposed || _closed || !ReferenceEquals(_session, session)) return;
+        if (status.Epoch != _talosDesktopEpoch)
+        {
+            _talosDesktopEpoch = status.Epoch;
+            // 服务端与工作进程已在切换时释放键鼠；这里只清本端账本并丢弃旧桌面光标，不向新桌面补发抬键。
+            ClearInputTracking();
+            ResetDesktopCursor();
+        }
+        if (status.State == TalosDesktopState.Ready)
+        {
+            if (_talosShown || _sawFrame) HideOverlay();
+            return;
+        }
+        ShowDesktopStatusOverlay(status.State);
+    }
+
+    /// <summary>桌面未就绪时的居中状态卡片（恢复中/失败原因）；不提供重连按钮，连接本身仍然存活。</summary>
+    private void ShowDesktopStatusOverlay(TalosDesktopState state)
+    {
+        _status.Text = TalosDesktopText.Describe(state);
+        _status.Foreground = ThemeLookup.Brush(TalosDesktopText.IsFailure(state) ? "DangerBrush" : "TextDimBrush");
+        if (_reconnectButton is not null)
+        {
+            _overlayContent.Children.Remove(_reconnectButton);
+            _reconnectButton = null;
+        }
+        _overlay.IsVisible = true;
+    }
+
+    /// <summary>切换桌面世代：丢弃旧桌面的光标展示与未执行的排队项；保留 mailbox 引用，新世代光标仍能到达。</summary>
+    private void ResetDesktopCursor()
+    {
+        _pointer = null; _localPointer = null; _serverPointer = null;
+        if (_cursorMailbox is { } cursor)
+        {
+            Interlocked.Exchange(ref cursor.Pending, null);
+            cursor.Applied = 0;
+        }
+        if (_pointerMailbox is { } pointer) Interlocked.Exchange(ref pointer.Pending, null);
+        HideCursorVisual();
     }
 
     private void QueueCursor(CursorMailbox mailbox, RemoteCursorUpdate update)

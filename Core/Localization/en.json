@@ -1337,5 +1337,17 @@
   "网络连接中断，请检查网络后重试": "Network connection interrupted; check the network and retry",
   "连接数据异常，会话已中断": "Connection data error; the session was interrupted",
   "TalosLink 版本不兼容，需要 v5，请更新连接双方": "TalosLink versions are incompatible: v5 is required. Update both ends to the latest version.",
+  "TalosLink 版本不兼容，需要 v5 或 v6，请更新连接双方": "TalosLink versions are incompatible: v5 or v6 is required. Update both ends to the latest version.",
+  "会话已断开": "Session disconnected",
+  "正在恢复桌面…": "Recovering desktop…",
+  "没有可用显示器": "No available monitor",
+  "捕获失败": "Capture failed",
+  "需要登录": "Sign-in required",
+  "设备身份读取失败，请检查服务权限后重试": "Failed to read the device identity; check service permissions and retry",
+  "中继设置不完整": "Relay settings are incomplete",
+  "请先停止协助再修改中继设置": "Stop sharing before changing relay settings",
+  "协助未开启": "Assistance is not active",
+  "未知操作": "Unknown operation",
+  "TalosLink 服务未运行": "TalosLink service is not running",
   "对方结束了协助会话": "The partner ended the assistance session"
 }

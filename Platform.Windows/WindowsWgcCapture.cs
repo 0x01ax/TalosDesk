@@ -140,7 +140,7 @@ internal sealed unsafe class WindowsWgcCapture : IDisposable
             Check(((delegate* unmanaged[Stdcall]<IntPtr, int>)GetSlot(wgc._session, 6))(wgc._session));
             return wgc;
         }
-        catch (Exception ex) when (ex is COMException or InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             LastDiagnostic = $"{stage}: {ex.GetType().Name} {ex.Message}";
             wgc.Dispose();
@@ -190,8 +190,9 @@ internal sealed unsafe class WindowsWgcCapture : IDisposable
             Interlocked.Increment(ref _frames);
             return true;
         }
-        catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            // 桌面切换/解锁/分辨率变化时 D3D/COM 可能抛 SEHException、COMException 等任意原生异常：标记会话失效并回退 GDI，绝不让异常穿透宿主。
             _failed = true;
             return false;
         }

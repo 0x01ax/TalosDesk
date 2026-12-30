@@ -13,14 +13,14 @@ internal sealed record TalosCapabilities(byte EncodeCodecs, byte DecodeCodecs, i
     public byte[] Pack(int version = 5) => TalosWire.Pack(w =>
     {
         w.Write(EncodeCodecs); w.Write(DecodeCodecs); w.Write(Width); w.Write(Height); w.Write(FramesPerSecond);
-        if (version != 5) throw new InvalidDataException("TalosLink 需要 v5 能力消息");
+        if (!TalosWire.IsSupportedVersion(version)) throw new InvalidDataException("TalosLink 需要 v5/v6 能力消息");
         w.Write((uint)Features);
     });
     public static TalosCapabilities Parse(byte[] data, int version = 5)
     {
         using var r = TalosWire.Reader(data);
         var encode = r.ReadByte(); var decode = r.ReadByte(); var width = r.ReadInt32(); var height = r.ReadInt32(); var fps = r.ReadInt32();
-        if (version != 5) throw new InvalidDataException("TalosLink 需要 v5 能力消息");
+        if (!TalosWire.IsSupportedVersion(version)) throw new InvalidDataException("TalosLink 需要 v5/v6 能力消息");
         var features = (TalosFeatures)r.ReadUInt32();
         TalosWire.End(r); TalosFrames.ValidateSize(width, height);
         if ((encode & 1) == 0 || (decode & 1) == 0 || (encode | decode) > 3 || fps is < 1 or > 240)

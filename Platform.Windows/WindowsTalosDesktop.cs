@@ -6,8 +6,9 @@ using TalosDesk.TalosLink;
 namespace TalosDesk.PlatformSupport;
 
 /// <summary>GDI 捕获当前输入桌面，SendInput 注入；锁屏及 UAC 安全桌面绝不回退捕获。</summary>
-internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate, ITalosCursorSource, ITalosInputThread
+internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate, ITalosCursorSource, ITalosInputThread, ITalosDesktopStatus
 {
+    private readonly bool _manageSession;
     private readonly object _gate = new();
     private readonly object _inputGate = new();
     private readonly Dictionary<string, Rect> _monitors = [];
@@ -37,8 +38,12 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
     {
         try { TimeBeginPeriod(1); } catch (DllNotFoundException) { }
     }
-    public WindowsTalosDesktop()
+    public WindowsTalosDesktop() : this(true) { }
+
+    /// <summary>manageSession=false 供服务模式下的桌面工作进程使用：断开切回由系统服务受控执行，捕获进程不自行调用 tscon 或注册计划任务。</summary>
+    public WindowsTalosDesktop(bool manageSession)
     {
+        _manageSession = manageSession;
         // 不在构造时检查输入桌面：锁屏或 RDP 刚断开时也允许开启协助并监听，等待切回用户桌面后自动推流。
         var prevDpi = EnterPhysicalPixels();
         try { EnumerateMonitors(); }
@@ -163,8 +168,13 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
     private TalosCapture? CaptureCorePhysical(string monitorId, bool onlyNew)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        TryReattachDisconnectedSession();
+        if (_manageSession) TryReattachDisconnectedSession();
+#if TALOS_WINDOWS_PLATFORM
+        try { EnsureDesktop(); }
+        catch { DropWgc(); throw; }
+#else
         EnsureDesktop();
+#endif
         var currentMonitor = RefreshMonitor(monitorId) ?? throw new InvalidOperationException("显示器暂不可用");
         monitorId = currentMonitor.Id;
         if (!_monitors.TryGetValue(monitorId, out var rect)) throw new InvalidOperationException("显示器已移除");
@@ -220,6 +230,21 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
         }
         catch { capture.Dispose(); ResetCapture(); throw; }
     }
+
+#if TALOS_WINDOWS_PLATFORM
+    /// <summary>
+    /// 桌面切换/锁屏会让已建立的 WGC 会话停止投帧，但 Alive 与旧 HasFrame 仍在；解锁后 onlyNew 捕获会一直复用旧 HasFrame 返回 null，
+    /// 共享看似卡死不恢复。桌面校验失败时丢弃会话并清空绑定，下次捕获重建或回退 GDI。
+    /// </summary>
+    private void DropWgc()
+    {
+        if (_wgc is null) return;
+        try { _wgc.Dispose(); } catch (Exception ex) when (ex is not OutOfMemoryException) { }
+        _wgc = null;
+        _wgcMonitor = null;
+        _wgcRetry = 0;
+    }
+#endif
 
     private static readonly nint PerMonitorV2Context = -4;
     [DllImport("user32.dll")] private static extern nint SetThreadDpiAwarenessContext(nint dpiContext);
@@ -311,7 +336,41 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
         { AppLog.Write("TalosLink tscon 切回控制台失败：" + ex.Message); }
     }
 
-    public Task EnsureSessionRecoveryAsync(bool allowPrompt) => TalosSessionReattach.EnsureTaskRegisteredAsync(allowPrompt);
+    public Task EnsureSessionRecoveryAsync(bool allowPrompt) => _manageSession ? TalosSessionReattach.EnsureTaskRegisteredAsync(allowPrompt) : Task.CompletedTask;
+
+    /// <summary>不抛异常地探测当前桌面能否共享：会话断开、安全桌面、无显示器、捕获失败分开报告。</summary>
+    public TalosDesktopState ProbeState()
+    {
+        try
+        {
+            if (_disposed) return TalosDesktopState.CaptureFailed;
+            var sessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            if (QueryConnectState(sessionId) == 4) return TalosDesktopState.SessionDisconnected; // 4 = WTSDisconnected
+            var desktop = OpenInputDesktop(0, false, 1);
+            if (desktop == 0) return TalosDesktopState.SignInRequired;
+            try
+            {
+                var name = DesktopName(desktop);
+                if (name.Equals("Winlogon", StringComparison.OrdinalIgnoreCase)) return TalosDesktopState.SignInRequired;
+                if (!name.Equals(DesktopName(GetThreadDesktop(GetCurrentThreadId())), StringComparison.OrdinalIgnoreCase))
+                    return TalosDesktopState.SignInRequired;
+            }
+            finally { CloseDesktop(desktop); }
+            if (Monitors.Count == 0) return TalosDesktopState.NoMonitor;
+            return TalosDesktopState.Ready;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return TalosDesktopState.CaptureFailed;
+        }
+    }
+
+    private static int QueryConnectState(int sessionId)
+    {
+        if (!WTSQuerySessionInformation(0, sessionId, 8, out var buffer, out var bytes)) return -1;
+        try { return bytes >= 4 ? Marshal.ReadInt32(buffer) : -1; }
+        finally { if (buffer != 0) WTSFreeMemory(buffer); }
+    }
 
     private static bool IsProcessElevated() => TalosSessionReattach.IsProcessElevated();
 
