@@ -74,16 +74,21 @@ public static class RdpCapabilities
         var desktopWidth = 0;
         var desktopHeight = 0;
         var serverDepth = 0;
-        var capsEnd = reader.Position + lengthCombinedCapabilities;
-        while (reader.Position + 4 <= capsEnd)
+        // Combined 长度包含刚读过的 numberCapabilities/pad 共 4 字节；不能把尾部 sessionId 当成能力集。
+        var capsEnd = reader.Position + lengthCombinedCapabilities - 4;
+        if (lengthCombinedCapabilities < 4 || capsEnd > reader.Position + reader.Remaining)
+            throw new RdpException("Demand Active 能力集长度非法");
+        for (var i = 0; i < numberCapabilities; i++)
         {
+            if (reader.Position + 4 > capsEnd) throw new RdpException("Demand Active 能力集头被截断");
             var type = reader.UInt16();
             var length = reader.UInt16();
-            if (length < 4) break;
+            if (length < 4 || reader.Position + length - 4 > capsEnd)
+                throw new RdpException("Demand Active 能力集内容被截断");
             types.Add(type);
             capsBytes += length;
 
-            var body = reader.Raw(Math.Min(length - 4, reader.Remaining));
+            var body = reader.Raw(length - 4);
 
             // Bitmap 能力集里带着桌面尺寸和三方协商出来的位深,重激活之后拿它当准数。
             // 布局:首选位深、1/4/8bpp 支持各 2 字节,接着才是 desktopWidth/Height。

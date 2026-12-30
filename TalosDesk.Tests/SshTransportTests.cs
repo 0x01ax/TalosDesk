@@ -26,12 +26,14 @@ public class SshTransportTests
         using var transport = new SshTransport(stream);
         using var cancellation = new CancellationTokenSource();
 
-        var read = Task.Run(() => transport.ReadMessage(cancellation.Token));
+        // 被测的是同步阻塞读的取消，不能把线程池在整套压力下的排队时间算作读取超时。
+        var read = Task.Factory.StartNew(() => transport.ReadMessage(cancellation.Token), CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
         Assert.True(await stream.Entered.WaitAsync(TimeSpan.FromSeconds(2)));
 
         cancellation.Cancel();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.True(stream.Disposed);
     }
 

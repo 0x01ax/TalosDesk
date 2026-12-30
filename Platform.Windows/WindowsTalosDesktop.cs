@@ -9,11 +9,13 @@ namespace TalosDesk.PlatformSupport;
 internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
 {
     private readonly object _gate = new();
+    private readonly object _inputGate = new();
     private readonly Dictionary<string, Rect> _monitors = [];
     private readonly Dictionary<int, (ushort Scan, uint Flags)> _keys = [];
     private int _buttons;
-    private Rect _selected;
-    private bool _disposed;
+    private sealed record PointerOrigin(int X, int Y);
+    private PointerOrigin _pointerOrigin = new(0, 0);
+    private volatile bool _disposed;
     private readonly TalosCapturePool _captures = new();
     private nint _screen, _memory, _bitmap, _previous, _bits;
     private int _captureWidth, _captureHeight;
@@ -45,7 +47,8 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
         var prevDpi = EnterPhysicalPixels();
         try { EnumerateMonitors(); }
         finally { LeavePhysicalPixels(prevDpi); }
-        _selected = _monitors[Monitors[0].Id];
+        var selected = _monitors[Monitors[0].Id];
+        _pointerOrigin = new(selected.Left, selected.Top);
     }
     private void EnumerateMonitors()
     {
@@ -156,7 +159,9 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
         var currentMonitor = RefreshMonitor(monitorId) ?? throw new InvalidOperationException("显示器暂不可用");
         monitorId = currentMonitor.Id;
         if (!_monitors.TryGetValue(monitorId, out var rect)) throw new InvalidOperationException("显示器已移除");
-            _selected = rect;
+            var origin = Volatile.Read(ref _pointerOrigin);
+            if (origin.X != rect.Left || origin.Y != rect.Top)
+                Volatile.Write(ref _pointerOrigin, new(rect.Left, rect.Top));
             var width = rect.Right - rect.Left; var height = rect.Bottom - rect.Top;
             if (width < 1 || height < 1 || (long)width * height > TalosFrames.MaxPixels) throw new InvalidOperationException("显示器尺寸超出捕获限制");
             var capture = _captures.Rent(width, height);
@@ -384,8 +389,10 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
     { Type = 1, Data = new InputUnion { Keyboard = new KeyboardInput { Scan = scan, Flags = flags | (down ? 0u : 2u) } } });
     public void Key(bool down, int keysym)
     {
-        lock (_gate)
+        lock (_inputGate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!down && !_keys.ContainsKey(keysym)) return;
             EnsureDesktop();
             if (_keys.TryGetValue(keysym, out var held))
             {
@@ -407,21 +414,24 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
     }
     public void Text(string text)
     {
-        lock (_gate)
+        lock (_inputGate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             EnsureDesktop();
             foreach (var c in text) { SendScan(c, 4, true); SendScan(c, 4, false); }
         }
     }
     public void Pointer(int x, int y, int buttons)
     {
-        lock (_gate)
+        lock (_inputGate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             EnsureDesktop();
+            var origin = Volatile.Read(ref _pointerOrigin);
             var prevDpi = EnterPhysicalPixels();
             try
             {
-                if (!SetCursorPos(_selected.Left + x, _selected.Top + y)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (!SetCursorPos(origin.X + x, origin.Y + y)) throw new Win32Exception(Marshal.GetLastWin32Error());
             }
             finally { LeavePhysicalPixels(prevDpi); }
             ChangeButtons(buttons);
@@ -437,19 +447,31 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
     }
     public void Wheel(int delta, bool horizontal)
     {
-        lock (_gate) { EnsureDesktop(); Send(new Input { Data = new InputUnion { Mouse = new MouseInput { Flags = horizontal ? 0x1000u : 0x800u, MouseData = unchecked((uint)delta) } } }); }
+        lock (_inputGate) { ObjectDisposedException.ThrowIf(_disposed, this); EnsureDesktop(); Send(new Input { Data = new InputUnion { Mouse = new MouseInput { Flags = horizontal ? 0x1000u : 0x800u, MouseData = unchecked((uint)delta) } } }); }
     }
     public void ReleaseAll()
     {
-        lock (_gate)
+        lock (_inputGate)
         {
+            if (_disposed) { _keys.Clear(); _buttons = 0; return; }
             // 仍清空账本；安全桌面切换时不能向另一桌面注入任何事件。
             try { EnsureDesktop(); foreach (var held in _keys.Values) SendScan(held.Scan, held.Flags, false); ChangeButtons(0); }
             catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { }
             finally { _keys.Clear(); _buttons = 0; }
         }
     }
-    public void Dispose() { lock (_gate) { if (_disposed) return; ReleaseAll(); ResetCapture(); _captures.Dispose(); _disposed = true; } }
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            lock (_inputGate)
+            {
+                if (_disposed) return;
+                ReleaseAll(); _disposed = true;
+            }
+            ResetCapture(); _captures.Dispose();
+        }
+    }
 
     [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }
     private delegate bool MonitorProc(nint monitor, nint dc, ref Rect rect, nint data);

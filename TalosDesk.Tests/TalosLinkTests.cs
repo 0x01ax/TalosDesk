@@ -1220,14 +1220,16 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         using var identity = TalosIdentity.Create();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await using var server = new TalosServer(host, new FakeDesktop(), "test", 0, IPAddress.Loopback);
-        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var discovery = new TaskCompletionSource<TalosDiscoveredPeer?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var discoveryStarted = false;
         using var client = await TalosConnector.Connect(host.AssistCode, $"127.0.0.1:{server.Port}", server.VerifyCode,
             TalosMode.View, identity, null, timeout.Token,
-            discover: async (_, ct) => { await Task.Delay(TimeSpan.FromSeconds(3), ct); return null; });
-        clock.Stop();
+            discover: (_, ct) => { discoveryStarted = true; return discovery.Task.WaitAsync(ct); });
         Assert.Equal(TalosRoute.Lan, client.Route);
         Assert.Equal(host.Fingerprint, client.Fingerprint);
-        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"卡片直连不应等待慢速局域网发现：{clock.Elapsed.TotalSeconds:F2}s");
+        Assert.True(discoveryStarted);
+        // 发现任务始终没有结果，直连仍须成功；不把 TLS 认证和系统调度误当成选路串行等待。
+        Assert.False(discovery.Task.IsCompleted);
     }
 
     [Fact]

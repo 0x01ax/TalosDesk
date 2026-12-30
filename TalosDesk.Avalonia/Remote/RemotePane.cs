@@ -126,6 +126,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private bool _rdpAwaitingImage, _rdpFirstImageReady;
     private bool _rdpFirstImageFailed;
     private int _rdpFirstImageRefreshes;
+    private DateTime _sessionAttachedAt;
     private bool IsRdp => Protocol == "rdp" || _session is RdpClient;
     private bool _drainScheduled;
     private long _lastPresentTicks;
@@ -474,7 +475,12 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
                 {
                     // 服务端「没顾上」的偶发毛病,断开重连基本就好。
                     AppLog.Write($"打开远程会话 {Title} 偶发失败(第 {attempt} 次,自动重试):{ex.Message}");
-                    Dispatcher.UIThread.Post(() => _status.Text = Loc.T($"连接被服务端打断,正在重试(第 {attempt + 1} 次)…"));
+                    var retry = attempt + 1;
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (!_disposed && !_closed && gen == _connectGen)
+                            _status.Text = Loc.T($"连接被服务端打断,正在重试(第 {retry} 次)…");
+                    });
                     if (token.WaitHandle.WaitOne(700))
                         break;
                 }
@@ -514,7 +520,12 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             return;
         }
 
-        _session = session;
+        lock (_gate)
+        {
+            _session = session;
+            _sessionAttachedAt = DateTime.UtcNow;
+            if (IsRdp) BeginRdpImageWait();
+        }
         _renderPerformance = (session as RdpClient)?.Performance;
 
         // 旧会话迟到的帧/断开回调不能动到新会话:每个回调都认准自己属于哪一次会话。
@@ -565,11 +576,11 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         var settled = session;
         DispatcherTimer.RunOnce(() =>
         {
-            if (!_disposed && ReferenceEquals(_session, settled) && settled.IsAlive)
+            if (!_disposed && ReferenceEquals(_session, settled) && settled.IsAlive && _sawFrame && !_rdpAwaitingImage)
                 _autoReconnectAttempts = 0;
         }, AutoReconnectHealthy);
 
-        session.RequestFullUpdate();
+        RequestSessionRefresh(session);
 
         // 挂接完成但首帧未上屏时：会话其实已活着，立刻通知状态栏撤掉「已断开」，遮罩改为等待画面而非一直「正在连接…」。
         if (_overlay.IsVisible)
@@ -601,6 +612,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         KeyboardGrab.Detach(this);
         ReleaseAllInput();
 
+        lock (_gate) { _session = null; _closed = true; _drainScheduled = false; }
+
         try
         {
             session.Dispose();
@@ -611,8 +624,6 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }
 
         CloseRenderPerformance(session);
-        _session = null;
-        _closed = true;
 
         // 会话没了就立刻放开键盘托管:断开的窗格不再有键可转发,继续挂着会把本地击键吞掉。
         KeyboardGrab.Detach(this);
@@ -750,7 +761,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         var previous = _session;
         KeyboardGrab.Detach(this);
         ReleaseAllInput();
-        _session = null;
+        lock (_gate) _session = null;
         if (previous is not null)
         {
             try
@@ -790,6 +801,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             _drainScheduled = false;
             _back = null; _dirty.Clear(); _talosGeneration = 0; _talosSequence = 0;
         }
+        _pointer = null; _localPointer = _serverPointer = null;
+        UpdateCursorOverlay();
 
         _firstScreenTimer.Stop();
 
@@ -925,7 +938,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             if (performance is { Enabled: true })
                 waitTicks = Stopwatch.GetTimestamp() - receivedAt;
             // 尺寸变了(或首帧):重建后备缓冲并整屏标脏,保证重画一遍。
-            var rebuilt = _back is null || _backW != frame.ScreenWidth || _backH != frame.ScreenHeight;
+            var hadBack = _back is not null;
+            var rebuilt = !hadBack || _backW != frame.ScreenWidth || _backH != frame.ScreenHeight;
             if (rebuilt)
             {
                 _backW = frame.ScreenWidth;
@@ -960,20 +974,13 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             // 首屏覆盖图只服务于首屏闸门:放行之后就不必再每帧维护 405 个格子+计时,
             // 也不需要每帧取 Stopwatch —— 那都是白做在上屏热路径上的开销。
             if (_session is TalosClient) _sawFrame = true;
-            if (IsRdp && (rebuilt || _rdpAwaitingImage))
+            var rdpCopyValid = copiedWhole || (frame.Width > 0 && frame.Height > 0 &&
+                copiedBytes == (long)frame.Width * frame.Height * 4);
+            if (IsRdp && (rebuilt || _rdpAwaitingImage || frame.Resized || !frame.CompleteImage || !rdpCopyValid))
             {
-                if (rebuilt)
-                {
-                    _rdpAwaitingImage = true;
-                    _rdpFirstImageReady = false;
-                    _rdpFirstImageFailed = false;
-                    _rdpFirstImageRefreshes = 0;
-                    _firstFrameSince = DateTime.UtcNow;
-                    Dispatcher.UIThread.Post(StartFirstScreenWatch, DispatcherPriority.Render);
-                }
+                if (!_rdpAwaitingImage || (hadBack && rebuilt)) BeginRdpImageWait();
                 // 完整 Source 数组可以包含尚未解码的黑洞，必须使用协议层的初始化确认。
-                _rdpFirstImageReady = frame.CompleteImage
-                    && (copiedWhole || copiedBytes == (long)frame.Width * frame.Height * 4);
+                _rdpFirstImageReady = frame.CompleteImage && rdpCopyValid;
                 if (!_rdpFirstImageReady)
                 {
                     _framesBlocked++;
@@ -1077,6 +1084,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private void StartFirstScreenWatch()
     {
         _firstScreenTimer.Stop();
+        if (_disposed || _closed) return;
         if (IsRdp && (!_rdpAwaitingImage || _rdpFirstImageFailed)) return;
         _firstScreenTimer.Start();
     }
@@ -1165,18 +1173,30 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }
         if (failed)
             ShowDisconnectOverlay(-1, reason: "尚未收到完整桌面画面，请重新连接；有效画面到达后将自动恢复。");
-        if (refresh is not null)
-        {
-            var source = refresh;
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                if (_disposed || _closed || !ReferenceEquals(_session, source)) return;
-                try { source.RequestFullUpdate(); }
-                catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
-                { AppLog.Write($"RDP 首屏刷新请求未完成 ({ex.GetType().Name})"); }
-            });
-        }
+        if (refresh is not null) RequestSessionRefresh(refresh);
         if (_rdpFirstImageReady) SchedulePresent("complete-first-image");
+    }
+
+    // 调用方持有 _gate；首次连接、重激活和分辨率变化共用同一等待状态。
+    private void BeginRdpImageWait()
+    {
+        _rdpAwaitingImage = true;
+        _rdpFirstImageReady = _rdpFirstImageFailed = false;
+        _rdpFirstImageRefreshes = 0;
+        _firstFrameSince = DateTime.UtcNow;
+        Dispatcher.UIThread.Post(StartFirstScreenWatch, DispatcherPriority.Render);
+    }
+
+    private void RequestSessionRefresh(IRemoteSession source)
+    {
+        var generation = _connectGen;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            if (_disposed || _closed || generation != _connectGen || !ReferenceEquals(_session, source)) return;
+            try { source.RequestFullUpdate(); }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+            { AppLog.Write($"远程刷新请求未完成 ({ex.GetType().Name})"); }
+        });
     }
 
     /// <summary>
@@ -1448,6 +1468,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         {
             _firstScreenTimer.Stop();
             if (_sawFrame) HideOverlay();
+            if (DateTime.UtcNow - _sessionAttachedAt >= AutoReconnectHealthy)
+                _autoReconnectAttempts = 0;
         }
 
         if (rebuilt)

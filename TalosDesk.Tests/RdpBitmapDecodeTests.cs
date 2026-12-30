@@ -16,6 +16,42 @@ namespace TalosDesk.Tests;
 [Collection("RdpPlanarDecoder 诊断字段")]
 public class RdpBitmapDecodeTests
 {
+    [Fact]
+    public void DestinationCropDoesNotOverwriteOrInitializePixelsOutsideItsBounds()
+    {
+        var frame = new RdpFramebuffer(4, 3);
+        var pixels = Enumerable.Repeat((byte)0x88, 4 * 3 * 4).ToArray();
+        frame.Apply(new RdpBitmapRect
+        {
+            DestRight = 1, DestBottom = 1, Width = 4, Height = 3, BitsPerPixel = 32, Data = pixels
+        });
+        Assert.Equal(0x88, frame.Pixels[0]);
+        Assert.Equal(0, frame.Pixels[2 * 4]); // 源行 padding 不能越过目标右边界。
+        Assert.Equal(0, frame.Pixels[2 * 4 * 4]); // 源高度也不能越过目标下边界。
+        Assert.False(frame.CompleteImage);
+    }
+
+    [Fact]
+    public void OversizedFramebufferAndBitmapAreRejectedBeforeAllocation()
+    {
+        Assert.Throws<RdpException>(() => new RdpFramebuffer(65535, 65535));
+        var frame = new RdpFramebuffer(4, 4);
+        Assert.Throws<RdpException>(() => frame.Apply(new RdpBitmapRect
+        { Width = 65535, Height = 65535, DestRight = 65534, DestBottom = 65534, BitsPerPixel = 32, Data = [] }));
+        Assert.False(frame.CompleteImage);
+    }
+
+    [Fact]
+    public void DemandActiveCapabilityCountDoesNotReadSessionIdAndTruncationFailsClosed()
+    {
+        byte[] Demand(ushort length, ushort count, byte[] payload) => new RdpWriter()
+            .UInt16(18 + payload.Length).UInt16(0x11).UInt16(1003).UInt32(2)
+            .UInt16(0).UInt16(length).UInt16(count).UInt16(0).Raw(payload).ToArray();
+        var info = RdpCapabilities.ParseDemandActive(Demand(4, 0, [2, 0, 255, 127]));
+        Assert.Empty(info.CapabilityTypes);
+        Assert.Throws<RdpException>(() => RdpCapabilities.ParseDemandActive(Demand(8, 1, [2, 0, 28, 0])));
+    }
+
     // ---------- PDU 构造 ----------
 
     private readonly record struct Rect(

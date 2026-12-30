@@ -133,8 +133,11 @@ public static class RdpBitmapUpdate
 /// </summary>
 public sealed class RdpFramebuffer
 {
+    private const long MaxPixels = 64L * 1024 * 1024;
     public RdpFramebuffer(int width, int height)
     {
+        if (width <= 0 || height <= 0 || width > 16384 || height > 16384 || (long)width * height > MaxPixels)
+            throw new RdpException("RDP 桌面尺寸非法或超过像素上限");
         Width = width;
         Height = height;
         Pixels = new byte[width * height * 4];
@@ -187,6 +190,9 @@ public sealed class RdpFramebuffer
     /// </summary>
     public void Apply(RdpBitmapRect rect, byte[]? palette)
     {
+        if (rect.Width == 0 || rect.Height == 0 || (long)rect.Width * rect.Height > MaxPixels ||
+            rect.DestRight < rect.DestLeft || rect.DestBottom < rect.DestTop)
+            throw new RdpException("位图矩形尺寸非法");
         var anomalies = DecodeAnomalies;
         if (rect.BitsPerPixel is not (8 or 15 or 16 or 24 or 32))
             throw new RdpException($"不支持的位深:{rect.BitsPerPixel}");
@@ -253,7 +259,9 @@ public sealed class RdpFramebuffer
 
         Blit(source, rect, palette, bytesPerPixel, stride, topDown, alphaIsOpaque, ref _pixelBytes);
         if (DecodeAnomalies == anomalies)
-            _initialized.Mark(new GfxRect(rect.DestLeft, rect.DestTop, rect.Width, rect.Height));
+            _initialized.Mark(new GfxRect(rect.DestLeft, rect.DestTop,
+                Math.Min(rect.Width, rect.DestRight - rect.DestLeft + 1),
+                Math.Min(rect.Height, rect.DestBottom - rect.DestTop + 1)));
 
         RectCount++;
     }
@@ -265,7 +273,8 @@ public sealed class RdpFramebuffer
         var written = 0L;
 
         // 贴到屏幕外的部分先裁掉,循环里就不用逐像素判边界了。
-        var columns = Math.Min(rect.Width, Width - rect.DestLeft);
+        var columns = Math.Min(Math.Min(rect.Width, rect.DestRight - rect.DestLeft + 1), Width - rect.DestLeft);
+        var rows = Math.Min(Math.Min(rect.Height, rect.DestBottom - rect.DestTop + 1), Height - rect.DestTop);
         if (columns <= 0)
             return;
 
@@ -274,7 +283,7 @@ public sealed class RdpFramebuffer
         var fast32 = rect.BitsPerPixel == 32 && columns == rect.Width;
         var rowBytes = rect.Width * 4;
 
-        for (var y = 0; y < rect.Height; y++)
+        for (var y = 0; y < rows; y++)
         {
             var dstY = rect.DestTop + y;
             if (dstY >= Height)

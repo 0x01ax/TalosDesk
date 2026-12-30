@@ -15,7 +15,7 @@ public sealed class TalosClient : IRemoteSession
     private readonly TcpClient _tcp;
     private readonly TalosWire _wire;
     private readonly CancellationTokenSource _stop = new();
-    private readonly Channel<(TalosPacket Type, byte[] Data)> _output = Channel.CreateBounded<(TalosPacket, byte[])>(64);
+    private readonly TalosOutputQueue _output = new();
     private TalosFrames _frames = new();
     private readonly TalosReceiveSequence _sequence = new();
     private readonly TalosDiagnostics _diagnostics = new();
@@ -30,9 +30,6 @@ public sealed class TalosClient : IRemoteSession
     private TalosUdpClientChannel? _udp;
     private int _v3Generation, _waitingKeyFrame;
     private long _v3Sequence;
-    private sealed record PointerMove(int Epoch, int X, int Y, int Buttons);
-    private readonly SemaphoreSlim _pointerSignal = new(0, 1);
-    private PointerMove? _pendingPointer;
     public int ProtocolVersion => _wire.Version;
     public TalosRoute Route { get; private init; }
     public bool VideoOverUdp { get; private set; }
@@ -198,7 +195,6 @@ public sealed class TalosClient : IRemoteSession
     private async Task Run()
     {
         var sender = SendLoop(); var heartbeat = ClientHeartbeat();
-        var pointerSender = _wire.Version >= 3 ? PointerLoop() : Task.CompletedTask;
         var code = -1;
         var closeReason = "网络连接中断，请检查网络后重试";
         var peerClosed = false;
@@ -252,7 +248,7 @@ public sealed class TalosClient : IRemoteSession
         finally
         {
             // 子任务取消(发送/心跳失败)或 EOF 都不能静默吞掉:统一给出中文原因并保证 Closed 触发。
-            Interlocked.Exchange(ref _closed, 1); _stop.Cancel(); _output.Writer.TryComplete();
+            Interlocked.Exchange(ref _closed, 1); _stop.Cancel(); _output.Complete();
             _videoQueue.Writer.TryComplete();
             Interlocked.Exchange(ref _udp, null)?.Dispose();
             // 先等解码循环退出（取消令牌会立即唤醒阻塞读），再释放解码器，杜绝并发释放崩溃。
@@ -263,7 +259,7 @@ public sealed class TalosClient : IRemoteSession
             _wire.Dispose(); _tcp.Dispose();
             if (_localDispose != 0) { code = 0; closeReason = ""; }
             CloseReason = closeReason;
-            try { await Task.WhenAll(sender, heartbeat, pointerSender).ConfigureAwait(false); }
+            try { await Task.WhenAll(sender, heartbeat).ConfigureAwait(false); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 子任务收尾异常：{ex.GetType().Name} {ex.Message}"); }
             if (closeReason.Length > 0) Status?.Invoke(Loc.T(closeReason));
             Closed?.Invoke(code);
@@ -448,28 +444,6 @@ public sealed class TalosClient : IRemoteSession
         catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException) { }
     }
 
-    private static byte[] PackPointer(PointerMove move) =>
-        TalosWire.Pack(w => { w.Write(move.Epoch); w.Write(move.X); w.Write(move.Y); w.Write(move.Buttons); });
-
-    private async Task PointerLoop()
-    {
-        try
-        {
-            while (!_stop.IsCancellationRequested)
-            {
-                await _pointerSignal.WaitAsync(_stop.Token).ConfigureAwait(false);
-                var move = Interlocked.Exchange(ref _pendingPointer, null);
-                if (move is null) continue;
-                await _wire.Send(TalosPacket.Pointer, PackPointer(move), _stop.Token).ConfigureAwait(false);
-                if (Volatile.Read(ref _pendingPointer) is not null && _pointerSignal.CurrentCount == 0)
-                { try { _pointerSignal.Release(); } catch (SemaphoreFullException) { } }
-            }
-        }
-        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
-        { AppLog.Write($"TalosLink 鼠标发送中断：{ex.Message}"); _stop.Cancel(); }
-    }
-
     /// <summary>由 bitmap 提交方确认，不代表物理屏幕刷新。合并画面只确认实际提交的最新序号。</summary>
     public void FrameSubmitted(int generation, long sequence, long started)
     {
@@ -484,7 +458,7 @@ public sealed class TalosClient : IRemoteSession
     {
         try
         {
-            await foreach (var packet in _output.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
+            await foreach (var packet in _output.ReadAllAsync(_stop.Token).ConfigureAwait(false))
                 await _wire.Send(packet.Type, packet.Data, _stop.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
@@ -493,7 +467,7 @@ public sealed class TalosClient : IRemoteSession
     }
     private void Queue(TalosPacket type, byte[] bytes)
     {
-        if (IsAlive && !_output.Writer.TryWrite((type, bytes)))
+        if (IsAlive && !_output.TryWrite(type, bytes))
         {
             // 不能丢掉抬键：队列饱和时断开，受控端会释放全部输入。
             _stop.Cancel(); _tcp.Dispose();
@@ -525,27 +499,17 @@ public sealed class TalosClient : IRemoteSession
     { if (System.Text.Encoding.UTF8.GetByteCount(text) <= 8192) Input(TalosPacket.Text, w => TalosWire.Text(w, text)); }
     public void SendPointer(int x, int y, int buttons)
     {
-        if (_wire.Version < 3) { Input(TalosPacket.Pointer, w => { w.Write(x); w.Write(y); w.Write(buttons); }); return; }
-        int epoch;
-        lock (_permissionGate) { if (!IsAlive || _mode != TalosMode.Control) return; epoch = _epoch; }
-        var move = new PointerMove(epoch, x, y, buttons);
-        var existing = Interlocked.CompareExchange(ref _pendingPointer, move, null);
-        if (existing is null)
+        lock (_permissionGate)
         {
-            if (_pointerSignal.CurrentCount == 0) { try { _pointerSignal.Release(); } catch (SemaphoreFullException) { } }
-            return;
+            if (!IsAlive || _mode != TalosMode.Control) return;
+            if (!_output.TryPointer(_epoch, x, y, buttons))
+            { _stop.Cancel(); _tcp.Dispose(); }
         }
-        if (existing.Epoch == epoch && existing.Buttons == buttons)
-        {
-            // 相同按键状态的纯移动直接覆盖最新坐标（鼠标防积压核心）；按键变化绝不覆盖。
-            Interlocked.CompareExchange(ref _pendingPointer, move, existing);
-            return;
-        }
-        // 按下/抬起切换走可靠 FIFO，防止点击或拖拽丢失。
-        Queue(TalosPacket.Pointer, PackPointer(move));
     }
-    public void SendWheel(int x, int y, int buttons, int delta) => Wheel(delta, false);
-    public void SendHWheel(int x, int y, int buttons, int delta) => Wheel(delta, true);
+    public void SendWheel(int x, int y, int buttons, int delta)
+    { lock (_permissionGate) { SendPointer(x, y, buttons); Wheel(delta, false); } }
+    public void SendHWheel(int x, int y, int buttons, int delta)
+    { lock (_permissionGate) { SendPointer(x, y, buttons); Wheel(delta, true); } }
     private void Wheel(int delta, bool horizontal) => Input(TalosPacket.Wheel, w => { w.Write(Math.Clamp(delta, -1200, 1200)); w.Write(horizontal); });
     public void OfferClipboardText(string text)
     { if (System.Text.Encoding.UTF8.GetByteCount(text) <= 32768) Input(TalosPacket.Clipboard, w => TalosWire.Text(w, text), clipboard: true); }
@@ -553,7 +517,7 @@ public sealed class TalosClient : IRemoteSession
     {
         Interlocked.Exchange(ref _localDispose, 1);
         if (Interlocked.Exchange(ref _closed, 1) != 0) return;
-        _stop.Cancel(); _output.Writer.TryComplete(); Interlocked.Exchange(ref _udp, null)?.Dispose(); _tcp.Dispose(); _wire.Dispose();
+        _stop.Cancel(); _output.Complete(); Interlocked.Exchange(ref _udp, null)?.Dispose(); _tcp.Dispose(); _wire.Dispose();
         if (Volatile.Read(ref _started) == 0) Interlocked.Exchange(ref _decoder, null)?.Dispose();
         // 接收循环负责完成清理；不在 UI 线程同步等待网络。
         _ = _run;

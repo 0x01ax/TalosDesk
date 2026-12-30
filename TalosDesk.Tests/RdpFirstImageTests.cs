@@ -303,6 +303,7 @@ public sealed class RdpFirstImageTests
         SetClient("_frame", frame); SetClient("_alive", true); SetClient("_shareId", 1u);
         SetClient("_sendLock", new object()); SetClient("_conn", connection);
         SetClient("_log", (Action<string>)(_ => { }));
+        SetClient("_idleHeal", new RdpIdleHealPolicy());
         return client;
     }
 
@@ -421,6 +422,106 @@ public sealed class RdpFirstImageTests
         Assert.Equal(expected, actual);
     });
 
+    [Fact]
+    public void MissingFirstFrameStillTimesOutAndLatePartialFrameCannotRestartDeadline() => AvaloniaUi.Run(() =>
+    {
+        var session = new Session();
+        using var pane = new RemotePane("rdp", "", (_, _) => session) { Protocol = "rdp" };
+        Set(pane, "_started", true);
+        Call(pane, "AttachSession", session, null!, 0);
+        Assert.True((bool)Field(pane, "_rdpAwaitingImage")!);
+        var expired = DateTime.UtcNow.AddSeconds(-9);
+        Set(pane, "_firstFrameSince", expired);
+        OnFrame(pane, session, Image(64, false));
+        Assert.Equal(expired, Field(pane, "_firstFrameSince"));
+        Call(pane, "TickFirstScreen"); Present(pane);
+        Assert.Equal(0, pane.Presents);
+        Assert.NotNull(Field(pane, "_reconnectButton"));
+        OnFrame(pane, session, Image(64, true)); Present(pane);
+        Assert.Equal(1, pane.Presents);
+        Assert.Null(Field(pane, "_reconnectButton"));
+    });
+
+    [Fact]
+    public void BlockedInitialRefreshDoesNotBlockUiOrTimeoutFeedback() => AvaloniaUi.Run(() =>
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var ended = new ManualResetEventSlim();
+        var session = new Session
+        {
+            Refresh = () =>
+            {
+                entered.Set();
+                try { if (!release.Wait(5000)) throw new InvalidOperationException("refresh blocked UI"); }
+                finally { ended.Set(); }
+            }
+        };
+        using var pane = new RemotePane("rdp", "", (_, _) => session) { Protocol = "rdp" };
+        Set(pane, "_started", true);
+        try
+        {
+            Call(pane, "AttachSession", session, null!, 0);
+            Assert.True(entered.Wait(3000));
+            Assert.False(ended.IsSet);
+            Set(pane, "_firstFrameSince", DateTime.UtcNow.AddSeconds(-9));
+            Call(pane, "TickFirstScreen");
+            Assert.NotNull(Field(pane, "_reconnectButton"));
+        }
+        finally { release.Set(); Assert.True(ended.Wait(3000)); }
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SameSizeIncompleteOrTruncatedUpdateKeepsLastValidBitmap(bool truncated) => AvaloniaUi.Run(() =>
+    {
+        var session = new Session();
+        using var pane = Pane(session);
+        OnFrame(pane, session, Image(64, true)); Present(pane);
+        var bitmap = Field(pane, "_bitmap");
+        OnFrame(pane, session, Image(64, truncated, true, truncated)); Present(pane);
+        Assert.Equal(1, pane.Presents);
+        Assert.Same(bitmap, Field(pane, "_bitmap"));
+        Assert.True((bool)Field(pane, "_rdpAwaitingImage")!);
+        OnFrame(pane, session, Image(64, true)); Present(pane);
+        Assert.Equal(2, pane.Presents);
+    });
+
+    [Fact]
+    public void SameSizeReactivationStartsNewPixelCoverageAndRejectsOldPureColorProof()
+    {
+        using var output = new MemoryStream();
+        var old = new RdpFramebuffer(64, 64);
+        ApplySolid(old, 0, 64, 0);
+        Assert.False(old.CommitImage());
+        old.BeginFirstImageRefresh(); ApplySolid(old, 0, 64, 0);
+        Assert.True(old.CommitImage());
+        var client = ClientFor(old, output);
+        var demand = new RdpWriter().UInt16(18).UInt16(0x11).UInt16(1003).UInt32(2)
+            .UInt16(0).UInt16(4).UInt16(0).UInt16(0).ToArray();
+        typeof(RdpClient).GetMethod("ConfirmActive", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(client, [demand, (ushort)1003]);
+        var current = (RdpFramebuffer)typeof(RdpClient).GetField("_frame", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        Assert.NotSame(old, current);
+        Assert.False(current.CommitImage());
+        ApplySolid(current, 0, 64, 0);
+        Assert.False(current.CommitImage());
+    }
+
+    [Fact]
+    public void OldSessionCannotSupplyFrameOrCloseNewSession() => AvaloniaUi.Run(() =>
+    {
+        var old = new Session(); var current = new Session();
+        using var pane = Pane(current);
+        OnFrame(pane, old, Image(64, true));
+        Call(pane, "OnSessionClosed", old, -1); Present(pane);
+        Assert.Equal(0, pane.Presents);
+        Assert.False((bool)Field(pane, "_closed")!);
+        OnFrame(pane, current, Image(64, true)); Present(pane);
+        Assert.Equal(1, pane.Presents);
+    });
+
     private static RemotePane Pane(Session session)
     {
         var pane = new RemotePane("first image", "", (_, _) => session) { Protocol = "rdp" };
@@ -447,13 +548,14 @@ public sealed class RdpFirstImageTests
     private sealed class Session : IRemoteSession
     {
         internal int Refreshes;
+        internal Action? Refresh;
         public event Action<RemoteFrame>? Frame { add { } remove { } }
         public event Action<string>? Status { add { } remove { } }
         public event Action<int>? Closed { add { } remove { } }
         public bool IsAlive => true;
         public int Width => 64;
         public int Height => 64;
-        public void RequestFullUpdate() => Interlocked.Increment(ref Refreshes);
+        public void RequestFullUpdate() { Interlocked.Increment(ref Refreshes); Refresh?.Invoke(); }
         public void Resize(int width, int height) { }
         public void SendKey(bool down, int keysym) { }
         public void SendPointer(int x, int y, int buttons) { }

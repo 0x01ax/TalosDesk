@@ -923,9 +923,11 @@ public sealed partial class RdpClient : IRemoteSession
         var (bitmapCaps, _) = RdpCapabilities.FilterCapabilityBytes(rdp, [2]);
         _log($"   服务端位图能力集: {Convert.ToHexString(bitmapCaps)}");
 
+        // 每次激活都是新的绘图基线，包括同尺寸的会话重激活。
+        // 旧的像素覆盖/纯色复核不能授权新一轮初始化填充。
+        _frame = new RdpFramebuffer(width, height);
         if (resized)
         {
-            _frame = new RdpFramebuffer(width, height);
             _log($"RDP 桌面尺寸切到 {width}x{height}");
         }
 
@@ -947,8 +949,7 @@ public sealed partial class RdpClient : IRemoteSession
         // 服务端的 rdpclip 不认,初始化收不了尾,此后远端复制什么都不推过来。
 
         // 改过尺寸时窗格还按旧画布画着:先推一帧新尺寸的空画面,让它重建位图。
-        if (resized)
-            Emit(0, 0, width, height, resized: true);
+        Emit(0, 0, width, height, resized: true);
 
         // 重激活期间攒下的最后一个目标尺寸(窗口可能还在拖),这时才是能发的时候。
         _reactivating = false;
