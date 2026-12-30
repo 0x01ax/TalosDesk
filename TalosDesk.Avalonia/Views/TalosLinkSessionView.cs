@@ -233,6 +233,7 @@ public sealed class TalosLinkSessionView : UserControl, IAsyncDisposable
         SocketException { SocketErrorCode: SocketError.HostUnreachable or SocketError.NetworkUnreachable or SocketError.NetworkDown or SocketError.TimedOut } => Loc.T("网络不可达或超时，请检查双方网络"),
         SocketException => Loc.T("网络连接失败，请检查地址与网络"),
         OperationCanceledException => Loc.T("连接超时，请检查双方网络或地址"),
+        InvalidDataException { Message: TalosWire.VersionMismatchMessage } => Loc.T("TalosLink 版本不兼容，需要 v5，请更新连接双方"),
         InvalidDataException => Loc.T("连接数据异常，会话已中断"),
         System.Security.Authentication.AuthenticationException { Message: "验证码错误" } => Loc.T("验证码错误"),
         System.Security.Authentication.AuthenticationException { Message: "设备指纹未确认" } => Loc.T("设备身份未确认，请核对协助码或地址"),

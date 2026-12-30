@@ -21,15 +21,16 @@ public sealed class TalosDecodeFeedbackTests
             return new(TalosCodec.Bgra, 1, seq, 0, 64, 64, full, codec.Encode(capture, full)!);
         }
         var first = Video(1, true); _ = Video(2, false); var third = Video(3, false); var fourth = Video(4, false); var repaired = Video(5, true);
-        await Process(client, first); await Process(client, third); await Process(client, fourth); await Process(client, repaired);
+        Process(client, first); Process(client, third); Process(client, fourth); Process(client, repaired);
         Assert.Equal(2, presented.Count); Assert.Equal(5, client.FrameSequence);
         Assert.Equal((byte)5, presented[1].Source![0]);
-        using var incoming = new MemoryStream(stream.ToArray()); using var wire = new TalosWire(incoming);
-        foreach (var stage in new byte[] { 1, 5, 5, 1 })
-        {
-            var packet = await wire.Read(CancellationToken.None);
-            Assert.Equal(TalosPacket.Acknowledge, packet.Type); Assert.Equal(stage, TalosAck.Parse(packet.Data).Stage);
-        }
+        // ACK 经单一输出队列发送：解码成功释放额度，跳过明确回报，最终由完整基线恢复呈现。
+        var output = (TalosOutputQueue)typeof(TalosClient).GetField("_output", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        output.Complete();
+        var stages = new List<byte>();
+        await foreach (var (type, data) in output.ReadAllAsync(CancellationToken.None))
+            if (type == TalosPacket.Acknowledge) stages.Add(TalosAck.Parse(data).Stage);
+        Assert.Equal(new byte[] { 1, 5, 5, 1 }, stages.ToArray());
     }
 
     [Fact]
@@ -55,5 +56,5 @@ public sealed class TalosDecodeFeedbackTests
         return client;
     }
     private static MethodInfo Method(string name) => typeof(TalosClient).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!;
-    private static Task Process(TalosClient client, TalosVideoFrame frame) => (Task)Method("ProcessVideo").Invoke(client, [frame, false])!;
+    private static void Process(TalosClient client, TalosVideoFrame frame) => Method("ProcessVideo").Invoke(client, [frame, false]);
 }

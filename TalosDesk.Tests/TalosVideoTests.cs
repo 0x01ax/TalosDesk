@@ -140,6 +140,26 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task MergedDecodeAcknowledgementReleasesEarlierPendingFramesOfSameGeneration()
+    {
+        using var window = new TalosFrameWindow();
+        using var one = await window.Acquire(CancellationToken.None); one.Commit(1, 1);
+        using var two = await window.Acquire(CancellationToken.None); two.Commit(1, 2);
+        Assert.True(window.Acknowledge(new TalosAck(1, 2, 1)));
+        Assert.Equal(2, window.Released);
+        Assert.Equal(0, window.Pending);
+        Assert.False(window.Acknowledge(new TalosAck(1, 2, 1)));
+        Assert.False(window.Acknowledge(new TalosAck(1, 1, 1)));
+        // 两份信用都已归还，可重新占满两槽。
+        using var three = await window.Acquire(CancellationToken.None); three.Commit(2, 3);
+        using var four = await window.Acquire(CancellationToken.None); four.Commit(1, 4);
+        // 累计释放只覆盖同一世代且不晚于确认序号的待确认帧。
+        Assert.True(window.Acknowledge(new TalosAck(1, 4, 1)));
+        Assert.Equal(1, window.Released);
+        Assert.Equal(1, window.Pending);
+    }
+
+    [Fact]
     public async Task ExpiredDecodeCreditsRecoverAndLateAcksCannotOverRelease()
     {
         using var window = new TalosFrameWindow();

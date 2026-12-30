@@ -1,7 +1,9 @@
 #if TALOS_WINDOWS
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using TalosDesk.PlatformSupport;
+using TalosDesk.TalosLink;
 using Xunit;
 
 namespace TalosDesk.Tests;
@@ -44,6 +46,25 @@ public sealed class WindowsTalosInputLatencyTests
         Assert.Throws<ObjectDisposedException>(() => desktop.Wheel(120, false));
         desktop.ReleaseAll();
     }
+
+    [Fact]
+    public void AttachInputThreadPinsDedicatedThreadForPointerInjection()
+    {
+        var desktop = Create();
+        var pinned = 0; uint threadId = 0;
+        var thread = new Thread(() =>
+        {
+            ((ITalosInputThread)desktop).AttachInputThread();
+            pinned = (int)typeof(WindowsTalosDesktop).GetField("_physicalThreadId", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(desktop)!;
+            threadId = GetCurrentThreadId();
+        });
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(5)));
+        Assert.NotEqual(0u, threadId);
+        Assert.Equal((int)threadId, pinned);
+    }
+
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
 
     private static WindowsTalosDesktop Create()
     {

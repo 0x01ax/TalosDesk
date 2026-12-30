@@ -16,9 +16,10 @@ internal enum TalosPacket : byte
 internal sealed class TalosWire(Stream stream, int version = 5) : IDisposable
 {
     internal static readonly SslApplicationProtocol V5 = new("taloslink/5");
+    internal const string VersionMismatchMessage = "TalosLink 版本不兼容，需要 v5，请更新连接双方";
     internal static List<SslApplicationProtocol> Protocols => [V5];
     internal static int NegotiatedVersion(SslApplicationProtocol protocol) => protocol == V5 ? 5
-        : throw new InvalidDataException("TalosLink 需要 v5，请更新连接双方");
+        : throw new InvalidDataException(VersionMismatchMessage);
     public int Version { get; internal set; } = version;
     private const TalosPacket LastPacket = TalosPacket.FrameChunk;
     private static int PayloadLimit(TalosPacket type) => type == TalosPacket.Frame ? MaxPayload

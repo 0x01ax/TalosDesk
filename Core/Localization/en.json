@@ -1336,5 +1336,6 @@
   "画面发送超时，连接已中断": "Frame sending timed out; the connection was interrupted",
   "网络连接中断，请检查网络后重试": "Network connection interrupted; check the network and retry",
   "连接数据异常，会话已中断": "Connection data error; the session was interrupted",
+  "TalosLink 版本不兼容，需要 v5，请更新连接双方": "TalosLink versions are incompatible: v5 is required. Update both ends to the latest version.",
   "对方结束了协助会话": "The partner ended the assistance session"
 }

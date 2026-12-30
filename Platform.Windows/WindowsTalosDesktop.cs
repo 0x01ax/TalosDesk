@@ -6,7 +6,7 @@ using TalosDesk.TalosLink;
 namespace TalosDesk.PlatformSupport;
 
 /// <summary>GDI 捕获当前输入桌面，SendInput 注入；锁屏及 UAC 安全桌面绝不回退捕获。</summary>
-internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate, ITalosCursorSource
+internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate, ITalosCursorSource, ITalosInputThread
 {
     private readonly object _gate = new();
     private readonly object _inputGate = new();
@@ -15,6 +15,8 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
     private int _buttons;
     private sealed record PointerOrigin(int X, int Y, int Width = 0, int Height = 0, string MonitorId = "");
     private PointerOrigin _pointerOrigin = new(0, 0);
+    private long _desktopVerifiedAt;
+    private int _physicalThreadId;
     private volatile bool _disposed;
     private readonly TalosCapturePool _captures = new();
     private nint _screen, _memory, _bitmap, _previous, _bits;
@@ -102,7 +104,18 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
         if (!GetUserObjectInformation(desktop, 2, buffer, buffer.Length * 2, out _)) throw new Win32Exception(Marshal.GetLastWin32Error());
         return new string(buffer).TrimEnd('\0');
     }
-    private static void EnsureDesktop()
+    /// <summary>捕获与释放路径始终全量校验输入桌面；注入热路径可复用 200ms 内的校验结果，既省去每个事件的桌面句柄开销，又能在锁屏后迅速拒绝注入。</summary>
+    private void EnsureDesktop(bool allowCache = false)
+    {
+        if (allowCache)
+        {
+            var verified = Volatile.Read(ref _desktopVerifiedAt);
+            if (verified != 0 && Environment.TickCount64 - verified is >= 0 and < 200) return;
+        }
+        EnsureDesktopFresh();
+        Volatile.Write(ref _desktopVerifiedAt, Environment.TickCount64);
+    }
+    private static void EnsureDesktopFresh()
     {
         var desktop = OpenInputDesktop(0, false, 1);
         if (desktop == 0) throw new InvalidOperationException("输入桌面不可访问，共享已暂停");
@@ -199,7 +212,8 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
             if (!duplicated)
             {
                 EnsureCapture(width, height);
-                for (var y = 0; y < height; y++) Marshal.Copy(_bits + y * width * 4, capture.Bgra, y * width * 4, width * 4);
+                // DIB 为 top-down 32bpp 连续内存，整块拷贝替代逐行 Copy，省去每帧 height 次跨托管边界调用。
+                Marshal.Copy(_bits, capture.Bgra, 0, width * height * 4);
             }
             TalosFrames.NormalizePixels(capture.Bgra);
             return capture;
@@ -301,6 +315,12 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
 
     private static bool IsProcessElevated() => TalosSessionReattach.IsProcessElevated();
 
+    /// <summary>输入注入专用线程：在该线程固定 PerMonitorV2 物理像素上下文，之后每次 SetCursorPos 不再临时切换/恢复。</summary>
+    public void AttachInputThread()
+    {
+        _ = EnterPhysicalPixels();
+        _physicalThreadId = (int)GetCurrentThreadId();
+    }
     private static void Send(Input input)
     {
         if (SendInput(1, [input], Marshal.SizeOf<Input>()) != 1) throw new Win32Exception(Marshal.GetLastWin32Error(), "键鼠输入被系统拒绝");
@@ -313,7 +333,7 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (!down && !_keys.ContainsKey(keysym)) return;
-            EnsureDesktop();
+            EnsureDesktop(allowCache: true);
             if (_keys.TryGetValue(keysym, out var held))
             {
                 SendScan(held.Scan, held.Flags, down);
@@ -337,7 +357,7 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
         lock (_inputGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            EnsureDesktop();
+            EnsureDesktop(allowCache: true);
             foreach (var c in text) { SendScan(c, 4, true); SendScan(c, 4, false); }
         }
     }
@@ -346,28 +366,38 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
         lock (_inputGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            EnsureDesktop();
+            EnsureDesktop(allowCache: true);
             var origin = Volatile.Read(ref _pointerOrigin);
-            var prevDpi = EnterPhysicalPixels();
-            try
+            // 专用输入线程已固定物理像素上下文，无需每个移动事件重复切换/恢复 DPI。
+            if (_physicalThreadId == (int)GetCurrentThreadId())
             {
                 if (!SetCursorPos(origin.X + x, origin.Y + y)) throw new Win32Exception(Marshal.GetLastWin32Error());
             }
-            finally { LeavePhysicalPixels(prevDpi); }
+            else
+            {
+                var prevDpi = EnterPhysicalPixels();
+                try
+                {
+                    if (!SetCursorPos(origin.X + x, origin.Y + y)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                finally { LeavePhysicalPixels(prevDpi); }
+            }
             ChangeButtons(buttons);
         }
     }
+    private static readonly int[] ButtonMasks = [1, 2, 4];
+    private static readonly uint[] ButtonDowns = [2, 32, 8];
+    private static readonly uint[] ButtonUps = [4, 64, 16];
     private void ChangeButtons(int buttons)
     {
         uint flags = 0;
-        int[] masks = [1, 2, 4]; uint[] downs = [2, 32, 8]; uint[] ups = [4, 64, 16];
-        for (var i = 0; i < 3; i++) if (((_buttons ^ buttons) & masks[i]) != 0) flags |= (buttons & masks[i]) != 0 ? downs[i] : ups[i];
+        for (var i = 0; i < 3; i++) if (((_buttons ^ buttons) & ButtonMasks[i]) != 0) flags |= (buttons & ButtonMasks[i]) != 0 ? ButtonDowns[i] : ButtonUps[i];
         if (flags != 0) Send(new Input { Data = new InputUnion { Mouse = new MouseInput { Flags = flags } } });
         _buttons = buttons;
     }
     public void Wheel(int delta, bool horizontal)
     {
-        lock (_inputGate) { ObjectDisposedException.ThrowIf(_disposed, this); EnsureDesktop(); Send(new Input { Data = new InputUnion { Mouse = new MouseInput { Flags = horizontal ? 0x1000u : 0x800u, MouseData = unchecked((uint)delta) } } }); }
+        lock (_inputGate) { ObjectDisposedException.ThrowIf(_disposed, this); EnsureDesktop(allowCache: true); Send(new Input { Data = new InputUnion { Mouse = new MouseInput { Flags = horizontal ? 0x1000u : 0x800u, MouseData = unchecked((uint)delta) } } }); }
     }
     public void ReleaseAll()
     {

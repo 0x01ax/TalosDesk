@@ -242,6 +242,8 @@ public sealed class TalosServer : IAsyncDisposable
             Task heartbeat = Task.CompletedTask;
             Task clipboardLoop = Task.CompletedTask;
             Task cursorLoop = Task.CompletedTask;
+            Task inputLoop = Task.CompletedTask;
+            var inputQueue = new TalosInputQueue();
             TalosUdpServerChannel? udpChannel = null;
             string? endStatus = null, sessionResumeKey = null;
             using var window = new TalosFrameWindow();
@@ -386,6 +388,13 @@ public sealed class TalosServer : IAsyncDisposable
                 cursorLoop = Task.Run(() => CursorLoop(wire, sessionStop));
                 heartbeat = Heartbeat(wire, sessionStop);
                 clipboardLoop = ClipboardLoop(wire, sessionStop);
+                // 输入注入放在专用长任务线程：SendInput/SetCursorPos 偶发阻塞时绝不拖住读循环的 ACK/权限处理。
+                inputLoop = Task.Factory.StartNew(() =>
+                {
+                    try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; }
+                    catch (Exception ex) when (ex is PlatformNotSupportedException or ThreadStateException or System.Security.SecurityException) { }
+                    InputLoop(inputQueue, sessionStop);
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
                 var inputWindow = Environment.TickCount64;
                 var inputCount = 0;
                 var textBytes = 0;
@@ -410,8 +419,8 @@ public sealed class TalosServer : IAsyncDisposable
                         var ack = TalosAck.Parse(packet.Data);
                         if (window.Acknowledge(ack))
                         {
-                            if (ack.Stage == 1) Interlocked.Increment(ref _diagnostics.Decoded);
-                            else if (ack.Stage == 2) Interlocked.Increment(ref _diagnostics.Submitted);
+                            if (ack.Stage == 1) Interlocked.Add(ref _diagnostics.Decoded, window.Released);
+                            else if (ack.Stage == 2) Interlocked.Add(ref _diagnostics.Submitted, window.Released);
                             else if (ack.Stage == 4)
                             { Interlocked.Exchange(ref _videoFallback, 1); Interlocked.Exchange(ref _refresh, 1); }
                             else if (ack.Stage == 5) Interlocked.Exchange(ref _refresh, 1); // 跳过依赖帧后补完整基线，不回退编码格式。
@@ -445,7 +454,7 @@ public sealed class TalosServer : IAsyncDisposable
                         ModeChanged?.Invoke(Mode);
                         continue;
                     }
-                    ProcessInput(packet.Type, packet.Data);
+                    ProcessInput(inputQueue, packet.Type, packet.Data);
                 }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -456,7 +465,7 @@ public sealed class TalosServer : IAsyncDisposable
                     OperationCanceledException when (token.IsCancellationRequested) => "对方已断开连接",
                     OperationCanceledException => "连接超时，请检查双方网络或地址",
                     AuthenticationException => ex.Message is "验证码错误" or "对方没有设备身份" or "认证消息非法" ? ex.Message : "身份验证失败",
-                    InvalidDataException or DecoderFallbackException => "连接数据异常，会话已结束",
+                    InvalidDataException or DecoderFallbackException => ex.Message == TalosWire.VersionMismatchMessage ? TalosWire.VersionMismatchMessage : "连接数据异常，会话已结束",
                     _ => "对方已断开连接",
                 };
                 endStatus = reason;
@@ -466,6 +475,7 @@ public sealed class TalosServer : IAsyncDisposable
             finally
             {
                 sessionStop.Cancel();
+                inputQueue.Complete();
                 udpChannel?.Dispose(); udpChannel = null;
                 lock (_state)
                 {
@@ -476,7 +486,7 @@ public sealed class TalosServer : IAsyncDisposable
                         _resumeUntil = Environment.TickCount64 + ResumeWindowMs;
                 }
                 // 收尾异常不能逃逸:否则 _busy 永远停在 1,后续连接会被永久静默拒绝。
-                try { await Task.WhenAll(frames, heartbeat, clipboardLoop, cursorLoop).ConfigureAwait(false); }
+                try { await Task.WhenAll(frames, heartbeat, clipboardLoop, cursorLoop, inputLoop).ConfigureAwait(false); }
                 catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 会话收尾失败：{ex.GetType().Name} {ex.Message}"); }
                 Volatile.Write(ref _busy, 0);
                 ModeChanged?.Invoke(TalosMode.View);
@@ -490,8 +500,10 @@ public sealed class TalosServer : IAsyncDisposable
         try { return _permission.Execute(epoch, action, clipboard); }
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException or ObjectDisposedException) { return false; }
     }
-    private void ProcessInput(TalosPacket type, byte[] data)
+    /// <summary>读循环只做报文解析、范围校验与坐标缩放，随后入有界队列；注入由专用线程按序执行。</summary>
+    private void ProcessInput(TalosInputQueue input, TalosPacket type, byte[] data)
     {
+        var enqueuedAt = Stopwatch.GetTimestamp();
         using var reader = TalosWire.Reader(data);
         var epoch = reader.ReadInt32();
         switch (type)
@@ -499,12 +511,10 @@ public sealed class TalosServer : IAsyncDisposable
             case TalosPacket.Key:
                 var down = reader.ReadBoolean(); var keysym = reader.ReadInt32();
                 TalosWire.End(reader);
-                SafeExecute(epoch, () => _desktop.Key(down, keysym)); break;
+                RequireInput(input.TryKey(epoch, down, keysym, enqueuedAt)); break;
             case TalosPacket.Text:
                 var text = TalosWire.ReadText(reader, 8192); TalosWire.End(reader);
-                foreach (var rune in text.EnumerateRunes())
-                    if (!SafeExecute(epoch, () => _desktop.Text(rune.ToString()))) break;
-                break;
+                RequireInput(input.TryText(epoch, text, enqueuedAt)); break;
             case TalosPacket.Pointer:
                 var x = reader.ReadInt32(); var y = reader.ReadInt32(); var buttons = reader.ReadInt32(); TalosWire.End(reader);
                 (int W, int H, int NativeW, int NativeH) size;
@@ -512,21 +522,87 @@ public sealed class TalosServer : IAsyncDisposable
                 if (buttons is < 0 or > 7) throw new InvalidDataException("鼠标按键数据非法");
                 // 分辨率切换或窗口缩放过渡期坐标可能短暂越界:忽略该点,不能因此踢掉整条会话。
                 if (size.W <= 0 || size.H <= 0 || x < 0 || y < 0 || x >= size.W || y >= size.H) break;
-                SafeExecute(epoch, () => _desktop.Pointer((int)((long)x * size.NativeW / size.W), (int)((long)y * size.NativeH / size.H), buttons)); break;
+                RequireInput(input.TryPointer(epoch, (int)((long)x * size.NativeW / size.W), (int)((long)y * size.NativeH / size.H), buttons, enqueuedAt)); break;
             case TalosPacket.Wheel:
                 var delta = reader.ReadInt32(); var horizontal = reader.ReadBoolean(); TalosWire.End(reader);
                 if (delta is < -1200 or > 1200) throw new InvalidDataException("滚轮数据非法");
-                SafeExecute(epoch, () => _desktop.Wheel(delta, horizontal)); break;
+                RequireInput(input.TryWheel(epoch, delta, horizontal, enqueuedAt)); break;
             case TalosPacket.Clipboard:
                 var clip = TalosWire.ReadText(reader, 32768); TalosWire.End(reader);
-                SafeExecute(epoch, () =>
-                {
-                    Volatile.Write(ref _lastRemoteClipboard, clip);
-                    SetClipboardText?.Invoke(clip, epoch);
-                }, clipboard: true);
-                break;
+                RequireInput(input.TryClipboard(epoch, clip, enqueuedAt)); break;
             default: throw new InvalidDataException("客户端消息不允许");
         }
+    }
+    private static void RequireInput(bool accepted)
+    {
+        // 输入队列溢出不能静默丢弃抬键：按异常断开并让受控端释放全部按键。
+        if (!accepted) throw new InvalidOperationException("输入队列已满");
+    }
+    private void InputLoop(TalosInputQueue input, CancellationTokenSource stop)
+    {
+        try
+        {
+            (_desktop as ITalosInputThread)?.AttachInputThread();
+            while (input.TryRead(stop.Token, out var item) && item is not null)
+            {
+                _diagnostics.Measure("input-queue", item.EnqueuedAt);
+                var started = Stopwatch.GetTimestamp();
+                ApplyInput(item);
+                _diagnostics.Measure("input-inject", started);
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppLog.Write($"TalosLink 输入注入线程异常：{ex.GetType().Name} {ex.Message}");
+            stop.Cancel();
+        }
+    }
+    private void ApplyInput(TalosInputQueue.Item item)
+    {
+        switch (item.Type)
+        {
+            case TalosPacket.Key: SafeKey(item.Epoch, item.Down, item.KeySym); break;
+            case TalosPacket.Text:
+                foreach (var rune in item.Text!.EnumerateRunes())
+                    if (!SafeText(item.Epoch, rune.ToString())) break;
+                break;
+            case TalosPacket.Pointer: SafePointer(item.Epoch, item.X, item.Y, item.Buttons); break;
+            case TalosPacket.Wheel: SafeWheel(item.Epoch, item.Delta, item.Horizontal); break;
+            case TalosPacket.Clipboard: SafeClipboard(item.Epoch, item.Text!); break;
+        }
+    }
+    private bool SafeKey(int epoch, bool down, int keysym)
+    {
+        try { return _permission.Key(epoch, down, keysym); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException or ObjectDisposedException) { return false; }
+    }
+    private bool SafeText(int epoch, string text)
+    {
+        try { return _permission.Text(epoch, text); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException or ObjectDisposedException) { return false; }
+    }
+    private bool SafePointer(int epoch, int x, int y, int buttons)
+    {
+        try { return _permission.Pointer(epoch, x, y, buttons); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException or ObjectDisposedException) { return false; }
+    }
+    private bool SafeWheel(int epoch, int delta, bool horizontal)
+    {
+        try { return _permission.Wheel(epoch, delta, horizontal); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException or ObjectDisposedException) { return false; }
+    }
+    private bool SafeClipboard(int epoch, string clip)
+    {
+        try
+        {
+            return _permission.Execute(epoch, () =>
+            {
+                Volatile.Write(ref _lastRemoteClipboard, clip);
+                SetClipboardText?.Invoke(clip, epoch);
+            }, clipboard: true);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException or ObjectDisposedException) { return false; }
     }
     private Task NotifyPermission(TalosWire wire, CancellationToken token)
     {

@@ -18,6 +18,10 @@ public sealed class TalosClient : IRemoteSession
     private readonly TalosOutputQueue _output = new();
     private TalosFrames _frames = new();
     private readonly TalosDiagnostics _diagnostics = new();
+    // 最近解码完成的帧时间戳（16 槽固定环）：仅在序号/世代均命中时用于评估呈现等待。
+    private readonly long[] _decodedSequence = new long[16];
+    private readonly int[] _decodedGeneration = new int[16];
+    private readonly long[] _decodedTick = new long[16];
     private ITalosVideoDecoder? _decoder;
     private TalosCapabilities? _peerCapabilities;
     private int _decoderGeneration, _failedGeneration, _decoderWidth, _decoderHeight;
@@ -189,7 +193,7 @@ public sealed class TalosClient : IRemoteSession
         {
             await foreach (var (video, udp) in _videoQueue.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
             {
-                try { await ProcessVideo(video, udp).ConfigureAwait(false); }
+                try { ProcessVideo(video, udp); }
                 finally { lock (_videoAdmission) _queuedVideo.Remove(video.Sequence); }
             }
         }
@@ -248,9 +252,12 @@ public sealed class TalosClient : IRemoteSession
             if (_localDispose == 0)
             {
                 AppLog.Write($"TalosLink 客户端连接中断：{ex.GetType().Name} {ex.Message}");
-                closeReason = ex is InvalidDataException or System.Text.DecoderFallbackException
-                    ? "连接数据异常，会话已中断"
-                    : "网络连接中断，请检查网络后重试";
+                closeReason = ex switch
+                {
+                    InvalidDataException { Message: TalosWire.VersionMismatchMessage } => TalosWire.VersionMismatchMessage,
+                    InvalidDataException or System.Text.DecoderFallbackException => "连接数据异常，会话已中断",
+                    _ => "网络连接中断，请检查网络后重试"
+                };
             }
         }
         finally
@@ -282,7 +289,7 @@ public sealed class TalosClient : IRemoteSession
             _queuedVideo.Remove(video.Sequence);
         }
         // 不丢掉已经排队的依赖帧；异常过载时明确释放信用并请求新的干净基线。
-        Queue(TalosPacket.Acknowledge, new TalosAck(video.Generation, video.Sequence, 5).Pack());
+        TryAcknowledge(video.Generation, video.Sequence, 5);
         RequestKeyFrameThrottled(80);
     }
 
@@ -301,12 +308,11 @@ public sealed class TalosClient : IRemoteSession
             while (!_stop.IsCancellationRequested)
             {
                 await Task.Delay(5000, _stop.Token).ConfigureAwait(false);
-                await _wire.Send(TalosPacket.Ping, [], _stop.Token).ConfigureAwait(false);
+                // 心跳也走单一写者队列：绝不经 _wire 写锁抢跑输入/ACK。
+                Queue(TalosPacket.Ping, []);
             }
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException)
-        { AppLog.Write($"TalosLink 心跳发送失败：{ex.GetType().Name} {ex.Message}"); _stop.Cancel(); }
     }
     private void RequestKeyFrameThrottled(int intervalMs)
     {
@@ -318,13 +324,18 @@ public sealed class TalosClient : IRemoteSession
 
     /// <summary>
     /// 视频帧处理（仅在 DecodeLoop 上串行调用）：宽松世代切换 + 跳号/待恢复时丢弃 P 帧防花屏，
-    /// 关键帧到达立即恢复解码；ACK 走 _wire 直发不挤占输入 FIFO。
+    /// 关键帧到达立即恢复解码；ACK 进入单一写者队列，解码循环不等待网络写锁。
     /// </summary>
-    private async Task ProcessVideo(TalosVideoFrame video, bool udp)
+    private void ProcessVideo(TalosVideoFrame video, bool udp)
     {
         var stage = DecodeVideo(video, udp);
-        try { await _wire.Send(TalosPacket.Acknowledge, new TalosAck(video.Generation, video.Sequence, stage).Pack(), _stop.Token).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException) { }
+        TryAcknowledge(video.Generation, video.Sequence, stage);
+    }
+
+    private void TryAcknowledge(int generation, long sequence, byte stage)
+    {
+        // 饱和时静默丢弃：服务端窗口超时会释放信用并请求完整基线，不因此断开控制流。
+        if (IsAlive) _output.TryAcknowledge(generation, sequence, stage, Stopwatch.GetTimestamp());
     }
 
     private byte DecodeVideo(TalosVideoFrame video, bool udp)
@@ -402,6 +413,10 @@ public sealed class TalosClient : IRemoteSession
         StreamGeneration = video.Generation; FrameSequence = video.Sequence; ActiveCodec = video.Codec; LastCapturedMicroseconds = video.CapturedMicroseconds;
         _diagnostics.Measure("decoding", started); Interlocked.Increment(ref _diagnostics.Decoded);
         Width = frame.ScreenWidth; Height = frame.ScreenHeight;
+        var slot = (int)(video.Sequence & 15);
+        Volatile.Write(ref _decodedSequence[slot], video.Sequence);
+        Volatile.Write(ref _decodedGeneration[slot], video.Generation);
+        Volatile.Write(ref _decodedTick[slot], Stopwatch.GetTimestamp());
         started = Stopwatch.GetTimestamp(); Frame?.Invoke(frame); _diagnostics.Measure("receive-copy", started);
         return 1;
     }
@@ -413,15 +428,26 @@ public sealed class TalosClient : IRemoteSession
         var previous = Interlocked.Read(ref _lastSubmitted);
         if (sequence <= previous || Interlocked.CompareExchange(ref _lastSubmitted, sequence, previous) != previous) return;
         Interlocked.Increment(ref _diagnostics.Submitted); _diagnostics.Measure("bitmap-submit", started);
-        Queue(TalosPacket.Acknowledge, new TalosAck(generation, sequence, 2).Pack());
+        var slot = (int)(sequence & 15);
+        var decoded = Volatile.Read(ref _decodedTick[slot]);
+        if (decoded != 0 && Volatile.Read(ref _decodedSequence[slot]) == sequence
+            && Volatile.Read(ref _decodedGeneration[slot]) == generation
+            && Volatile.Read(ref _decodedTick[slot]) == decoded)
+            _diagnostics.Measure("presentation-wait", decoded);
+        TryAcknowledge(generation, sequence, 2);
     }
     public void RenderCallback() => Interlocked.Increment(ref _diagnostics.RenderCallbacks);
     private async Task SendLoop()
     {
         try
         {
-            await foreach (var packet in _output.ReadAllAsync(_stop.Token).ConfigureAwait(false))
-                await _wire.Send(packet.Type, packet.Data, _stop.Token).ConfigureAwait(false);
+            await foreach (var (type, data, enqueuedAt) in _output.ReadAllTimedAsync(_stop.Token).ConfigureAwait(false))
+            {
+                await _wire.Send(type, data, _stop.Token).ConfigureAwait(false);
+                if (type == TalosPacket.Acknowledge) _diagnostics.Measure("ack-send", enqueuedAt);
+                else if (type is TalosPacket.Key or TalosPacket.Text or TalosPacket.Pointer or TalosPacket.Wheel or TalosPacket.Clipboard)
+                    _diagnostics.Measure("input-send", enqueuedAt);
+            }
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException)

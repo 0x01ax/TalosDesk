@@ -78,6 +78,12 @@ internal interface ITalosRefreshRate
     int RefreshRateFor(string monitorId);
 }
 
+/// <summary>可选实现：把键鼠注入固定到专用线程（Windows 在该线程固定物理像素 DPI 上下文）。</summary>
+internal interface ITalosInputThread
+{
+    void AttachInputThread();
+}
+
 /// <summary>会话级权限闸门。输入与撤权串行，世代号阻止降权前的网络队列在升级后重放。</summary>
 internal sealed class TalosPermission(ITalosDesktop desktop)
 {
@@ -117,10 +123,48 @@ internal sealed class TalosPermission(ITalosDesktop desktop)
     {
         lock (_gate)
         {
-            if (_mode != TalosMode.Control || epoch != _epoch || clipboard && !_clipboard)
-                return false;
+            if (!Allowed(epoch, clipboard)) return false;
             action();
             return true;
         }
     }
+    // 输入线程热路径直接调用类型化方法，不在注入期间分配闭包。
+    internal bool Key(int epoch, bool down, int keysym)
+    {
+        lock (_gate)
+        {
+            if (!Allowed(epoch)) return false;
+            desktop.Key(down, keysym);
+            return true;
+        }
+    }
+    internal bool Text(int epoch, string text)
+    {
+        lock (_gate)
+        {
+            if (!Allowed(epoch)) return false;
+            desktop.Text(text);
+            return true;
+        }
+    }
+    internal bool Pointer(int epoch, int x, int y, int buttons)
+    {
+        lock (_gate)
+        {
+            if (!Allowed(epoch)) return false;
+            desktop.Pointer(x, y, buttons);
+            return true;
+        }
+    }
+    internal bool Wheel(int epoch, int delta, bool horizontal)
+    {
+        lock (_gate)
+        {
+            if (!Allowed(epoch)) return false;
+            desktop.Wheel(delta, horizontal);
+            return true;
+        }
+    }
+    private bool Allowed(int epoch, bool clipboard = false) =>
+        _mode == TalosMode.Control && epoch == _epoch && (!clipboard || _clipboard);
 }

@@ -79,6 +79,27 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
+    public void PermissionTypedMethodsRejectViewAndStaleEpoch()
+    {
+        using var desktop = new FakeDesktop();
+        var permission = new TalosPermission(desktop);
+        var view = permission.Set(TalosMode.View);
+        Assert.False(permission.Key(view, true, 65));
+        Assert.False(permission.Text(view, "ab"));
+        Assert.False(permission.Pointer(view, 1, 2, 1));
+        Assert.False(permission.Wheel(view, -120, false));
+        var control = permission.Set(TalosMode.Control);
+        Assert.True(permission.Key(control, true, 65));
+        Assert.True(permission.Text(control, "ab"));
+        Assert.True(permission.Pointer(control, 1, 2, 1));
+        Assert.True(permission.Wheel(control, -120, false));
+        permission.Set(TalosMode.Control);
+        Assert.False(permission.Key(control, false, 65)); // 同模式重设也会推进世代，旧包装必须失效。
+        Assert.True(permission.Key(permission.Snapshot.Epoch, false, 65));
+        Assert.Equal(new[] { "key:True:65", "text:ab", "pointer:1:2:1", "wheel:-120:False", "key:False:65" }, desktop.Writes.ToArray());
+    }
+
+    [Fact]
     public void FrameRoundtripDeltaResizeAndRefresh()
     {
         var encoder = new TalosFrames(); var decoder = new TalosFrames();
@@ -977,6 +998,32 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
     
     [Fact]
+    public async Task BlockedInputInjectionDoesNotStallFrameAcknowledgementsOrReadLoop()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create();
+        using var desktop = new BlockingDesktop();
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
+        using var peer = await Peer.Connect(server, identity, TalosMode.Control);
+        await peer.Read(TalosPacket.Frame);
+        await Wait(() => server.Performance.Decoded >= 1);
+        try
+        {
+            await peer.Wire.Send(TalosPacket.Key, TalosWire.Pack(w => { w.Write(peer.Epoch); w.Write(true); w.Write(65); }), peer.Token);
+            Assert.True(desktop.Entered.Wait(5000));
+            var decodedBefore = server.Performance.Decoded;
+            // 注入线程阻塞期间，读循环仍处理画面 ACK：窗口信用正常归还，不依赖超时兜底。
+            for (var i = 0; i < 3 && server.Performance.Decoded <= decodedBefore; i++) await peer.Read(TalosPacket.Frame);
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (server.Performance.Decoded <= decodedBefore && DateTime.UtcNow < deadline) await Task.Delay(10);
+            Assert.True(server.Performance.Decoded > decodedBefore);
+            Assert.True(desktop.Blocked);
+        }
+        finally { desktop.Release.Set(); }
+        await Wait(() => desktop.Writes.Contains("key:True:65"));
+        Assert.True(server.Connected);
+    }
+
+    [Fact]
     public async Task PeerDisconnectProducesNonEmptyCloseReasonAndClosedEvent()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create(); using var desktop = new FakeDesktop();
@@ -1004,8 +1051,28 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     [InlineData("网络连接中断，请检查网络后重试")]
     [InlineData("连接数据异常，会话已中断")]
     [InlineData("对方结束了协助会话")]
+    [InlineData(TalosWire.VersionMismatchMessage)]
     public void DisconnectStatusKeysHaveEnglishTranslations(string key)
         => Assert.NotEqual(key, Loc.Translate(key, true));
+
+    [Fact]
+    public void VersionMismatchFailureExplainsUpgradeInsteadOfGenericDataError()
+    {
+        var error = Assert.Throws<InvalidDataException>(() => TalosWire.NegotiatedVersion(default));
+        Assert.Equal(TalosWire.VersionMismatchMessage, error.Message);
+        Assert.NotEqual(TalosWire.VersionMismatchMessage, Loc.Translate(TalosWire.VersionMismatchMessage, true));
+    }
+
+    [Fact]
+    public void ConnectErrorDescribesVersionMismatchExplicitly()
+    {
+        var method = typeof(TalosLinkSessionView).GetMethod("DescribeConnectError", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var message = (string)method.Invoke(null, [new InvalidDataException(TalosWire.VersionMismatchMessage)])!;
+        Assert.Equal(Loc.T(TalosWire.VersionMismatchMessage), message);
+        Assert.NotEqual(Loc.T("连接数据异常，会话已中断"), message);
+        var generic = (string)method.Invoke(null, [new InvalidDataException("坏包")])!;
+        Assert.Equal(Loc.T("连接数据异常，会话已中断"), generic);
+    }
     
     [Fact]
     public async Task DiscoveryAnswersOnlyMatchingCodeAndTracksAdvertise()     
@@ -1466,6 +1533,38 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         public void Wheel(int delta, bool horizontal) => Writes.Enqueue($"wheel:{delta}:{horizontal}");
         public void ReleaseAll() => Interlocked.Increment(ref Releases);
         public void Dispose() { }
+    }
+
+    private sealed class BlockingDesktop : ITalosDesktop
+    {
+        private int _frame;
+        internal readonly ManualResetEventSlim Entered = new();
+        internal readonly ManualResetEventSlim Release = new();
+        internal readonly ConcurrentQueue<string> Writes = new();
+        internal volatile bool Blocked;
+        public IReadOnlyList<TalosMonitor> Monitors { get; } = [new("test", "blocking fake", 128, 72)];
+        public TalosCapture Capture(string monitorId)
+        {
+            var pixels = new byte[128 * 72 * 4];
+            Array.Fill(pixels, (byte)(Interlocked.Increment(ref _frame) & 0xff));
+            return new(pixels, 128, 72);
+        }
+        public void Key(bool down, int keysym)
+        {
+            if (down && keysym == 65)
+            {
+                Entered.Set();
+                Blocked = true;
+                try { Release.Wait(8000); }
+                finally { Blocked = false; }
+            }
+            Writes.Enqueue($"key:{down}:{keysym}");
+        }
+        public void Text(string text) { }
+        public void Pointer(int x, int y, int buttons) { }
+        public void Wheel(int delta, bool horizontal) { }
+        public void ReleaseAll() { }
+        public void Dispose() => Release.Set();
     }
 
     private sealed class Peer(TcpClient tcp, TalosWire wire, CancellationTokenSource timeout) : IDisposable

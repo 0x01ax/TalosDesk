@@ -89,7 +89,7 @@ internal sealed class TalosRateController
     }
 }
 
-/// <summary>最多两幅已编码未确认画面。只有解码确认释放信用，呈现确认单独计数。</summary>
+/// <summary>最多两幅已编码未确认画面。解码确认支持累计释放信用，呈现确认单独计数。</summary>
 internal sealed class TalosFrameWindow : IDisposable
 {
     private readonly object _gate = new();
@@ -98,9 +98,12 @@ internal sealed class TalosFrameWindow : IDisposable
     private readonly Dictionary<long, int> _history = [];
     private readonly HashSet<long> _submitted = [];
     private readonly Dictionary<long, long> _sentAt = [];
+    private readonly List<long> _release = [];
     private double _ackMs = 100;
     private long _last;
     public int Pending { get { lock (_gate) return _pending.Count; } }
+    /// <summary>最近一次 Acknowledge 实际释放的信用数（呈现确认计 1）。</summary>
+    public int Released { get; private set; }
     public async Task<Reservation> Acquire(CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -144,13 +147,32 @@ internal sealed class TalosFrameWindow : IDisposable
     {
         lock (_gate)
         {
+            Released = 0;
             if (ack.Sequence > _last) throw new InvalidDataException("ACK 指向未发送帧");
             if (!_history.TryGetValue(ack.Sequence, out var generation)) return false;
             if (generation != ack.Generation) throw new InvalidDataException("ACK 世代不符");
-            if (ack.Stage == 2) return _submitted.Add(ack.Sequence);
-            if (!_pending.Remove(ack.Sequence)) return false;
-            if (_sentAt.Remove(ack.Sequence, out var sent)) _ackMs = _ackMs * 0.8 + Math.Max(0, Environment.TickCount64 - sent) * 0.2;
-            _slots.Release(); return true;
+            if (ack.Stage == 2)
+            {
+                if (!_submitted.Add(ack.Sequence)) return false;
+                Released = 1;
+                return true;
+            }
+            if (!_pending.ContainsKey(ack.Sequence)) return false;
+            _release.Clear();
+            // 客户端可把连续解码确认合并为最新序号：同世代不晚于该序号的待确认画面一并归还信用。
+            foreach (var (sequence, pendingGeneration) in _pending)
+                if (pendingGeneration == ack.Generation && sequence <= ack.Sequence) _release.Add(sequence);
+            var now = Environment.TickCount64;
+            long newest = 0, sent = 0;
+            foreach (var sequence in _release)
+            {
+                _pending.Remove(sequence);
+                if (_sentAt.Remove(sequence, out var at) && sequence >= newest) { newest = sequence; sent = at; }
+                _slots.Release();
+                Released++;
+            }
+            if (sent != 0) _ackMs = _ackMs * 0.8 + Math.Max(0, now - sent) * 0.2;
+            return Released > 0;
         }
     }
     public sealed class Reservation(TalosFrameWindow owner) : IDisposable

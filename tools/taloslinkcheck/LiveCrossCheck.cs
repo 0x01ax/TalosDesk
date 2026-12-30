@@ -151,6 +151,7 @@ internal static class LiveCrossCheck
                 convP50 = conversion?.P50Milliseconds ?? 0, convP95 = conversion?.P95Milliseconds ?? 0,
                 encodeP50 = encoding?.P50Milliseconds ?? 0, encodeP95 = encoding?.P95Milliseconds ?? 0,
                 sendP50 = send?.P50Milliseconds ?? 0, sendP95 = send?.P95Milliseconds ?? 0,
+                stages = perf.Stages,
                 approvals = 0, peerInfo = "", verify = server.VerifyCode,
             });
         }
@@ -460,6 +461,7 @@ internal static class LiveCrossCheck
                 pipeCount = sortedPipes.Length, pipeP50 = Pct(sortedPipes, 0.5), pipeP95 = Pct(sortedPipes, 0.95), pipeP99 = Pct(sortedPipes, 0.99),
                 decP50 = dec?.P50Milliseconds ?? 0, decP95 = dec?.P95Milliseconds ?? 0,
                 copyP50 = rc?.P50Milliseconds ?? 0, copyP95 = rc?.P95Milliseconds ?? 0,
+                stages = perf.Stages,
                 mode = client.Mode.ToString(), minSpread = MinLumaSpread, maxSpread = MaxLumaSpread,
                 decoded = perf.Decoded,
             };

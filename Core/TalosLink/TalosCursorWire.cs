@@ -81,10 +81,10 @@ internal sealed record TalosCursorPacket(long Sequence, TalosCursorSnapshot Curs
     }
 }
 
-/// <summary>每个 TLS 图像分成 32KiB 消息，消息间释放发送锁供光标/控制流使用。</summary>
+/// <summary>每个 TLS 图像分成 16KiB 消息，消息间释放发送锁供光标/控制流使用。</summary>
 internal static class TalosFrameChunks
 {
-    internal const int ChunkSize = 32768;
+    internal const int ChunkSize = 16384;
     internal static async Task Send(TalosWire wire, byte[] frame, CancellationToken token)
     {
         for (var offset = 0; offset < frame.Length; offset += ChunkSize)
