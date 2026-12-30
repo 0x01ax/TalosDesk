@@ -111,9 +111,9 @@ internal sealed class LinuxTalosDesktop : ITalosDesktop, ITalosCursorSource
         if (sd_bus_get_property_trivial(_bus, "org.freedesktop.login1", _sessionPath, "org.freedesktop.login1.Session", "Active", 0, (byte)'b', out var active) < 0 || active == 0)
             throw new InvalidOperationException("桌面会话未激活，共享已停止");
     }
-    public TalosCapture Capture(string monitorId) => CaptureCore(monitorId, includeCursor: true);
-    public TalosCapture CaptureWithoutCursor(string monitorId, bool onlyNew) => CaptureCore(monitorId, includeCursor: false);
-    private TalosCapture CaptureCore(string monitorId, bool includeCursor)
+    public TalosCapture Capture(string monitorId) => CaptureCore(monitorId);
+    public TalosCapture CaptureWithoutCursor(string monitorId, bool onlyNew) => CaptureCore(monitorId);
+    private TalosCapture CaptureCore(string monitorId)
     {
         lock (_gate)
         {
@@ -160,7 +160,6 @@ internal sealed class LinuxTalosDesktop : ITalosDesktop, ITalosCursorSource
                             pixels[target + 2] = Channel(value, info.RedMask); pixels[target + 3] = 255;
                         }
                 }
-                if (includeCursor) BurnCursor(pixels, m);
                 EnsureUnlocked();
                 return capture;
             }
@@ -211,26 +210,6 @@ internal sealed class LinuxTalosDesktop : ITalosDesktop, ITalosCursorSource
         if (mask == 0) return 0;
         var shift = BitOperations.TrailingZeroCount((ulong)mask); var maximum = (ulong)mask >> shift;
         return (byte)(((value & (ulong)mask) >> shift) * 255 / maximum);
-    }
-    private void BurnCursor(byte[] pixels, (int X, int Y, int W, int H) m)
-    {
-        var pointer = XFixesGetCursorImage(_display);
-        if (pointer == 0) return;
-        try
-        {
-            var cursor = Marshal.PtrToStructure<CursorInfo>(pointer);
-            if ((long)cursor.Width * cursor.Height > 65536) return;
-            for (var y = 0; y < cursor.Height; y++)
-                for (var x = 0; x < cursor.Width; x++)
-                {
-                    var dx = cursor.X - cursor.XHot - m.X + x; var dy = cursor.Y - cursor.YHot - m.Y + y;
-                    if (dx < 0 || dy < 0 || dx >= m.W || dy >= m.H) continue;
-                    var color = unchecked((uint)Marshal.ReadInt64(cursor.Pixels, (y * cursor.Width + x) * 8)); var alpha = color >> 24;
-                    var at = (dy * m.W + dx) * 4;
-                    for (var c = 0; c < 3; c++) pixels[at + c] = (byte)Math.Min(255, ((color >> (c * 8)) & 255) + pixels[at + c] * (255 - alpha) / 255);
-                }
-        }
-        finally { XFree(pointer); }
     }
     public void Key(bool down, int keysym)
     {

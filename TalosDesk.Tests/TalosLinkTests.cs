@@ -113,7 +113,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     [Fact]
     public async Task WireRejectsOversizeBeforeAllocatingAndStrictUtf8()
     {
-        var header = new byte[] { 0x54, 0x4c, 0x4b, 1, (byte)TalosPacket.Key, 0, 0, 0, 0 };
+        var header = new byte[] { 0x54, 0x4c, 0x4b, 5, (byte)TalosPacket.Key, 0, 0, 0, 0 };
         BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(5), int.MaxValue);
         using var wire = new TalosWire(new MemoryStream(header));
         await Assert.ThrowsAsync<InvalidDataException>(() => wire.Read(CancellationToken.None));
@@ -124,10 +124,9 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(1, 0, 1)]
-    [InlineData(1, 4096, 1)]
-    [InlineData(2, 4096, 1)]
-    [InlineData(2, 4097, 2)]
+    [InlineData(5, 0, 1)]
+    [InlineData(5, 4096, 1)]
+    [InlineData(5, 4097, 2)]
     public async Task WireCoalescesSmallPayloadWithoutChangingBytes(int version, int size, int writes)
     {
         using var memory = new DelayedWriteStream(); using var wire = new TalosWire(memory, version);
@@ -146,7 +145,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
     [Fact]
     public async Task ConcurrentWireWritesDoNotAliasReusableBuffer()
     {
-        using var memory = new DelayedWriteStream(); using var wire = new TalosWire(memory, 2);
+        using var memory = new DelayedWriteStream(); using var wire = new TalosWire(memory, 5);
         await Task.WhenAll(Enumerable.Range(0, 50).Select(i => wire.Send(TalosPacket.Key, [(byte)i], CancellationToken.None)));
         Assert.Equal(50, memory.Writes); memory.Position = 0;
         var values = new HashSet<byte>();
@@ -1427,6 +1426,32 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public async Task StaticDesktopResendsCompleteBaselineWhenFinalFrameAcknowledgementIsLost()
+    {
+        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create();
+        using var desktop = new FakeDesktop { Static = true };
+        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
+        using var peer = await Peer.Connect(server, identity, TalosMode.View);
+        var chunks = new TalosFrameChunkReader();
+        async Task<TalosVideoFrame> NextVideo()
+        {
+            using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (true)
+            {
+                var packet = await peer.Wire.Read(bound.Token);
+                if (packet.Type == TalosPacket.FrameChunk && chunks.Push(packet.Data) is { } bytes)
+                    return TalosVideoFrame.Parse(bytes);
+            }
+        }
+        var first = await NextVideo(); Assert.True(first.KeyFrame);
+        // Deliberately omit the ACK and produce no desktop changes.
+        var recovered = await NextVideo(); Assert.True(recovered.KeyFrame);
+        Assert.True(recovered.Sequence > first.Sequence);
+        Assert.Equal(first.Generation, recovered.Generation);
+        Assert.True(server.HasPeer);
+    }
+
     private sealed class FakeDesktop : ITalosDesktop
     {
         public IReadOnlyList<TalosMonitor> Monitors { get; } = [new("test", "isolated fake", 128, 72)];
@@ -1445,6 +1470,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
 
     private sealed class Peer(TcpClient tcp, TalosWire wire, CancellationTokenSource timeout) : IDisposable
     {
+        private readonly TalosFrameChunkReader _chunks = new();
         public TalosWire Wire => wire;
         public CancellationToken Token => timeout.Token;
         public int Epoch { get; private set; }
@@ -1460,7 +1486,7 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
             await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
                 TargetHost = "TalosLink", ClientCertificates = new X509CertificateCollection { identity.Certificate },
-                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13, ApplicationProtocols = TalosWire.Protocols
             }, timeout.Token);
             var wire = new TalosWire(tls); var peer = new Peer(tcp, wire, timeout);
             var challenge = await peer.Read(TalosPacket.Challenge);
@@ -1468,13 +1494,26 @@ public sealed class TalosLinkTests(Xunit.Abstractions.ITestOutputHelper output)
             try
             {
                 await wire.Send(TalosPacket.Authenticate, [(byte)mode, ..peer.Proof], timeout.Token);
-                await peer.Permission(); return peer;
+                await peer.Permission();
+                await peer.Read(TalosPacket.Capabilities);
+                await wire.Send(TalosPacket.Capabilities, new TalosCapabilities(1, 1, 7680, 4320).Pack(), timeout.Token);
+                return peer;
             }
             catch { peer.Dispose(); throw; }
         }
         public async Task<byte[]> Read(TalosPacket type)
         {
-            while (true) { var packet = await wire.Read(Token); if (packet.Type == type) return packet.Data; }
+            while (true)
+            {
+                var packet = await wire.Read(Token);
+                if (packet.Type == type) return packet.Data;
+                if (packet.Type == TalosPacket.FrameChunk && _chunks.Push(packet.Data) is { } bytes)
+                {
+                    var frame = TalosVideoFrame.Parse(bytes);
+                    await wire.Send(TalosPacket.Acknowledge, new TalosAck(frame.Generation, frame.Sequence, 1).Pack(), Token);
+                    if (type == TalosPacket.Frame) return frame.Payload;
+                }
+            }
         }
         public async Task Permission()
         {

@@ -78,6 +78,7 @@ public interface IRemoteSession : IDisposable
     /// <summary>已协商独立光标；控制模式优先本地位置，观看模式显示远端位置。</summary>
     bool HasIndependentCursor => false;
     bool PreferLocalPointer => HasIndependentCursor;
+    event Action<RemoteCursorUpdate>? CursorUpdate { add { } remove { } }
 
     /// <summary>服务端主动报告的光标位置(键盘推动光标那种场景)。缺省同样为空。</summary>
     event Action<int, int>? PointerPosition { add { } remove { } }
@@ -131,7 +132,9 @@ public sealed record RemotePointerShape(byte[] Bgra, int Width, int Height, int 
 ///   · Visible 为 false → 隐藏(锁屏、全屏视频那种) —— 也还本地箭头,别留个死影。
 /// </summary>
 public sealed record RemotePointerState(RemotePointerShape? Shape, bool Visible, int DesktopWidth = 0, int DesktopHeight = 0,
-    bool OutsideSharedDesktop = false);
+    bool OutsideSharedDesktop = false, bool Available = true);
+
+public sealed record RemoteCursorUpdate(long Sequence, RemotePointerState State, int X, int Y);
 
 /// <summary>
 /// 一块更新区域。像素是 BGRA32、行主序,只含这块矩形的内容 ——

@@ -5,7 +5,7 @@ public sealed record TalosMonitor(string Id, string Name, int Width, int Height)
 
 /// <summary>光标形状使用物理像素，位置相对当前共享显示器；形状数组发布后不可再修改。</summary>
 public sealed record TalosCursorSnapshot(int X, int Y, int DesktopWidth, int DesktopHeight,
-    bool Visible, TalosDesk.Remote.RemotePointerShape? Shape, bool OutsideSharedDesktop = false);
+    bool Visible, TalosDesk.Remote.RemotePointerShape? Shape, bool OutsideSharedDesktop = false, bool Available = true);
 
 /// <summary>可选的无光标采集与独立光标源。实现必须保证 CaptureWithoutCursor 不含光标。</summary>
 public interface ITalosCursorSource
@@ -59,6 +59,7 @@ public interface ITalosDesktop : IDisposable
     /// <summary>重读显示器最新矩形与拓扑；句柄失效或拓扑变化时回退到可用显示器并返回其最新 Id。</summary>
     TalosMonitor? RefreshMonitor(string monitorId) =>
         Monitors.FirstOrDefault(m => m.Id == monitorId) ?? Monitors.FirstOrDefault();
+    /// <summary>只允许无光标像素；光标必须由独立消息提供。</summary>
     TalosCapture Capture(string monitorId);
     /// <summary>等待并捕获下一帧新桌面；桌面静止无更新时返回 null（不重复拷贝旧画面）。默认实现退化为 Capture。</summary>
     TalosCapture? CaptureIfUpdated(string monitorId) => Capture(monitorId);

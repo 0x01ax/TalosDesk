@@ -3,7 +3,6 @@ using System.Net.Sockets;
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Threading;
@@ -20,14 +19,19 @@ public sealed class TalosCursorTests
     private static readonly RemotePointerShape Shape = new([0, 0, 0, 255, 255, 255, 255, 128, 0, 0, 0, 0, 0, 0, 0, 255], 2, 2, 1, 1);
 
     [Fact]
-    public void V4CapabilityExtensionKeepsV3WireBytesUnchanged()
+    public void V5RequiresIndependentCursorAndRejectsOldCapabilities()
     {
         var capabilities = new TalosCapabilities(1, 1, Features: TalosFeatures.SeparateCursor);
-        Assert.Equal(14, capabilities.Pack(3).Length);
-        Assert.Equal(TalosFeatures.None, TalosCapabilities.Parse(capabilities.Pack(3), 3).Features);
-        Assert.Equal(18, capabilities.Pack(4).Length);
-        Assert.Equal(TalosFeatures.SeparateCursor, TalosCapabilities.Parse(capabilities.Pack(4), 4).Features);
-        Assert.Throws<InvalidDataException>(() => TalosCapabilities.Parse(capabilities.Pack(4), 3));
+        Assert.Equal(18, capabilities.Pack().Length);
+        Assert.Equal(TalosFeatures.SeparateCursor, TalosCapabilities.Parse(capabilities.Pack()).Features);
+        for (var version = 1; version < 5; version++)
+        {
+            Assert.Throws<InvalidDataException>(() => capabilities.Pack(version));
+            Assert.Throws<InvalidDataException>(() => TalosCapabilities.Parse(capabilities.Pack(), version));
+        }
+        Assert.Throws<InvalidDataException>(() => TalosCapabilities.Parse((capabilities with { Features = TalosFeatures.None }).Pack()));
+        Assert.Single(TalosWire.Protocols); Assert.Equal(TalosWire.V5, TalosWire.Protocols[0]);
+        Assert.Throws<InvalidDataException>(() => TalosWire.NegotiatedVersion(default));
     }
 
     [Fact]
@@ -37,7 +41,7 @@ public sealed class TalosCursorTests
         using var old = new TalosWire(stream, 3);
         await Assert.ThrowsAsync<InvalidDataException>(() => old.Send(TalosPacket.Cursor, [], CancellationToken.None));
         using var currentStream = new MemoryStream();
-        using var current = new TalosWire(currentStream, 4);
+        using var current = new TalosWire(currentStream, 5);
         var pixels = new byte[128 * 128 * 4];
         var packet = new TalosCursorPacket(1, new(2, 3, 64, 64, true, new(pixels, 128, 128, 4, 5)), true);
         await current.Send(TalosPacket.Cursor, packet.Pack(), CancellationToken.None);
@@ -50,27 +54,30 @@ public sealed class TalosCursorTests
     [Fact]
     public void CursorCacheAcceptsMovesWithoutResendingShapeAndDropsOldSequences()
     {
-        var client = (TalosClient)RuntimeHelpers.GetUninitializedObject(typeof(TalosClient));
-        var states = new List<RemotePointerState>(); var positions = new List<(int, int)>();
-        client.Pointer += states.Add; client.PointerPosition += (x, y) => positions.Add((x, y));
-        void Receive(long seq, int x, bool shape, bool visible = true, int width = 64) =>
-            typeof(TalosClient).GetMethod("ReceiveCursor", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(client, [new TalosCursorPacket(seq, new(x, 1, width, 64, visible, shape ? Shape : null), shape).Pack()]);
-        Receive(1, 1, true); Receive(2, 2, false); Receive(1, 9, true);
-        Assert.Single(states); Assert.Equal(2, positions.Count);
-        Assert.Equal(Shape.Bgra, states[0].Shape!.Bgra);
-        Receive(3, 3, false, false); Assert.False(states[^1].Visible);
-        Receive(4, 4, false, true, 128); Assert.Equal(128, states[^1].DesktopWidth);
-        Assert.Equal(Shape.Bgra, states[^1].Shape!.Bgra);
+        var cache = new TalosCursorCache();
+        RemoteCursorUpdate? Receive(long seq, int x, bool shape, bool visible = true, int width = 64, long id = 1) =>
+            cache.Accept(TalosCursorPacket.Parse(new TalosCursorPacket(seq,
+                new(x, 1, width, 64, visible, shape ? Shape : null), shape, id).Pack()));
+        var first = Receive(1, 1, true)!; var moved = Receive(2, 2, false)!;
+        Assert.Null(Receive(1, 9, true));
+        Assert.Equal(1, first.X); Assert.Equal(2, moved.X);
+        Assert.Same(first.State.Shape, moved.State.Shape);
+        Assert.False(Receive(3, 3, false, false)!.State.Visible);
+        var resized = Receive(4, 4, false, true, 128)!;
+        Assert.Equal(128, resized.State.DesktopWidth); Assert.Same(first.State.Shape, resized.State.Shape);
+        Assert.Null(Receive(5, 5, false, id: 2)); Assert.True(cache.NeedsShape);
+        Assert.Same(resized, cache.Latest);
+        var repaired = Receive(6, 6, true, id: 2)!;
+        Assert.False(cache.NeedsShape); Assert.Equal(6, repaired.X); Assert.Same(repaired, cache.Latest);
     }
 
     [Fact]
     public void MalformedCursorCannotAllocateUnboundedShapeOrUseInvalidHotspot()
     {
         var packet = new TalosCursorPacket(1, new(0, 0, 64, 64, true, Shape), true).Pack();
-        var huge = packet.ToArray(); huge[25] = huge[26] = 255;
+        var huge = packet.ToArray(); huge[33] = huge[34] = 255;
         Assert.Throws<InvalidDataException>(() => TalosCursorPacket.Parse(huge));
-        var hotspot = packet.ToArray(); hotspot[29] = 9;
+        var hotspot = packet.ToArray(); hotspot[37] = 9;
         Assert.Throws<InvalidDataException>(() => TalosCursorPacket.Parse(hotspot));
         Assert.Throws<InvalidDataException>(() => TalosCursorPacket.Parse(packet[..^1]));
         Assert.Throws<InvalidDataException>(() => new TalosCursorPacket(0, new(0, 0, 64, 64, true, Shape), true).Pack());
@@ -105,7 +112,7 @@ public sealed class TalosCursorTests
     public async Task CursorMessageCanInterleaveInsideLargeTlsVideoWithoutCorruptingReassembly()
     {
         using var stream = new PausedWriteStream();
-        using var wire = new TalosWire(stream, 4);
+        using var wire = new TalosWire(stream, 5);
         var payload = new byte[100000]; Random.Shared.NextBytes(payload);
         var frame = new TalosVideoFrame(TalosCodec.Bgra, 1, 1, 0, 64, 64, true, payload).Pack();
         var send = TalosFrameChunks.Send(wire, frame, CancellationToken.None);
@@ -153,21 +160,31 @@ public sealed class TalosCursorTests
             await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
             using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, mode,
                 identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
-            Assert.Equal(4, client.ProtocolVersion); Assert.True(client.HasIndependentCursor);
+            Assert.Equal(5, client.ProtocolVersion); Assert.True(client.HasIndependentCursor);
             var seen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var moved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var hidden = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var frame = new TaskCompletionSource<RemoteFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
-            client.Pointer += p => { if (p.Visible) seen.TrySetResult(); else hidden.TrySetResult(); };
-            client.PointerPosition += (x, y) => { if (x == 40 && y == 41) moved.TrySetResult(); };
+            client.CursorUpdate += u =>
+            {
+                if (u.State.Available && u.State.Visible) seen.TrySetResult();
+                if (!u.State.Available) hidden.TrySetResult();
+                if (u.X == 40 && u.Y == 41) moved.TrySetResult();
+            };
             client.Frame += f => frame.TrySetResult(f);
             client.RequestFullUpdate();
             await seen.Task.WaitAsync(timeout.Token);
             desktop.Cursor = desktop.Cursor! with { X = 40, Y = 41 };
             await moved.Task.WaitAsync(timeout.Token);
+            RemoteCursorUpdate? replay = null;
+            client.CursorUpdate += u => replay = u;
+            client.RequestFullUpdate();
+            Assert.NotNull(replay); Assert.Equal(40, replay.X); Assert.Equal(41, replay.Y);
             Assert.False(frame.Task.IsCompleted);
+            var monitors = desktop.Monitors; desktop.Monitors = [];
             desktop.Cursor = null;
             await hidden.Task.WaitAsync(timeout.Token);
+            desktop.Monitors = monitors;
             desktop.VideoUnavailable = false;
             var pixels = await frame.Task.WaitAsync(timeout.Token);
             Assert.Equal(0x22, (pixels.Source ?? pixels.Block)[0]);
@@ -184,67 +201,37 @@ public sealed class TalosCursorTests
         { note = "test lossless"; return null; }
     }
 
-    [Theory]
-    [InlineData(3, 1)]
-    [InlineData(4, 0)]
-    public async Task PeerWithoutCursorCapabilityKeepsEmbeddedCursor(int version, int features)
-    {
-        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var desktop = new CursorDesktop();
-        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
-        var tcp = new TcpClient { NoDelay = true }; await tcp.ConnectAsync(IPAddress.Loopback, server.Port, timeout.Token);
-        using var client = await TalosClient.Authenticate(tcp, null, server.VerifyCode, TalosMode.View,
-            identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token, null, maximumProtocolVersion: version, supportedFeatures: (TalosFeatures)features);
-        Assert.Equal(version, client.ProtocolVersion); Assert.False(client.HasIndependentCursor);
-        var frame = new TaskCompletionSource<RemoteFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
-        client.Frame += f => frame.TrySetResult(f); client.RequestFullUpdate();
-        var pixels = await frame.Task.WaitAsync(timeout.Token);
-        Assert.Equal(0x88, (pixels.Source ?? pixels.Block)[0]); Assert.True(desktop.BurnedCalls > 0);
-        Assert.Equal(0, desktop.CleanCalls);
-    }
-
     [Fact]
-    public async Task NewClientNegotiatesV3WithLegacyTlsServer()
+    public async Task NewClientRejectsLegacyTlsServerWithoutNegotiationFallback()
     {
         using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var server = Task.Run(async () =>
         {
             using var tcp = await listener.AcceptTcpClientAsync(timeout.Token);
             using var tls = new SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
-            await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            try
             {
-                ServerCertificate = host.Certificate, ClientCertificateRequired = true,
-                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13, ApplicationProtocols = [TalosWire.V3]
-            }, timeout.Token);
-            using var wire = new TalosWire(tls, 3);
-            var nonce = Enumerable.Repeat((byte)7, 32).ToArray();
-            await wire.Send(TalosPacket.Challenge, nonce, timeout.Token);
-            var auth = await wire.Read(timeout.Token);
-            Assert.Equal(TalosPacket.Authenticate, auth.Type);
-            Assert.Equal(TalosWire.Proof("test", nonce, TalosMode.View, identity.Fingerprint, host.Fingerprint, 3), auth.Data[1..]);
-            await wire.Send(TalosPacket.Permission, TalosWire.Pack(w => { w.Write((byte)TalosMode.View); w.Write(1); w.Write(false); }), timeout.Token);
-            await wire.Send(TalosPacket.Capabilities, new TalosCapabilities(1, 1, 64, 64).Pack(3), timeout.Token);
-            var reply = await wire.Read(timeout.Token); Assert.Equal(14, reply.Data.Length);
-            using var capture = new TalosCapture(new byte[64 * 64 * 4], 64, 64);
-            var frame = new TalosVideoFrame(TalosCodec.Bgra, 1, 1, 0, 64, 64, true, new TalosFrames().Encode(capture, true)!).Pack();
-            await wire.Send(TalosPacket.Frame, frame, timeout.Token);
-            await done.Task.WaitAsync(timeout.Token);
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = host.Certificate, ClientCertificateRequired = true,
+                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13, ApplicationProtocols = [new SslApplicationProtocol("taloslink/3")]
+                }, timeout.Token);
+                // Windows may complete TLS with no ALPN instead of rejecting the handshake.
+                Assert.Throws<InvalidDataException>(() => TalosWire.NegotiatedVersion(tls.NegotiatedApplicationProtocol));
+            }
+            catch (Exception e) when (e is AuthenticationException or IOException) { }
         });
-        try
+        var error = await Record.ExceptionAsync(async () =>
         {
             using var client = await TalosClient.Connect(IPAddress.Loopback, port, "test", TalosMode.View, identity,
                 (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
-            var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            client.Frame += _ => received.TrySetResult(); client.RequestFullUpdate();
-            await received.Task.WaitAsync(timeout.Token);
-            Assert.Equal(3, client.ProtocolVersion); Assert.False(client.HasIndependentCursor);
-        }
-        finally { done.TrySetResult(); await server.WaitAsync(timeout.Token); }
+        });
+        Assert.NotNull(error);
+        Assert.True(error is AuthenticationException or IOException or InvalidDataException, error.ToString());
+        await server.WaitAsync(timeout.Token);
     }
 
     [Fact]
@@ -255,14 +242,14 @@ public sealed class TalosCursorTests
         Assert.Equal((10, 15), ((int, int))Field(pane, "_serverPointer")!);
         Call(pane, "ApplyPointer", new RemotePointerState(Shape, true, 128, 128));
         var translate = (TranslateTransform)Field(pane, "_cursorTranslate")!;
-        Assert.Equal(49.5, translate.X); Assert.Equal(59.5, translate.Y);
+        Assert.Equal(50d, translate.X); Assert.Equal(60d, translate.Y);
         Call(pane, "ApplyPointer", new RemotePointerState(Shape, true, 128, 128, OutsideSharedDesktop: true));
-        Assert.True(((Control)Field(pane, "_cursorLayer")!).IsVisible); Assert.Equal(49.5, translate.X);
+        Assert.True(((Control)Field(pane, "_cursorLayer")!).IsVisible); Assert.Equal(50d, translate.X);
         session.Local = false; Call(pane, "UpdateCursorOverlay");
         Assert.False(((Control)Field(pane, "_cursorLayer")!).IsVisible);
         Call(pane, "ApplyPointer", new RemotePointerState(Shape, true, 128, 128));
         session.Local = false; Call(pane, "UpdateCursorOverlay");
-        Assert.Equal(4.5, translate.X); Assert.Equal(6.5, translate.Y); Assert.Null(pane.Cursor);
+        Assert.Equal(5d, translate.X); Assert.Equal(7.5, translate.Y); Assert.NotNull(pane.Cursor);
         session.Local = true; Call(pane, "ApplyPointer", new RemotePointerState(Shape, false, 128, 128));
         Assert.False(((Control)Field(pane, "_cursorLayer")!).IsVisible); Assert.NotNull(pane.Cursor);
     });
@@ -271,11 +258,95 @@ public sealed class TalosCursorTests
     public void CursorPositionsCoalesceAndOldSessionMailboxCannotOverwriteNewOne() => AvaloniaUi.Run(() =>
     {
         var old = new CursorSession(); using var pane = Pane(old);
-        old.Move(30, 31);
+        old.Move(1, 30, 31);
         var current = new CursorSession(); Call(pane, "AttachSession", current, null!, 0);
-        for (var i = 0; i < 10000; i++) current.Move(i % 64, (i + 1) % 64);
-        old.Move(1, 2); Dispatcher.UIThread.RunJobs(null);
+        for (var i = 0; i < 10000; i++) current.Move(i + 1, i % 64, (i + 1) % 64);
+        current.Move(3, 1, 2); old.Move(2, 1, 2); Dispatcher.UIThread.RunJobs(null);
         Assert.Equal((15, 16), ((int, int))Field(pane, "_serverPointer")!);
+    });
+
+    [Theory]
+    [InlineData(1d)]
+    [InlineData(1.25d)]
+    [InlineData(1.5d)]
+    [InlineData(2d)]
+    public void LayoutUsesActualPhysicalPixelsForBothNativeAndOverlayHotspots(double dpi)
+    {
+        var shape = new RemotePointerShape(new byte[3 * 5 * 4], 3, 5, 1, 3);
+        Assert.True(CursorLayout.TryCreate(shape, 2d / (3 * dpi), 3d / (5 * dpi), dpi, out var layout));
+        Assert.Equal(2, layout.Width); Assert.Equal(3, layout.Height);
+        Assert.Equal(1, layout.HotspotX); Assert.Equal(2, layout.HotspotY);
+        Assert.Equal(layout.HotspotX, layout.DipHotspotX * dpi);
+        Assert.Equal(layout.HotspotY, layout.DipHotspotY * dpi);
+        Assert.False(CursorLayout.TryCreate(shape, double.NaN, 1, dpi, out _));
+        Assert.False(CursorLayout.TryCreate(shape, 1, 1, 0, out _));
+    }
+
+    [Fact]
+    public void AtomicCursorMailboxCannotMixShapesWithOldPositionsOrApplyReplayBackwards() => AvaloniaUi.Run(() =>
+    {
+        var session = new CursorSession { Local = false }; using var pane = Pane(session);
+        session.Move(5, 10, 11); Dispatcher.UIThread.RunJobs(null);
+        var changed = Shape with { HotspotX = 0 };
+        session.Move(7, 30, 31, new(changed, true, 128, 128));
+        session.Move(6, 20, 21); Dispatcher.UIThread.RunJobs(null);
+        Assert.Same(changed, ((RemotePointerState)Field(pane, "_pointer")!).Shape);
+        Assert.Equal((30, 31), Field(pane, "_serverPointer"));
+        session.Move(5, 0, 1); Dispatcher.UIThread.RunJobs(null);
+        Assert.Equal((30, 31), Field(pane, "_serverPointer"));
+    });
+
+    [Fact]
+    public void ReattachClearsCursorPixelsFailureFlagsAndAcceptsNewSequenceOne() => AvaloniaUi.Run(() =>
+    {
+        var old = new CursorSession { Local = false }; using var pane = Pane(old);
+        old.Move(100, 10, 11); Dispatcher.UIThread.RunJobs(null);
+        Assert.True(((Control)Field(pane, "_cursorLayer")!).IsVisible);
+        var fresh = new CursorSession { Local = false };
+        Call(pane, "AttachSession", fresh, null!, 0);
+        Assert.Null(Field(pane, "_pointer")); Assert.Null(Field(pane, "_serverPointer"));
+        Assert.Null(((Image)Field(pane, "_cursorImage")!).Source);
+        Assert.False((bool)Field(pane, "_nativeCursorFailed")!);
+        fresh.Move(1, 4, 5); old.Move(101, 50, 51); Dispatcher.UIThread.RunJobs(null);
+        Assert.Equal((4, 5), Field(pane, "_serverPointer"));
+        Assert.True(((Control)Field(pane, "_cursorLayer")!).IsVisible);
+    });
+
+    [Fact]
+    public void ControllerCreatesNativeCursorBeforeFirstMoveAndSurvivesUnavailableRemoteCursor() => AvaloniaUi.Run(() =>
+    {
+        using var pane = Pane(new CursorSession());
+        Set(pane, "_nativeCursorFailed", false);
+        Call(pane, "UpdateCursorOverlay");
+        Assert.Null(Field(pane, "_localPointer"));
+        Assert.NotNull(Field(pane, "_nativeCursor")); Assert.NotNull(pane.Cursor);
+        Call(pane, "ApplyPointer", new RemotePointerState(Shape, false, 64, 64, Available: false));
+        Assert.NotNull(Field(pane, "_nativeCursor"));
+        Assert.False(((Control)Field(pane, "_cursorLayer")!).IsVisible);
+    });
+
+    [Fact]
+    public void ViewerDoesNotShowOverlayIfLocalCursorCannotBeHidden() => AvaloniaUi.Run(() =>
+    {
+        var session = new CursorSession { Local = false }; using var pane = Pane(session);
+        Set(pane, "_hiddenCursorTried", true);
+        session.Move(1, 10, 11); Dispatcher.UIThread.RunJobs(null);
+        Assert.False(((Control)Field(pane, "_cursorLayer")!).IsVisible);
+        Assert.Null(pane.Cursor);
+    });
+
+    [Fact]
+    public void ScalingChangeRetriesNativeCursorAndDisposeUnsubscribesFromWindow() => AvaloniaUi.Run(() =>
+    {
+        using var pane = Pane(new CursorSession());
+        var window = new Window();
+        Call(pane, "ObserveScaling", window);
+        Assert.Same(window, Field(pane, "_scalingSource"));
+        Call(pane, "OnRenderScalingChanged", window, EventArgs.Empty);
+        Assert.False((bool)Field(pane, "_nativeCursorFailed")!);
+        Assert.NotNull(Field(pane, "_nativeCursor"));
+        pane.Dispose(); Assert.Null(Field(pane, "_scalingSource"));
+        window.Close();
     });
 
     private static RemotePane Pane(CursorSession session)
@@ -304,10 +375,11 @@ public sealed class TalosCursorTests
     private sealed class CursorDesktop : ITalosDesktop, ITalosCursorSource
     {
         internal volatile bool VideoUnavailable;
-        internal int CleanCalls, BurnedCalls;
+        internal int CleanCalls;
+        internal int BurnedCalls => 0;
         internal TalosCursorSnapshot? Cursor = new(1, 2, 64, 64, true, Shape);
-        public IReadOnlyList<TalosMonitor> Monitors { get; } = [new("test", "cursor", 64, 64)];
-        public TalosCapture Capture(string id) { Interlocked.Increment(ref BurnedCalls); return CapturePixels(0x88); }
+        public IReadOnlyList<TalosMonitor> Monitors { get; set; } = [new("test", "cursor", 64, 64)];
+        public TalosCapture Capture(string id) => CaptureWithoutCursor(id, false);
         public TalosCapture CaptureWithoutCursor(string id, bool onlyNew)
         {
             Interlocked.Increment(ref CleanCalls);
@@ -328,8 +400,9 @@ public sealed class TalosCursorTests
         public event Action<RemoteFrame>? Frame { add { } remove { } }
         public event Action<string>? Status { add { } remove { } }
         public event Action<int>? Closed { add { } remove { } }
-        public event Action<int, int>? PointerPosition;
-        internal void Move(int x, int y) => PointerPosition?.Invoke(x, y);
+        public event Action<RemoteCursorUpdate>? CursorUpdate;
+        internal void Move(long seq, int x, int y, RemotePointerState? state = null) =>
+            CursorUpdate?.Invoke(new(seq, state ?? new(Shape, true, 64, 64), x, y));
         public bool IsAlive => true; public int Width => 64; public int Height => 64;
         public void RequestFullUpdate() { } public void Resize(int width, int height) { } public void SendKey(bool down, int keysym) { }
         public void SendPointer(int x, int y, int buttons) { } public void SendWheel(int x, int y, int buttons, int delta) { } public void Dispose() { }

@@ -97,6 +97,8 @@ internal sealed class TalosFrameWindow : IDisposable
     private readonly Dictionary<long, int> _pending = [];
     private readonly Dictionary<long, int> _history = [];
     private readonly HashSet<long> _submitted = [];
+    private readonly Dictionary<long, long> _sentAt = [];
+    private double _ackMs = 100;
     private long _last;
     public int Pending { get { lock (_gate) return _pending.Count; } }
     public async Task<Reservation> Acquire(CancellationToken token)
@@ -106,12 +108,34 @@ internal sealed class TalosFrameWindow : IDisposable
         await _slots.WaitAsync(timeout.Token).ConfigureAwait(false);
         return new(this);
     }
+    public async Task<Reservation> AcquireResponsive(Action lost, CancellationToken token)
+    {
+        while (true)
+        {
+            if (Expire(Environment.TickCount64)) lost();
+            if (await _slots.WaitAsync(25, token).ConfigureAwait(false)) return new(this);
+        }
+    }
+    internal bool Expire(long now)
+    {
+        lock (_gate)
+        {
+            var expired = _sentAt.Where(p => now - p.Value >= Math.Clamp(_ackMs * 4 + 50, 250, 2000)).Select(p => p.Key).ToArray();
+            foreach (var seq in expired)
+            {
+                _sentAt.Remove(seq);
+                if (_pending.Remove(seq)) _slots.Release();
+            }
+            return expired.Length != 0;
+        }
+    }
     private void Commit(int generation, long sequence)
     {
         lock (_gate)
         {
             if (sequence != _last + 1 || generation < 1) throw new InvalidOperationException("发送帧序号非法");
             _pending.Add(sequence, generation); _history.Add(sequence, generation); _last = sequence;
+            _sentAt[sequence] = Environment.TickCount64;
             if (_history.Count > 64)
             { var oldest = _history.Keys.Min(); _history.Remove(oldest); _submitted.Remove(oldest); }
         }
@@ -125,6 +149,7 @@ internal sealed class TalosFrameWindow : IDisposable
             if (generation != ack.Generation) throw new InvalidDataException("ACK 世代不符");
             if (ack.Stage == 2) return _submitted.Add(ack.Sequence);
             if (!_pending.Remove(ack.Sequence)) return false;
+            if (_sentAt.Remove(ack.Sequence, out var sent)) _ackMs = _ackMs * 0.8 + Math.Max(0, Environment.TickCount64 - sent) * 0.2;
             _slots.Release(); return true;
         }
     }

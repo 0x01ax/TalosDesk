@@ -10,8 +10,16 @@ internal sealed partial class WindowsTalosDesktop
     private nint _lastCursorHandle;
     private long _lastShapeRead;
     private RemotePointerShape? _lastCursorShape;
+    private PointerOrigin? _cursorOrigin;
 
     public TalosCursorSnapshot? CaptureCursor(string monitorId)
+    {
+        var previous = EnterPhysicalPixels();
+        try { return CaptureCursorPhysical(monitorId); }
+        finally { LeavePhysicalPixels(previous); }
+    }
+
+    private TalosCursorSnapshot? CaptureCursorPhysical(string monitorId)
     {
         lock (_cursorGate)
         {
@@ -19,6 +27,10 @@ internal sealed partial class WindowsTalosDesktop
             EnsureDesktop();
             var origin = Volatile.Read(ref _pointerOrigin);
             if (origin.MonitorId != monitorId || origin.Width < 1 || origin.Height < 1) return null;
+            if (!ReferenceEquals(_cursorOrigin, origin))
+            {
+                _cursorOrigin = origin; _lastCursorHandle = 0; _lastCursorShape = null; _lastShapeRead = 0;
+            }
             var info = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
             if (!GetCursorInfo(ref info)) return null;
             var x = info.X - origin.X; var y = info.Y - origin.Y;
@@ -28,6 +40,8 @@ internal sealed partial class WindowsTalosDesktop
             if (visible && !outside && (info.Cursor != _lastCursorHandle || now - _lastShapeRead >= 200))
             {
                 var next = ReadCursorShape(info.Cursor);
+                if (next is null) return new(Math.Clamp(x, 0, origin.Width - 1), Math.Clamp(y, 0, origin.Height - 1),
+                    origin.Width, origin.Height, visible, _lastCursorShape, outside, Available: false);
                 if (next is not null && _lastCursorShape is { } old && next.Width == old.Width && next.Height == old.Height &&
                     next.HotspotX == old.HotspotX && next.HotspotY == old.HotspotY && next.Bgra.AsSpan().SequenceEqual(old.Bgra)) next = old;
                 _lastCursorShape = next; _lastCursorHandle = info.Cursor; _lastShapeRead = now;

@@ -2,20 +2,20 @@ using TalosDesk.Remote;
 
 namespace TalosDesk.TalosLink;
 
-/// <summary>v4 光标逻辑流，独立于视频解码、帧序号和图像提交。</summary>
-internal sealed record TalosCursorPacket(long Sequence, TalosCursorSnapshot Cursor, bool ShapeChanged)
+/// <summary>v5 光标逻辑流，独立于视频解码、帧序号和图像提交。</summary>
+internal sealed record TalosCursorPacket(long Sequence, TalosCursorSnapshot Cursor, bool ShapeChanged, long ShapeId = 1)
 {
     internal const int MaxDimension = 256;
-    internal const int MaxPayload = 33 + MaxDimension * MaxDimension * 4;
+    internal const int MaxPayload = 41 + MaxDimension * MaxDimension * 4;
 
     internal byte[] Pack()
     {
         Validate();
         return TalosWire.Pack(w =>
         {
-            w.Write(Sequence); w.Write(Cursor.DesktopWidth); w.Write(Cursor.DesktopHeight);
+            w.Write(Sequence); w.Write(ShapeId); w.Write(Cursor.DesktopWidth); w.Write(Cursor.DesktopHeight);
             w.Write(Cursor.X); w.Write(Cursor.Y);
-            w.Write((byte)((Cursor.Visible ? 1 : 0) | (ShapeChanged ? 2 : 0) | (Cursor.OutsideSharedDesktop ? 4 : 0)));
+            w.Write((byte)((Cursor.Visible ? 1 : 0) | (ShapeChanged ? 2 : 0) | (Cursor.OutsideSharedDesktop ? 4 : 0) | (!Cursor.Available ? 8 : 0)));
             if (!ShapeChanged) return;
             var shape = Cursor.Shape;
             w.Write((ushort)(shape?.Width ?? 0)); w.Write((ushort)(shape?.Height ?? 0));
@@ -26,14 +26,15 @@ internal sealed record TalosCursorPacket(long Sequence, TalosCursorSnapshot Curs
 
     internal static TalosCursorPacket Parse(byte[] data)
     {
-        if (data.Length < 25 || data.Length > MaxPayload) throw new InvalidDataException("光标消息长度非法");
+        if (data.Length < 33 || data.Length > MaxPayload) throw new InvalidDataException("光标消息长度非法");
         using var r = TalosWire.Reader(data);
-        var sequence = r.ReadInt64(); var dw = r.ReadInt32(); var dh = r.ReadInt32();
+        var sequence = r.ReadInt64(); var shapeId = r.ReadInt64(); var dw = r.ReadInt32(); var dh = r.ReadInt32();
         var x = r.ReadInt32(); var y = r.ReadInt32(); var flags = r.ReadByte();
-        if ((flags & ~7) != 0) throw new InvalidDataException("光标标志非法");
+        if ((flags & ~15) != 0) throw new InvalidDataException("光标标志非法");
         RemotePointerShape? shape = null;
         if ((flags & 2) != 0)
         {
+            if (data.Length < 41) throw new InvalidDataException("光标形状头被截断");
             var width = r.ReadUInt16(); var height = r.ReadUInt16();
             var hx = r.ReadUInt16(); var hy = r.ReadUInt16();
             if (width == 0 && height == 0 && hx == 0 && hy == 0) { }
@@ -47,7 +48,7 @@ internal sealed record TalosCursorPacket(long Sequence, TalosCursorSnapshot Curs
             }
         }
         TalosWire.End(r);
-        var packet = new TalosCursorPacket(sequence, new(x, y, dw, dh, (flags & 1) != 0, shape, (flags & 4) != 0), (flags & 2) != 0);
+        var packet = new TalosCursorPacket(sequence, new(x, y, dw, dh, (flags & 1) != 0, shape, (flags & 4) != 0, (flags & 8) == 0), (flags & 2) != 0, shapeId);
         packet.Validate();
         return packet;
     }
@@ -55,7 +56,7 @@ internal sealed record TalosCursorPacket(long Sequence, TalosCursorSnapshot Curs
     private void Validate()
     {
         TalosFrames.ValidateSize(Cursor.DesktopWidth, Cursor.DesktopHeight);
-        if (Sequence < 1 || Cursor.X < 0 || Cursor.Y < 0 || Cursor.X >= Cursor.DesktopWidth || Cursor.Y >= Cursor.DesktopHeight)
+        if (Sequence < 1 || ShapeId < 1 || Cursor.X < 0 || Cursor.Y < 0 || Cursor.X >= Cursor.DesktopWidth || Cursor.Y >= Cursor.DesktopHeight)
             throw new InvalidDataException("光标序号或位置非法");
         if (Cursor.Shape is { } shape && (shape.Width is < 1 or > MaxDimension || shape.Height is < 1 or > MaxDimension ||
             shape.HotspotX < 0 || shape.HotspotY < 0 || shape.HotspotX >= shape.Width || shape.HotspotY >= shape.Height ||

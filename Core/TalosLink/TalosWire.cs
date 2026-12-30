@@ -12,15 +12,15 @@ internal enum TalosPacket : byte
     ModeRequest, Refresh, Clipboard, Ping, Close, Capabilities, Acknowledge, KeyFrameRequest, UdpOffer, Cursor, FrameChunk
 }
 
-/// <summary>TLK1：固定版本头 + 类型 + 大端长度。TLS 内仍严格限制包长及消息类型。</summary>
-internal sealed class TalosWire(Stream stream, int version = 1) : IDisposable
+/// <summary>TLK v5：固定版本头 + 类型 + 大端长度。TLS 内严格限制包长及消息类型。</summary>
+internal sealed class TalosWire(Stream stream, int version = 5) : IDisposable
 {
-    internal static readonly SslApplicationProtocol V4 = new("taloslink/4"), V3 = new("taloslink/3"), V2 = new("taloslink/2"), V1 = new("taloslink/1");
-    internal static List<SslApplicationProtocol> Protocols => [V4, V3, V2, V1];
-    internal static int NegotiatedVersion(SslApplicationProtocol protocol) => protocol == V4 ? 4 : protocol == V3 ? 3 : protocol == V2 ? 2
-        : protocol == V1 || protocol == default ? 1 : throw new InvalidDataException("TalosLink ALPN 版本不支持");
+    internal static readonly SslApplicationProtocol V5 = new("taloslink/5");
+    internal static List<SslApplicationProtocol> Protocols => [V5];
+    internal static int NegotiatedVersion(SslApplicationProtocol protocol) => protocol == V5 ? 5
+        : throw new InvalidDataException("TalosLink 需要 v5，请更新连接双方");
     public int Version { get; internal set; } = version;
-    private TalosPacket LastPacket => Version >= 4 ? TalosPacket.FrameChunk : Version == 3 ? TalosPacket.UdpOffer : Version == 2 ? TalosPacket.KeyFrameRequest : TalosPacket.Close;
+    private const TalosPacket LastPacket = TalosPacket.FrameChunk;
     private static int PayloadLimit(TalosPacket type) => type == TalosPacket.Frame ? MaxPayload
         : type == TalosPacket.Cursor ? TalosCursorPacket.MaxPayload : 65536;
     internal const int MaxPayload = 64 * 1024 * 1024;
@@ -29,7 +29,7 @@ internal sealed class TalosWire(Stream stream, int version = 1) : IDisposable
     private readonly byte[] _writeBuffer = new byte[9 + SmallPayload];
     public async Task Send(TalosPacket type, byte[] payload, CancellationToken token)
     {
-        if (Version is not (1 or 2 or 3 or 4) || type < TalosPacket.Challenge || type > LastPacket
+        if (Version != 5 || type < TalosPacket.Challenge || type > LastPacket
             || payload.Length > PayloadLimit(type))
             throw new InvalidDataException("TalosLink 报文过大或类型非法");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -61,7 +61,7 @@ internal sealed class TalosWire(Stream stream, int version = 1) : IDisposable
         timeout.CancelAfter(TimeSpan.FromSeconds(35));
         var header = new byte[9];
         await stream.ReadExactlyAsync(header, timeout.Token).ConfigureAwait(false);
-        if (Version is not (1 or 2 or 3 or 4) || header[0] != 0x54 || header[1] != 0x4c || header[2] != 0x4b || header[3] != Version
+        if (Version != 5 || header[0] != 0x54 || header[1] != 0x4c || header[2] != 0x4b || header[3] != Version
             || header[4] < 1 || header[4] > (byte)LastPacket)
             throw new InvalidDataException("TalosLink 版本或消息类型不支持");
         var count = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(5));
@@ -98,15 +98,15 @@ internal sealed class TalosWire(Stream stream, int version = 1) : IDisposable
         if (reader.BaseStream.Position != reader.BaseStream.Length) throw new InvalidDataException("TalosLink 消息含多余数据");
     }
     public static TalosMode Mode(byte value) => value <= 1 ? (TalosMode)value : throw new InvalidDataException("TalosLink 模式非法");
-    public static byte[] Proof(string password, byte[] nonce, TalosMode mode, string clientFingerprint, string serverFingerprint, int version = 1)
+    public static byte[] Proof(string password, byte[] nonce, TalosMode mode, string clientFingerprint, string serverFingerprint, int version = 5)
     {
-        if (version is not (1 or 2 or 3 or 4) || nonce.Length != 32) throw new InvalidDataException("TalosLink 认证版本非法");
+        if (version != 5 || nonce.Length != 32) throw new InvalidDataException("TalosLink 认证版本非法");
         var key = Rfc2898DeriveBytes.Pbkdf2(password, nonce, 100000, HashAlgorithmName.SHA256, 32);
         try
         {
             return HMACSHA256.HashData(key, Pack(w =>
             {
-                if (version >= 2) Text(w, $"taloslink/{version} authentication");
+                Text(w, "taloslink/5 authentication");
                 w.Write(nonce); w.Write((byte)mode);
                 Text(w, clientFingerprint); Text(w, serverFingerprint);
             }));

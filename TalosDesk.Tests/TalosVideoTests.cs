@@ -90,11 +90,11 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
     }
 
     [Fact]
-    public void VersionTwoProofCannotBeReplayedAsVersionOne()
+    public void ObsoleteAuthenticationVersionsAreRejected()
     {
         var nonce = new byte[32];
-        Assert.NotEqual(TalosWire.Proof("test", nonce, TalosMode.View, "a", "b"),
-            TalosWire.Proof("test", nonce, TalosMode.View, "a", "b", 2));
+        foreach (var version in new[] { 1, 2, 3, 4 })
+            Assert.Throws<InvalidDataException>(() => TalosWire.Proof("test", nonce, TalosMode.View, "a", "b", version));
     }
 
     [Fact]
@@ -137,6 +137,36 @@ public sealed class TalosVideoTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.Throws<InvalidDataException>(() => window.Acknowledge(new(2, 2, 1)));
         Assert.Throws<InvalidDataException>(() => window.Acknowledge(new(1, 3, 1)));
         using var three = await window.Acquire(CancellationToken.None); Assert.Equal(1, window.Pending);
+    }
+
+    [Fact]
+    public async Task ExpiredDecodeCreditsRecoverAndLateAcksCannotOverRelease()
+    {
+        using var window = new TalosFrameWindow();
+        using var one = await window.AcquireResponsive(() => Assert.Fail("unexpected expiry"), CancellationToken.None); one.Commit(1, 1);
+        using var two = await window.AcquireResponsive(() => Assert.Fail("unexpected expiry"), CancellationToken.None); two.Commit(1, 2);
+        Assert.True(window.Expire(Environment.TickCount64 + 3000)); Assert.Equal(0, window.Pending);
+        Assert.False(window.Expire(Environment.TickCount64 + 3000));
+        Assert.False(window.Acknowledge(new(1, 1, 1))); Assert.False(window.Acknowledge(new(1, 2, 5)));
+        using var three = await window.AcquireResponsive(() => { }, CancellationToken.None); three.Commit(1, 3);
+        using var four = await window.AcquireResponsive(() => { }, CancellationToken.None); four.Commit(1, 4);
+        using var cancelled = new CancellationTokenSource(); var blocked = window.Acquire(cancelled.Token);
+        Assert.False(blocked.IsCompleted); cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked);
+        Assert.True(window.Acknowledge(new(1, 3, 5))); Assert.True(window.Acknowledge(new(1, 4, 1)));
+    }
+
+    [Fact]
+    public void NativeLowLatencyUsesEncoderBooleanAndDecoderUnsignedVariant()
+    {
+#if TALOS_WINDOWS
+        var calls = new List<(Guid, object)>();
+        WindowsTalosVideo.SetLowLatency((id, value) => calls.Add((id, value)), decoder: false);
+        WindowsTalosVideo.SetLowLatency((id, value) => calls.Add((id, value)), decoder: true);
+        Assert.Equal(calls[0].Item1, calls[1].Item1);
+        Assert.True(Assert.IsType<bool>(calls[0].Item2)); Assert.Equal(1u, Assert.IsType<uint>(calls[1].Item2));
+        WindowsTalosVideo.SetLowLatency((_, _) => throw new System.Runtime.InteropServices.COMException("unsupported"), decoder: false);
+#endif
     }
 
     [Fact]

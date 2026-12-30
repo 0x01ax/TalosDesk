@@ -9,8 +9,14 @@ namespace TalosDesk.PlatformSupport;
 
 internal sealed class WindowsTalosVideo : ITalosVideoBackend
 {
-    /// <summary>解码器属性里的低延迟开关(CODECAPI_AVLowLatencyMode,VT_UI4)。</summary>
+    /// <summary>同一属性的 VARIANT 类型：编码器 VT_BOOL，微软 H.264 解码器 VT_UI4。</summary>
     private static readonly Guid CodecApiAvLowLatencyMode = new("9C27891A-ED7A-40E1-88E8-B22727A024EE");
+
+    internal static void SetLowLatency(Action<Guid, object> setValue, bool decoder)
+    {
+        try { setValue(CodecApiAvLowLatencyMode, decoder ? (object)(uint)1 : true); }
+        catch (Exception ex) when (ex is COMException or ArgumentException or InvalidCastException) { }
+    }
 
     // TalosLink 独立初始化与持有 MF 会话,不复用 RDP 的 MediaFoundationH264 工厂、引用计数或静态状态;
     // MF 是进程级运行时,进程存活期间不调用 MFShutdown,避免卸载影响其它协议。
@@ -113,6 +119,7 @@ internal sealed class WindowsTalosVideo : ITalosVideoBackend
                 try { attrs.SetUINT32(CodecApiAvLowLatencyMode, 1); } catch (COMException) { }
             }
             finally { Marshal.ReleaseComObject(attrs); }
+            SetLowLatency((id, value) => ((ICodecAPI)transform).SetValue(id, value), decoder: true);
             PInvoke.MFCreateMediaType(out var input).ThrowOnFailure();
             try
             {
@@ -468,8 +475,10 @@ internal sealed class MfTalosEncoder : ITalosVideoEncoder, ITalosDynamicBitrate
         finally { Marshal.ReleaseComObject(attrs); }
         var codec = (ICodecAPI)transform;
         // 所有可选编码属性必须逐项容错：任一硬件 MFT 不支持的属性绝不能中断整个 Configure。
-        // CODECAPI_AVLowLatencyMode 规范要求 VT_UI4：传 bool 会封送成 VT_BOOL 被硬编 MFT 静默忽略。
-        try { codec.SetValue(typeof(CODECAPI_AVLowLatencyMode).GUID, (uint)1); } catch (Exception ex) when (ex is COMException or ArgumentException) { }
+        // 编码器要求 VT_BOOL；仅微软 H.264 解码器要求 VT_UI4，不能混用。
+        WindowsTalosVideo.SetLowLatency((id, value) => codec.SetValue(id, value), decoder: false);
+        try { codec.SetValue(new Guid("98332df8-03cd-476b-89fa-3f9e442dec9f"), (uint)0); }
+        catch (Exception ex) when (ex is COMException or ArgumentException) { }
         try { codec.SetValue(typeof(CODECAPI_AVEncMPVDefaultBPictureCount).GUID, (uint)0); }
         catch (Exception ex) when (ex is COMException or ArgumentException) { }
         // LowDelayVBR(3) 替代 UnconstrainedVBR(2)：无峰值约束时文字边缘质量会被压得很低。

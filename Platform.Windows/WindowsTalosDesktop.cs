@@ -19,17 +19,11 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
     private readonly TalosCapturePool _captures = new();
     private nint _screen, _memory, _bitmap, _previous, _bits;
     private int _captureWidth, _captureHeight;
-    private nint _cursorDc, _cursorBitmap, _cursorPrevious, _cursorBits;
-    private const int CursorPatchSize = 256;
 #if TALOS_WINDOWS_PLATFORM
-    private WindowsDxgiCapture? _dxgi;
-    private string? _dxgiMonitor;
-    private int _dxgiRetry;
     private WindowsWgcCapture? _wgc;
     private string? _wgcMonitor;
     private int _wgcWidth, _wgcHeight;
-    private int _wgcRetry, _lastWgcCursorX = -1, _lastWgcCursorY = -1;
-    private nint _lastWgcCursorHandle;
+    private int _wgcRetry;
     private string _activeBackend = "GDI DIBSection";
     internal string CaptureBackend => _activeBackend;
 #else
@@ -141,19 +135,19 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
         catch (Exception ex) when (ex is FormatException or Win32Exception) { return 0; }
     }
 
-    public TalosCapture? CaptureWithoutCursor(string monitorId, bool onlyNew) => CaptureCore(monitorId, onlyNew, includeCursor: false);
+    public TalosCapture? CaptureWithoutCursor(string monitorId, bool onlyNew) => CaptureCore(monitorId, onlyNew);
 
-    private TalosCapture? CaptureCore(string monitorId, bool onlyNew, bool includeCursor = true)
+    private TalosCapture? CaptureCore(string monitorId, bool onlyNew)
     {
         lock (_gate)
         {
             var prevDpi = EnterPhysicalPixels();
-            try { return CaptureCorePhysical(monitorId, onlyNew, includeCursor); }
+            try { return CaptureCorePhysical(monitorId, onlyNew); }
             finally { LeavePhysicalPixels(prevDpi); }
         }
     }
 
-    private TalosCapture? CaptureCorePhysical(string monitorId, bool onlyNew, bool includeCursor)
+    private TalosCapture? CaptureCorePhysical(string monitorId, bool onlyNew)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         TryReattachDisconnectedSession();
@@ -161,98 +155,56 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
         var currentMonitor = RefreshMonitor(monitorId) ?? throw new InvalidOperationException("显示器暂不可用");
         monitorId = currentMonitor.Id;
         if (!_monitors.TryGetValue(monitorId, out var rect)) throw new InvalidOperationException("显示器已移除");
-            var origin = Volatile.Read(ref _pointerOrigin);
-            var width = rect.Right - rect.Left; var height = rect.Bottom - rect.Top;
-            if (origin.X != rect.Left || origin.Y != rect.Top || origin.Width != width || origin.Height != height || origin.MonitorId != monitorId)
-                Volatile.Write(ref _pointerOrigin, new(rect.Left, rect.Top, width, height, monitorId));
-            if (width < 1 || height < 1 || (long)width * height > TalosFrames.MaxPixels) throw new InvalidOperationException("显示器尺寸超出捕获限制");
-            var capture = _captures.Rent(width, height);
-            try
+        var origin = Volatile.Read(ref _pointerOrigin);
+        var width = rect.Right - rect.Left; var height = rect.Bottom - rect.Top;
+        if (origin.X != rect.Left || origin.Y != rect.Top || origin.Width != width || origin.Height != height || origin.MonitorId != monitorId)
+            Volatile.Write(ref _pointerOrigin, new(rect.Left, rect.Top, width, height, monitorId));
+        if (width < 1 || height < 1 || (long)width * height > TalosFrames.MaxPixels) throw new InvalidOperationException("显示器尺寸超出捕获限制");
+        var capture = _captures.Rent(width, height);
+        try
+        {
+            var duplicated = false;
+#if TALOS_WINDOWS_PLATFORM
+            // WGC 确认关闭内嵌光标后才使用；否则由无光标 GDI 捕获兜底。
+            if (_wgc is { Alive: false }) { _wgc.Dispose(); _wgc = null; _wgcRetry = 0; }
+            if (_wgcMonitor != monitorId || _wgc is { Alive: true } && (_wgcWidth != width || _wgcHeight != height))
             {
-                var duplicated = false; var drawCursor = true;
-#if TALOS_WINDOWS_PLATFORM
-                // WGC 优先：不挑 GPU 归属与虚拟屏/RDP 会话，DWM 合成路径直出；DXGI 与 GDI 依次兜底，兼容所有显卡与会话形态。
-                if (_wgc is { Alive: false }) { _wgc.Dispose(); _wgc = null; _wgcRetry = 0; }
-                if (_wgcMonitor != monitorId || _wgc is { Alive: true } && (_wgcWidth != width || _wgcHeight != height))
-                {
-                    _wgc?.Dispose(); _wgc = WindowsWgcCapture.TryCreate(nint.Parse(monitorId), width, height); _wgcMonitor = monitorId; _wgcWidth = width; _wgcHeight = height; _wgcRetry = 0;
-                }
-                else if (_wgc is null && ++_wgcRetry >= 600)
-                {
-                    // WGC 不可用或曾失效时限频重试；间隔拉大避免每帧都重建会话。
-                    _wgcRetry = 0; _wgc = WindowsWgcCapture.TryCreate(nint.Parse(monitorId), width, height); _wgcWidth = width; _wgcHeight = height;
-                }
-                if (_wgc is { Alive: true } && (includeCursor || _wgc.CursorDisabled))
-                {
-                    var got = _wgc.TryCapture(capture.Bgra, width, height, onlyNew ? 0 : 8, onlyNew);
-                    if (!_wgc.Alive) { _wgc.Dispose(); _wgc = null; _wgcRetry = 0; }
-                    else if (got) { duplicated = true; drawCursor = true; _activeBackend = "Windows Graphics Capture"; }
-                    else if (_wgc.HasFrame)
-                    {
-                        if (onlyNew)
-                        {
-                            if (!includeCursor) { capture.Dispose(); return null; }
-                            // WGC 关闭了内嵌光标：纯鼠标移动不触发新帧，用最近画面叠加光标即可低延迟跟手。
-                            var ci = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
-                            var moved = GetCursorInfo(ref ci) && (ci.X != _lastWgcCursorX || ci.Y != _lastWgcCursorY || ci.Cursor != _lastWgcCursorHandle);
-                            if (!moved) { capture.Dispose(); return null; }
-                        }
-                        _wgc.CopyLast(capture.Bgra); duplicated = true; drawCursor = true; _activeBackend = "Windows Graphics Capture";
-                    }
-                    // 首帧预热期内不空等，落到 DXGI 让首屏尽快可见。
-                }
-                // DXGI 可能已把光标写进图像；独立模式只使用已确认关闭光标的 WGC 或 GDI。
-                if (!duplicated && includeCursor)
-                {
-                    if (_dxgiMonitor != monitorId)
-                    {
-                        _dxgi?.Dispose(); _dxgi = WindowsDxgiCapture.TryCreate(nint.Parse(monitorId)); _dxgiMonitor = monitorId; _dxgiRetry = 0;
-                    }
-                    else if (_dxgi is null && ++_dxgiRetry >= 300)
-                    {
-                        // RDP 会话下 Desktop Duplication 不可用，回到控制台会话后周期性重试。
-                        _dxgiRetry = 0; _dxgi = WindowsDxgiCapture.TryCreate(nint.Parse(monitorId));
-                    }
-                    if (_dxgi is not null) duplicated = _dxgi.Capture(capture.Bgra, width, height, out drawCursor, onlyNew ? 4 : 0, onlyNew);
-                    // DXGI 会话存在且明确无新帧时跳过；WGC 预热期或 force 全量帧绝不因 DXGI 空返回漏帧。
-                    if (!duplicated && onlyNew && _dxgi is not null && _wgc is null) { capture.Dispose(); return null; }
-                    if (!duplicated && onlyNew && _wgc is { Alive: true, HasFrame: false }) { capture.Dispose(); return null; }
-                    if (duplicated) _activeBackend = "DXGI Desktop Duplication";
-                }
-#endif
-                if (!duplicated)
-                {
-                    _activeBackend = "GDI DIBSection";
-                    EnsureCapture(width, height);
-                    if (!BitBlt(_memory, 0, 0, width, height, _screen, rect.Left, rect.Top, 0x40cc0020)) throw new Win32Exception(Marshal.GetLastWin32Error());
-                }
-                var cursor = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
-                if (includeCursor && (!duplicated || drawCursor) && GetCursorInfo(ref cursor) && (cursor.Flags & 1) != 0)
-                {
-                    var icon = new IconInfo();
-                    if (GetIconInfo(cursor.Cursor, out icon))
-                    {
-                        try
-                        {
-                            if (duplicated) DrawCursorPatch(capture.Bgra, width, height, rect, cursor, icon);
-                            else DrawIconEx(_memory, cursor.X - rect.Left - (int)icon.XHotspot, cursor.Y - rect.Top - (int)icon.YHotspot, cursor.Cursor, 0, 0, 0, 0, 3);
-                        }
-                        finally { if (icon.Mask != 0) DeleteObject(icon.Mask); if (icon.Color != 0) DeleteObject(icon.Color); }
-                    }
-                }
-                GdiFlush();
-#if TALOS_WINDOWS_PLATFORM
-                if (duplicated && _wgc is not null) { _lastWgcCursorX = cursor.X; _lastWgcCursorY = cursor.Y; _lastWgcCursorHandle = cursor.Cursor; }
-#endif
-                if (!duplicated)
-                {
-                    EnsureCapture(width, height);
-                    for (var y = 0; y < height; y++) Marshal.Copy(_bits + y * width * 4, capture.Bgra, y * width * 4, width * 4);
-                }
-                TalosFrames.NormalizePixels(capture.Bgra);
-                return capture;
+                _wgc?.Dispose(); _wgc = WindowsWgcCapture.TryCreate(nint.Parse(monitorId), width, height); _wgcMonitor = monitorId; _wgcWidth = width; _wgcHeight = height; _wgcRetry = 0;
             }
-            catch { capture.Dispose(); ResetCapture(); throw; }
+            else if (_wgc is null && ++_wgcRetry >= 600)
+            {
+                // WGC 不可用或曾失效时限频重试；间隔拉大避免每帧都重建会话。
+                _wgcRetry = 0; _wgc = WindowsWgcCapture.TryCreate(nint.Parse(monitorId), width, height); _wgcWidth = width; _wgcHeight = height;
+            }
+            if (_wgc is { Alive: true } && _wgc.CursorDisabled)
+            {
+                var got = _wgc.TryCapture(capture.Bgra, width, height, onlyNew ? 0 : 8, onlyNew);
+                if (!_wgc.Alive) { _wgc.Dispose(); _wgc = null; _wgcRetry = 0; }
+                else if (got) { duplicated = true; _activeBackend = "Windows Graphics Capture"; }
+                else if (_wgc.HasFrame)
+                {
+                    if (onlyNew) { capture.Dispose(); return null; }
+                    _wgc.CopyLast(capture.Bgra); duplicated = true; _activeBackend = "Windows Graphics Capture";
+                }
+                // 首帧预热期内不空等，落到 GDI 让首屏尽快可见。
+            }
+#endif
+            if (!duplicated)
+            {
+                _activeBackend = "GDI DIBSection";
+                EnsureCapture(width, height);
+                if (!BitBlt(_memory, 0, 0, width, height, _screen, rect.Left, rect.Top, 0x40cc0020)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            GdiFlush();
+            if (!duplicated)
+            {
+                EnsureCapture(width, height);
+                for (var y = 0; y < height; y++) Marshal.Copy(_bits + y * width * 4, capture.Bgra, y * width * 4, width * 4);
+            }
+            TalosFrames.NormalizePixels(capture.Bgra);
+            return capture;
+        }
+        catch { capture.Dispose(); ResetCapture(); throw; }
     }
 
     private static readonly nint PerMonitorV2Context = -4;
@@ -267,37 +219,6 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
     {
         if (previous == 0) return;
         try { SetThreadDpiAwarenessContext(previous); } catch (EntryPointNotFoundException) { }
-    }
-
-    // 只在 256×256 小 DIB 上合成光标再贴回对应屏幕矩形，彻底省掉 4K 全屏两次 33MB 往返拷贝。
-    private unsafe void DrawCursorPatch(byte[] bgra, int width, int height, Rect rect, CursorInfo cursor, IconInfo icon)
-    {
-        if (_cursorDc == 0)
-        {
-            _screen = _screen != 0 ? _screen : GetDC(0);
-            _cursorDc = CreateCompatibleDC(_screen);
-            var info = new BitmapInfo { Size = 40, Width = CursorPatchSize, Height = -CursorPatchSize, Planes = 1, BitCount = 32 };
-            _cursorBitmap = CreateDIBSection(_screen, ref info, 0, out _cursorBits, 0, 0);
-            if (_cursorDc == 0 || _cursorBitmap == 0 || _cursorBits == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
-            _cursorPrevious = SelectObject(_cursorDc, _cursorBitmap);
-        }
-        var iconX = cursor.X - rect.Left - (int)icon.XHotspot;
-        var iconY = cursor.Y - rect.Top - (int)icon.YHotspot;
-        var pw = Math.Min(CursorPatchSize, width); var ph = Math.Min(CursorPatchSize, height);
-        var left = Math.Clamp(iconX, 0, Math.Max(0, width - pw));
-        var top = Math.Clamp(iconY, 0, Math.Max(0, height - ph));
-        var stride = pw * 4;
-        fixed (byte* source = bgra)
-            for (var y = 0; y < ph; y++)
-                Buffer.MemoryCopy(source + (long)(top + y) * width * 4 + left * 4,
-                    (byte*)_cursorBits + (long)y * stride, stride, stride);
-        if (!DrawIconEx(_cursorDc, iconX - left, iconY - top, cursor.Cursor, 0, 0, 0, 0, 3))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        GdiFlush();
-        fixed (byte* target = bgra)
-            for (var y = 0; y < ph; y++)
-                Buffer.MemoryCopy((byte*)_cursorBits + (long)y * stride,
-                    target + (long)(top + y) * width * 4 + left * 4, stride, stride);
     }
 
     private void EnsureCapture(int width, int height)
@@ -323,12 +244,7 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
         if (_memory != 0) DeleteDC(_memory);
         if (_screen != 0) ReleaseDC(0, _screen);
         _screen = _memory = _bitmap = _previous = _bits = 0;
-        if (_cursorPrevious != 0 && _cursorPrevious != -1) SelectObject(_cursorDc, _cursorPrevious);
-        if (_cursorBitmap != 0) DeleteObject(_cursorBitmap);
-        if (_cursorDc != 0) DeleteDC(_cursorDc);
-        _cursorDc = _cursorBitmap = _cursorPrevious = _cursorBits = 0;
 #if TALOS_WINDOWS_PLATFORM
-        _dxgi?.Dispose(); _dxgi = null; _dxgiMonitor = null; _dxgiRetry = 0;
         _wgc?.Dispose(); _wgc = null; _wgcMonitor = null; _wgcWidth = _wgcHeight = 0; _wgcRetry = 0;
 #endif
     }

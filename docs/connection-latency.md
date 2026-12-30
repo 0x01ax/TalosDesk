@@ -25,7 +25,7 @@ RDP 批量通道加入由微软 [MS-RDPBCGR Connection Sequence](https://learn.m
 | rdp-timing nla / mcs+activation | 身份验证、MCS 与会话激活 |
 | ssh-timing banner / kex / hostkey / auth | 服务端横幅、密钥交换、身份核验、账号认证 |
 | ssh-timing channel+pty+shell / first-output | SSH 终端请求与首次输出 |
-| talos-timing tls / identity+auth / capabilities+decoder | TalosLink 加密握手、设备与验证码认证、能力协商和解码器创建 |
+| talos-timing protocol/route/tls / identity+auth / capabilities+decoder | TalosLink 实际协议与选路、加密握手、设备与验证码认证、能力协商和解码器创建 |
 
 代理握手、跳板机认证包含在上层 transport 中，不能把整个 transport 值都解释为本机 TCP 拨号。SSH 各阶段已经存在必要的服务端交互，本次保留认证和主机身份核验的原有语义。
 
