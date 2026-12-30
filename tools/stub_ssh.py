@@ -102,8 +102,12 @@ def pump(src, dst, gate):
 
 
 class StubServer(paramiko.ServerInterface):
-    def __init__(self, password, quirk=False, authlog=None, offer_ki=False, reject_key=False):
+    def __init__(self, password, quirk=False, authlog=None, offer_ki=False, reject_key=False,
+                 otp=False, exec_nonzero=False):
         self._password = password
+        self._otp = otp
+        self._exec_nonzero = exec_nonzero
+        self.exec_commands = {}
         # direct-tcpip 的目标要从这里带出去:paramiko 只负责把请求交给我们裁决,
         # 真正"连到目标再搬字节"是服务端自己的事。按通道号存,免得两条通道串味。
         self.destinations = {}
@@ -145,6 +149,8 @@ class StubServer(paramiko.ServerInterface):
         return paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
+        if self._otp:
+            return "keyboard-interactive"
         methods = ["password"]
         if self._offer_ki:
             methods.append("keyboard-interactive")
@@ -153,9 +159,34 @@ class StubServer(paramiko.ServerInterface):
         return ",".join(methods)
 
     def check_auth_interactive(self, username, submethods):
+        if self._otp:
+            self._note("keyboard-interactive-prompt", True)
+            return paramiko.InteractiveQuery(
+                "2FA", "password + otp",
+                ("Password:", False),
+                ("Verification code:", True))
         # 只记录,不真发追问:本类测试关心的是"客户端有没有在这个通道上浪费一次尝试"。
         self._note("keyboard-interactive", False)
         return paramiko.AUTH_FAILED
+
+    def check_auth_interactive_response(self, username, submethods, responses):
+        self._note("interactive-response", responses == [self._password, self._password])
+        return paramiko.AUTH_FAILED
+
+    def check_channel_exec_request(self, channel, command):
+        if self._exec_nonzero:
+            self.exec_commands[channel.get_id()] = command
+            return True
+        return False
+
+    def note_pkalg(self, alg):
+        if not self._authlog:
+            return
+        try:
+            with open(self._authlog, "a", encoding="utf-8") as handle:
+                handle.write(f"pkalg {alg}\n")
+        except OSError:
+            pass
 
     def check_channel_request(self, kind, chanid):
         if kind in ("session", "direct-tcpip"):
@@ -173,7 +204,26 @@ class StubServer(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
 
-def serve(sshd_port, password, host_key, stop, quirk, authlog, compress, offer_ki, reject_key):
+def install_pkalg_hook():
+    original = paramiko.AuthHandler._parse_userauth_request
+
+    def logging_parse(self, m):
+        m.get_text()
+        m.get_text()
+        method = m.get_text()
+        if method == "publickey":
+            m.get_boolean()
+            alg = m.get_text()
+            server = self.transport.server_object
+            if hasattr(server, "note_pkalg"):
+                server.note_pkalg(alg)
+        m.rewind()
+        return original(self, m)
+
+    paramiko.AuthHandler._parse_userauth_request = logging_parse
+
+
+def serve(sshd_port, password, host_key, stop, quirk, authlog, compress, offer_ki, reject_key, extra):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", sshd_port))
@@ -188,7 +238,7 @@ def serve(sshd_port, password, host_key, stop, quirk, authlog, compress, offer_k
         except OSError:
             return
         threading.Thread(target=handle,
-                         args=(client, password, host_key, quirk, authlog, compress, offer_ki, reject_key),
+                         args=(client, password, host_key, quirk, authlog, compress, offer_ki, reject_key, extra),
                          daemon=True).start()
 
     listener.close()
@@ -220,7 +270,37 @@ def install_quirk_hook():
     paramiko.AuthHandler._parse_userauth_request = poisoned_parse
 
 
-def handle(client, password, host_key, quirk, authlog, compress, offer_ki, reject_key):
+def run_rekey_session(transport, channel, server):
+    try:
+        time.sleep(1.0)
+        channel.send(b"rekey-before\r\n")
+        transport.renegotiate_keys()
+        server._note("rekey", True)
+        channel.send(b"rekey-after\r\n")
+        channel.send_exit_status(0)
+        channel.close()
+    except Exception as ex:
+        server._note("rekey", False)
+        print(f"rekey session ended: {ex}", flush=True)
+
+
+def run_exec_nonzero(channel, server):
+    deadline = time.time() + 8
+    while time.time() < deadline and channel.get_id() not in server.exec_commands:
+        time.sleep(0.05)
+    try:
+        channel.sendall(b"partial-output")
+        channel.send_stderr(b"stub failure detail\r\n")
+        channel.send_exit_status(7)
+        channel.close()
+    except Exception:
+        pass
+
+
+def handle(client, password, host_key, quirk, authlog, compress, offer_ki, reject_key, extra):
+    rekey_shell = extra.get("rekey_shell", False)
+    otp = extra.get("otp", False)
+    exec_nonzero = extra.get("exec_nonzero", False)
     try:
         transport = paramiko.Transport(client)
         transport.add_server_key(host_key)
@@ -228,17 +308,23 @@ def handle(client, password, host_key, quirk, authlog, compress, offer_ki, rejec
             # paramiko 默认只 offer none;开了才 offer zlib@openssh.com/zlib,
             # 用来验证客户端的延迟压缩(认证成功后才启用)。
             transport.use_compression(True)
-        server = StubServer(password, quirk, authlog, offer_ki, reject_key)
+        server = StubServer(password, quirk, authlog, offer_ki, reject_key, otp, exec_nonzero)
         transport.start_server(server=server)
 
+        rekey_started = False
+        exec_started = set()
         while transport.is_active():
             channel = transport.accept(0.2)
             if channel is None:
                 continue
             destination = server.destinations.pop(channel.get_id(), None)
             if destination is None:
-                # 终端会话保持打开,Paramiko 才能在后台完成 pty/shell 请求。
-                # 转发测试只走 direct-tcpip,不会受这条分支影响。
+                if rekey_shell and not rekey_started:
+                    rekey_started = True
+                    threading.Thread(target=run_rekey_session, args=(transport, channel, server), daemon=True).start()
+                if exec_nonzero and channel.get_id() not in exec_started:
+                    exec_started.add(channel.get_id())
+                    threading.Thread(target=run_exec_nonzero, args=(channel, server), daemon=True).start()
                 continue
             threading.Thread(target=bridge, args=(channel, destination), daemon=True).start()
     except Exception as ex:  # 连接断了是常态,不当作错误
@@ -325,10 +411,17 @@ def main():
     parser.add_argument("--reject-key", action="store_true",
                         help="广告 publickey 但一律拒绝,验证试登录对密钥被拒的判定")
     parser.add_argument("--host-key", default="", help="固定测试主机密钥 PEM 路径")
+    parser.add_argument("--rekey-shell", action="store_true", help="shell 打开后主动重协商一次再发数据并关闭")
+    parser.add_argument("--otp", action="store_true", help="keyboard-interactive 同时问密码与 OTP 验证码")
+    parser.add_argument("--exec-nonzero", action="store_true", help="exec 命令返回退出码 7 与 stderr")
+    parser.add_argument("--log-pkalg", action="store_true", help="把公钥请求里的签名算法名写入 authlog")
     args = parser.parse_args()
 
     if args.quirk:
         install_quirk_hook()
+    if args.log_pkalg:
+        install_pkalg_hook()
+    extra = {"rekey_shell": args.rekey_shell, "otp": args.otp, "exec_nonzero": args.exec_nonzero}
 
     sshd = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sshd.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -342,7 +435,7 @@ def main():
     stop = threading.Event()
     threading.Thread(target=serve,
                      args=(sshd_port, args.password, host_key, stop, args.quirk, args.authlog,
-                           args.compress, args.offer_ki, args.reject_key),
+                           args.compress, args.offer_ki, args.reject_key, extra),
                      daemon=True).start()
 
     # 等 sshd 真的开始监听再对外开网关,否则第一个连接会撞空。

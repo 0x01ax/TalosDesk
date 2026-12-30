@@ -81,11 +81,12 @@ public sealed class SshConnection : IDisposable
     private const uint LocalMaxPacket = 32 * 1024;
 
     private readonly SshTransport _transport;
+    private readonly HostLink _link;
     private readonly Action<byte[]> _output;
     private readonly Action<string>? _log;
     private readonly object _windowLock = new();
     private readonly object _outQueueLock = new();
-    private readonly Queue<byte[]> _outQueue = new();
+    private readonly Queue<OutboundItem> _outQueue = new();
     private readonly Thread _reader;
     private readonly Thread _writer;
     private readonly TimeSpan _keepAlive;
@@ -113,7 +114,12 @@ public sealed class SshConnection : IDisposable
     /// </summary>
     private bool _channelOpen;
     private volatile bool _closed;
+    private int _resourcesClosed;
+    private int _disposeStarted;
     private int _exitCode = -1;
+
+    /// <summary>要么走普通 channel data(受窗口约束),要么走直接控制帧(如 window-change,由写线程发)。</summary>
+    private sealed record OutboundItem(byte[]? Data, byte[]? ControlPayload);
 
     public SshHostKey? HostKey => _transport.HostKey;
 
@@ -134,8 +140,9 @@ public sealed class SshConnection : IDisposable
     /// <summary>被本地探活判定为死链时的原因;普通断开为空。</summary>
     public string? CloseReason => _closeReason;
 
-    private SshConnection(SshTransport transport, Action<byte[]> output, Action<string>? log, TimeSpan keepAlive)
+    private SshConnection(HostLink link, SshTransport transport, Action<byte[]> output, Action<string>? log, TimeSpan keepAlive)
     {
+        _link = link;
         _transport = transport;
         _output = output;
         _log = log;
@@ -160,23 +167,22 @@ public sealed class SshConnection : IDisposable
     private static SshConnection OpenCore(SshConnectOptions options, Action<byte[]> output, Action<string>? log,
         CancellationToken token)
     {
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budget.CancelAfter(options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(15));
-        token = budget.Token;
-
         var (link, transport) = ConnectAuthenticated(options, output, log, token);
         SshConnection? connection = null;
 
         try
         {
-            connection = new SshConnection(transport, output, log, options.KeepAlive);
+            connection = new SshConnection(link, transport, output, log, options.KeepAlive);
+            using var shellBudget = CancellationTokenSource.CreateLinkedTokenSource(token);
+            shellBudget.CancelAfter(options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(15));
             var sw = Stopwatch.StartNew();
-            connection.OpenShell(options.Cols, options.Rows, token);
+            connection.OpenShell(options.Cols, options.Rows, shellBudget.Token);
             log?.Invoke($"[ssh-timing] channel+pty+shell={sw.ElapsedMilliseconds}ms");
             return connection;
         }
         catch
         {
+            // connection 非空时其 Dispose 会连同 _transport/_link 一起释放;为空则此处直接兜底。
             connection?.Dispose();
             if (connection is null)
             {
@@ -229,7 +235,7 @@ public sealed class SshConnection : IDisposable
         {
             try
             {
-                return ConnectOnce(options, output, log, token);
+                return ConnectOnce(options, output, log, token, budget);
             }
             catch (OperationCanceledException) when (budget.IsCancellationRequested && !callerToken.IsCancellationRequested)
             {
@@ -383,7 +389,8 @@ public sealed class SshConnection : IDisposable
             : 2;
 
     private static (HostLink Link, SshTransport Transport) ConnectOnce(
-        SshConnectOptions options, Action<byte[]> output, Action<string>? log, CancellationToken token)
+        SshConnectOptions options, Action<byte[]> output, Action<string>? log, CancellationToken token,
+        CancellationTokenSource budget)
     {
         // 建连本身交给 ProxyConnector:直连、SOCKS5、HTTP CONNECT、跳板机都是从这里拿到一条流。
         var sw = Stopwatch.StartNew();
@@ -400,7 +407,16 @@ public sealed class SshConnection : IDisposable
 
             var hostKey = transport.HostKey ?? throw new SshException("服务端没有提供主机密钥");
             var verifyStarted = Stopwatch.GetTimestamp();
-            transport.Endpoint = HostKeyVerifier.Verify(options, hostKey);
+            // 人工核对指纹弹窗可能停留较久:弹窗期间暂停建连倒计时,确认后重新给足认证预算。
+            budget.CancelAfter(Timeout.InfiniteTimeSpan);
+            try
+            {
+                transport.Endpoint = HostKeyVerifier.Verify(options, hostKey);
+            }
+            finally
+            {
+                budget.CancelAfter(options.Timeout > TimeSpan.Zero ? options.Timeout : TimeSpan.FromSeconds(15));
+            }
             log?.Invoke($"[ssh-timing] hostkey={Stopwatch.GetElapsedTime(verifyStarted).TotalMilliseconds:F0}ms");
 
             var authStarted = Stopwatch.GetTimestamp();
@@ -419,7 +435,11 @@ public sealed class SshConnection : IDisposable
     // ---- 认证 ----
 
     internal static void Authenticate(SshTransport transport, SshConnectOptions options, Action<byte[]> output,
-        Action<string>? log, CancellationToken token = default)
+        Action<string>? log, CancellationToken token = default) =>
+        Authenticate(transport, options, output, log, token, null);
+
+    internal static void Authenticate(SshTransport transport, SshConnectOptions options, Action<byte[]> output,
+        Action<string>? log, CancellationToken token, string? sshDirectory)
     {
         var user = options.User;
         var password = options.Password;
@@ -461,8 +481,11 @@ public sealed class SshConnection : IDisposable
         // password 与 keyboard-interactive 提交的是同一串密码,只是通道不同。
         // 服务端两种都提供时只走 password 一条路:被拒就是结论,不换通道重试(见下方 51 分支)。
         var triedKeyboard = false;
+        var triedPassword = false;
+        var triedKeyFallback = false;
         if (Array.IndexOf(methods, "password") >= 0)
         {
+            triedPassword = true;
             transport.WriteMessage(new SshWriter()
                 .Byte(50)
                 .String(user)
@@ -518,7 +541,9 @@ public sealed class SshConnection : IDisposable
 
                 case 51: // USERAUTH_FAILURE
                 {
-                    var next = new SshReader(message, 1).NameList();
+                    var failureReader = new SshReader(message, 1);
+                    var next = failureReader.NameList();
+                    var partialSuccess = failureReader.Bool();
                     // 密码被拒后不换通道重试。同一串密码再走 keyboard-interactive 几乎不会翻盘,
                     // 设备那边却实打实多记一次认证失败 —— 华为 USG 这类设备有失败计数与锁定策略,
                     // 一条连接双次尝试,几次重连就把账号锁死;锁定期内连正确密码也一律拒,
@@ -541,10 +566,24 @@ public sealed class SshConnection : IDisposable
                         break;
                     }
 
+                    // 密码被拒后不换通道重试密码,但若服务端仍提供 publickey,在同一加密连接上补试自研公钥链
+                    // (ssh-agent + 标准默认私钥文件)。公钥回退放在密码之后而非之前,是为了同时保住两件事:
+                    // 1) 正常密码首登零额外往返;2) 首次密码之前不做 publickey 探测,避开 Comware 老设备状态机被毒化的坑。
+                    // 公钥认证不提交密码,不会新增密码失败计数;多因素 partialSuccess 或已走过交互认证时不做此回退。
+                    if (!partialSuccess && triedPassword && !triedKeyboard && !triedKeyFallback
+                        && Array.IndexOf(next, "publickey") >= 0)
+                    {
+                        triedKeyFallback = true;
+                        if (TryPublicKeyFallback(transport, user, options.KeyPath, sshDirectory, output, log, token))
+                            return;
+                    }
+
                     throw new SshException(
                         next.Length == 0
                             ? "认证失败,服务端没有给出可用的认证方式"
-                            : $"认证失败,服务端可接受的方式: {string.Join(", ", next)}");
+                            : partialSuccess
+                                ? $"认证失败(前序认证因素已通过,服务端要求继续完成多因素认证),剩余可接受的方式: {string.Join(", ", next)}"
+                                : $"认证失败,服务端可接受的方式: {string.Join(", ", next)}");
                 }
 
                 default:
@@ -618,13 +657,27 @@ public sealed class SshConnection : IDisposable
     private static bool TryPublicKey(SshTransport transport, string user, ISshSigningKey key,
         Action<byte[]> output, Action<string>? log, CancellationToken token)
     {
+        // RSA 公钥 blob 始终以 "ssh-rsa" 开头,签名算法名可按服务端 EXT_INFO 的 server-sig-algs 协商。
+        var algName = key.Algorithm;
+        if (key is SshPrivateKey { IsRsa: true } && transport.ServerSigAlgs is { Length: > 0 } sigAlgs)
+        {
+            var chosen = new[] { "rsa-sha2-512", "rsa-sha2-256", "ssh-rsa" }
+                .FirstOrDefault(sigAlgs.Contains);
+            if (chosen is null)
+            {
+                log?.Invoke($"服务端 RSA 签名算法({string.Join(",", sigAlgs)})与客户端不支持交集");
+                return false;
+            }
+            algName = chosen;
+        }
+
         transport.WriteMessage(new SshWriter()
             .Byte(50)
             .String(user)
             .String("ssh-connection")
             .String("publickey")
             .Bool(false)
-            .String(key.Algorithm)
+            .String(algName)
             .String(key.PublicBlob)
             .ToArray(), token);
 
@@ -638,8 +691,29 @@ public sealed class SshConnection : IDisposable
             return false;
         }
 
-        // PK_OK:服务端确认这把公钥可以试,补齐签名再发一次。
-        // 签的是「会话 ID + 这条请求本身」(签名之前的形态)。
+        // PK_OK(60) 与 keyboard-interactive 的 INFO_REQUEST 同为 60,必须核对回显的算法与公钥 blob。
+        string pkAlg;
+        byte[] pkBlob;
+        try
+        {
+            var pkReader = new SshReader(answer, 1);
+            pkAlg = pkReader.Text();
+            pkBlob = pkReader.String();
+        }
+        catch (InvalidDataException)
+        {
+            log?.Invoke("服务端返回的 PK_OK 报文不完整,已忽略");
+            return false;
+        }
+
+        var blobType = new SshReader(key.PublicBlob).Text();
+        if (!pkBlob.SequenceEqual(key.PublicBlob) || (pkAlg != algName && pkAlg != blobType))
+        {
+            log?.Invoke($"服务端 PK_OK 回显的算法或公钥与请求不符({pkAlg}),已中止本次公钥尝试");
+            return false;
+        }
+
+        // PK_OK 核对通过:补齐签名再发一次。签的是「会话 ID + 这条请求本身」(签名之前的形态)。
         var signed = new SshWriter()
             .String(transport.SessionId)
             .Byte(50)
@@ -647,9 +721,13 @@ public sealed class SshConnection : IDisposable
             .String("ssh-connection")
             .String("publickey")
             .Bool(true)
-            .String(key.Algorithm)
+            .String(algName)
             .String(key.PublicBlob)
             .ToArray();
+
+        var signature = key is SshPrivateKey privateKey
+            ? privateKey.SignWithAlgorithm(signed, algName)
+            : key.Sign(signed);
 
         transport.WriteMessage(new SshWriter()
             .Byte(50)
@@ -657,9 +735,9 @@ public sealed class SshConnection : IDisposable
             .String("ssh-connection")
             .String("publickey")
             .Bool(true)
-            .String(key.Algorithm)
+            .String(algName)
             .String(key.PublicBlob)
-            .String(key.Sign(signed))
+            .String(signature)
             .ToArray(), token);
 
         var final = WaitForAuthReply(transport, output, token);
@@ -724,6 +802,54 @@ public sealed class SshConnection : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// 密码被拒后的公钥回退:先试 ssh-agent 已解锁的身份,再按 OpenSSH 默认 identityfile 顺序试
+    /// ~/.ssh 下的无口令私钥文件。带口令私钥没有口令时不向用户弹窗,记录原因后跳过。
+    /// </summary>
+    private static bool TryPublicKeyFallback(SshTransport transport, string user, string? explicitKeyPath,
+        string? sshDirectory, Action<byte[]> output, Action<string>? log, CancellationToken token)
+    {
+        if (TryAgentKeys(transport, user, output, log, token))
+            return true;
+
+        var dir = sshDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh");
+        if (string.IsNullOrWhiteSpace(dir))
+            return false;
+
+        log?.Invoke("密码未被接受,尝试标准默认私钥文件做公钥回退");
+        foreach (var name in new[] { "id_rsa", "id_ecdsa", "id_ed25519" })
+        {
+            var path = Path.Combine(dir, name);
+            if (!File.Exists(path))
+                continue;
+
+            // 显式指定过的 KeyPath 若就是默认文件,前面已经试过一次,不重复消耗一次探测往返。
+            if (!string.IsNullOrWhiteSpace(explicitKeyPath)
+                && string.Equals(Path.GetFullPath(explicitKeyPath), path, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            SshPrivateKey key;
+            try
+            {
+                key = SshPrivateKey.Load(path, "");
+            }
+            catch (Exception ex) when (ex is SshException or IOException or UnauthorizedAccessException
+                or FormatException or System.Security.Cryptography.CryptographicException)
+            {
+                log?.Invoke($"跳过默认私钥 {name}: {ex.Message}");
+                continue;
+            }
+
+            if (TryPublicKey(transport, user, key, output, log, token))
+            {
+                log?.Invoke($"通过默认私钥公钥认证:{name} ({key.Summary})");
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>等一条认证结论,路上遇到的服务器横幅先打出来。</summary>
     private static byte[] WaitForAuthReply(SshTransport transport, Action<byte[]> output, CancellationToken token)
     {
@@ -756,11 +882,22 @@ public sealed class SshConnection : IDisposable
         if (instruction.Length > 0)
             output(Encoding.UTF8.GetBytes(instruction.Replace("\n", "\r\n") + "\r\n"));
 
-        var writer = new SshWriter().Byte(61).UInt32(count);
+        var prompts = new (string Prompt, bool Echo)[count];
         for (var i = 0; i < count; i++)
         {
-            reader.Text();   // 提问内容
-            reader.Bool();   // 是否回显
+            prompts[i] = (reader.Text(), reader.Bool());
+        }
+
+        var writer = new SshWriter().Byte(61).UInt32(count);
+        foreach (var (prompt, echo) in prompts)
+        {
+            var isPasswordPrompt = !echo
+                || prompt.Contains("password", StringComparison.OrdinalIgnoreCase)
+                || prompt.Contains("passphrase", StringComparison.OrdinalIgnoreCase)
+                || prompt.Contains("密码");
+            if (!isPasswordPrompt && prompt.Trim().Length > 0)
+                throw new SshException($"服务端要求交互式回答({prompt.Trim()}),当前自动模式仅支持填写密码(不支持 OTP/二次确认提示)");
+
             writer.String(password);
         }
         transport.WriteMessage(writer.ToArray(), token);
@@ -786,7 +923,8 @@ public sealed class SshConnection : IDisposable
                 case 91: // OPEN_CONFIRMATION
                 {
                     var reader = new SshReader(message, 1);
-                    reader.UInt32();                       // 我方的通道号
+                    if (reader.UInt32() != ChannelId)
+                        break;
                     _remoteChannel = reader.UInt32();
                     _remoteWindow = reader.UInt32();
                     var maxPacket = reader.UInt32();
@@ -885,7 +1023,9 @@ public sealed class SshConnection : IDisposable
 
         lock (_outQueueLock)
         {
-            _outQueue.Enqueue(data);
+            if (_closed)
+                return;
+            _outQueue.Enqueue(new OutboundItem(data, null));
             Monitor.Pulse(_outQueueLock);
         }
     }
@@ -896,23 +1036,29 @@ public sealed class SshConnection : IDisposable
         {
             while (true)
             {
-                byte[] data;
+                OutboundItem item;
                 lock (_outQueueLock)
                 {
                     while (_outQueue.Count == 0 && !_closed)
                         Monitor.Wait(_outQueueLock);
                     if (_outQueue.Count == 0)
                         return;
-                    data = _outQueue.Dequeue();
+                    item = _outQueue.Dequeue();
                 }
 
-                SendChunked(data);
+                if (item.Data is not null)
+                    SendChunked(item.Data);
+                else if (item.ControlPayload is not null)
+                    _transport.WriteMessage(item.ControlPayload);
             }
         }
-        catch (Exception ex) when (ex is IOException or SshException or ObjectDisposedException or SocketException)
+        catch (Exception ex)
         {
             if (!_closed)
+            {
                 _log?.Invoke($"SSH 写线程结束: {ex.Message}");
+                Finish();
+            }
         }
     }
 
@@ -970,7 +1116,8 @@ public sealed class SshConnection : IDisposable
         if (_closed || !_channelOpen)
             return;
 
-        _transport.WriteMessage(new SshWriter()
+        // 投递给写线程串行发出,避免 UI 线程阻塞在传输层写锁(_gate)上。
+        var payload = new SshWriter()
             .Byte(98)
             .UInt32(_remoteChannel)
             .String("window-change")
@@ -979,7 +1126,15 @@ public sealed class SshConnection : IDisposable
             .UInt32((uint)Math.Clamp(rows, 1, 1000))
             .UInt32(0)
             .UInt32(0)
-            .ToArray());
+            .ToArray();
+
+        lock (_outQueueLock)
+        {
+            if (_closed)
+                return;
+            _outQueue.Enqueue(new OutboundItem(null, payload));
+            Monitor.Pulse(_outQueueLock);
+        }
     }
 
     private void ReadLoop()
@@ -1010,8 +1165,10 @@ public sealed class SshConnection : IDisposable
                     "[kex] 服务端发起重协商时握手被链路改写,会话已断开(不自动重连,以免丢失会话状态)。" +
                     $"请检查本机代理/直连规则后重新连接。{ex.Message}");
         }
-        catch (Exception ex) when (ex is IOException or SshException or ObjectDisposedException or SocketException)
+        catch (Exception ex)
         {
+            // 兜底所有异常:报文截断抛的是 InvalidDataException,解密失败抛 CryptographicException,
+            // 都不是 IOException,绝不能漏到后台线程外导致进程崩溃。
             if (!_closed)
                 _log?.Invoke($"SSH 读取线程结束: {ex.Message}");
         }
@@ -1029,7 +1186,8 @@ public sealed class SshConnection : IDisposable
             case 95: // CHANNEL_EXTENDED_DATA
             {
                 var reader = new SshReader(message, 1);
-                reader.UInt32();
+                if (reader.UInt32() != ChannelId)
+                    break;
                 if (message[0] == 95)
                     reader.UInt32();
                 var data = reader.String();
@@ -1041,11 +1199,15 @@ public sealed class SshConnection : IDisposable
             case 93: // WINDOW_ADJUST:先是通道号,后面那个才是可发的增量
             {
                 var reader = new SshReader(message, 1);
-                reader.UInt32();
+                if (reader.UInt32() != ChannelId)
+                    break;
                 var increment = reader.UInt32();
                 lock (_windowLock)
                 {
-                    _remoteWindow += increment;
+                    // 同样防溢出:对端恶意给超大增量时饱和到 uint 上限,不回绕成 0。
+                    _remoteWindow = _remoteWindow > uint.MaxValue - increment
+                        ? uint.MaxValue
+                        : _remoteWindow + increment;
                     Monitor.PulseAll(_windowLock);
                 }
                 break;
@@ -1055,15 +1217,18 @@ public sealed class SshConnection : IDisposable
                 break;
 
             case 97: // CLOSE
-                SendClose();
+                if (new SshReader(message, 1).UInt32() == ChannelId)
+                    SendClose();
                 break;
 
             case 98: // CHANNEL_REQUEST
             {
                 var reader = new SshReader(message, 1);
-                reader.UInt32();
+                if (reader.UInt32() != ChannelId)
+                    break;
                 var request = reader.Text();
                 var wantReply = reader.Bool();
+                var known = true;
                 if (request == "exit-status")
                 {
                     _exitCode = (int)reader.UInt32();
@@ -1073,9 +1238,13 @@ public sealed class SshConnection : IDisposable
                     _log?.Invoke("远端会话被信号终止");
                     _exitCode = -1;
                 }
+                else
+                {
+                    known = false;
+                }
 
                 if (wantReply)
-                    _transport.WriteMessage(new SshWriter().Byte(99).UInt32(_remoteChannel).ToArray());
+                    _transport.WriteMessage(new SshWriter().Byte(known ? (byte)99 : (byte)100).UInt32(_remoteChannel).ToArray());
                 break;
             }
 
@@ -1100,7 +1269,11 @@ public sealed class SshConnection : IDisposable
         uint adjust;
         lock (_windowLock)
         {
-            _localWindowLeft -= (uint)bytes;
+            // 饱和扣减:对端超额发送时窗口归零后按整窗补齐,绝不能 uint 下溢回绕成极大值。
+            if ((uint)bytes >= _localWindowLeft)
+                _localWindowLeft = 0;
+            else
+                _localWindowLeft -= (uint)bytes;
             if (_localWindowLeft >= LocalWindowSize / 2)
                 return;
             adjust = LocalWindowSize - _localWindowLeft;
@@ -1181,14 +1354,9 @@ public sealed class SshConnection : IDisposable
     private void Abort()
     {
         _closed = true;
-        try
-        {
-            _transport.Dispose();
-        }
-        catch
-        {
-            // 已经在拆了
-        }
+        PulseAll();
+        CloseResources();
+        Finish();
     }
 
     private void Finish()
@@ -1196,6 +1364,25 @@ public sealed class SshConnection : IDisposable
         if (Interlocked.Exchange(ref _finishStarted, 1) != 0)
             return;
         _closed = true;
+        PulseAll();
+
+        try
+        {
+            Closed?.Invoke(_exitCode);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"Closed 事件订阅方异常: {ex.Message}");
+        }
+        finally
+        {
+            // 远端 97 正常断开或读循环异常退出时,同样必须释放底层流与 HostLink(含跳板套接字)。
+            CloseResources();
+        }
+    }
+
+    private void PulseAll()
+    {
         lock (_windowLock)
         {
             Monitor.PulseAll(_windowLock);
@@ -1205,20 +1392,45 @@ public sealed class SshConnection : IDisposable
         {
             Monitor.PulseAll(_outQueueLock);
         }
+    }
 
-        Closed?.Invoke(_exitCode);
+    private void CloseResources()
+    {
+        if (Interlocked.Exchange(ref _resourcesClosed, 1) != 0)
+            return;
+
+        // 顺序与释放语义一致:先关 SSH 传输层(会触发底层流关闭),再释放 HostLink(套接字/跳板通道)。
+        try { _transport.Dispose(); } catch { }
+        try { _link.Dispose(); } catch { }
+    }
+
+    private void TrySendCloseSequence()
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        try
+        {
+            if (_channelOpen)
+            {
+                _transport.WriteMessage(new SshWriter().Byte(96).UInt32(_remoteChannel).ToArray(), budget.Token);
+            }
+            _transport.WriteMessage(new SshWriter().Byte(97).UInt32(_remoteChannel).ToArray(), budget.Token);
+            _transport.WriteMessage(new SshWriter().Byte(1).UInt32(14).String("application closed connection").String("").ToArray(), budget.Token);
+        }
+        catch
+        {
+            // 关连接是尽力而为:写不出去也要立刻释放本地资源。
+        }
     }
 
     public void Dispose()
     {
-        if (_closed)
-        {
-            _transport.Dispose();
-            return;
-        }
+        var first = Interlocked.Exchange(ref _disposeStarted, 1) == 0;
+        if (first && Volatile.Read(ref _finishStarted) == 0)
+            TrySendCloseSequence();
 
-        SendClose();
+        _closed = true;
+        PulseAll();
+        CloseResources();
         Finish();
-        _transport.Dispose();
     }
 }

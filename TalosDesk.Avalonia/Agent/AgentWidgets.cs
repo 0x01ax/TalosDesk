@@ -376,8 +376,16 @@ internal sealed class AgentTodoPanel
     private readonly StackPanel _list;
     private readonly Border _body;
     private bool _expanded;
+    private readonly List<RowIconState> _rowIcons = new();
+    private readonly HashSet<string> _loadingContents = new(StringComparer.Ordinal);
+    private DispatcherTimer? _spinTimer;
+
+    private sealed record RowIconState(string Content, AgentIcon Icon, string NormalIconKey, string NormalBrushKey);
 
     public StackPanel Root { get; }
+
+    /// <summary>点击某个任务点请求跳转到对应对话片段。</summary>
+    public Action<TodoItem>? JumpRequested { get; set; }
 
     public AgentTodoPanel()
     {
@@ -451,8 +459,10 @@ internal sealed class AgentTodoPanel
     public void Update(IReadOnlyList<TodoItem> items, bool autoExpand = true)
     {
         _list.Children.Clear();
+        _rowIcons.Clear();
         if (items.Count == 0)
         {
+            ClearRowLoading();
             Root.IsVisible = false;
             _count.Text = "";
             return;
@@ -466,6 +476,7 @@ internal sealed class AgentTodoPanel
             _list.Children.Add(BuildRow(item));
         }
 
+        SyncRowIcons();
         _count.Text = Loc.T($"{done}/{items.Count} 已完成");
         if (autoExpand)
             _expanded = done < items.Count;
@@ -473,12 +484,85 @@ internal sealed class AgentTodoPanel
         Root.IsVisible = true;
     }
 
-    private static Control BuildRow(TodoItem item)
+    /// <summary>行首切换为旋转圆弧或恢复状态图标;动画期间清单整表刷新也能保持转圈。</summary>
+    public void SetRowLoading(TodoItem item, bool loading)
+    {
+        if (loading)
+            _loadingContents.Add(item.Content);
+        else
+            _loadingContents.Remove(item.Content);
+        SyncRowIcons();
+    }
+
+    public void ClearRowLoading()
+    {
+        _loadingContents.Clear();
+        SyncRowIcons();
+    }
+
+    private void SyncRowIcons()
+    {
+        foreach (var state in _rowIcons)
+        {
+            if (_loadingContents.Contains(state.Content))
+            {
+                state.Icon.SetIcon("IconSpinner");
+                state.Icon.WithBrush("AccentBrush");
+                state.Icon.RenderTransformOrigin = RelativePoint.Center;
+                state.Icon.RenderTransform ??= new RotateTransform();
+            }
+            else
+            {
+                state.Icon.SetIcon(state.NormalIconKey);
+                state.Icon.WithBrush(state.NormalBrushKey);
+                state.Icon.RenderTransform = null;
+            }
+        }
+        SyncSpinTimer();
+    }
+
+    private void SyncSpinTimer()
+    {
+        if (_loadingContents.Count == 0)
+        {
+            _spinTimer?.Stop();
+            return;
+        }
+
+        _spinTimer ??= CreateSpinTimer();
+        _spinTimer.Start();
+    }
+
+    private DispatcherTimer CreateSpinTimer()
+    {
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+        timer.Tick += (_, _) =>
+        {
+            foreach (var state in _rowIcons)
+            {
+                if (!_loadingContents.Contains(state.Content))
+                    continue;
+                if (state.Icon.RenderTransform is not RotateTransform rotate)
+                {
+                    rotate = new RotateTransform();
+                    state.Icon.RenderTransformOrigin = RelativePoint.Center;
+                    state.Icon.RenderTransform = rotate;
+                }
+                rotate.Angle = (rotate.Angle + 30) % 360;
+            }
+        };
+        return timer;
+    }
+
+    private Control BuildRow(TodoItem item)
     {
         var iconKey = item.IsCompleted ? "IconCheck" : item.IsInProgress ? "IconBolt" : "IconChevronRight";
         var brushKey = item.IsCompleted ? "OkBrush" : item.IsInProgress ? "AccentBrush" : "TextFaintBrush";
+        var textBrush = ThemeLookup.Brush(item.IsCompleted ? "TextFaintBrush" : item.IsInProgress ? "TextBrush" : "TextDimBrush");
         var icon = new AgentIcon(iconKey, AgentUi.IconInline).WithBrush(brushKey);
         icon.HorizontalAlignment = HorizontalAlignment.Left;
+        _rowIcons.Add(new RowIconState(item.Content, icon, iconKey, brushKey));
+
         var text = new TextBlock
         {
             Text = item.Content,
@@ -486,16 +570,42 @@ internal sealed class AgentTodoPanel
             TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(4, 0, 0, 0),
-            Foreground = ThemeLookup.Brush(item.IsCompleted ? "TextFaintBrush" : item.IsInProgress ? "TextBrush" : "TextDimBrush"),
+            Foreground = textBrush,
             TextDecorations = item.IsCompleted ? TextDecorations.Strikethrough : null,
         };
-        var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        row.Children.Add(icon);
+        var grid = new Grid { Margin = new Thickness(0, 1, 0, 1) };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.Children.Add(icon);
         Grid.SetColumn(text, 1);
-        row.Children.Add(text);
-        return row;
+        grid.Children.Add(text);
+
+        var rowBorder = new Border
+        {
+            Child = grid,
+            Background = Brushes.Transparent,
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(4, 2, 4, 2),
+            Margin = new Thickness(-4, 0, -4, 0),
+            Cursor = new Cursor(StandardCursorType.Hand),
+        };
+        ToolTip.SetTip(rowBorder, Loc.T("点击定位到该任务的对话片段"));
+        rowBorder.PointerEntered += (_, _) =>
+        {
+            rowBorder.Background = ThemeLookup.Brush("Surface2Brush");
+            text.Foreground = ThemeLookup.Brush("TextBrush");
+        };
+        rowBorder.PointerExited += (_, _) =>
+        {
+            rowBorder.Background = Brushes.Transparent;
+            text.Foreground = textBrush;
+        };
+        rowBorder.PointerReleased += (_, e) =>
+        {
+            if (e.InitialPressMouseButton == MouseButton.Left)
+                JumpRequested?.Invoke(item);
+        };
+        return rowBorder;
     }
 
     private void Toggle()
@@ -725,6 +835,10 @@ internal sealed class AgentTurnTimeline
     public StackPanel Body => _body;
     public int OperationCount => _ops;
 
+    /// <summary>该时间线覆盖到的历史消息下标区间(含被同轮替换掉的旧待办卡下标),供任务点跳转展开定位。</summary>
+    public int MinIndex { get; private set; } = int.MaxValue;
+    public int MaxIndex { get; private set; } = int.MinValue;
+
     public AgentTurnTimeline(bool expanded)
     {
         _expanded = expanded;
@@ -742,16 +856,26 @@ internal sealed class AgentTurnTimeline
             Margin = new Thickness(0, 0, 0, 4),
         };
 
-        Root = new StackPanel { Margin = new Thickness(0, 0, 6, 4), IsVisible = false };
+        Root = new StackPanel { Margin = new Thickness(0, 0, 6, 4), IsVisible = false, Tag = this };
         Root.Children.Add(_header);
         Root.Children.Add(_bodyFrame);
         Apply();
         RenderHeader();
     }
 
+    public void TrackIndex(int index)
+    {
+        if (index < MinIndex)
+            MinIndex = index;
+        if (index > MaxIndex)
+            MaxIndex = index;
+    }
+
     /// <summary>追加一项操作(思考卡/待办卡/提示等);纯容器(工具组外壳)传 ops=0。</summary>
     public void Add(Control child, int ops = 1)
     {
+        if (child.Tag is int tagIndex)
+            TrackIndex(tagIndex);
         _body.Children.Add(child);
         _ops += ops;
         Root.IsVisible = _ops > 0;

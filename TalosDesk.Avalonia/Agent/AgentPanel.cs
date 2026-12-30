@@ -97,6 +97,7 @@ internal sealed partial class AgentPanel : UserControl
     private Settings _settings = Settings.Load();
     private CancellationTokenSource? _cts;
     private bool _busy;
+    private int _todoJumpVersion;
     private bool _syncingApproval;
     private bool _optimizing;
     private CancellationTokenSource? _optimizeCts;
@@ -555,6 +556,7 @@ internal sealed partial class AgentPanel : UserControl
         // 顶部:任务待办条 + 变更文件条(均可折叠) + 排队清单 + 附件条。
         var top = new StackPanel();
         _todoPanel = new AgentTodoPanel();
+        _todoPanel.JumpRequested = item => _ = JumpToTodoAsync(item);
         _changesPanel = new AgentChangesPanel();
         _queuePanel = new StackPanel { IsVisible = false, Margin = new Thickness(0, 0, 0, 6) };
         _attachPanel = new WrapPanel { IsVisible = false, Margin = new Thickness(0, 0, 0, 6) };

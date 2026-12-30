@@ -262,7 +262,9 @@ public class StubSshTests
     [ParamikoFact]
     public void PasswordRejectionDoesNotFallThroughToKeyboardInteractive()
     {
-        using var stub = StubSsh.Start(offerKeyboardInteractive: true);
+        // rejectKey: 密码被拒后客户端会回退试自研公钥链;stub 默认对任何公钥放行,这里关掉公钥放行,
+        // 避免测试意外用开发机 ~/.ssh 下的真实私钥登录成功而掩盖「是否回落 keyboard-interactive」的断言。
+        using var stub = StubSsh.Start(offerKeyboardInteractive: true, rejectKey: true);
 
         var options = new SshConnectOptions
         {
@@ -466,6 +468,122 @@ public class StubSshTests
         Assert.True(session.IsAlive);
     }
 
+    /// <summary>
+    /// 服务端主动重协商:KEX 期间 strict kex 序列号清零与密钥切换都必须正确,否则后续报文 MAC/序号会错。
+    /// 重协商前后 shell 数据都不能丢,会话也不能被误踢断。
+    /// </summary>
+    [ParamikoFact]
+    public void RekeyKeepsShellDataAndNegotiatesCleanly()
+    {
+        using var stub = StubSsh.Start(rekeyShell: true);
+        var sync = new object();
+        var text = new StringBuilder();
+        using var gotAfter = new ManualResetEventSlim(false);
+        var options = new SshConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = stub.Port,
+            User = "root",
+            Password = Password,
+            KnownFingerprint = TestHostKey.Fingerprint,
+            Timeout = TimeSpan.FromSeconds(15),
+        };
+
+        using var connection = SshConnection.Open(options, data =>
+        {
+            lock (sync)
+            {
+                text.Append(Encoding.UTF8.GetString(data));
+                if (text.ToString().Contains("rekey-after"))
+                    gotAfter.Set();
+            }
+        }, _ => { });
+
+        Assert.True(gotAfter.Wait(TimeSpan.FromSeconds(15)), "重协商后的 shell 数据没有送达");
+        Assert.Contains("rekey-before", text.ToString());
+        Assert.Contains("rekey ok", stub.AuthTrace());
+    }
+
+    /// <summary>声明 ext-info-c 后服务端下发 server-sig-algs,RSA 公钥签名应优先选 rsa-sha2-512。</summary>
+    [ParamikoFact]
+    public void RsaPublicKeyUsesServerSigAlgsFromExtInfo()
+    {
+        using var stub = StubSsh.Start(logPkAlg: true);
+        var keyPath = Path.Combine(Path.GetTempPath(), "talos-rsa512-" + Guid.NewGuid().ToString("N") + ".pem");
+        using (var rsa = RSA.Create(2048))
+            File.WriteAllText(keyPath, rsa.ExportPkcs8PrivateKeyPem());
+
+        try
+        {
+            var options = new SshConnectOptions
+            {
+                Host = "127.0.0.1",
+                Port = stub.Port,
+                User = "root",
+                KeyPath = keyPath,
+                KnownFingerprint = TestHostKey.Fingerprint,
+                Timeout = TimeSpan.FromSeconds(15),
+            };
+
+            using var forwarder = SshPortForwarder.Open(options, null, TimeSpan.FromSeconds(5));
+            var trace = stub.AuthTrace();
+            Assert.Contains("pkalg rsa-sha2-512", trace);
+            Assert.Contains("publickey ok", trace);
+            Assert.DoesNotContain("password", trace);
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
+    }
+
+    /// <summary>OTP + 密码双提示:客户端必须明确拒绝自动填密码,不能把账户密码发进 OTP。</summary>
+    [ParamikoFact]
+    public void KeyboardInteractiveOtpPromptNeverGetsAccountPassword()
+    {
+        using var stub = StubSsh.Start(otp: true);
+        var options = new SshConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = stub.Port,
+            User = "root",
+            Password = Password,
+            KnownFingerprint = TestHostKey.Fingerprint,
+            Timeout = TimeSpan.FromSeconds(15),
+        };
+
+        var ex = Assert.Throws<SshException>(() => SshConnection.Open(options, _ => { }));
+        Assert.Contains("Verification code", ex.Message);
+        var trace = stub.AuthTrace();
+        Assert.Contains("keyboard-interactive-prompt ok", trace);
+        Assert.DoesNotContain("interactive-response", trace);
+        Assert.DoesNotContain("password ok", trace);
+    }
+
+    /// <summary>exec 非零退出码:RunWithExitCode 如实返回,Run 抛出含退出码与 stderr 的 SshException。</summary>
+    [ParamikoFact]
+    public void SshCommandNonZeroExitCodeIsReported()
+    {
+        using var stub = StubSsh.Start(execNonzero: true);
+        var options = new SshConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = stub.Port,
+            User = "root",
+            Password = Password,
+            KnownFingerprint = TestHostKey.Fingerprint,
+            Timeout = TimeSpan.FromSeconds(15),
+        };
+
+        var result = SshCommand.RunWithExitCode(options, "bad-cmd", timeoutMs: 20000);
+        Assert.Equal(7, result.ExitCode);
+        Assert.Contains("partial-output", result.Output);
+
+        var ex = Assert.Throws<SshException>(() => SshCommand.Run(options, "bad-cmd", timeoutMs: 20000));
+        Assert.Contains("7", ex.Message);
+        Assert.Contains("stub failure detail", ex.Message);
+    }
+
     private static SshPortForwarder OpenForwarder(StubSsh stub, TimeSpan heartbeat)
     {
         var options = new SshConnectOptions
@@ -578,7 +696,8 @@ internal sealed class StubSsh : IDisposable
         _authLog is not null && File.Exists(_authLog) ? File.ReadAllText(_authLog) : "";
 
     public static StubSsh Start(bool quirk = false, bool offerKeyboardInteractive = false,
-        bool rejectKey = false, [CallerFilePath] string sourceFile = "")
+        bool rejectKey = false, bool rekeyShell = false, bool otp = false, bool execNonzero = false,
+        bool logPkAlg = false, [CallerFilePath] string sourceFile = "")
     {
         ParamikoIntegration.EnsureAvailable();
         var script = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(sourceFile)!, "..", "tools", "stub_ssh.py"));
@@ -622,6 +741,14 @@ internal sealed class StubSsh : IDisposable
                 start.ArgumentList.Add("--offer-ki");
             if (rejectKey)
                 start.ArgumentList.Add("--reject-key");
+            if (rekeyShell)
+                start.ArgumentList.Add("--rekey-shell");
+            if (otp)
+                start.ArgumentList.Add("--otp");
+            if (execNonzero)
+                start.ArgumentList.Add("--exec-nonzero");
+            if (logPkAlg)
+                start.ArgumentList.Add("--log-pkalg");
             process = Process.Start(start)!;
         }
         catch (Exception ex)

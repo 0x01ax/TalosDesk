@@ -456,8 +456,12 @@ public sealed class SshPrivateKey : ISshSigningKey
 
     // ---- 签名 ----
 
+    public bool IsRsa => _rsa is not null;
+
     /// <summary>签 authentication 请求要签的那段字节,返回 SSH 线格式的 signature blob。</summary>
-    public byte[] Sign(byte[] data)
+    public byte[] Sign(byte[] data) => SignWithAlgorithm(data, Algorithm);
+
+    public byte[] SignWithAlgorithm(byte[] data, string algorithm)
     {
         if (_ed25519Seed is not null)
         {
@@ -469,8 +473,14 @@ public sealed class SshPrivateKey : ISshSigningKey
 
         if (_rsa is not null)
         {
-            var signature = _rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-            return new SshWriter().String("rsa-sha2-256").String(signature).ToArray();
+            var (hash, wireName) = algorithm switch
+            {
+                "rsa-sha2-512" => (HashAlgorithmName.SHA512, "rsa-sha2-512"),
+                "ssh-rsa" => (HashAlgorithmName.SHA1, "ssh-rsa"),
+                _ => (HashAlgorithmName.SHA256, "rsa-sha2-256"),
+            };
+            var signature = _rsa.SignData(data, hash, RSASignaturePadding.Pkcs1);
+            return new SshWriter().String(wireName).String(signature).ToArray();
         }
 
         if (_ecdsa is not null)

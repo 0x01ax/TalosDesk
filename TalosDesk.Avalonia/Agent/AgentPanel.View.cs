@@ -417,6 +417,7 @@ internal sealed partial class AgentPanel
     
                         var entry = AddToolEntry(call);
                         entry.Root.Tag = index;
+                        timeline.TrackIndex(index);
                         // 重画时把当时的结果挂回去,回看能展开核对。
                         if (ToolResultIndex().TryGetValue(call.Id, out var result))
                             entry.Done(result, null);
@@ -778,9 +779,11 @@ internal sealed partial class AgentPanel
     }
 
     /// <summary>时间线里的「已更新待办」卡:同轮多次更新原地换新,只保留最新一张。</summary>
-    internal void AddTodoUpdateCard(IReadOnlyList<TodoItem> items)
+    internal void AddTodoUpdateCard(IReadOnlyList<TodoItem> items, int? historyIndex = null)
     {
         var card = BuildTodoUpdateCard(items);
+        if (historyIndex is int hi)
+            card.Tag = hi;
         if (TryReplaceTodoCard(card))
             return;
         _todoCard = card;
@@ -798,6 +801,8 @@ internal sealed partial class AgentPanel
         _timeline.Body.Children.RemoveAt(index);
         _timeline.Body.Children.Insert(index, card);
         _todoCard = card;
+        if (card.Tag is int newTag)
+            _timeline.TrackIndex(newTag);
         ScrollToEnd();
         return true;
     }
@@ -857,6 +862,7 @@ internal sealed partial class AgentPanel
             _todoCard = card;
             timeline.Add(card, 1);
         }
+        timeline.TrackIndex(index);
         return true;
     }
 

@@ -152,6 +152,14 @@ public sealed class SshTransport : IDisposable
     private bool _outCompDelayed;
     private bool _inCompDelayed;
     private bool _userAuthSucceeded;
+    // 非严格 KEX 的重协商期间,对端在发 KEXINIT 前已在途的连接/认证报文先暂存在这里,
+    // 等 NEWKEYS 完成后由 ReadMessage 按原顺序回放,既不断链也不丢业务数据。
+    // 只在单读线程上访问(ReadMessage / KeyExchange 都由同一个读循环驱动)。
+    private const int MaxDeferredMessages = 256;
+    private const int MaxDeferredBytes = 4 * 1024 * 1024;
+    private readonly Queue<byte[]> _deferredMessages = new();
+    private int _deferredBytes;
+    private bool _strictKex;
 
     /// <summary>协商结果、错误细节都往这里写,由上层决定落到日志还是终端。</summary>
     public Action<string>? Log { get; set; }
@@ -159,6 +167,9 @@ public sealed class SshTransport : IDisposable
     public string ServerVersion { get; private set; } = string.Empty;
 
     public byte[] SessionId => _sessionId;
+
+    /// <summary>服务端 EXT_INFO 通告的 server-sig-algs;未通告时为 null。</summary>
+    public string[]? ServerSigAlgs { get; private set; }
 
     public string KexAlgorithm { get; private set; } = string.Empty;
 
@@ -221,12 +232,15 @@ public sealed class SshTransport : IDisposable
         using var registration = token.Register(() => Abort(TimeSpan.Zero));
         while (true)
         {
-            var packet = ReadPacket(token);
+            var packet = TakeDeferredOrRead(token);
             if (packet.Length == 0)
                 continue;
 
             switch (packet[0])
             {
+                case 1: // DISCONNECT:把服务端给的原因带出来,而不是笼统报 EOF
+                    ThrowDisconnect(packet);
+                    continue;
                 case 20: // KEXINIT:服务端要求重协商
                     lock (_gate)
                     {
@@ -235,6 +249,9 @@ public sealed class SshTransport : IDisposable
                     continue;
                 case 2: // IGNORE
                 case 4: // DEBUG
+                    continue;
+                case 7: // EXT_INFO:解析 server-sig-algs 等扩展,不透给上层认证/通道逻辑
+                    HandleExtInfo(packet);
                     continue;
                 default:
                     if (packet[0] == 52) // USERAUTH_SUCCESS:延迟压缩从这里开始双向生效
@@ -329,6 +346,7 @@ public sealed class SshTransport : IDisposable
         CancellationToken token = default)
     {
         ThrowIfDisposed();
+        var isRekey = _sessionId.Length > 0;
 
         // 强制首选只改"我方选择"是不够的 —— 协商按"取客户端 offer 列表里第一个双方都支持的",
         // 服务端独立从我们 offer 的列表里挑。所以强制时必须把它挪到 offer 列表最前,两边才会选到同一个,
@@ -342,11 +360,14 @@ public sealed class SshTransport : IDisposable
         if (clientInitSent is null)
             WritePacket(clientInit, token);
 
-        serverInit ??= ReadPacket(token);
+        serverInit ??= ReadKexPacket(20, "KEXINIT", isRekey, token);
         if (serverInit.Length < 17 || serverInit[0] != 20)
             throw new SshException($"密钥交换阶段期望 KEXINIT,收到消息类型 {serverInit[0]}");
 
         var offer = ParseKexInit(serverInit);
+        // 严格 KEX 一旦协商上,整条连接后续所有 KEX 都保持严格模式(序列号清零、禁夹带业务报文)。
+        if (Array.IndexOf(offer.Kex, "kex-strict-s-v00@openssh.com") >= 0)
+            _strictKex = true;
         var kexName = Pick(kexPrefs, offer.Kex, "密钥交换算法");
         var hostKeyName = Pick(hostKeyPrefs, offer.HostKey, "主机密钥算法");
         var cipherC2S = Pick(cipherPrefs, offer.EncC2S, "加密算法");
@@ -373,12 +394,12 @@ public sealed class SshTransport : IDisposable
         if (kex.NeedsGroupRequest)
         {
             WritePacket(kex.BuildGroupRequest(), token);
-            kex.ProvideGroup(Expect(ReadPacket(token), 31, "GEX_GROUP"));
+            kex.ProvideGroup(ReadKexPacket(31, "GEX_GROUP", isRekey, token));
         }
 
         WritePacket(kex.BuildClientInit(), token);
         var replyType = kex.NeedsGroupRequest ? 33 : 31;
-        kex.ParseReply(Expect(ReadPacket(token), replyType, kex.NeedsGroupRequest ? "GEX_REPLY" : "KEX_REPLY"));
+        kex.ParseReply(ReadKexPacket(replyType, kex.NeedsGroupRequest ? "GEX_REPLY" : "KEX_REPLY", isRekey, token));
 
         var hostKeyBlob = kex.HostKeyBlob;
         var signature = kex.Signature;
@@ -451,8 +472,10 @@ public sealed class SshTransport : IDisposable
         _outAead = outbound.Aead;
         _outEtm = outbound.Etm;
         ActivateCompressionOut(compC2S);
+        if (_strictKex)
+            _outSequence = 0;
 
-        Expect(ReadPacket(token), 21, "NEWKEYS");
+        ReadKexPacket(21, "NEWKEYS", isRekey, token);
         _inCipher?.Dispose();
         _inAead?.Dispose();
         _inCipher = inbound.Cipher;
@@ -460,6 +483,8 @@ public sealed class SshTransport : IDisposable
         _inAead = inbound.Aead;
         _inEtm = inbound.Etm;
         ActivateCompressionIn(compS2C);
+        if (_strictKex)
+            _inSequence = 0;
 
         KexAlgorithm = kexName;
         HostKeyAlgorithm = hostKeyName;
@@ -539,7 +564,15 @@ public sealed class SshTransport : IDisposable
         var writer = new SshWriter().Byte(20);
         writer.Raw(RandomNumberGenerator.GetBytes(16)); // cookie
 
-        writer.NameList(kex);
+        // ext-info-c / kex-strict-c 是 KEX 名字列表里的标记项而非真实交换算法:
+        // 只出现在 clientInit 线上字节(因而自动计入交换哈希 H),不参与 Pick(kexPrefs, ...) 的真实算法挑选。
+        var kexNames = kex.ToList();
+        if (!kexNames.Contains("ext-info-c", StringComparer.Ordinal))
+            kexNames.Add("ext-info-c");
+        if (!kexNames.Contains("kex-strict-c-v00@openssh.com", StringComparer.Ordinal))
+            kexNames.Add("kex-strict-c-v00@openssh.com");
+
+        writer.NameList(kexNames);
         writer.NameList(hostKey);
         writer.NameList(cipherPrefs);
         writer.NameList(cipherPrefs);
@@ -689,11 +722,99 @@ public sealed class SshTransport : IDisposable
         return material.GetRange(0, size).ToArray();
     }
 
-    private static byte[] Expect(byte[] packet, int type, string name)
+    /// <summary>
+    /// KEX 内读取指定类型的报文。重协商时服务端在发 KEXINIT 之前已在途的连接/认证报文(类型 >= 50)
+    /// 在非严格模式下暂存回放;IGNORE/DEBUG/EXT_INFO 随时跳过;DISCONNECT 直接带上原因抛错。
+    /// </summary>
+    private byte[] ReadKexPacket(int expectedType, string name, bool isRekey, CancellationToken token)
     {
-        if (packet.Length == 0 || packet[0] != type)
-            throw new SshException($"期望 {name}({type}),收到消息类型 {(packet.Length == 0 ? -1 : packet[0])}");
+        while (true)
+        {
+            var packet = ReadPacket(token);
+            if (packet.Length == 0)
+                continue;
+
+            var type = packet[0];
+            if (type == expectedType)
+                return packet;
+            if (type == 1)
+                ThrowDisconnect(packet);
+            if (type == 2 || type == 4)
+                continue;
+            if (type == 7)
+            {
+                HandleExtInfo(packet);
+                continue;
+            }
+            if (isRekey && !_strictKex && type >= 50)
+            {
+                DeferMessage(packet);
+                continue;
+            }
+
+            throw new SshException($"期望 {name}({expectedType}),收到消息类型 {type}");
+        }
+    }
+
+    private byte[] TakeDeferredOrRead(CancellationToken token)
+    {
+        if (_deferredMessages.Count == 0)
+            return ReadPacket(token);
+
+        var packet = _deferredMessages.Dequeue();
+        _deferredBytes -= packet.Length;
         return packet;
+    }
+
+    private void DeferMessage(byte[] packet)
+    {
+        if (_deferredMessages.Count >= MaxDeferredMessages || _deferredBytes + packet.Length > MaxDeferredBytes)
+            throw new SshException("重协商期间服务端积压的未确认报文过多,中止连接");
+
+        _deferredMessages.Enqueue(packet);
+        _deferredBytes += packet.Length;
+    }
+
+    private static void ThrowDisconnect(byte[] packet)
+    {
+        try
+        {
+            var reader = new SshReader(packet, 1);
+            var reason = reader.UInt32();
+            var description = reader.Text();
+            reader.Text(); // language tag
+            throw new SshException($"服务端主动断开连接(原因码 {reason}): {description}");
+        }
+        catch (InvalidDataException)
+        {
+            throw new SshException("服务端发来无法解析的 SSH_DISCONNECT 并断开了连接");
+        }
+    }
+
+    private void HandleExtInfo(byte[] packet)
+    {
+        try
+        {
+            var reader = new SshReader(packet, 1);
+            var count = reader.UInt32();
+            if (count > 256)
+                return;
+            for (var i = 0; i < count; i++)
+            {
+                var name = reader.Text();
+                var value = reader.String();
+                if (name == "server-sig-algs")
+                {
+                    var list = Encoding.UTF8.GetString(value)
+                        .Split(',', StringSplitOptions.RemoveEmptyEntries);
+                    ServerSigAlgs = list;
+                }
+            }
+        }
+        catch (InvalidDataException ex)
+        {
+            Log?.Invoke($"EXT_INFO 解析忽略: {ex.Message}");
+        }
     }
 
     // ---- 包层 ----

@@ -486,6 +486,8 @@ internal sealed partial class AgentPanel
         ChatUsage? lastUsage = null;
         // 待办收尾兜底每轮只催一次,模型不改也不纠缠。
         var todoNudged = false;
+        // 不按步数硬断长任务;仅防连续同参同果原地死循环。
+        var loopGuard = new StepLoopGuard();
         // 工具结果限长跟着当前模型的窗口走,循环外取一次就够。
         var epWindow = ContextWindowOfActive;
         // 本轮授权只在一条用户消息内复用:模型同一回合重复发同一条命令不该连点两次允许,
@@ -498,7 +500,7 @@ internal sealed partial class AgentPanel
 
         try
         {
-            for (var step = 0; step < _settings.MaxSteps; step++)
+            for (var step = 0; ; step++)
             {
                 // 每步开头先看停止:工具层把取消吞成普通结果时,这道检查是唯一的刹车,
                 // 少了它「点了没反应」就变成「点了还多跑一步」。
@@ -527,8 +529,8 @@ internal sealed partial class AgentPanel
                 if (reply.ToolCalls is not { Count: > 0 })
                 {
                     // 待办收尾兜底:最终答复前清单里还有未完成项 → 提醒模型补一次 update_todos,
-                    // 这条答复先当中间说明收进时间线;留够步数才催,别把补救轮吃在步数上限外。
-                    if (!todoNudged && TodoTools.NeedsFinishNudge(_todos) && step < _settings.MaxSteps - 1)
+                    // 这条答复先当中间说明收进时间线;每轮只催一次,不纠缠。
+                    if (!todoNudged && TodoTools.NeedsFinishNudge(_todos))
                     {
                         todoNudged = true;
                         live.RenderFinal(reply, allowFinal: false);
@@ -545,40 +547,16 @@ internal sealed partial class AgentPanel
 
                 live.RenderFinal(reply);
 
-                // 步数耗尽模型还想调工具:不执行了,让它拿已有结果收尾 ——
-                // 用户看到的是结论与下一步建议,不是戛然而止。
-                if (step == _settings.MaxSteps - 1)
-                {
-                    _history.Add(new ChatMessage
-                    {
-                        Role = "user",
-                        Content = Loc.T("[系统] 已达单轮步数上限。请基于以上工具结果总结已完成进度与未完成事项,给出下一步建议;不要再调用工具。"),
-                    });
-                    var wrap = new AgentLiveReply(this);
-                    ChatMessage closing;
-                    try
-                    {
-                        closing = await ChatWithRetryAsync(client, Array.Empty<ToolSpec>(), wrap, ct);
-                    }
-                    finally
-                    {
-                        wrap.Complete();
-                    }
-                    _history.Add(closing);
-                    wrap.RenderFinal(closing);
-                    lastUsage = client.LastUsage;
-                    AddNotice(Loc.T("已达单轮步数上限,模型已总结进度。"));
-                    break;
-                }
-
                 // 同一步多个只读且并发安全的调用:并行跑省墙钟,行与历史仍按原序。
                 if (reply.ToolCalls.Count > 1
                     && reply.ToolCalls.All(c => ApprovalPolicy.IsParallelSafeTool(c.Function.Name)))
                 {
-                    await RunParallelToolsAsync(reply.ToolCalls, context, ct);
+                    var parallelResults = await RunParallelToolsAsync(reply.ToolCalls, context, ct);
                     // 这一步并行跑完就收口,下一步的思考与工具另起一组。
                     EndToolGroup();
                     SaveChatSoon();
+                    if (!CheckStepLoop(loopGuard, reply.ToolCalls, parallelResults))
+                        break;
                     continue;
                 }
 
@@ -606,7 +584,7 @@ internal sealed partial class AgentPanel
                         : SftpTools.IsSftpTool(call.Function.Name) ? Loc.T("文件操作确认") : Loc.T("操作确认");
                     var plan = new ToolPlan(call, payload ?? "", title) { Invalid = invalid };
 
-                    if (invalid is null)
+                    if (plan.Invalid is null)
                     {
                         // 先定风险档,再按档位与「本轮是否已表态」决定要不要动人。
                         var risk = ApprovalPolicy.Assess(call.Function.Name, payload);
@@ -695,6 +673,8 @@ internal sealed partial class AgentPanel
                 }
 
                 // ---- 按原序执行 ----
+                var stepResults = new List<string>(plans.Count);
+                var replyIndex = _history.Count - 1;
                 foreach (var plan in plans)
                 {
                     // 停止后不再往下执行剩下的:一条消息里排了三四条命令,
@@ -711,6 +691,7 @@ internal sealed partial class AgentPanel
                             ToolCallId = call.Id,
                             Content = plan.Invalid,
                         });
+                        stepResults.Add(plan.Invalid);
                         continue;
                     }
 
@@ -733,6 +714,7 @@ internal sealed partial class AgentPanel
                     var result = plan.PreDenied ? Loc.T("本轮已拒绝过相同操作,未执行")
                         : plan.NeedsHuman && !plan.Approved ? Loc.T("用户拒绝了这次操作")
                         : await RouteAsync(call, context, ct);
+                    stepResults.Add(result);
 
                     // 写类 SFTP 调用被拒:文件虽未改也落一条变更记录(已拒绝);
                     // 批准后的成功/失败记录由 SftpTools 经 FileChanged 回调带真实行数上报。
@@ -744,7 +726,7 @@ internal sealed partial class AgentPanel
                     }
 
                     if (todoCard)
-                        AddTodoUpdateCard(todoItems);
+                        AddTodoUpdateCard(todoItems, replyIndex);
                     // 结果回填到这一条下面(默认收在组里),不另开一块。
                     entry?.Done(result, toolSw.Elapsed);
                     if (toolSw.ElapsedMilliseconds >= 2000)
@@ -764,6 +746,8 @@ internal sealed partial class AgentPanel
                 // 一步跑完:这一步的工具组收口,下一步的思考与工具另起一组。
                 EndToolGroup();
                 SaveChatSoon();
+                if (!CheckStepLoop(loopGuard, reply.ToolCalls, stepResults))
+                    break;
             }
 
             if (lastUsage is { } usage)
@@ -816,7 +800,7 @@ internal sealed partial class AgentPanel
     /// 并行跑同一步里的只读工具(白名单见 ApprovalPolicy.IsParallelSafeTool,都不需要审批)。
     /// 操作行先按原序建好,结果数组按下标回填,历史顺序不乱;并发体里不碰 UI。
     /// </summary>
-    private async Task RunParallelToolsAsync(IReadOnlyList<ToolCall> calls, ToolContext context, CancellationToken ct)
+    private async Task<string[]> RunParallelToolsAsync(IReadOnlyList<ToolCall> calls, ToolContext context, CancellationToken ct)
     {
         var entries = calls.Select(c => AddToolEntry(c)).ToArray();
         var results = new string[calls.Count];
@@ -864,6 +848,25 @@ internal sealed partial class AgentPanel
                 Content = ToolResultCap.Apply(results[i], ContextWindowOfActive),
             });
         }
+        return results;
+    }
+
+    /// <summary>死循环兜底:软提醒不中断执行;连续同参同果达极高阈值才停本轮。</summary>
+    private bool CheckStepLoop(StepLoopGuard guard, IReadOnlyList<ToolCall> calls, IReadOnlyList<string> results)
+    {
+        var action = guard.Observe(calls, results);
+        if (action == StepLoopAction.Nudge)
+        {
+            _history.Add(new ChatMessage { Role = "user", Content = StepLoopGuard.NudgePrompt });
+            AddTurnNotice(StepLoopGuard.NudgePrompt);
+            return true;
+        }
+        if (action == StepLoopAction.Stop)
+        {
+            AddNotice(Loc.T("检测到疑似死循环已自动暂停，可点继续或换指令。"));
+            return false;
+        }
+        return true;
     }
 
     /// <summary>

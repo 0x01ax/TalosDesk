@@ -25,7 +25,7 @@ public static class SshCommand
         budget.CancelAfter(timeoutMs);
         try
         {
-            return RunCore(options, command, timeoutMs, budget.Token);
+            return RunCore(options, command, timeoutMs, budget.Token, throwOnNonZero: true).Output;
         }
         catch (Exception) when (budget.IsCancellationRequested)
         {
@@ -34,8 +34,26 @@ public static class SshCommand
         }
     }
 
-    private static string RunCore(SshConnectOptions options, string command, int timeoutMs,
-        CancellationToken token)
+    /// <summary>执行命令并如实返回退出码,不因非零退出码抛异常。</summary>
+    public static (string Output, int ExitCode) RunWithExitCode(SshConnectOptions options, string command,
+        int timeoutMs = 15000, CancellationToken token = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutMs);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(timeoutMs);
+        try
+        {
+            return RunCore(options, command, timeoutMs, budget.Token, throwOnNonZero: false);
+        }
+        catch (Exception) when (budget.IsCancellationRequested)
+        {
+            token.ThrowIfCancellationRequested();
+            throw new SshException($"命令超时({timeoutMs / 1000} 秒)");
+        }
+    }
+
+    private static (string Output, int ExitCode) RunCore(SshConnectOptions options, string command, int timeoutMs,
+        CancellationToken token, bool throwOnNonZero)
     {
         token.ThrowIfCancellationRequested();
         var (link, transport) = SshConnection.ConnectAuthenticated(options, _ => { },
@@ -47,7 +65,17 @@ public static class SshCommand
 
             var channel = new ExecChannel(transport, token);
             channel.Open(command);
-            return channel.ReadToEnd(timeoutMs);
+            var (text, stderr, exitCode) = channel.ReadToEnd(timeoutMs);
+            if (throwOnNonZero && exitCode > 0)
+            {
+                var detail = stderr.Trim();
+                throw new SshException(detail.Length > 0
+                    ? $"命令退出码 {exitCode}: {detail}"
+                    : $"命令执行失败,退出码 {exitCode}");
+            }
+
+            var combined = exitCode > 0 && stderr.Length > 0 ? text + stderr : text;
+            return (combined, exitCode);
         }
         finally
         {
@@ -98,7 +126,8 @@ public static class SshCommand
                     case 91: // OPEN_CONFIRMATION
                     {
                         var reader = new SshReader(message, 1);
-                        reader.UInt32();
+                        if (reader.UInt32() != ChannelId)
+                            break;
                         _remoteChannel = reader.UInt32();
                         _remoteWindow = reader.UInt32();
                         var maxPacket = reader.UInt32();
@@ -136,7 +165,7 @@ public static class SshCommand
             }
         }
 
-        public string ReadToEnd(int timeoutMs)
+        public (string Text, string Errors, int ExitCode) ReadToEnd(int timeoutMs)
         {
             var watch = Stopwatch.StartNew();
 
@@ -161,17 +190,18 @@ public static class SshCommand
 
                 if (message[0] == 97)
                 {
-                    SendClose();
-                    break;
+                    if (new SshReader(message, 1).UInt32() == ChannelId)
+                    {
+                        SendClose();
+                        break;
+                    }
+                    continue;
                 }
 
                 Handle(message);
             }
 
-            var text = _output.ToString();
-            if (_exitCode > 0 && _errors.Length > 0)
-                text += _errors.ToString();
-            return text;
+            return (_output.ToString(), _errors.ToString(), _exitCode);
         }
 
         private void Handle(byte[] message)
@@ -181,8 +211,10 @@ public static class SshCommand
                 case 93:
                 {
                     var reader = new SshReader(message, 1);
-                    reader.UInt32();
-                    _remoteWindow += reader.UInt32();
+                    if (reader.UInt32() != ChannelId)
+                        break;
+                    var increment = reader.UInt32();
+                    _remoteWindow = Math.Min((long)uint.MaxValue, _remoteWindow + increment);
                     break;
                 }
 
@@ -190,7 +222,8 @@ public static class SshCommand
                 case 95: // CHANNEL_EXTENDED_DATA
                 {
                     var reader = new SshReader(message, 1);
-                    reader.UInt32();
+                    if (reader.UInt32() != ChannelId)
+                        break;
                     if (message[0] == 95)
                         reader.UInt32();
                     var data = reader.String();
@@ -204,24 +237,28 @@ public static class SshCommand
                 }
 
                 case 96: // EOF
-                    _eof = true;
+                    if (new SshReader(message, 1).UInt32() == ChannelId)
+                        _eof = true;
                     break;
 
                 case 97: // CLOSE
-                    _closed = true;
+                    if (new SshReader(message, 1).UInt32() == ChannelId)
+                        _closed = true;
                     break;
 
                 case 98: // CHANNEL_REQUEST
                 {
                     var reader = new SshReader(message, 1);
-                    reader.UInt32();
+                    if (reader.UInt32() != ChannelId)
+                        break;
                     var request = reader.Text();
                     var wantReply = reader.Bool();
-                    if (request == "exit-status")
+                    var known = request == "exit-status";
+                    if (known)
                         _exitCode = (int)reader.UInt32();
 
                     if (wantReply)
-                        _transport.WriteMessage(new SshWriter().Byte(99).UInt32(_remoteChannel).ToArray(), _token);
+                        _transport.WriteMessage(new SshWriter().Byte(known ? (byte)99 : (byte)100).UInt32(_remoteChannel).ToArray(), _token);
                     break;
                 }
 
@@ -233,7 +270,10 @@ public static class SshCommand
         private void ReplenishWindow(int consumed)
         {
             uint adjust;
-            _localWindowLeft -= (uint)consumed;
+            if ((uint)consumed >= _localWindowLeft)
+                _localWindowLeft = 0;
+            else
+                _localWindowLeft -= (uint)consumed;
             if (_localWindowLeft >= LocalWindowSize / 2)
                 return;
             adjust = LocalWindowSize - _localWindowLeft;

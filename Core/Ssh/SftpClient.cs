@@ -387,7 +387,11 @@ public sealed class SftpClient : IDisposable
     private void ReplenishWindow(int consumed, CancellationToken token)
     {
         uint adjust;
-        _localWindowLeft -= (uint)consumed;
+        // 饱和扣减,防止对端超额发送导致 uint 下溢回绕。
+        if ((uint)consumed >= _localWindowLeft)
+            _localWindowLeft = 0;
+        else
+            _localWindowLeft -= (uint)consumed;
         if (_localWindowLeft >= LocalWindowSize / 2)
             return;
         adjust = LocalWindowSize - _localWindowLeft;

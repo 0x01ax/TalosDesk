@@ -130,16 +130,26 @@ public sealed class SshSession : ITerminalSession
 
             connection.Closed += code =>
             {
-                var reason = connection.CloseReason;
-                Emit(Encoding.UTF8.GetBytes(reason is null
-                    ? $"\r\n[连接已断开,退出码 {code}]\r\n"
-                    : $"\r\n[连接已断开:{reason}]\r\n"));
-                if (MarkDisconnected())
-                    Disconnected?.Invoke();
-                Exited?.Invoke(code);
-                lock (_sync)
+                try
                 {
-                    _connection = null;
+                    var reason = connection.CloseReason;
+                    Emit(Encoding.UTF8.GetBytes(reason is null
+                        ? $"\r\n[连接已断开,退出码 {code}]\r\n"
+                        : $"\r\n[连接已断开:{reason}]\r\n"));
+                    if (MarkDisconnected())
+                        Disconnected?.Invoke();
+                    Exited?.Invoke(code);
+                }
+                finally
+                {
+                    lock (_sync)
+                    {
+                        if (ReferenceEquals(_connection, connection))
+                            _connection = null;
+                    }
+
+                    // 兜底释放底层传输与套接字,防止上层原地重连时旧连接已清引用而泄漏。
+                    connection.Dispose();
                 }
             };
 
@@ -185,7 +195,10 @@ public sealed class SshSession : ITerminalSession
         {
             if (_connectToken.IsCancellationRequested) return;
             _log($"SSH 连接失败 {_options.Host}: {ex}");
-            Emit(Encoding.UTF8.GetBytes($"连接失败: {ex.Message}\r\n"));
+            var message = ex is OperationCanceledException
+                ? $"连接超时({(_options.Timeout > TimeSpan.Zero ? _options.Timeout : TimeSpan.FromSeconds(15)).TotalSeconds:0} 秒内未完成)"
+                : ex.Message;
+            Emit(Encoding.UTF8.GetBytes($"连接失败: {message}\r\n"));
             if (MarkDisconnected())
                 Disconnected?.Invoke();
             Exited?.Invoke(1);

@@ -63,10 +63,18 @@ public static class HostKeyVerifier
         }
 
         // Pin/Replace 会原子落盘;写失败必须让连接失败,不能认证成功却只把指纹留在内存里。
-        if (verification.IsChanged)
-            KnownHosts.Replace(options.Host, options.Port, endpoint.HostKeyFingerprint);
-        else
-            KnownHosts.Pin(options.Host, options.Port, endpoint.HostKeyFingerprint);
+        // 并发首次连接若同时 Pin 到不同指纹,把底层 InvalidOperationException 统一包装成 SshException。
+        try
+        {
+            if (verification.IsChanged)
+                KnownHosts.Replace(options.Host, options.Port, endpoint.HostKeyFingerprint);
+            else
+                KnownHosts.Pin(options.Host, options.Port, endpoint.HostKeyFingerprint);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new SshException($"保存 {options.Host}:{options.Port} 的主机密钥记录时发生冲突: {ex.Message}", ex);
+        }
 
         return endpoint;
     }

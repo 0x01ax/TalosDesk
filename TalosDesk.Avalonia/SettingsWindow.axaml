@@ -222,9 +222,6 @@
           <ComboBoxItem Content="{loc:T '自动执行'}" Tag="auto" />
         </ComboBox>
 
-        <TextBlock Text="{loc:T '单轮最多工具往返次数'}" Classes="sectionLabel" Margin="0,14,0,6" />
-        <TextBox x:Name="StepsBox" Classes="field" Width="90" HorizontalAlignment="Left" />
-
         <TextBlock Text="{loc:T '模型请求的默认代理'}" Classes="sectionLabel" Margin="0,18,0,6" />
         <ComboBox x:Name="GlobalProxyBox" Classes="fieldCombo" Height="26"
                   SelectionChanged="OnGlobalProxyChanged" />

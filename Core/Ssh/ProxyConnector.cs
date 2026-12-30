@@ -23,7 +23,8 @@ public static class ProxyConnector
         CancellationToken token = default) =>
         // timeout 用 SshConnectOptions.Timeout(TimeSpan.Zero 表示"用默认值");
         // 非 SSH 协议按自己的超时习惯显式给。
-        Connect(options.Host, options.Port, options.Timeout, options.Proxy, log, token, options.HostKeyAcceptor);
+        Connect(options.Host, options.Port, options.Timeout, options.Proxy, log, token, options.HostKeyAcceptor,
+            options.AutoAcceptHostKey);
 
     /// <summary>
     /// 协议无关的入口:RDP / VNC / Telnet 都从这里拿连路。
@@ -31,14 +32,15 @@ public static class ProxyConnector
     /// </summary>
     public static HostLink Connect(string host, int port, TimeSpan timeout, ProxyRecord? proxy,
         Action<string>? log = null, CancellationToken token = default,
-        Func<HostKeyVerification, bool>? hostKeyAcceptor = null)
+        Func<HostKeyVerification, bool>? hostKeyAcceptor = null, bool autoAcceptHostKey = true)
     {
         token.ThrowIfCancellationRequested();
         // 成环、跳板设备被删,这些光看引用关系就知道,没必要先连上第一跳再报 ——
         // A→B→A 要是等连上才发现,用户已经白等了两轮超时。
         CheckChain(proxy);
 
-        return Open(proxy, host, port, timeout, log, new HashSet<string>(StringComparer.Ordinal), token, hostKeyAcceptor);
+        return Open(proxy, host, port, timeout, log, new HashSet<string>(StringComparer.Ordinal), token, hostKeyAcceptor,
+            autoAcceptHostKey);
     }
 
     /// <summary>
@@ -61,14 +63,15 @@ public static class ProxyConnector
     }
 
     private static HostLink Open(ProxyRecord? proxy, string host, int port, TimeSpan timeout, Action<string>? log,
-        HashSet<string> chain, CancellationToken token, Func<HostKeyVerification, bool>? hostKeyAcceptor)
+        HashSet<string> chain, CancellationToken token, Func<HostKeyVerification, bool>? hostKeyAcceptor,
+        bool autoAcceptHostKey)
     {
         if (proxy is null)
             return Direct(host, port, timeout, token, log);
 
         return proxy.Kind switch
         {
-            ProxyKind.Jump => ViaJump(proxy, host, port, timeout, log, chain, token, hostKeyAcceptor),
+            ProxyKind.Jump => ViaJump(proxy, host, port, timeout, log, chain, token, hostKeyAcceptor, autoAcceptHostKey),
             ProxyKind.Socks5 => ViaSocks5(proxy, host, port, timeout, token, log),
             ProxyKind.Http => ViaHttpProxy(proxy, host, port, timeout, token, log),
             ProxyKind.Tunnel => ViaTunnel(proxy, host, port, timeout, token),
@@ -226,7 +229,8 @@ public static class ProxyConnector
         ?? throw new SshException($"代理设置「{proxy.DisplayName}」的跳板设备已经不在主机清单里了,请重新选一台");
 
     private static HostLink ViaJump(ProxyRecord proxy, string host, int port, TimeSpan timeout, Action<string>? log,
-        HashSet<string> chain, CancellationToken token, Func<HostKeyVerification, bool>? hostKeyAcceptor)
+        HashSet<string> chain, CancellationToken token, Func<HostKeyVerification, bool>? hostKeyAcceptor,
+        bool autoAcceptHostKey)
     {
         var device = FindJumpDevice(proxy);
 
@@ -248,6 +252,7 @@ public static class ProxyConnector
                 KeyPath = string.IsNullOrWhiteSpace(device.KeyPath) ? null : device.KeyPath,
                 KeyPassphrase = DeviceStore.ReadKeyPassphrase(device),
                 VerifyHostKey = device.VerifyHostKey,
+                AutoAcceptHostKey = autoAcceptHostKey,
                 KnownFingerprint = KnownHosts.Get(device.Host, device.Port),
                 HostKeyAcceptor = hostKeyAcceptor,
                 // 跳板机自己也能挂代理设置 —— 多跳就是这里递归出来的

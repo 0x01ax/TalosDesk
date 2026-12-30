@@ -44,8 +44,6 @@ public partial class SettingsWindow
         ResetProviderList(_settings.ActiveProviderId);
         LoadProviderFields();
 
-        StepsBox.Text = _settings.MaxSteps.ToString();
-
         _editingGlobalProxyId = _settings.ProxyId;
         ResetGlobalProxyList();
 
@@ -533,8 +531,6 @@ public partial class SettingsWindow
             _settings.ActiveProviderId = view.Id;
 
         _settings.ApprovalMode = ApprovalPolicy.ModeId(ApprovalPolicy.ParseMode(TagOf(ApprovalBox)));
-        if (int.TryParse((StepsBox.Text ?? "").Trim(), out var steps))
-            _settings.MaxSteps = Math.Clamp(steps, 1, 64);
 
         _settings.ProxyId = _editingGlobalProxyId;
 
