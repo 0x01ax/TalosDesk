@@ -128,7 +128,7 @@ internal sealed partial class AgentPanel
     /// </summary>
     private Task<bool> AskApprovalAsync(string title, string toolName, string detail, CancellationToken ct, string? reason = null)
     {
-        var body = toolName == "run_command" || SftpTools.IsSftpTool(toolName)
+        var body = ApprovalPolicy.IsShellCommandTool(toolName) || SftpTools.IsSftpTool(toolName)
             ? detail
             : $"{toolName}\n{detail}";
         return ShowApprovalCard(title, body, reason, ct);

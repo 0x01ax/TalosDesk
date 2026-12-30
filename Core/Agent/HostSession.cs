@@ -53,6 +53,9 @@ public sealed class ToolContext
     /// 面板据此刷新变更文件清单并落盘。
     /// </summary>
     public Action<FileChange>? FileChanged { get; init; }
+
+    /// <summary>UI 线程健康描述(UI 壳注入 UiWatchdog.DescribeHealth);self_diagnose 用来报告界面心跳延迟。</summary>
+    public Func<string?>? UiHealthProvider { get; init; }
 }
 
 public static class HostSessions

@@ -11,7 +11,7 @@ internal sealed partial class AgentPanel
 {
     private List<ToolSpec> BuildTools()
     {
-        var tools = new List<ToolSpec>(TerminalTools.Specs);
+        var tools = new List<ToolSpec>(TerminalTools.Specs) { ExecTools.Spec };
         tools.AddRange(ConnectTools.Specs);
         tools.AddRange(HostTools.Specs);
         tools.AddRange(ForwardTools.Specs);
@@ -28,6 +28,7 @@ internal sealed partial class AgentPanel
         // 自我升级的写入端始终可用:哪怕库还是空的,也能存下第一条经验。
         tools.Add(KnowledgeWriter.SaveKnowledgeSpec);
         tools.Add(KnowledgeWriter.SaveLessonSpec);
+        tools.Add(LessonTools.ManageSpec);
         // 任务待办:多步任务列步骤、随做随勾,面板展示为底部待办条与时间线卡片。
         tools.Add(TodoTools.Spec);
         return tools;
@@ -44,6 +45,8 @@ internal sealed partial class AgentPanel
             ["list_knowledge"] = (_, _, _) => Task.FromResult(KnowledgeTool.ListDocuments()),
             ["save_knowledge"] = (c, x, ct) => KnowledgeWriter.SaveKnowledgeAsync(c, x.Settings, ct),
             ["save_lesson"] = (c, _, _) => Task.FromResult(KnowledgeWriter.SaveLesson(c)),
+            ["manage_lessons"] = (c, _, _) => Task.FromResult(LessonTools.Execute(c)),
+            [ExecTools.Name] = (c, x, ct) => ExecTools.ExecuteAsync(c, x, ct),
             ["list_hosts"] = HostTools.ExecuteAsync,
             ["get_host"] = HostTools.ExecuteAsync,
             ["save_host"] = HostTools.ExecuteAsync,
@@ -58,6 +61,7 @@ internal sealed partial class AgentPanel
             ["set_clipboard"] = ClipboardTools.ExecuteAsync,
             ["remote_set_clipboard"] = ClipboardTools.ExecuteAsync,
             ["read_app_log"] = DiagTools.ExecuteAsync,
+            ["self_diagnose"] = DiagTools.ExecuteAsync,
             ["app_info"] = DiagTools.ExecuteAsync,
             ["probe_connection"] = DiagTools.ExecuteAsync,
             ["connect_session"] = ConnectTools.ExecuteAsync,
@@ -71,6 +75,28 @@ internal sealed partial class AgentPanel
     /// sftp_* 归文件传输、remote_* 归画面操作,其余兜底给终端模块(含 run_command)。
     /// </summary>
     private static async Task<string> RouteAsync(ToolCall call, ToolContext context, CancellationToken ct)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            var result = await RouteCoreAsync(call, context, ct).ConfigureAwait(false);
+            AgentHealthMonitor.Shared.RecordTool(call.Function.Name, sw.ElapsedMilliseconds, false, result);
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            // 用户主动停止不是工具故障,不计失败也不误报异常。
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AgentHealthMonitor.Shared.RecordException("tool:" + call.Function.Name, ex);
+            AgentHealthMonitor.Shared.RecordTool(call.Function.Name, sw.ElapsedMilliseconds, true, ex.Message);
+            throw;
+        }
+    }
+
+    private static async Task<string> RouteCoreAsync(ToolCall call, ToolContext context, CancellationToken ct)
     {
         var name = call.Function.Name;
         if (Routers.TryGetValue(name, out var execute))
@@ -123,7 +149,7 @@ internal sealed partial class AgentPanel
     /// <summary>审批卡片:命令给原文,SFTP 给结构化摘要,其余工具保留参数 JSON。</summary>
     private static string ApprovalPayload(ToolCall call)
     {
-        if (call.Function.Name == "run_command")
+        if (ApprovalPolicy.IsShellCommandTool(call.Function.Name))
             return ReadCommand(call.Function.Arguments);
         if (SftpTools.IsSftpTool(call.Function.Name))
         {
@@ -159,5 +185,6 @@ internal sealed partial class AgentPanel
         Focus = FocusProvider,
         UpdateTodos = OnTodosUpdated,
         FileChanged = OnFileChanged,
+        UiHealthProvider = UiWatchdog.DescribeHealth,
     };
 }

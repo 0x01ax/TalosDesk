@@ -41,6 +41,7 @@ public partial class App : Application
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
             var error = args.ExceptionObject as Exception;
+            Agent.AgentHealthMonitor.Shared.RecordException("unhandled", error);
             AppLog.Write($"未处理异常: {error}");
             AppLog.Flush();
         };
@@ -49,6 +50,7 @@ public partial class App : Application
         // 进程就没了。记下来并让窗口活下去,单个面板的失误不该把整个会话一起带走。
         Dispatcher.UIThread.UnhandledException += (_, args) =>
         {
+            Agent.AgentHealthMonitor.Shared.RecordException("ui", args.Exception);
             AppLog.Write($"UI 线程未处理异常: {args.Exception}");
             AppLog.Flush();
             args.Handled = true;

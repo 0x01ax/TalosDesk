@@ -900,7 +900,7 @@ internal sealed partial class AgentPanel
         var label = ToolEntryLabel(call);
         if (!string.IsNullOrEmpty(note))
             label += Loc.T(" · ") + note;
-        var entry = ToolGroup().Begin(label, call.Function.Name == "run_command");
+        var entry = ToolGroup().Begin(label, ApprovalPolicy.IsShellCommandTool(call.Function.Name));
         _timeline?.Count(1);
         ScrollToEnd();
         return entry;
@@ -908,7 +908,7 @@ internal sealed partial class AgentPanel
 
     /// <summary>命令显原文(能拖去复制重跑),别的工具显名字 —— 展开就是「跑了什么」。</summary>
     private static string ToolEntryLabel(ToolCall call) =>
-        call.Function.Name == "run_command"
+        ApprovalPolicy.IsShellCommandTool(call.Function.Name)
             ? "$ " + ReadCommand(call.Function.Arguments).Trim()
             : call.Function.Name;
 

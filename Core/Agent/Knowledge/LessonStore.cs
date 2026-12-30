@@ -5,6 +5,13 @@ using System.Text.Json.Serialization;
 
 namespace TalosDesk.Agent.Knowledge;
 
+public enum LessonUpdateResult
+{
+    Updated,
+    Unchanged,
+    NotFound,
+}
+
 /// <summary>一条习得守则:助手在使用中沉淀的「以后该怎么做」。</summary>
 public sealed class Lesson
 {
@@ -45,13 +52,17 @@ public sealed class LessonStore
     private static string FilePath => System.IO.Path.GetFullPath(
         System.IO.Path.Combine(KnowledgeStore.Root, "..", "lessons.json"));
 
-    public static LessonStore Load()
+    internal static string DefaultFilePath => FilePath;
+
+    public static LessonStore Load() => Load(FilePath);
+
+    internal static LessonStore Load(string path)
     {
         var store = new LessonStore();
         try
         {
-            if (File.Exists(FilePath))
-                store.Lessons = JsonSerializer.Deserialize<List<Lesson>>(File.ReadAllText(FilePath), JsonOptions) ?? new();
+            if (File.Exists(path))
+                store.Lessons = JsonSerializer.Deserialize<List<Lesson>>(File.ReadAllText(path), JsonOptions) ?? new();
         }
         catch (Exception ex)
         {
@@ -225,13 +236,25 @@ public sealed class LessonStore
         Save();
     }
 
-    public void SetEnabled(string id, bool enabled)
+    public void SetEnabled(string id, bool enabled) =>
+        SetEnabledBySelector(id, enabled, FilePath);
+
+    internal LessonUpdateResult SetEnabledBySelector(string selector, bool enabled, string path)
     {
-        if (Lessons.FirstOrDefault(l => l.Id == id) is { } lesson)
-        {
-            lesson.Enabled = enabled;
-            Save();
-        }
+        var key = selector?.Trim() ?? "";
+        if (key.Length == 0)
+            return LessonUpdateResult.NotFound;
+
+        var lesson = Lessons.FirstOrDefault(l => l.Id.Equals(key, StringComparison.OrdinalIgnoreCase))
+            ?? Lessons.FirstOrDefault(l => l.Text.Equals(key, StringComparison.Ordinal));
+        if (lesson is null)
+            return LessonUpdateResult.NotFound;
+        if (lesson.Enabled == enabled)
+            return LessonUpdateResult.Unchanged;
+
+        lesson.Enabled = enabled;
+        Save(path);
+        return LessonUpdateResult.Updated;
     }
 
     /// <summary>注入系统提示词的那一段;没有启用守则时返回空串。</summary>
@@ -244,8 +267,9 @@ public sealed class LessonStore
         var builder = new StringBuilder();
         builder.AppendLine();
         builder.AppendLine("你在以往使用中沉淀了以下守则(来自用户的纠正与验证有效的经验),后续一律遵守:");
+        // 带上 id:某条守则误导模型时,模型能直接 manage_lessons disable 精准回滚,不必猜是哪一条。
         foreach (var lesson in active)
-            builder.AppendLine($"- {lesson.Text}");
+            builder.AppendLine($"- [{lesson.Id}] {lesson.Text}");
         return builder.ToString();
     }
 }

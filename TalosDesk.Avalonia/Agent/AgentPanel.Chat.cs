@@ -580,7 +580,7 @@ internal sealed partial class AgentPanel
                     }
 
                     var payload = sftpIntent?.Summary ?? ApprovalPayload(call);
-                    var title = call.Function.Name == "run_command" ? Loc.T("命令执行确认")
+                    var title = ApprovalPolicy.IsShellCommandTool(call.Function.Name) ? Loc.T("命令执行确认")
                         : SftpTools.IsSftpTool(call.Function.Name) ? Loc.T("文件操作确认") : Loc.T("操作确认");
                     var plan = new ToolPlan(call, payload ?? "", title) { Invalid = invalid };
 
@@ -595,7 +595,7 @@ internal sealed partial class AgentPanel
                         if (mode == ApprovalMode.Manual)
                         {
                             // 人工档:命令逐条看原文,其余只读工具放行。
-                            plan.NeedsHuman = !risk.IsReadOnly || call.Function.Name == "run_command";
+                            plan.NeedsHuman = !risk.IsReadOnly || ApprovalPolicy.IsShellCommandTool(call.Function.Name);
                         }
                         else if (risk.IsDestructive)
                         {
@@ -617,7 +617,7 @@ internal sealed partial class AgentPanel
                             plan.JudgeNote = Loc.T("本轮已允许");
                         }
                         else if (risk.Class == RiskClass.Reversible
-                            && mode == ApprovalMode.Smart && call.Function.Name == "run_command")
+                            && mode == ApprovalMode.Smart && ApprovalPolicy.IsShellCommandTool(call.Function.Name))
                         {
                             // 白名单认不出的命令交裁判看语义:只读与可逆写放行,只留不可逆给人。
                             // 带写重定向/写开关/命令替换的命令本地没法定死,但不再一律动人 ——
@@ -767,6 +767,7 @@ internal sealed partial class AgentPanel
             // 断流/协议错同样把已收到的半截回答留住:屏幕上可见的字不能
             // 在上下文里蒸发,否则下一轮模型接着答会重复劳动。
             KeepInterruptedReply(live);
+            AgentHealthMonitor.Shared.RecordException("agent_loop", ex);
             AddNotice(Loc.T("出错: ") + ex.Message);
             AppLog.Write($"智能体失败: {ex}");
             return false;
@@ -827,6 +828,7 @@ internal sealed partial class AgentPanel
             }
             catch (Exception ex)
             {
+                AgentHealthMonitor.Shared.RecordException("tool:" + calls[i].Function.Name, ex);
                 results[i] = Loc.T($"工具执行失败: {ex.Message}");
             }
             finally

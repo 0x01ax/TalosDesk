@@ -62,8 +62,9 @@ public static class ApprovalPolicy
         "read_terminal", "list_sessions", "sftp_list", "sftp_read", "remote_screenshot",
         "search_knowledge", "list_knowledge", "list_hosts", "get_host", "list_forwards",
         "get_clipboard", "read_app_log", "app_info", "probe_connection", "list_proxies",
-        // 自我升级的沉淀只写本地知识库/守则库,不碰任何远端状态,风险等同写日志。
-        "save_knowledge", "save_lesson",
+        "self_diagnose",
+        // 知识库存事实资料,不直接改变系统提示;守则库会注入系统提示,见 ReversibleTools。
+        "save_knowledge",
         // 任务待办只改面板清单与本地存档,不碰任何主机状态。
         "update_todos",
     };
@@ -84,6 +85,8 @@ public static class ApprovalPolicy
         "connect_session", "focus_session", "start_forward", "add_forward", "save_host",
         // 远端文件:建目录、改名、下载到本地都能再改回来。
         "sftp_mkdir", "sftp_rename", "sftp_download",
+        // save_lesson 会改变后续每轮注入系统提示的行为守则;可用 manage_lessons 停用撤回,归可逆写。
+        "save_lesson",
     };
 
     /// <summary>不可逆或影响在用链路:所有档位都要人点头。</summary>
@@ -95,6 +98,9 @@ public static class ApprovalPolicy
 
     /// <summary>天然只读的工具(不含命令类,命令要看具体文本)。</summary>
     public static bool IsReadOnlyTool(string name) => ReadOnlyTools.Contains(name);
+
+    /// <summary>执行 shell 命令的工具:共用命令白名单、危险模式、裁判与审批卡原文展示。</summary>
+    public static bool IsShellCommandTool(string name) => name is "run_command" or "exec_command";
 
     /// <summary>
     /// 同一步里可以并行跑的工具:只读且不共享可变状态。
@@ -112,7 +118,7 @@ public static class ApprovalPolicy
     public static bool NeedsApproval(ApprovalMode mode, string toolName, string? payload) => mode switch
     {
         // 人工档:命令逐条看原文,其余非只读工具照问。
-        ApprovalMode.Manual => toolName == "run_command" || !Assess(toolName, payload).IsReadOnly,
+        ApprovalMode.Manual => IsShellCommandTool(toolName) || !Assess(toolName, payload).IsReadOnly,
         ApprovalMode.Smart => SmartNeedsHuman(toolName, payload),
         ApprovalMode.Auto => Assess(toolName, payload).IsDestructive,
         _ => true,
@@ -130,7 +136,7 @@ public static class ApprovalPolicy
         return risk.Class switch
         {
             RiskClass.ReadOnly => false,
-            RiskClass.Reversible => toolName == "run_command",
+            RiskClass.Reversible => IsShellCommandTool(toolName),
             _ => true,
         };
     }
@@ -141,7 +147,7 @@ public static class ApprovalPolicy
     /// </summary>
     public static RiskAssessment Assess(string toolName, string? payload)
     {
-        if (toolName == "run_command")
+        if (IsShellCommandTool(toolName))
         {
             var command = payload ?? "";
             if (IsDangerous(command))
@@ -150,6 +156,9 @@ public static class ApprovalPolicy
                 ? new RiskAssessment(RiskClass.ReadOnly, "只读命令")
                 : new RiskAssessment(RiskClass.Reversible, "未识别为只读的命令");
         }
+
+        if (toolName == "manage_lessons")
+            return AssessManageLessons(payload);
 
         if (ReadOnlyTools.Contains(toolName))
             return new RiskAssessment(RiskClass.ReadOnly, "只读");
@@ -171,6 +180,30 @@ public static class ApprovalPolicy
             return new RiskAssessment(RiskClass.Reversible, "可逆操作");
 
         return new RiskAssessment(RiskClass.Destructive, "未登记的工具");
+    }
+
+    /// <summary>守则管理按动作定档:list 只读;enable/disable 可逆撤回;缺 action 或乱填一律失败关闭。</summary>
+    private static RiskAssessment AssessManageLessons(string? payload)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(
+                string.IsNullOrWhiteSpace(payload) ? "{}" : payload);
+            var action = doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("action", out var a)
+                ? a.GetString()?.Trim().ToLowerInvariant()
+                : null;
+            return action switch
+            {
+                "list" => new RiskAssessment(RiskClass.ReadOnly, "只读列出守则"),
+                "disable" or "enable" => new RiskAssessment(RiskClass.Reversible, "启停守则,可随时改回"),
+                _ => new RiskAssessment(RiskClass.Destructive, "未识别的守则管理动作"),
+            };
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return new RiskAssessment(RiskClass.Destructive, "参数无法解析,按不可逆处理");
+        }
     }
 
     /// <summary>

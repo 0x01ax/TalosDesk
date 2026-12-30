@@ -134,7 +134,7 @@ public class ApprovalPolicyTests
     [InlineData("read_terminal")]
     [InlineData("sftp_read")]
     [InlineData("search_knowledge")]
-    [InlineData("save_lesson")]
+    [InlineData("save_knowledge")]
     public void ReadOnlyToolTableCoversSelfUpgradeTools(string tool) =>
         Assert.Equal(RiskClass.ReadOnly, ApprovalPolicy.Assess(tool, "{}").Class);
 

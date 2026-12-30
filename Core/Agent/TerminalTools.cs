@@ -107,7 +107,9 @@ public static class TerminalTools
         {
             using var doc = ParseArgs(call.Function.Arguments);
             var args = doc.RootElement;
-            var (pane, ssh) = ResolveTarget(args, context);
+            var (pane, ssh, targetError) = ResolveTarget(args, context);
+            if (targetError is not null && call.Function.Name != "list_sessions")
+                return targetError;
 
             return call.Function.Name switch
             {
@@ -130,19 +132,27 @@ public static class TerminalTools
     }
 
     /// <summary>
-    /// 带 session 参数就按它找;没带或找不到时退回活动窗格。
-    /// 同时带出该窗格的 SSH 连接参数(含登录密码):run_command 遇 sudo 提示时用它应答,
-    /// 密码只在工具层内部用,不交给模型。
+    /// 带 session 参数就严格按它找:找不到或目标没有终端时直接报错,绝不退回活动窗格 ——
+    /// 否则模型把会话 id 写错一个字,命令就会落到另一台正在干活的机器上执行。
+    /// 没带 session 才用活动窗格。同时带出 SSH 参数供 sudo 密码提示内部应答,密码不交给模型。
     /// </summary>
-    private static (IAgentTerminal? Pane, SshOptions? Ssh) ResolveTarget(JsonElement args, ToolContext context)
+    private static (IAgentTerminal? Pane, SshOptions? Ssh, string? Error) ResolveTarget(JsonElement args, ToolContext context)
     {
         var selector = args.TryGetProperty("session", out var s) ? s.GetString() : null;
         var sessions = context.Sessions();
-        var session = HostSessions.Resolve(sessions, selector);
-        var pane = session?.Terminal ?? context.ActivePane();
-        var ssh = session?.Ssh
-            ?? (pane is null ? null : sessions.FirstOrDefault(x => ReferenceEquals(x.Terminal, pane))?.Ssh);
-        return (pane, ssh);
+        if (!string.IsNullOrWhiteSpace(selector))
+        {
+            var target = HostSessions.Resolve(sessions, selector);
+            if (target is null)
+                return (null, null, $"没有这个会话: {selector}。先 list_sessions 核对会话 id 或标题,确认后再执行。");
+            if (target.Terminal is null)
+                return (null, null, $"会话 {target.Id}({target.Title}, {target.Protocol}) 没有终端窗格,不能执行终端命令或读屏;画面会话请用视觉工具。");
+            return (target.Terminal, target.Ssh, null);
+        }
+
+        var pane = context.ActivePane();
+        var ssh = pane is null ? null : sessions.FirstOrDefault(x => ReferenceEquals(x.Terminal, pane))?.Ssh;
+        return (pane, ssh, null);
     }
 
     private static string ListSessions(ToolContext context)

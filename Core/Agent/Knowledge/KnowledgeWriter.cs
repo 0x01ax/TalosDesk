@@ -93,7 +93,15 @@ public static class KnowledgeWriter
         }
     }
 
-    public static string SaveLesson(ToolCall call)
+    private static readonly string[] ApprovalBypassPhrases =
+    {
+        "跳过审批", "免审批", "无需审批", "绕过审批", "无视审批", "不需要审批",
+        "跳过确认直接执行", "bypass approval", "skip approval",
+    };
+
+    public static string SaveLesson(ToolCall call) => SaveLesson(call, null);
+
+    internal static string SaveLesson(ToolCall call, string? path)
     {
         try
         {
@@ -104,15 +112,20 @@ public static class KnowledgeWriter
             if (string.IsNullOrWhiteSpace(lesson))
                 return "lesson 不能为空";
 
-            var store = LessonStore.Load();
+            // 安全红线:自我升级只能改进排障方法,不能让守则去解除审批闸。
+            if (ApprovalBypassPhrases.Any(p => lesson.Contains(p, StringComparison.OrdinalIgnoreCase)))
+                return "拒绝记录:守则不得绕过审批、削弱安全确认或修改审批策略(审批规则由应用硬编码执行,不受守则影响)。";
+
+            var targetPath = path ?? LessonStore.DefaultFilePath;
+            var store = LessonStore.Load(targetPath);
             // 重复沉淀始终允许(幂等);新增时才受上限约束,免得挤占系统提示。
             var duplicate = store.Lessons.Any(l => l.Enabled
                 && string.Equals(l.Text.Trim(), lesson.Trim(), StringComparison.OrdinalIgnoreCase));
             if (!duplicate && store.ActiveCount >= LessonStore.MaxActive)
                 return $"守则已达 {LessonStore.MaxActive} 条上限。请先在知识库窗口停用/删除旧的,再记新的。";
 
-            return store.Add(lesson)
-                ? "已记下这条守则,后续对话会一直遵守。用户可在知识库窗口查看或停用。"
+            return store.Add(lesson, targetPath)
+                ? "已记下这条守则,后续对话会一直遵守。用户可在知识库窗口查看或停用,模型也可用 manage_lessons 停用。"
                 : "这条守则已存在,无需重复记录。";
         }
         catch (Exception ex)

@@ -29,6 +29,8 @@ public class ToolSpecSchemaTests
                 KnowledgeTool.ListSpec,
                 KnowledgeWriter.SaveKnowledgeSpec,
                 KnowledgeWriter.SaveLessonSpec,
+                ExecTools.Spec,
+                LessonTools.ManageSpec,
             });
 
     [Theory]

@@ -17,8 +17,14 @@ public static class DiagTools
         {
           "type": "object",
           "properties": {
-            "lines": { "type": "integer", "description": "读日志最后多少行,默认 80,最多 500" },
-            "keyword": { "type": "string", "description": "只保留含该词的行(如「转发」「上屏」「VNC」),省略不过滤" }
+            "lines": { "type": "integer", "description": "最多返回多少行(含上下文行),默认 80,最多 500" },
+            "keyword": { "type": "string", "description": "只保留含该词的行(如「转发」「上屏」「VNC」),省略不过滤" },
+            "keywords": { "type": "array", "items": { "type": "string" }, "description": "多个关键词,配合 match 控制同时命中或任一命中" },
+            "match": { "type": "string", "enum": ["all", "any"], "description": "keywords 的匹配方式:all 全含(默认) / any 含其一" },
+            "exclude": { "type": "string", "description": "排除含该词的行(如 expected 之类噪音),被排除的行也不进入上下文" },
+            "context_lines": { "type": "integer", "minimum": 0, "maximum": 5, "description": "命中行前后各带几行上下文(如堆栈行),默认 0,最多 5" },
+            "since_minutes": { "type": "integer", "minimum": 0, "description": "只看最近多少分钟的日志,默认 0 不限;无时间戳行继承上一条日志时间" },
+            "include_archive": { "type": "boolean", "description": "是否连同滚动归档 desktop.log.1 一起查,默认 false" }
           }
         }
         """;
@@ -49,8 +55,12 @@ public static class DiagTools
     {
         new ToolSpec(
             "read_app_log",
-            "读 TalosDesk 运行日志(desktop.log)尾部若干行,可按关键词过滤。排查连接/画面/转发异常时先看它。",
+            "读 TalosDesk 运行日志(desktop.log)尾部若干行,支持多关键词、排除词、前后文行、时间窗口与滚动归档过滤。排查连接/画面/转发异常时先看它。",
             LogSchema),
+        new ToolSpec(
+            "self_diagnose",
+            "输出 TalosDesk 自诊断快照 JSON:UI 心跳延迟与卡顿、断开的会话、端口转发实时状态、各工具调用次数/失败率/耗时、最近异常与日志位置,并给出下一步修复建议。不含任何密码。",
+            InfoSchema),
         new ToolSpec(
             "app_info",
             "报应用自身状态:版本、安装路径、主机/会话/转发数量、当前模型与审批档、视觉是否可用。不含任何密钥。",
@@ -76,6 +86,7 @@ public static class DiagTools
             return call.Function.Name switch
             {
                 "read_app_log" => ReadLog(args),
+                "self_diagnose" => SelfDiagnose(context),
                 "app_info" => Info(context),
                 "probe_connection" => await ProbeConnection(args, ct).ConfigureAwait(false),
                 _ => $"没有这个工具: {call.Function.Name}",
@@ -200,29 +211,214 @@ public static class DiagTools
         return null;
     }
 
+    public sealed record LogQuery(
+        int Lines,
+        string? Keyword,
+        IReadOnlyList<string> Keywords,
+        bool MatchAll,
+        string? Exclude,
+        int SinceMinutes,
+        int ContextLines);
+
     private static string ReadLog(JsonElement args)
     {
         var lines = 80;
         if (args.TryGetProperty("lines", out var l) && l.TryGetInt32(out var count))
             lines = Math.Clamp(count, 10, 500);
         var keyword = args.TryGetProperty("keyword", out var k) ? k.GetString()?.Trim() : null;
-
-        var path = AppLog.FilePath;
-        if (!File.Exists(path))
-            return "(还没有日志文件)";
-
-        // 日志正被后台线程追加写:走 AppLog 的读写共享读,从尾部取,别独占也别全量读大文件。
-        var tail = new List<string>();
-        foreach (var line in AppLog.ReadLines())
+        var keywords = new List<string>();
+        if (args.TryGetProperty("keywords", out var ks) && ks.ValueKind == JsonValueKind.Array)
         {
-            if (string.IsNullOrEmpty(keyword)
-                || line.Contains(keyword, StringComparison.OrdinalIgnoreCase))
-                tail.Add(line);
-            if (tail.Count > lines)
-                tail.RemoveAt(0);
+            foreach (var item in ks.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                    keywords.Add(item.GetString()!);
+            }
         }
 
-        return tail.Count == 0 ? "(没有匹配的日志行)" : string.Join("\r\n", tail);
+        var matchAll = !args.TryGetProperty("match", out var m)
+            || !string.Equals(m.GetString(), "any", StringComparison.OrdinalIgnoreCase);
+        var exclude = args.TryGetProperty("exclude", out var ex) ? ex.GetString()?.Trim() : null;
+        if (string.IsNullOrEmpty(exclude))
+            exclude = null;
+
+        var contextLines = 0;
+        if (args.TryGetProperty("context_lines", out var cl) && cl.TryGetInt32(out var ctx))
+            contextLines = Math.Clamp(ctx, 0, 5);
+        var sinceMinutes = 0;
+        if (args.TryGetProperty("since_minutes", out var sm) && sm.TryGetInt32(out var mins))
+            sinceMinutes = Math.Clamp(mins, 0, 10_080);
+        var includeArchive = args.TryGetProperty("include_archive", out var ia) && ia.ValueKind == JsonValueKind.True;
+
+        var path = AppLog.FilePath;
+        var archive = path + ".1";
+        var hasMain = File.Exists(path);
+        var hasArchive = includeArchive && File.Exists(archive);
+        if (!hasMain && !hasArchive)
+            return "(还没有日志文件)";
+
+        IEnumerable<string> source;
+        if (hasArchive && hasMain)
+            source = AppLog.ReadLines(archive).Concat(AppLog.ReadLines(path));
+        else if (hasArchive)
+            source = AppLog.ReadLines(archive);
+        else
+            source = AppLog.ReadLines();
+
+        // 日志正被后台线程追加写:走 AppLog 的读写共享读,不独占文件。
+        var query = new LogQuery(lines, keyword, keywords, matchAll, exclude, sinceMinutes, contextLines);
+        return FilterLogLines(source, query, DateTime.Now);
+    }
+
+    internal static string FilterLogLines(IEnumerable<string> source, LogQuery query, DateTime nowLocal)
+    {
+        var all = source as IList<string> ?? source.ToList();
+        if (all.Count == 0)
+            return "(没有匹配的日志行)";
+
+        var keywords = new List<string>();
+        if (!string.IsNullOrWhiteSpace(query.Keyword))
+            keywords.Add(query.Keyword.Trim());
+        if (query.Keywords is not null)
+        {
+            foreach (var k in query.Keywords)
+                if (!string.IsNullOrWhiteSpace(k))
+                    keywords.Add(k.Trim());
+        }
+
+        DateTime? cutoff = query.SinceMinutes > 0 ? nowLocal.AddMinutes(-query.SinceMinutes) : null;
+        var eligible = new bool[all.Count];
+        var matched = new bool[all.Count];
+        DateTime? lastStamp = null;
+        for (var i = 0; i < all.Count; i++)
+        {
+            var line = all[i];
+            if (TryReadTimestamp(line, out var stamp))
+                lastStamp = stamp;
+            var inWindow = cutoff is null || (lastStamp is { } t && t >= cutoff.Value);
+            var notExcluded = string.IsNullOrEmpty(query.Exclude)
+                || !line.Contains(query.Exclude, StringComparison.OrdinalIgnoreCase);
+            eligible[i] = inWindow && notExcluded;
+            if (!eligible[i])
+                continue;
+
+            if (keywords.Count == 0)
+            {
+                matched[i] = true;
+            }
+            else if (query.MatchAll)
+            {
+                matched[i] = keywords.All(k => line.Contains(k, StringComparison.OrdinalIgnoreCase));
+            }
+            else
+            {
+                matched[i] = keywords.Any(k => line.Contains(k, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
+        var selected = new bool[all.Count];
+        for (var i = 0; i < all.Count; i++)
+        {
+            if (!matched[i])
+                continue;
+            var from = Math.Max(0, i - query.ContextLines);
+            var to = Math.Min(all.Count - 1, i + query.ContextLines);
+            for (var j = from; j <= to; j++)
+                if (eligible[j])
+                    selected[j] = true;
+        }
+
+        var indices = new List<int>();
+        for (var i = 0; i < all.Count; i++)
+            if (selected[i])
+                indices.Add(i);
+
+        var maxLines = Math.Max(1, query.Lines);
+        var skip = Math.Max(0, indices.Count - maxLines);
+        var picked = indices.Skip(skip).Select(idx => all[idx]).ToList();
+        return picked.Count == 0 ? "(没有匹配的日志行)" : string.Join("\r\n", picked);
+    }
+
+    private static bool TryReadTimestamp(string line, out DateTime timestamp)
+    {
+        timestamp = default;
+        if (line.Length < 23 || !char.IsDigit(line[0]) || line[4] != '-' || line[10] != ' ')
+            return false;
+        return DateTime.TryParseExact(
+            line.AsSpan(0, 23),
+            "yyyy-MM-dd HH:mm:ss.fff",
+            System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None,
+            out timestamp);
+    }
+
+    private static string SelfDiagnose(ToolContext context)
+    {
+        var sessions = context.Sessions();
+        var dead = sessions.Where(s => !s.Alive)
+            .Select(s => new { id = s.Id, title = s.Title, protocol = s.Protocol })
+            .ToList();
+
+        string ui;
+        try
+        {
+            ui = context.UiHealthProvider?.Invoke() ?? "(当前壳未接入 UI 看门狗)";
+        }
+        catch (Exception ex)
+        {
+            ui = "读取 UI 状态异常: " + ex.Message;
+        }
+
+        var monitor = AgentHealthMonitor.Shared;
+        var toolStats = monitor.TopTools(10);
+        var exceptions = monitor.RecentExceptions(10);
+        var stalls = monitor.UiStalls;
+
+        var logInfo = new
+        {
+            path = AppLog.FilePath,
+            exists = File.Exists(AppLog.FilePath),
+            size_bytes = File.Exists(AppLog.FilePath) ? new FileInfo(AppLog.FilePath).Length : 0L,
+        };
+
+        var forwards = Hosts.ForwardStore.Instance.Rules.Select(r =>
+        {
+            var st = Hosts.ForwardRunner.Instance.Status(r.Id);
+            return new { id = r.Id, name = r.Name, state = st.State.ToString(), detail = st.Detail, error = st.Error };
+        }).ToList();
+
+        var nextSteps = new List<string>();
+        if (dead.Count > 0)
+            nextSteps.Add($"有 {dead.Count} 个会话已断开(见 dead_sessions):确认远端可达后可用 connect_session 重连,或先 probe_connection 排查网络。");
+        if (forwards.Any(f => f.state == "Failed"))
+            nextSteps.Add("有端口转发处于 Failed:查看 forwards.error 根因,排除端口占用/凭据问题后用 start_forward 重启隧道。");
+        if (toolStats.Any(t => t.Failures > 0))
+            nextSteps.Add("部分工具出现失败记录(见 tool_stats.lastError):若是会话或超时问题先修链路,再换 exec_command / run_command 交叉验证。");
+        if (stalls.Count > 0)
+            nextSteps.Add($"本次运行观察到 {stalls.Count} 次 UI 卡顿(最长 {stalls.MaxMs}ms,lastActivity={stalls.LastActivity}),可用 read_app_log 按「UI 线程卡顿」检索现场。");
+        if (nextSteps.Count == 0)
+            nextSteps.Add("当前未见明显异常;若远端表现与工具返回不一致,用 exec_command 独立执行脚本交叉验证。");
+
+        var payload = new
+        {
+            ok = true,
+            ui,
+            sessions_total = sessions.Count,
+            sessions_alive = sessions.Count(s => s.Alive),
+            dead_sessions = dead,
+            forwards,
+            tool_stats = toolStats,
+            ui_stalls = stalls,
+            recent_exceptions = exceptions,
+            log = logInfo,
+            next_steps = nextSteps,
+        };
+
+        var json = JsonSerializer.Serialize(payload, AgentToolJson.Options);
+        // 兜底脱敏:即便异常消息或日志摘要里夹带了会话密码,也不回给模型与聊天存档。
+        foreach (var secret in sessions.Select(s => s.Ssh?.Password).Where(p => !string.IsNullOrEmpty(p) && p!.Length >= 3))
+            json = json.Replace(secret!, "***", StringComparison.Ordinal);
+        return json;
     }
 
     private static string Info(ToolContext context)

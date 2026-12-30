@@ -19,6 +19,8 @@ internal static class UiWatchdog
 
     private static long _lastBeat;
     private static int _stallReportedMs;
+    private static int _stallReports;
+    private static int _lastStallMs;
     private static volatile string _activity = "界面空闲";
     private static DispatcherTimer? _timer;
     private static System.Threading.Timer? _probe;
@@ -51,7 +53,20 @@ internal static class UiWatchdog
         if (reported == 0 || ms - reported >= RepeatMs)
         {
             if (Interlocked.Exchange(ref _stallReportedMs, ms) == reported)
+            {
+                Interlocked.Increment(ref _stallReports);
+                Volatile.Write(ref _lastStallMs, ms);
+                Agent.AgentHealthMonitor.Shared.RecordUiStall(ms, _activity);
                 AppLog.Write($"UI 线程卡顿 {ms}ms,当前活动: {_activity}");
+            }
         }
+    }
+
+    /// <summary>给 self_diagnose 的人类可读 UI 健康摘要:当前心跳延迟、正在做的活动与历史卡顿计数。</summary>
+    public static string DescribeHealth()
+    {
+        var beat = Volatile.Read(ref _lastBeat);
+        var lag = beat == 0 ? 0 : (long)Stopwatch.GetElapsedTime(beat).TotalMilliseconds;
+        return $"ui_lag_ms={lag}, activity={_activity}, stall_reports={Volatile.Read(ref _stallReports)}, last_stall_ms={Volatile.Read(ref _lastStallMs)}";
     }
 }
