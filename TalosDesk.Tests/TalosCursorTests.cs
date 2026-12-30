@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Threading;
+using TalosDesk.Platform;
 using TalosDesk.Remote;
 using TalosDesk.TalosLink;
 using Xunit;
@@ -140,31 +141,47 @@ public sealed class TalosCursorTests
     [InlineData(TalosMode.View)]
     public async Task RealTlsCursorKeepsUpdatingWhileVideoIsUnavailableAndNoCursorIsBurned(TalosMode mode)
     {
-        using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var desktop = new CursorDesktop { VideoUnavailable = true };
-        await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
-        using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, mode,
-            identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
-        Assert.Equal(4, client.ProtocolVersion); Assert.True(client.HasIndependentCursor);
-        var seen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var moved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var hidden = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var frame = new TaskCompletionSource<RemoteFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
-        client.Pointer += p => { if (p.Visible) seen.TrySetResult(); else hidden.TrySetResult(); };
-        client.PointerPosition += (x, y) => { if (x == 40 && y == 41) moved.TrySetResult(); };
-        client.Frame += f => frame.TrySetResult(f);
-        client.RequestFullUpdate();
-        await seen.Task.WaitAsync(timeout.Token);
-        desktop.Cursor = desktop.Cursor! with { X = 40, Y = 41 };
-        await moved.Task.WaitAsync(timeout.Token);
-        Assert.False(frame.Task.IsCompleted);
-        desktop.Cursor = null;
-        await hidden.Task.WaitAsync(timeout.Token);
-        desktop.VideoUnavailable = false;
-        var pixels = await frame.Task.WaitAsync(timeout.Token);
-        Assert.Equal(0x22, (pixels.Source ?? pixels.Block)[0]);
-        Assert.True(desktop.CleanCalls > 0); Assert.Equal(0, desktop.BurnedCalls);
+        // 断言的是干净帧像素逐字节送达;有硬件 H.264 编码器的机器会走有损压缩产生 ±1 量化,
+        // 这里强制无编码器后端走无损 BGRA,避免测试结果依赖宿主机是否装有编码器 MFT。
+        var previousVideo = PlatformServices.TalosVideo;
+        PlatformServices.TalosVideo = new LosslessOnlyVideo();
+        try
+        {
+            using var host = TalosIdentity.Create(); using var identity = TalosIdentity.Create();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var desktop = new CursorDesktop { VideoUnavailable = true };
+            await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
+            using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, mode,
+                identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
+            Assert.Equal(4, client.ProtocolVersion); Assert.True(client.HasIndependentCursor);
+            var seen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var moved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hidden = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var frame = new TaskCompletionSource<RemoteFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+            client.Pointer += p => { if (p.Visible) seen.TrySetResult(); else hidden.TrySetResult(); };
+            client.PointerPosition += (x, y) => { if (x == 40 && y == 41) moved.TrySetResult(); };
+            client.Frame += f => frame.TrySetResult(f);
+            client.RequestFullUpdate();
+            await seen.Task.WaitAsync(timeout.Token);
+            desktop.Cursor = desktop.Cursor! with { X = 40, Y = 41 };
+            await moved.Task.WaitAsync(timeout.Token);
+            Assert.False(frame.Task.IsCompleted);
+            desktop.Cursor = null;
+            await hidden.Task.WaitAsync(timeout.Token);
+            desktop.VideoUnavailable = false;
+            var pixels = await frame.Task.WaitAsync(timeout.Token);
+            Assert.Equal(0x22, (pixels.Source ?? pixels.Block)[0]);
+            Assert.True(desktop.CleanCalls > 0); Assert.Equal(0, desktop.BurnedCalls);
+        }
+        finally { PlatformServices.TalosVideo = previousVideo; }
+    }
+
+    private sealed class LosslessOnlyVideo : ITalosVideoBackend
+    {
+        public ITalosVideoEncoder? TryCreateEncoder(int width, int height, int framesPerSecond, int bitrate, out string note)
+        { note = "test lossless"; return null; }
+        public ITalosVideoDecoder? TryCreateDecoder(int width, int height, out string note)
+        { note = "test lossless"; return null; }
     }
 
     [Theory]
