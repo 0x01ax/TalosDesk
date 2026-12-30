@@ -2,6 +2,17 @@ namespace TalosDesk.TalosLink;
 
 public enum TalosMode : byte { View = 0, Control = 1 }
 public sealed record TalosMonitor(string Id, string Name, int Width, int Height);
+
+/// <summary>光标形状使用物理像素，位置相对当前共享显示器；形状数组发布后不可再修改。</summary>
+public sealed record TalosCursorSnapshot(int X, int Y, int DesktopWidth, int DesktopHeight,
+    bool Visible, TalosDesk.Remote.RemotePointerShape? Shape, bool OutsideSharedDesktop = false);
+
+/// <summary>可选的无光标采集与独立光标源。实现必须保证 CaptureWithoutCursor 不含光标。</summary>
+public interface ITalosCursorSource
+{
+    TalosCapture? CaptureWithoutCursor(string monitorId, bool onlyNew);
+    TalosCursorSnapshot? CaptureCursor(string monitorId);
+}
 /// <summary>捕获像素仅在归还前有效；调用方负责 Dispose，不能保留可写数组作为增量基线。</summary>
 public sealed record TalosCapture : IDisposable
 {

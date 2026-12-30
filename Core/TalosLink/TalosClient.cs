@@ -31,6 +31,14 @@ public sealed class TalosClient : IRemoteSession
     private int _v3Generation, _waitingKeyFrame;
     private long _v3Sequence;
     public int ProtocolVersion => _wire.Version;
+    public bool HasIndependentCursor { get; private init; }
+    public bool PreferLocalPointer => HasIndependentCursor && Mode == TalosMode.Control;
+    private readonly TalosFrameChunkReader _frameChunks = new();
+    private long _cursorSequence;
+    private RemotePointerShape _cursorShape = TalosCursorPacket.DefaultArrow;
+    private RemotePointerState? _cursorState;
+    public event Action<RemotePointerState>? Pointer;
+    public event Action<int, int>? PointerPosition;
     public TalosRoute Route { get; private init; }
     public bool VideoOverUdp { get; private set; }
     public event Action? TransportChanged;
@@ -78,13 +86,15 @@ public sealed class TalosClient : IRemoteSession
     }
 
     internal static async Task<TalosClient> Authenticate(TcpClient tcp, Stream? relay, string verifyCode, TalosMode mode,
-        TalosIdentity identity, Func<string, CancellationToken, Task<bool>> verifyFingerprint, CancellationToken token, string? resumeKey)
+        TalosIdentity identity, Func<string, CancellationToken, Task<bool>> verifyFingerprint, CancellationToken token, string? resumeKey,
+        int maximumProtocolVersion = 4, TalosFeatures supportedFeatures = TalosFeatures.SeparateCursor)
     {
         TalosWire? wire = null;
         ITalosVideoDecoder? preparedDecoder = null;
         var timing = Stopwatch.StartNew();
         try
         {
+            if (maximumProtocolVersion is < 1 or > 4) throw new ArgumentOutOfRangeException(nameof(maximumProtocolVersion));
             if (mode is not (TalosMode.View or TalosMode.Control)) throw new ArgumentException("连接模式非法");
             var route = relay is not null ? TalosRoute.Relay :
                 TalosWire.IsLan(((IPEndPoint)tcp.Client.RemoteEndPoint!).Address) ? TalosRoute.Lan : TalosRoute.Wan;
@@ -96,7 +106,7 @@ public sealed class TalosClient : IRemoteSession
             {
                 TargetHost = "TalosLink", ClientCertificates = new X509CertificateCollection { identity.Certificate },
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                ApplicationProtocols = TalosWire.Protocols,
+                ApplicationProtocols = TalosWire.Protocols.Where(p => TalosWire.NegotiatedVersion(p) <= maximumProtocolVersion).ToList(),
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck
             }, connectTimeout.Token).ConfigureAwait(false);
             wire.Version = TalosWire.NegotiatedVersion(tls.NegotiatedApplicationProtocol);
@@ -122,6 +132,7 @@ public sealed class TalosClient : IRemoteSession
             AppLog.Write($"[talos-timing] identity+auth={timing.ElapsedMilliseconds}ms");
             timing.Restart();
             TalosCapabilities? capabilities = null;
+            var negotiatedFeatures = TalosFeatures.None;
             var fallback = "";
             if (wire.Version >= 2)
             {
@@ -129,7 +140,7 @@ public sealed class TalosClient : IRemoteSession
                 capabilityTimeout.CancelAfter(TimeSpan.FromSeconds(8));
                 var packet = await wire.Read(capabilityTimeout.Token).ConfigureAwait(false);
                 if (packet.Type != TalosPacket.Capabilities) throw new InvalidDataException("缺少 TalosLink 能力消息");
-                capabilities = TalosCapabilities.Parse(packet.Data);
+                capabilities = TalosCapabilities.Parse(packet.Data, wire.Version);
                 ITalosVideoDecoder? candidate = null; var note = "解码器不可用";
                 var probeWidth = wire.Version >= 3 ? capabilities.Width : 1920;
                 var probeHeight = wire.Version >= 3 ? capabilities.Height : 1080;
@@ -139,12 +150,14 @@ public sealed class TalosClient : IRemoteSession
                 var decoder = candidate;
                 if (decoder is null) fallback = note;
                 var decodeCodecs = decoder is null ? (byte)1 : (byte)3;
+                negotiatedFeatures = wire.Version >= 4 ? capabilities.Features & supportedFeatures : TalosFeatures.None;
                 // 声明本端最大可解码画幅（7680×4320 在 MaxPixels 内），不能回抄当前显示器尺寸：
                 // 否则远端显示器或分辨率一旦在握手后变化，就会被握手旧尺寸钳死。
                 var reply = wire.Version >= 3
-                    ? new TalosCapabilities(1, decodeCodecs, 7680, 4320, Math.Clamp(capabilities.FramesPerSecond, 1, 240))
+                    ? new TalosCapabilities(1, decodeCodecs, 7680, 4320, Math.Clamp(capabilities.FramesPerSecond, 1, 240),
+                        negotiatedFeatures)
                     : new TalosCapabilities(1, decodeCodecs);
-                await wire.Send(TalosPacket.Capabilities, reply.Pack(), capabilityTimeout.Token).ConfigureAwait(false);
+                await wire.Send(TalosPacket.Capabilities, reply.Pack(wire.Version), capabilityTimeout.Token).ConfigureAwait(false);
                 if (decoder is null) capabilities = capabilities with { EncodeCodecs = 1 };
             }
             if (wire.Version < 3) { preparedDecoder?.Dispose(); preparedDecoder = null; }
@@ -152,6 +165,7 @@ public sealed class TalosClient : IRemoteSession
             return new(tcp, wire, fingerprint, mode, permission.Data)
             {
                 Route = route, _peerCapabilities = capabilities, CodecFallbackReason = fallback, ResumeKey = TalosWire.ResumeKey(challenge.Data),
+                HasIndependentCursor = negotiatedFeatures.HasFlag(TalosFeatures.SeparateCursor),
                 _decoder = preparedDecoder, _decoderWidth = capabilities?.Width ?? 0, _decoderHeight = capabilities?.Height ?? 0
             };
         }
@@ -205,6 +219,13 @@ public sealed class TalosClient : IRemoteSession
                 var packet = await _wire.Read(_stop.Token).ConfigureAwait(false);
                 switch (packet.Type)
                 {
+                    case TalosPacket.Cursor when HasIndependentCursor:
+                        ReceiveCursor(packet.Data);
+                        break;
+                    case TalosPacket.FrameChunk when _wire.Version >= 4:
+                        if (_frameChunks.Push(packet.Data) is { } complete)
+                            _videoQueue.Writer.TryWrite((TalosVideoFrame.Parse(complete), false));
+                        break;
                     case TalosPacket.Frame:
                         if (_wire.Version >= 3) _videoQueue.Writer.TryWrite((TalosVideoFrame.Parse(packet.Data), false));
                         else await ReceiveFrame(packet.Data).ConfigureAwait(false);
@@ -265,6 +286,22 @@ public sealed class TalosClient : IRemoteSession
             Closed?.Invoke(code);
         }
     }
+    private void ReceiveCursor(byte[] data)
+    {
+        var packet = TalosCursorPacket.Parse(data);
+        if (packet.Sequence <= _cursorSequence) return;
+        _cursorSequence = packet.Sequence;
+        if (packet.ShapeChanged) _cursorShape = packet.Cursor.Shape ?? TalosCursorPacket.DefaultArrow;
+        var state = new RemotePointerState(_cursorShape, packet.Cursor.Visible, packet.Cursor.DesktopWidth, packet.Cursor.DesktopHeight,
+            packet.Cursor.OutsideSharedDesktop);
+        if (state != _cursorState)
+        {
+            _cursorState = state;
+            Pointer?.Invoke(state);
+        }
+        PointerPosition?.Invoke(packet.Cursor.X, packet.Cursor.Y);
+    }
+
     private async Task ClientHeartbeat()
     {
         try

@@ -34,6 +34,7 @@ public sealed class TalosServer : IAsyncDisposable
     private const int MaxAttemptsPerIp = 10;
     private const int MaxAttemptsGlobal = 60;
     private int _busy, _revision, _refresh = 1, _allowPublic;
+    private int _cursorRefresh = 1;
     private long _window, _lastRejectLog;
     private int _globalAttempts;
     private int _videoFallback;
@@ -240,6 +241,8 @@ public sealed class TalosServer : IAsyncDisposable
             Task frames = Task.CompletedTask;
             Task heartbeat = Task.CompletedTask;
             Task clipboardLoop = Task.CompletedTask;
+            Task cursorLoop = Task.CompletedTask;
+            var separateCursor = false;
             TalosUdpServerChannel? udpChannel = null;
             string? endStatus = null, sessionResumeKey = null;
             using var window = new TalosFrameWindow();
@@ -356,12 +359,15 @@ public sealed class TalosServer : IAsyncDisposable
                     preparedEncoder.Encoder = candidate; preparedEncoder.Width = w; preparedEncoder.Height = h; preparedEncoder.Note = note;
                     CodecFallbackReason = encoder is null ? note : "";
                     var fpsCap = Math.Clamp(limits.FramesPerSecond, 1, 240);
-                    await wire.Send(TalosPacket.Capabilities, new TalosCapabilities((byte)(encoder is null ? 1 : 3), 1, w, h, fpsCap).Pack(), token).ConfigureAwait(false);
+                    var features = wire.Version >= 4 && _desktop is ITalosCursorSource ? TalosFeatures.SeparateCursor : TalosFeatures.None;
+                    await wire.Send(TalosPacket.Capabilities,
+                        new TalosCapabilities((byte)(encoder is null ? 1 : 3), 1, w, h, fpsCap, features).Pack(wire.Version), token).ConfigureAwait(false);
                     using var capabilityTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                     capabilityTimeout.CancelAfter(TimeSpan.FromSeconds(8));
                     var capabilityPacket = await wire.Read(capabilityTimeout.Token).ConfigureAwait(false);
                     if (capabilityPacket.Type != TalosPacket.Capabilities) throw new InvalidDataException("缺少 TalosLink 能力消息");
-                    peerCapabilities = TalosCapabilities.Parse(capabilityPacket.Data);
+                    peerCapabilities = TalosCapabilities.Parse(capabilityPacket.Data, wire.Version);
+                    separateCursor = (features & peerCapabilities.Features & TalosFeatures.SeparateCursor) != 0;
                     if (route == TalosRoute.Relay && Quality == TalosQuality.Auto && wire.Version >= 3)
                         peerCapabilities = peerCapabilities with
                         {
@@ -391,7 +397,9 @@ public sealed class TalosServer : IAsyncDisposable
                 Interlocked.Exchange(ref _videoFallback, 0);
                 Status?.Invoke(mode == TalosMode.View ? "已连接：仅观看" : "已连接：远程操作");
                 ModeChanged?.Invoke(mode);
-                frames = CaptureLoop(wire, sessionStop, peerCapabilities, window, udpChannel, _activeMonitor ?? _monitor, route, preparedEncoder);
+                Interlocked.Exchange(ref _cursorRefresh, 1);
+                frames = CaptureLoop(wire, sessionStop, peerCapabilities, window, udpChannel, _activeMonitor ?? _monitor, route, preparedEncoder, separateCursor);
+                if (separateCursor) cursorLoop = Task.Run(() => CursorLoop(wire, sessionStop));
                 heartbeat = Heartbeat(wire, sessionStop);
                 clipboardLoop = ClipboardLoop(wire, sessionStop);
                 var inputWindow = Environment.TickCount64;
@@ -408,7 +416,11 @@ public sealed class TalosServer : IAsyncDisposable
                         throw new InvalidDataException("文本输入频率超出限制");
                     if (packet.Type == TalosPacket.Close) break;
                     if (packet.Type == TalosPacket.Ping) { if (packet.Data.Length != 0) throw new InvalidDataException("心跳报文长度非法"); continue; }
-                    if (packet.Type == TalosPacket.Refresh) { if (packet.Data.Length != 0) throw new InvalidDataException("刷新报文长度非法"); Interlocked.Exchange(ref _refresh, 1); continue; }
+                    if (packet.Type == TalosPacket.Refresh)
+                    {
+                        if (packet.Data.Length != 0) throw new InvalidDataException("刷新报文长度非法");
+                        Interlocked.Exchange(ref _refresh, 1); Interlocked.Exchange(ref _cursorRefresh, 1); continue;
+                    }
                     if (wire.Version >= 2 && packet.Type == TalosPacket.Acknowledge)
                     {
                         var ack = TalosAck.Parse(packet.Data);
@@ -486,7 +498,7 @@ public sealed class TalosServer : IAsyncDisposable
                         _resumeUntil = Environment.TickCount64 + ResumeWindowMs;
                 }
                 // 收尾异常不能逃逸:否则 _busy 永远停在 1,后续连接会被永久静默拒绝。
-                try { await Task.WhenAll(frames, heartbeat, clipboardLoop).ConfigureAwait(false); }
+                try { await Task.WhenAll(frames, heartbeat, clipboardLoop, cursorLoop).ConfigureAwait(false); }
                 catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Write($"TalosLink 会话收尾失败：{ex.GetType().Name} {ex.Message}"); }
                 Volatile.Write(ref _busy, 0);
                 ModeChanged?.Invoke(TalosMode.View);
@@ -588,9 +600,38 @@ public sealed class TalosServer : IAsyncDisposable
         catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or InvalidOperationException)
         { AppLog.Write($"TalosLink 剪贴板发送中断：{ex.GetType().Name} {ex.Message}"); stop.Cancel(); }
     }
+    private async Task CursorLoop(TalosWire wire, CancellationTokenSource stop)
+    {
+        var source = (ITalosCursorSource)_desktop;
+        TalosCursorSnapshot? last = null;
+        long sequence = 0;
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                TalosCursorSnapshot? current;
+                try { current = source.CaptureCursor(Volatile.Read(ref _activeMonitor) ?? _monitor); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or IOException or ObjectDisposedException)
+                { current = null; } // 安全桌面/会话切换时只隐藏光标，不读取另一桌面。
+                current ??= last is null ? null : last with { Visible = false };
+                var force = Interlocked.Exchange(ref _cursorRefresh, 0) != 0;
+                if (current is not null && (force || current != last))
+                {
+                    var shapeChanged = force || last is null || !ReferenceEquals(current.Shape, last.Shape);
+                    await wire.Send(TalosPacket.Cursor, new TalosCursorPacket(++sequence, current, shapeChanged).Pack(), stop.Token).ConfigureAwait(false);
+                    last = current;
+                }
+                await Task.Delay(8, stop.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
+        { AppLog.Write($"TalosLink 光标通道中断：{ex.GetType().Name}"); stop.Cancel(); }
+    }
+
     private sealed record Captured(TalosCapture Native, long Timestamp);
     private async Task CaptureLoop(TalosWire wire, CancellationTokenSource stop, TalosCapabilities? peer, TalosFrameWindow window,
-        TalosUdpServerChannel? udpChannel, string monitorId, TalosRoute route, TalosEncoderLease preparedEncoder)
+        TalosUdpServerChannel? udpChannel, string monitorId, TalosRoute route, TalosEncoderLease preparedEncoder, bool separateCursor)
     {
         var isV3 = wire.Version >= 3;
         var frames = new TalosFrames();
@@ -625,10 +666,12 @@ public sealed class TalosServer : IAsyncDisposable
                             var mon = _desktop.RefreshMonitor(monitorId);
                             if (mon is null) throw new InvalidOperationException("显示器暂不可用");
                             monitorId = mon.Id;
+                            Volatile.Write(ref _activeMonitor, monitorId);
                             // v3 桌面无变化且无需关键帧时不重复搬运旧画面；有刷新/IDR 请求时必须抓完整画面。
-                            capturedNative = isV3 && Volatile.Read(ref _refresh) == 0
-                                ? _desktop.CaptureIfUpdated(monitorId)
-                                : _desktop.Capture(monitorId);
+                            var onlyNew = isV3 && Volatile.Read(ref _refresh) == 0;
+                            capturedNative = separateCursor
+                                ? ((ITalosCursorSource)_desktop).CaptureWithoutCursor(monitorId, onlyNew)
+                                : onlyNew ? _desktop.CaptureIfUpdated(monitorId) : _desktop.Capture(monitorId);
                             if (attempt > 0)
                             {
                                 // 桌面恢复后立即补一帧全量/IDR，确保客户端从干净基线续画。
@@ -703,7 +746,8 @@ public sealed class TalosServer : IAsyncDisposable
                     if (!sentUdp)
                     {
                         if (encoded is not null) reservation?.Commit(encoded.Generation, encoded.Sequence);
-                        await wire.Send(TalosPacket.Frame, bytes, stop.Token).ConfigureAwait(false);
+                        if (wire.Version >= 4) await TalosFrameChunks.Send(wire, bytes, stop.Token).ConfigureAwait(false);
+                        else await wire.Send(TalosPacket.Frame, bytes, stop.Token).ConfigureAwait(false);
                         Interlocked.Add(ref _diagnostics.Bytes, bytes.Length + 9);
                     }
                     else { Interlocked.Add(ref _diagnostics.Bytes, bytes.Length); Interlocked.Increment(ref UdpFramesSent); }

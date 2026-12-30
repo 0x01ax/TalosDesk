@@ -48,6 +48,7 @@ internal sealed unsafe class WindowsWgcCapture : IDisposable
 
     internal static string LastDiagnostic { get; private set; } = "";
     public bool Alive => !_disposed && !_failed;
+    internal bool CursorDisabled { get; private set; }
     public bool HasFrame => _hasFrame;
     public long FramesCaptured => Interlocked.Read(ref _frames);
 
@@ -116,7 +117,7 @@ internal sealed unsafe class WindowsWgcCapture : IDisposable
             var session2 = QueryInterface(wgc._session, IidSession2);
             if (session2 != IntPtr.Zero)
             {
-                try { ((delegate* unmanaged[Stdcall]<IntPtr, byte, int>)GetSlot(session2, 7))(session2, 0); }
+                try { wgc.CursorDisabled = ((delegate* unmanaged[Stdcall]<IntPtr, byte, int>)GetSlot(session2, 7))(session2, 0) >= 0; }
                 catch { }
                 finally { Marshal.Release(session2); }
             }

@@ -58,3 +58,5 @@ Linux CI 同时暴露了 TalosLink UDP 关闭时的收发竞态：UdpClient.Disp
 测试中的 SSH 使用本机 Paramiko 模拟服务端，TalosLink 使用回环网络和模拟桌面。恢复任务只解析代码并编译声明，不注册计划任务、不切换本机 Windows 会话。
 
 首屏、重连与鼠标链路的后续全面检查见 [RDP 首屏、重连与 TalosLink 鼠标审查](rdp-reconnect-pointer-audit.md)，包括同尺寸激活、位图裁剪、鼠标发送保序合并与采集/输入锁分离。
+
+TalosLink 后续加入 [v4 独立光标](talos-independent-cursor.md)：两端协商成功后，视频不再烧入光标，控制端使用本地位置直接移动远端形状；TLS 回退分片允许光标消息穿插。旧版自动沿用原格式与视频内光标。

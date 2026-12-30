@@ -196,6 +196,14 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private int _buttons;
     private (int X, int Y)? _localPointer;
     private (int X, int Y)? _serverPointer;
+    private sealed record PointerPositionValue(int X, int Y);
+    private sealed class PointerMailbox(IRemoteSession source)
+    {
+        internal readonly IRemoteSession Source = source;
+        internal PointerPositionValue? Pending;
+        internal int Posted;
+    }
+    private PointerMailbox? _pointerMailbox;
     private RemotePointerState? _pointer;
     private RemotePointerShape? _cursorShape;
     private bool _cursorShapeDirty;
@@ -414,11 +422,11 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         PointerMoved += OnPointerMoved;
         PointerWheelChanged += OnPointerWheelChanged;
 
-        // 鼠标出了窗格:远端光标跟着藏回来,本地箭头恢复。
+        // 独立光标离开窗格时保留远端位置，切回观看无需等远端再次移动。
         PointerExited += (_, _) =>
         {
             _localPointer = null;
-            _serverPointer = null;
+            if (_session?.HasIndependentCursor != true) _serverPointer = null;
             UpdateCursorOverlay();
         };
     }
@@ -540,15 +548,14 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         {
             if (ReferenceEquals(_session, session))
                 ApplyPointer(state);
-        });
-        _session.PointerPosition += (x, y) => Dispatcher.UIThread.Post(() =>
+        }, DispatcherPriority.Input);
+        var mailbox = new PointerMailbox(session);
+        _pointerMailbox = mailbox;
+        _session.PointerPosition += (x, y) => QueueServerPointer(mailbox, x, y);
+        if (session is TalosClient talos) talos.ModeChanged += _ => Dispatcher.UIThread.Post(() =>
         {
-            if (!ReferenceEquals(_session, session))
-                return;
-
-            _serverPointer = (x, y);
-            UpdateCursorOverlay();
-        });
+            if (ReferenceEquals(_session, session)) UpdateCursorOverlay();
+        }, DispatcherPriority.Input);
         _session.ClipboardFromRemote += text => Dispatcher.UIThread.Post(() => ClipboardFromRemote?.Invoke(this, text));
         _session.ClipboardFilesFromRemote += files => Dispatcher.UIThread.Post(() => ClipboardFilesFromRemote?.Invoke(this, files));
         _session.ClipboardImageFromRemote += dib => Dispatcher.UIThread.Post(() => ClipboardImageFromRemote?.Invoke(this, dib));
@@ -2045,9 +2052,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             return;
         }
 
-        _localPointer = (x, y);
-        _serverPointer = null;
-        UpdateCursorOverlay();
+        TrackLocalPointer(x, y);
 
         // 【没按键也要上报】只在按下时才发的话,远端悬停效果不出现、光标形状不跟着变。
         // 合并交给 RdpClient 的输入线程(FIFO 队列里连续的无按键移动只留最新位置),
@@ -2062,9 +2067,7 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         if (!TryMapPoint(at, out var x, out var y))
             return;
 
-        _localPointer = (x, y);
-        _serverPointer = null;
-        UpdateCursorOverlay();
+        TrackLocalPointer(x, y);
         KeyboardGrab.PreparePointer(this);
         _session?.SendPointer(x, y, _buttons);
     }
@@ -2075,11 +2078,17 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         if (!TryMapPoint(at, out var x, out var y))
             return;
 
-        _localPointer = (x, y);
-        _serverPointer = null;
-        UpdateCursorOverlay();
+        TrackLocalPointer(x, y);
         KeyboardGrab.PreparePointer(this);
         _session?.SendPointer(x, y, _buttons);
+    }
+
+    private void TrackLocalPointer(int x, int y)
+    {
+        _localPointer = (x, y);
+        // 独立流保留远端位置用于切回观看/鼠标离开，控制模式的呈现仍优先本地位置。
+        if (_session?.HasIndependentCursor != true) _serverPointer = null;
+        UpdateCursorOverlay();
     }
 
     /// <summary>失焦、断线、重连和销毁统一释放;网络不可用也必须清空本地账本。</summary>
@@ -2218,6 +2227,26 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         UpdateCursorOverlay();
     }
 
+    private void QueueServerPointer(PointerMailbox mailbox, int x, int y)
+    {
+        Interlocked.Exchange(ref mailbox.Pending, new(x, y));
+        if (Interlocked.CompareExchange(ref mailbox.Posted, 1, 0) == 0)
+            Dispatcher.UIThread.Post(() => DrainServerPointer(mailbox), DispatcherPriority.Input);
+    }
+
+    private void DrainServerPointer(PointerMailbox mailbox)
+    {
+        var value = Interlocked.Exchange(ref mailbox.Pending, null);
+        if (!_disposed && !_closed && ReferenceEquals(_pointerMailbox, mailbox) && ReferenceEquals(_session, mailbox.Source) && value is not null)
+        {
+            _serverPointer = (value.X, value.Y);
+            UpdateCursorOverlay();
+        }
+        Interlocked.Exchange(ref mailbox.Posted, 0);
+        if (Volatile.Read(ref mailbox.Pending) is not null && Interlocked.CompareExchange(ref mailbox.Posted, 1, 0) == 0)
+            Dispatcher.UIThread.Post(() => DrainServerPointer(mailbox), DispatcherPriority.Input);
+    }
+
     /// <summary>
     /// 按当前状态摆光标。没形状/被远端隐藏 → 本地箭头照常;
     /// 有形状 → 优先创建系统原生光标(Windows 自己画和移动,不跟本端渲染管线抢时间,
@@ -2226,7 +2255,19 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
     private void UpdateCursorOverlay()
     {
         var shape = _pointer?.Shape;
-        var pos = _serverPointer ?? _localPointer;
+        var independent = _session?.HasIndependentCursor == true;
+        var local = independent && _session?.PreferLocalPointer == true && _localPointer is not null;
+        var pos = local ? _localPointer : _serverPointer ?? _localPointer;
+        if (independent && !local && _serverPointer is not null && _pointer is { DesktopWidth: > 0, DesktopHeight: > 0 } coordinates)
+            pos = ((int)((long)_serverPointer.Value.X * _width / coordinates.DesktopWidth),
+                (int)((long)_serverPointer.Value.Y * _height / coordinates.DesktopHeight));
+
+        if (independent && (_pointer is { Visible: false } || (!local && _pointer is { OutsideSharedDesktop: true })))
+        {
+            HideCursorVisual();
+            if (local) Cursor = HiddenCursor();
+            return;
+        }
 
         if (shape is null || _pointer is { Visible: false } || pos is null ||
             !TryMapPointBack(pos.Value.X, pos.Value.Y, out var at))
@@ -2244,8 +2285,13 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
             if (!TryGetScale(out scaleX, out scaleY, out _, out _))
                 return;
         }
+        if (_pointer is { DesktopWidth: > 0, DesktopHeight: > 0 } space)
+        {
+            scaleX *= (double)_width / space.DesktopWidth;
+            scaleY *= (double)_height / space.DesktopHeight;
+        }
 
-        if (TryApplyNativeCursor(shape, scaleX, scaleY))
+        if ((!independent || local) && TryApplyNativeCursor(shape, scaleX, scaleY))
         {
             if (_cursorLayer.IsVisible)
                 _cursorLayer.IsVisible = false;
@@ -2254,11 +2300,11 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
         // 原生光标不可用(或尺寸超限):退回叠加层。
         ReleaseNativeCursor();
-        ApplyOverlayCursor(shape, scaleX, scaleY, at);
+        ApplyOverlayCursor(shape, scaleX, scaleY, at, hideLocal: !independent || local);
     }
 
     /// <summary>回退叠加层:把形状位图画进 Image,并用平移摆到光标位置。</summary>
-    private void ApplyOverlayCursor(RemotePointerShape shape, double scaleX, double scaleY, Point at)
+    private void ApplyOverlayCursor(RemotePointerShape shape, double scaleX, double scaleY, Point at, bool hideLocal = true)
     {
         var width = shape.Width * scaleX;
         var height = shape.Height * scaleY;
@@ -2306,7 +2352,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         _cursorTranslate.Y = at.Y - (shape.HotspotY * scaleY);
 
         _cursorLayer.IsVisible = true;
-        var hidden = HiddenCursor();
+        var hidden = hideLocal ? HiddenCursor() : null;
+        if (!hideLocal) Cursor = null;
         if (!ReferenceEquals(Cursor, hidden))
             Cursor = hidden;
     }

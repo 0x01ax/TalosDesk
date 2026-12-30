@@ -2,11 +2,12 @@ using System.Numerics;
 using System.Text;
 using System.Runtime.InteropServices;
 using TalosDesk.TalosLink;
+using TalosDesk.Remote;
 
 namespace TalosDesk.PlatformSupport;
 
 /// <summary>X11 捕屏及 XTest 输入。Wayland 和无法核验锁屏状态的会话显式拒绝共享。</summary>
-internal sealed class LinuxTalosDesktop : ITalosDesktop
+internal sealed class LinuxTalosDesktop : ITalosDesktop, ITalosCursorSource
 {
     private readonly object _gate = new();
     private nint _display, _bus;
@@ -22,6 +23,9 @@ internal sealed class LinuxTalosDesktop : ITalosDesktop
     private X11SharedCapture? _shared;
     private (int W, int H) _captureSize;
     private byte[] _raw = [];
+    private nuint _cursorSerial;
+    private RemotePointerShape? _cursorShape;
+    private bool _cursorHasPixels;
     internal string CaptureBackend => _shared is null ? "XGetImage" : "MIT-SHM";
     public IReadOnlyList<TalosMonitor> Monitors { get; }
     // 仅测试探针指定嵌套 X11 显示；仍核验当前已登录会话，生产工厂不传此参数。
@@ -107,7 +111,9 @@ internal sealed class LinuxTalosDesktop : ITalosDesktop
         if (sd_bus_get_property_trivial(_bus, "org.freedesktop.login1", _sessionPath, "org.freedesktop.login1.Session", "Active", 0, (byte)'b', out var active) < 0 || active == 0)
             throw new InvalidOperationException("桌面会话未激活，共享已停止");
     }
-    public TalosCapture Capture(string monitorId)
+    public TalosCapture Capture(string monitorId) => CaptureCore(monitorId, includeCursor: true);
+    public TalosCapture CaptureWithoutCursor(string monitorId, bool onlyNew) => CaptureCore(monitorId, includeCursor: false);
+    private TalosCapture CaptureCore(string monitorId, bool includeCursor)
     {
         lock (_gate)
         {
@@ -154,13 +160,52 @@ internal sealed class LinuxTalosDesktop : ITalosDesktop
                             pixels[target + 2] = Channel(value, info.RedMask); pixels[target + 3] = 255;
                         }
                 }
-                BurnCursor(pixels, m); EnsureUnlocked();
+                if (includeCursor) BurnCursor(pixels, m);
+                EnsureUnlocked();
                 return capture;
             }
             catch { capture.Dispose(); throw; }
             finally { if (!shared) XDestroyImage(image); }
         }
     }
+    public TalosCursorSnapshot? CaptureCursor(string monitorId)
+    {
+        // Xlib 与 logind 连接延续原来的串行访问，绝不从另一会话采样。
+        lock (_gate)
+        {
+            EnsureUnlocked();
+            if (!_monitors.TryGetValue(monitorId, out var m)) return null;
+            var pointer = XFixesGetCursorImage(_display);
+            if (pointer == 0) return null;
+            try
+            {
+                var cursor = Marshal.PtrToStructure<CursorInfo>(pointer);
+                var x = cursor.X - m.X; var y = cursor.Y - m.Y;
+                var outside = x < 0 || y < 0 || x >= m.W || y >= m.H;
+                if (cursor.Pixels == 0 || cursor.Width is < 1 or > 256 || cursor.Height is < 1 or > 256 || cursor.XHot >= cursor.Width || cursor.YHot >= cursor.Height)
+                    return new(0, 0, m.W, m.H, false, null);
+                if (!outside && (_cursorShape is null || _cursorSerial != cursor.Serial))
+                {
+                    var pixels = new byte[cursor.Width * cursor.Height * 4];
+                    _cursorHasPixels = false;
+                    for (var i = 0; i < pixels.Length / 4; i++)
+                    {
+                        var color = unchecked((uint)Marshal.ReadInt64(cursor.Pixels, i * 8));
+                        var alpha = (int)(color >> 24); pixels[i * 4 + 3] = (byte)alpha;
+                        if (alpha == 0) continue;
+                        _cursorHasPixels = true;
+                        for (var c = 0; c < 3; c++) pixels[i * 4 + c] = (byte)Math.Min(255, ((color >> (c * 8)) & 255) * 255 / alpha);
+                    }
+                    _cursorShape = new(pixels, cursor.Width, cursor.Height, cursor.XHot, cursor.YHot);
+                    _cursorSerial = cursor.Serial;
+                }
+                EnsureUnlocked();
+                return new(Math.Clamp(x, 0, m.W - 1), Math.Clamp(y, 0, m.H - 1), m.W, m.H, outside || _cursorHasPixels, _cursorShape, outside);
+            }
+            finally { XFree(pointer); }
+        }
+    }
+
     private static byte Channel(uint value, nuint mask)
     {
         if (mask == 0) return 0;

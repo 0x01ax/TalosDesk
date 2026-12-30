@@ -6,14 +6,14 @@ using TalosDesk.TalosLink;
 namespace TalosDesk.PlatformSupport;
 
 /// <summary>GDI 捕获当前输入桌面，SendInput 注入；锁屏及 UAC 安全桌面绝不回退捕获。</summary>
-internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
+internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate, ITalosCursorSource
 {
     private readonly object _gate = new();
     private readonly object _inputGate = new();
     private readonly Dictionary<string, Rect> _monitors = [];
     private readonly Dictionary<int, (ushort Scan, uint Flags)> _keys = [];
     private int _buttons;
-    private sealed record PointerOrigin(int X, int Y);
+    private sealed record PointerOrigin(int X, int Y, int Width = 0, int Height = 0, string MonitorId = "");
     private PointerOrigin _pointerOrigin = new(0, 0);
     private volatile bool _disposed;
     private readonly TalosCapturePool _captures = new();
@@ -48,7 +48,7 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
         try { EnumerateMonitors(); }
         finally { LeavePhysicalPixels(prevDpi); }
         var selected = _monitors[Monitors[0].Id];
-        _pointerOrigin = new(selected.Left, selected.Top);
+        _pointerOrigin = new(selected.Left, selected.Top, selected.Right - selected.Left, selected.Bottom - selected.Top, Monitors[0].Id);
     }
     private void EnumerateMonitors()
     {
@@ -141,17 +141,19 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
         catch (Exception ex) when (ex is FormatException or Win32Exception) { return 0; }
     }
 
-    private TalosCapture? CaptureCore(string monitorId, bool onlyNew)
+    public TalosCapture? CaptureWithoutCursor(string monitorId, bool onlyNew) => CaptureCore(monitorId, onlyNew, includeCursor: false);
+
+    private TalosCapture? CaptureCore(string monitorId, bool onlyNew, bool includeCursor = true)
     {
         lock (_gate)
         {
             var prevDpi = EnterPhysicalPixels();
-            try { return CaptureCorePhysical(monitorId, onlyNew); }
+            try { return CaptureCorePhysical(monitorId, onlyNew, includeCursor); }
             finally { LeavePhysicalPixels(prevDpi); }
         }
     }
 
-    private TalosCapture? CaptureCorePhysical(string monitorId, bool onlyNew)
+    private TalosCapture? CaptureCorePhysical(string monitorId, bool onlyNew, bool includeCursor)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         TryReattachDisconnectedSession();
@@ -160,9 +162,9 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
         monitorId = currentMonitor.Id;
         if (!_monitors.TryGetValue(monitorId, out var rect)) throw new InvalidOperationException("显示器已移除");
             var origin = Volatile.Read(ref _pointerOrigin);
-            if (origin.X != rect.Left || origin.Y != rect.Top)
-                Volatile.Write(ref _pointerOrigin, new(rect.Left, rect.Top));
             var width = rect.Right - rect.Left; var height = rect.Bottom - rect.Top;
+            if (origin.X != rect.Left || origin.Y != rect.Top || origin.Width != width || origin.Height != height || origin.MonitorId != monitorId)
+                Volatile.Write(ref _pointerOrigin, new(rect.Left, rect.Top, width, height, monitorId));
             if (width < 1 || height < 1 || (long)width * height > TalosFrames.MaxPixels) throw new InvalidOperationException("显示器尺寸超出捕获限制");
             var capture = _captures.Rent(width, height);
             try
@@ -180,7 +182,7 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
                     // WGC 不可用或曾失效时限频重试；间隔拉大避免每帧都重建会话。
                     _wgcRetry = 0; _wgc = WindowsWgcCapture.TryCreate(nint.Parse(monitorId), width, height); _wgcWidth = width; _wgcHeight = height;
                 }
-                if (_wgc is { Alive: true })
+                if (_wgc is { Alive: true } && (includeCursor || _wgc.CursorDisabled))
                 {
                     var got = _wgc.TryCapture(capture.Bgra, width, height, onlyNew ? 0 : 8, onlyNew);
                     if (!_wgc.Alive) { _wgc.Dispose(); _wgc = null; _wgcRetry = 0; }
@@ -189,6 +191,7 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
                     {
                         if (onlyNew)
                         {
+                            if (!includeCursor) { capture.Dispose(); return null; }
                             // WGC 关闭了内嵌光标：纯鼠标移动不触发新帧，用最近画面叠加光标即可低延迟跟手。
                             var ci = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
                             var moved = GetCursorInfo(ref ci) && (ci.X != _lastWgcCursorX || ci.Y != _lastWgcCursorY || ci.Cursor != _lastWgcCursorHandle);
@@ -198,7 +201,8 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
                     }
                     // 首帧预热期内不空等，落到 DXGI 让首屏尽快可见。
                 }
-                if (!duplicated)
+                // DXGI 可能已把光标写进图像；独立模式只使用已确认关闭光标的 WGC 或 GDI。
+                if (!duplicated && includeCursor)
                 {
                     if (_dxgiMonitor != monitorId)
                     {
@@ -223,7 +227,7 @@ internal sealed class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate
                     if (!BitBlt(_memory, 0, 0, width, height, _screen, rect.Left, rect.Top, 0x40cc0020)) throw new Win32Exception(Marshal.GetLastWin32Error());
                 }
                 var cursor = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
-                if ((!duplicated || drawCursor) && GetCursorInfo(ref cursor) && (cursor.Flags & 1) != 0)
+                if (includeCursor && (!duplicated || drawCursor) && GetCursorInfo(ref cursor) && (cursor.Flags & 1) != 0)
                 {
                     var icon = new IconInfo();
                     if (GetIconInfo(cursor.Cursor, out icon))
