@@ -1,10 +1,14 @@
+using System.Diagnostics;
 using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
+using Avalonia.LogicalTree;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
+using Avalonia.VisualTree;
 using Avalonia.Threading;
 using TalosDesk.Agent.Knowledge;
 using TalosDesk.Theming;
@@ -100,9 +104,7 @@ internal sealed partial class AgentPanel
             }
 
             _input.Text = "";
-            _queue.Add(text);
-            RefreshQueueUi();
-            UpdateActionButton();
+            EnqueueQueued(text);
             return;
         }
 
@@ -194,9 +196,24 @@ internal sealed partial class AgentPanel
         RefreshAttachUi();
     }
 
-    /// <summary>附件条:每项一个淡框胶囊,右侧叉号摘掉。</summary>
+    /// <summary>
+    /// 附件条(Qoder 示例):图片是方形缩略图卡、右上角叉号摘除、点击看原图;文本附件保留紧凑名称胶囊。
+    /// 重建前释放上一批缩略图位图,避免摘除/清空/主题重建时原生位图句柄累积。
+    /// </summary>
     private void RefreshAttachUi()
     {
+        var oldBitmaps = _attachPanel.GetLogicalDescendants().OfType<Image>()
+            .Select(img =>
+            {
+                var bmp = img.Source as Bitmap;
+                img.Source = null;
+                return bmp;
+            })
+            .Where(b => b is not null)
+            .ToList();
+        foreach (var bmp in oldBitmaps)
+            bmp!.Dispose();
+
         _attachPanel.Children.Clear();
         if (_attachments.Count == 0)
         {
@@ -206,52 +223,154 @@ internal sealed partial class AgentPanel
 
         _attachPanel.IsVisible = true;
         for (var i = 0; i < _attachments.Count; i++)
+            _attachPanel.Children.Add(BuildAttachmentCard(_attachments[i], i));
+    }
+
+    internal Control BuildAttachmentCard(ChatAttachment attachment, int index)
+    {
+        if (!attachment.IsImage)
+            return BuildTextAttachmentPill(attachment, index);
+
+        const double size = 54;
+        Bitmap? bitmap = null;
+        try
         {
-            var attachment = _attachments[i];
-            var index = i;
+            using var stream = System.IO.File.OpenRead(attachment.Path);
+            bitmap = Bitmap.DecodeToWidth(stream, 108, BitmapInterpolationMode.HighQuality);
+        }
+        catch
+        {
+            // 文件读不出时留占位卡,用户仍可点右上角叉号移除。
+        }
 
-            var label = new TextBlock
+        Control thumb;
+        if (bitmap is not null)
+        {
+            thumb = new Image
             {
-                Text = (attachment.IsImage ? "▧ " : "▤ ") + attachment.Name,
-                FontSize = AgentUi.SecondaryFont,
-                VerticalAlignment = VerticalAlignment.Center,
-                MaxWidth = 180,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Foreground = ThemeLookup.Brush("TextDimBrush"),
+                Source = bitmap,
+                Stretch = Stretch.UniformToFill,
+                Width = size - 4,
+                Height = size - 4,
+                Clip = new RectangleGeometry(new Rect(0, 0, size - 4, size - 4), 6, 6),
             };
-
-            var close = new Button
+        }
+        else
+        {
+            thumb = new TextBlock
             {
-                Classes = { "flat" },
-                Width = 20,
-                Height = 20,
-                Padding = new Thickness(0),
-                Margin = new Thickness(2, 0, 0, 0),
+                Text = "▧",
+                FontSize = 20,
+                HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
-                Cursor = new Cursor(StandardCursorType.Hand),
                 Foreground = ThemeLookup.Brush("TextFaintBrush"),
             };
-            close.Content = BoundGlyph(close, "IconX", AgentUi.IconInline);
-            BrightenOnHover(close);
-            ToolTip.SetTip(close, Loc.T("移除附件"));
-            Avalonia.Automation.AutomationProperties.SetName(close, Loc.T("移除附件"));
-            close.Click += (_, _) => OnRemoveAttachment(index);
-
-            var chip = new StackPanel { Orientation = Orientation.Horizontal };
-            chip.Children.Add(label);
-            chip.Children.Add(close);
-
-            var border = new Border
-            {
-                Child = chip,
-                CornerRadius = new CornerRadius(6),
-                BorderThickness = new Thickness(1),
-                BorderBrush = ThemeLookup.Brush("LineBrush"),
-                Padding = new Thickness(6, 1, 2, 1),
-                Margin = new Thickness(0, 0, 4, 4),
-            };
-            _attachPanel.Children.Add(border);
         }
+
+        var close = new Button
+        {
+            Classes = { "flat" },
+            Width = 18,
+            Height = 18,
+            MinWidth = 0,
+            MinHeight = 0,
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 3, 3, 0),
+            Background = ThemeLookup.Brush("BgElevBrush"),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            BorderThickness = new Thickness(1),
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
+            Cursor = new Cursor(StandardCursorType.Hand),
+        };
+        close.Content = BoundGlyph(close, "IconX", AgentUi.IconSmall);
+        ToolTip.SetTip(close, Loc.T("移除附件"));
+        Avalonia.Automation.AutomationProperties.SetName(close, Loc.T("移除附件"));
+        close.Click += (_, e) =>
+        {
+            e.Handled = true;
+            OnRemoveAttachment(index);
+        };
+
+        var grid = new Grid();
+        grid.Children.Add(thumb);
+        grid.Children.Add(close);
+
+        var card = new Border
+        {
+            Width = size,
+            Height = size,
+            Child = grid,
+            Padding = new Thickness(2),
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            Margin = new Thickness(0, 0, 6, 4),
+            Cursor = new Cursor(StandardCursorType.Hand),
+        };
+        ToolTip.SetTip(card, attachment.Name);
+        card.PointerReleased += (_, e) =>
+        {
+            if (e.InitialPressMouseButton != MouseButton.Left)
+                return;
+            if (e.Source is Control source && source.FindAncestorOfType<Button>() is not null)
+                return;
+            try
+            {
+                Process.Start(new ProcessStartInfo(attachment.Path) { UseShellExecute = true });
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                // 无默认看图程序时静默,不打断输入。
+            }
+        };
+        return card;
+    }
+
+    private Control BuildTextAttachmentPill(ChatAttachment attachment, int index)
+    {
+        var label = new TextBlock
+        {
+            Text = "▤ " + attachment.Name,
+            FontSize = AgentUi.SecondaryFont,
+            VerticalAlignment = VerticalAlignment.Center,
+            MaxWidth = 180,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Foreground = ThemeLookup.Brush("TextDimBrush"),
+        };
+
+        var close = new Button
+        {
+            Classes = { "flat" },
+            Width = 20,
+            Height = 20,
+            Padding = new Thickness(0),
+            Margin = new Thickness(2, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = new Cursor(StandardCursorType.Hand),
+            Foreground = ThemeLookup.Brush("TextFaintBrush"),
+        };
+        close.Content = BoundGlyph(close, "IconX", AgentUi.IconInline);
+        BrightenOnHover(close);
+        ToolTip.SetTip(close, Loc.T("移除附件"));
+        Avalonia.Automation.AutomationProperties.SetName(close, Loc.T("移除附件"));
+        close.Click += (_, _) => OnRemoveAttachment(index);
+
+        var chip = new StackPanel { Orientation = Orientation.Horizontal };
+        chip.Children.Add(label);
+        chip.Children.Add(close);
+
+        return new Border
+        {
+            Child = chip,
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            BorderBrush = ThemeLookup.Brush("LineBrush"),
+            Padding = new Thickness(6, 1, 2, 1),
+            Margin = new Thickness(0, 0, 4, 4),
+        };
     }
 
     private void OnRemoveAttachment(int index)
@@ -386,7 +505,7 @@ internal sealed partial class AgentPanel
 
                 if (_queue.Count > 0)
                 {
-                    current = _queue[0];
+                    current = _queue[0].Text;
                     _queue.RemoveAt(0);
                     RefreshQueueUi();
                     UpdateActionButton();
@@ -425,13 +544,40 @@ internal sealed partial class AgentPanel
             return;
 
         var count = _queue.Count;
-        var pending = string.Join("\n\n", _queue);
+        var pending = string.Join("\n\n", _queue.Select(q => q.Text));
         _queue.Clear();
 
         var draft = (_input.Text ?? "").Trim();
         _input.Text = draft.Length == 0 ? pending : pending + "\n\n" + draft;
+        _input.SelectionStart = _input.Text.Length;
+        _input.SelectionEnd = _input.Text.Length;
         _input.CaretIndex = _input.Text.Length;
         AddNotice(Loc.T($"本轮中止,{count} 条排队已退回输入框。"));
+    }
+
+    /// <summary>
+    /// 把点了「引导」的排队消息插进当前轮。只能在所有 tool_call 都已补齐 tool 结果的安全边界调用,
+    /// 不能插在 assistant 工具调用与 tool 结果之间(否则 Claude/OpenAI 协议报 400)。
+    /// 插入后前一段工具组与时间线收尾,用户气泡起新段,与历史重画的布局一致。
+    /// </summary>
+    private string? InjectGuidingPrompts()
+    {
+        var prompt = TakeGuidingPrompts();
+        if (prompt is null)
+            return null;
+
+        EndTurnTimeline();
+        _grantedThisTurn.Clear();
+        _deniedThisTurn.Clear();
+        var message = new ChatMessage { Role = "user", Content = prompt };
+        AddBubble(prompt, mine: true);
+        _history.Add(message);
+        AddMessageActions(message, allowRegenerate: false);
+        RefreshQueueUi();
+        UpdateActionButton();
+        SaveChatSoon();
+        ScrollToEnd();
+        return prompt;
     }
 
     /// <summary>自动压缩:当历史 token 超阈值时,把旧消息摘要为一条「[上下文摘要]」,保留近期消息。</summary>
@@ -478,7 +624,7 @@ internal sealed partial class AgentPanel
     };
 
     /// <summary>单条消息的一次完整往返(含多步工具循环)。返回 false 表示被取消或出错,驱动据此停。</summary>
-    private async Task<bool> RunOneTurnAsync(
+    internal async Task<bool> RunOneTurnAsync(
         IChatClient client, List<ToolSpec> tools, ToolContext context, ApprovalMode mode,
         string? requestText, CancellationToken ct)
     {
@@ -542,6 +688,13 @@ internal sealed partial class AgentPanel
                         continue;
                     }
                     live.RenderFinal(reply);
+                    // 纯文本答复结束也先看有没有点引导的排队:有就把这条答复留在折叠外,接着本轮继续答引导。
+                    if (InjectGuidingPrompts() is { } guidedAfterReply)
+                    {
+                        loopGuard = new StepLoopGuard();
+                        judgeContext = JudgeContext(context, guidedAfterReply);
+                        continue;
+                    }
                     break;
                 }
 
@@ -555,6 +708,12 @@ internal sealed partial class AgentPanel
                     // 这一步并行跑完就收口,下一步的思考与工具另起一组。
                     EndToolGroup();
                     SaveChatSoon();
+                    if (InjectGuidingPrompts() is { } guidedParallel)
+                    {
+                        loopGuard = new StepLoopGuard();
+                        judgeContext = JudgeContext(context, guidedParallel);
+                        continue;
+                    }
                     if (!CheckStepLoop(loopGuard, reply.ToolCalls, parallelResults))
                         break;
                     continue;
@@ -746,6 +905,12 @@ internal sealed partial class AgentPanel
                 // 一步跑完:这一步的工具组收口,下一步的思考与工具另起一组。
                 EndToolGroup();
                 SaveChatSoon();
+                if (InjectGuidingPrompts() is { } guidedStep)
+                {
+                    loopGuard = new StepLoopGuard();
+                    judgeContext = JudgeContext(context, guidedStep);
+                    continue;
+                }
                 if (!CheckStepLoop(loopGuard, reply.ToolCalls, stepResults))
                     break;
             }

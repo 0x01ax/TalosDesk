@@ -275,6 +275,8 @@ internal sealed partial class AgentPanel
                 return;
             }
             _input.Text = improved;
+            _input.SelectionStart = _input.Text.Length;
+            _input.SelectionEnd = _input.Text.Length;
             _input.CaretIndex = _input.Text.Length;
             _input.Focus();
         }

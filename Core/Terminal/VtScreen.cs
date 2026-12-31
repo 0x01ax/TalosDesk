@@ -139,7 +139,7 @@ public sealed class VtScreen
     private readonly StringBuilder _param = new(32);
     private readonly StringBuilder _osc = new(128);
     private readonly StringBuilder _dcs = new(64);
-    private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
+    private readonly TerminalTextDecoder _textDecoder = new();
     private char[] _chars = new char[4096];
     private int _savedX;
     private int _savedY;
@@ -298,6 +298,7 @@ public sealed class VtScreen
         _y = 0;
         _state = State.Ground;
         _param.Clear();
+        _textDecoder.Reset();
         _savedX = 0;
         _savedY = 0;
         ResetAttributes();
@@ -311,12 +312,12 @@ public sealed class VtScreen
         if (bytes.IsEmpty)
             return;
 
-        var needed = bytes.Length + 8;
+        var needed = bytes.Length + 16;
         if (_chars.Length < needed)
             _chars = new char[needed];
 
-        // Decoder 是有状态的:多字节字符被切在两次读取之间时能接上。
-        var produced = _decoder.GetChars(bytes, _chars.AsSpan(), flush: false);
+        // 有状态解码:UTF-8 跨包续接;网络设备 GBK 中文输出自动识别回退,避免满屏 U+FFFD。
+        var produced = _textDecoder.Decode(bytes, _chars.AsSpan());
         var sink = TextWritten;
         _capture = sink is null ? null : new StringBuilder(produced);
         for (var i = 0; i < produced; i++)

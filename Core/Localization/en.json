@@ -230,6 +230,7 @@
   "本轮中止,{0} 条排队已退回输入框。": "Turn aborted, {0} queued items returned to the input box.",
   "本拍": "Now",
   "编辑": "Edit",
+  "引导": "Steer",
   "编辑代理设置": "Edit proxy setting",
   "编辑订阅源": "Edit subscription source",
   "编辑既有订阅源会直接保存": "Editing an existing subscription source saves directly",

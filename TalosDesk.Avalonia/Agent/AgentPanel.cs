@@ -114,8 +114,15 @@ internal sealed partial class AgentPanel : UserControl
     private string _sessionId = ChatStore.NewId();
     private DateTime _createdUtc = DateTime.UtcNow;
 
-    /// <summary>运行中排队等着发的消息(本轮结束后依次自动发)。</summary>
-    private readonly List<string> _queue = new();
+    /// <summary>运行中排队等着发的消息(本轮结束后依次自动发;点引导的在本轮安全边界提前插入)。</summary>
+    private readonly List<QueuedPrompt> _queue = new();
+
+    /// <summary>一条排队消息:IsGuiding 表示用户已点引导,正等当前轮的安全注入点。</summary>
+    internal sealed class QueuedPrompt(string text)
+    {
+        public string Text { get; } = text;
+        public bool IsGuiding { get; set; }
+    }
 
     /// <summary>当前活动终端窗格。窗口切换标签/分屏时要更新它。</summary>
     public Func<IAgentTerminal?>? PaneProvider { get; set; }
@@ -147,6 +154,7 @@ internal sealed partial class AgentPanel : UserControl
     // ---- 界面件(RefreshTheme 时整批重建) ----
     private StackPanel _dialog = null!;
     internal StackPanel Dialog => _dialog;
+    internal TextBox ComposerInput => _input;
 
     private StackPanel _emptyState = null!;
     private ScrollViewer _dialogScroll = null!;
@@ -576,12 +584,18 @@ internal sealed partial class AgentPanel : UserControl
         {
             Classes = { "ghost" },
             FontSize = AgentUi.BodyFont,
-            MinHeight = 34,
-            MaxHeight = 140,
+            // 对齐 AgentUi 正文档行高(21),顶部对齐,避免 Semi ghost 默认 12px 左内边距与底栏错位、行距发挤。
+            LineHeight = AgentUi.BodyLineHeight,
+            LetterSpacing = 0.3,
+            Padding = new Thickness(2, 2, 4, 2),
+            VerticalContentAlignment = VerticalAlignment.Top,
+            MinHeight = 38,
+            MaxHeight = 150,
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
             PlaceholderText = Loc.T("给小塔发消息…"),
         };
+        AgentComposerCaret.Attach(_input);
         _input.AddHandler(InputElement.KeyDownEvent, OnInputKeyDown, RoutingStrategies.Tunnel);
         _input.TextChanged += (_, _) => UpdateActionButton();
         // 聚焦时描边提亮成强调色,和卡片其余部分区分开。

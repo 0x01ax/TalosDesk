@@ -70,30 +70,49 @@ internal sealed partial class AgentPanel
 
     // ---- 排队清单 ----
 
-    /// <summary>重画排队清单:空就收起来;否则每条一行,带上移/删除,点条目回填输入框编辑。</summary>
+    private readonly List<AgentIcon> _queueSpinIcons = new();
+    private DispatcherTimer? _queueSpinTimer;
+
+    internal int QueueCount => _queue.Count;
+
+    internal bool IsQueueItemGuiding(int index) =>
+        index >= 0 && index < _queue.Count && _queue[index].IsGuiding;
+
+    internal void EnqueueQueued(string text)
+    {
+        _queue.Add(new QueuedPrompt(text));
+        RefreshQueueUi();
+        UpdateActionButton();
+    }
+
+    /// <summary>重画排队清单:空就收起来;引导中的行右侧显示转圈等待图标。</summary>
     private void RefreshQueueUi()
     {
+        _queueSpinIcons.Clear();
         _queuePanel.Children.Clear();
         if (_queue.Count == 0)
         {
             _queuePanel.IsVisible = false;
+            SyncQueueSpinTimer();
             return;
         }
 
         _queuePanel.IsVisible = true;
         for (var i = 0; i < _queue.Count; i++)
             _queuePanel.Children.Add(BuildQueueRow(i));
+        SyncQueueSpinTimer();
     }
 
-    private Border BuildQueueRow(int index)
+    internal Border BuildQueueRow(int index)
     {
+        var item = _queue[index];
         var summary = new TextBlock
         {
-            Text = $"{index + 1}. {OneLine(_queue[index])}",
+            Text = $"{index + 1}. {OneLine(item.Text)}",
             FontSize = AgentUi.SecondaryFont,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
-            Foreground = ThemeLookup.Brush("TextDimBrush"),
+            Foreground = ThemeLookup.Brush(item.IsGuiding ? "TextBrush" : "TextDimBrush"),
         };
 
         var grid = new Grid();
@@ -103,14 +122,24 @@ internal sealed partial class AgentPanel
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.Children.Add(summary);
 
-        // 编辑/插队/删除三个引导按钮:插队是排到队首,等当前这轮跑完第一个发。
+        // 编辑/引导/删除:引导是把这条插进当前正在跑的这一轮,点完转圈等安全注入点,不再只是提到队首。
         var edit = MakeQueueButton("IconEdit", Loc.T("编辑"), () => EditQueueItem(index));
+        edit.IsEnabled = !item.IsGuiding;
         Grid.SetColumn(edit, 1);
         grid.Children.Add(edit);
 
-        var send = MakeQueueButton("IconSend", index == 0 ? Loc.T("发送") : Loc.T("提到队首"), () => SendFirst(index));
-        Grid.SetColumn(send, 2);
-        grid.Children.Add(send);
+        var guide = MakeQueueButton("IconSend", Loc.T("引导"), () => GuideQueued(index));
+        if (item.IsGuiding)
+        {
+            var spinner = new AgentIcon("IconSpinner", AgentUi.IconAction).WithBrush("AccentBrush");
+            spinner.RenderTransformOrigin = RelativePoint.Center;
+            spinner.RenderTransform = new RotateTransform();
+            guide.Foreground = ThemeLookup.Brush("AccentBrush");
+            guide.Content = spinner;
+            _queueSpinIcons.Add(spinner);
+        }
+        Grid.SetColumn(guide, 2);
+        grid.Children.Add(guide);
 
         var del = MakeQueueButton("IconX", Loc.T("移除"), () => RemoveQueued(index));
         Grid.SetColumn(del, 3);
@@ -128,10 +157,36 @@ internal sealed partial class AgentPanel
         };
         row.PointerReleased += (_, e) =>
         {
-            if (e.InitialPressMouseButton == MouseButton.Left)
+            if (e.InitialPressMouseButton == MouseButton.Left && !item.IsGuiding)
                 EditQueueItem(index);
         };
         return row;
+    }
+
+    private void SyncQueueSpinTimer()
+    {
+        if (_queueSpinIcons.Count == 0)
+        {
+            _queueSpinTimer?.Stop();
+            return;
+        }
+
+        _queueSpinTimer ??= CreateQueueSpinTimer();
+        _queueSpinTimer.Start();
+    }
+
+    private DispatcherTimer CreateQueueSpinTimer()
+    {
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+        timer.Tick += (_, _) =>
+        {
+            foreach (var icon in _queueSpinIcons)
+            {
+                if (icon.RenderTransform is RotateTransform rotate)
+                    rotate.Angle = (rotate.Angle + 30) % 360;
+            }
+        };
+        return timer;
     }
 
     private static Button MakeQueueButton(string iconKey, string tooltip, Action onClick)
@@ -165,32 +220,47 @@ internal sealed partial class AgentPanel
         UpdateActionButton();
     }
 
-    /// <summary>插队:提到队首,等当前这轮跑完第一个发(不打断正在跑的轮)。</summary>
-    private void SendFirst(int index)
-    {
-        if (index <= 0 || index >= _queue.Count)
-            return;
-
-        var item = _queue[index];
-        _queue.RemoveAt(index);
-        _queue.Insert(0, item);
-        RefreshQueueUi();
-    }
-
-    /// <summary>点排队条目:拿出来回填输入框编辑;输入框原有的内容不丢,排到队尾。</summary>
-    private void EditQueueItem(int index)
+    /// <summary>引导:标记后由当前轮在工具结果补齐后/答复后等安全边界注入,不等下一轮;重复点不重复入队。</summary>
+    internal void GuideQueued(int index)
     {
         if (index < 0 || index >= _queue.Count)
             return;
 
-        var picked = _queue[index];
+        var item = _queue[index];
+        if (item.IsGuiding)
+            return;
+
+        item.IsGuiding = true;
+        RefreshQueueUi();
+    }
+
+    /// <summary>把已点引导的消息按原顺序合成一条取出并移出队列;没有引导项返回 null(只取一次)。</summary>
+    internal string? TakeGuidingPrompts()
+    {
+        var texts = _queue.Where(q => q.IsGuiding).Select(q => q.Text).ToList();
+        if (texts.Count == 0)
+            return null;
+
+        _queue.RemoveAll(q => q.IsGuiding);
+        return string.Join("\n\n", texts);
+    }
+
+    /// <summary>点排队条目:拿出来回填输入框编辑;输入框原有的内容不丢,排到队尾。引导中的条目不动。</summary>
+    private void EditQueueItem(int index)
+    {
+        if (index < 0 || index >= _queue.Count || _queue[index].IsGuiding)
+            return;
+
+        var picked = _queue[index].Text;
         _queue.RemoveAt(index);
 
         var current = (_input.Text ?? "").Trim();
         if (current.Length > 0)
-            _queue.Add(current);
+            _queue.Add(new QueuedPrompt(current));
 
         _input.Text = picked;
+        _input.SelectionStart = _input.Text.Length;
+        _input.SelectionEnd = _input.Text.Length;
         _input.CaretIndex = _input.Text.Length;
         _input.Focus();
         RefreshQueueUi();
@@ -588,9 +658,7 @@ internal sealed partial class AgentPanel
 
         if (_busy || _optimizing)
         {
-            _queue.Add(text);
-            RefreshQueueUi();
-            UpdateActionButton();
+            EnqueueQueued(text);
             return;
         }
 
