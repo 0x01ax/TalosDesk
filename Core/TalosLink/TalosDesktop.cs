@@ -97,6 +97,45 @@ internal interface ITalosInputThread
     void AttachInputThread();
 }
 
+/// <summary>可选实现：把共享显示器切到请求的画幅，使远端画面宽高比贴近协助端窗格后等比铺满。</summary>
+internal interface ITalosDisplayResize
+{
+    bool TrySetDisplaySize(string? monitorId, int width, int height);
+}
+
+internal static class TalosDisplayModePlanner
+{
+    internal const int MinWidth = 320, MinHeight = 200;
+
+    internal static (int Width, int Height)? NormalizeTarget(int width, int height)
+    {
+        var w = width & ~1; var h = height & ~1;
+        if (w < MinWidth || h < MinHeight || w > TalosFrames.MaxDimension || h > TalosFrames.MaxDimension
+            || (long)w * h > TalosFrames.MaxPixels) return null;
+        return (w, h);
+    }
+
+    internal static (int Width, int Height)? SelectBestMode(IEnumerable<(int Width, int Height)> modes, int targetWidth, int targetHeight)
+    {
+        if (NormalizeTarget(targetWidth, targetHeight) is not { } target) return null;
+        var targetRatio = (double)target.Width / target.Height;
+        (int Width, int Height)? best = null;
+        double bestRatioError = double.MaxValue;
+        long bestPixelDelta = long.MaxValue;
+        foreach (var (mw, mh) in modes)
+        {
+            if (mw < MinWidth || mh < MinHeight || mw > TalosFrames.MaxDimension || mh > TalosFrames.MaxDimension
+                || (long)mw * mh > TalosFrames.MaxPixels) continue;
+            // 六位小数消除 1920/1080 与 3840/2160 这类同比例模式的浮点尾差，再按像素差取更接近当前负载的一档。
+            var ratioError = Math.Round(Math.Abs((double)mw / mh - targetRatio), 6);
+            var pixelDelta = Math.Abs((long)mw * mh - (long)target.Width * target.Height);
+            if (best is not null && (ratioError > bestRatioError || ratioError == bestRatioError && pixelDelta >= bestPixelDelta)) continue;
+            best = (mw, mh); bestRatioError = ratioError; bestPixelDelta = pixelDelta;
+        }
+        return best;
+    }
+}
+
 /// <summary>会话级权限闸门。输入与撤权串行，世代号阻止降权前的网络队列在升级后重放。</summary>
 internal sealed class TalosPermission(ITalosDesktop desktop)
 {

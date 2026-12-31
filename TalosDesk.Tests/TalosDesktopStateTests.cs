@@ -50,7 +50,7 @@ public sealed class TalosDesktopStateTests
     }
 
     [Fact]
-    public async Task V6ClientSeesReadyDesktopStatusAfterDecodedFrame()
+    public async Task DefaultClientSeesReadyDesktopStatusAfterDecodedFrame()
     {
         using var host = TalosIdentity.Create();
         using var identity = TalosIdentity.Create();
@@ -59,7 +59,7 @@ public sealed class TalosDesktopStateTests
         await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
         using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.View,
             identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
-        Assert.Equal(6, client.ProtocolVersion);
+        Assert.Equal(7, client.ProtocolVersion);
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.DesktopStatusChanged += status =>
         {
@@ -81,7 +81,8 @@ public sealed class TalosDesktopStateTests
         Assert.NotEqual(v5, v6);
         Assert.Equal(v5, TalosWire.Proof("code", nonce, TalosMode.View, "client-fp", "server-fp"));
         Assert.Throws<InvalidDataException>(() => TalosWire.Proof("code", nonce, TalosMode.View, "client-fp", "server-fp", 4));
-        Assert.Throws<InvalidDataException>(() => TalosWire.Proof("code", nonce, TalosMode.View, "client-fp", "server-fp", 7));
+        Assert.NotEqual(v6, TalosWire.Proof("code", nonce, TalosMode.View, "client-fp", "server-fp", 7));
+        Assert.Throws<InvalidDataException>(() => TalosWire.Proof("code", nonce, TalosMode.View, "client-fp", "server-fp", 8));
         var capabilities = new TalosCapabilities(1, 3, 7680, 4320, 120);
         Assert.Equal(capabilities.Pack(5), capabilities.Pack(6));
         Assert.Equal(capabilities, TalosCapabilities.Parse(capabilities.Pack(6), 6));

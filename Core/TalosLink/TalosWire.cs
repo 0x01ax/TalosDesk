@@ -10,21 +10,22 @@ internal enum TalosPacket : byte
 {
     Challenge = 1, Authenticate, Permission, Frame, Key, Text, Pointer, Wheel,
     ModeRequest, Refresh, Clipboard, Ping, Close, Capabilities, Acknowledge, KeyFrameRequest, UdpOffer, Cursor, FrameChunk,
-    DesktopState
+    DesktopState, Resize
 }
 
-/// <summary>TLK v5/v6：固定版本头 + 类型 + 大端长度。TLS 内严格限制包长及消息类型。v6 增加桌面状态消息，输入/视频代次沿用既有字段。</summary>
+/// <summary>TLK v5/v6/v7：固定版本头 + 类型 + 大端长度。TLS 内严格限制包长及消息类型。v6 增加桌面状态消息，v7 增加远端画幅跟随 Resize。</summary>
 internal sealed class TalosWire(Stream stream, int version = 5) : IDisposable
 {
     internal static readonly SslApplicationProtocol V5 = new("taloslink/5");
     internal static readonly SslApplicationProtocol V6 = new("taloslink/6");
+    internal static readonly SslApplicationProtocol V7 = new("taloslink/7");
     internal const string VersionMismatchMessage = "TalosLink 版本不兼容，需要 v5 或 v6，请更新连接双方";
-    internal static List<SslApplicationProtocol> Protocols => [V6, V5];
-    internal static int NegotiatedVersion(SslApplicationProtocol protocol) => protocol == V6 ? 6 : protocol == V5 ? 5
+    internal static List<SslApplicationProtocol> Protocols => [V7, V6, V5];
+    internal static int NegotiatedVersion(SslApplicationProtocol protocol) => protocol == V7 ? 7 : protocol == V6 ? 6 : protocol == V5 ? 5
         : throw new InvalidDataException(VersionMismatchMessage);
-    internal static bool IsSupportedVersion(int version) => version is 5 or 6;
+    internal static bool IsSupportedVersion(int version) => version is 5 or 6 or 7;
     public int Version { get; internal set; } = version;
-    private const TalosPacket LastPacket = TalosPacket.DesktopState;
+    private static TalosPacket LastPacketFor(int version) => version >= 7 ? TalosPacket.Resize : TalosPacket.DesktopState;
     private static int PayloadLimit(TalosPacket type) => type == TalosPacket.Frame ? MaxPayload
         : type == TalosPacket.Cursor ? TalosCursorPacket.MaxPayload : 65536;
     internal const int MaxPayload = 64 * 1024 * 1024;
@@ -33,7 +34,7 @@ internal sealed class TalosWire(Stream stream, int version = 5) : IDisposable
     private readonly byte[] _writeBuffer = new byte[9 + SmallPayload];
     public async Task Send(TalosPacket type, byte[] payload, CancellationToken token)
     {
-        if (!IsSupportedVersion(Version) || type < TalosPacket.Challenge || type > LastPacket
+        if (!IsSupportedVersion(Version) || type < TalosPacket.Challenge || type > LastPacketFor(Version)
             || payload.Length > PayloadLimit(type))
             throw new InvalidDataException("TalosLink 报文过大或类型非法");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -66,7 +67,7 @@ internal sealed class TalosWire(Stream stream, int version = 5) : IDisposable
         var header = new byte[9];
         await stream.ReadExactlyAsync(header, timeout.Token).ConfigureAwait(false);
         if (!IsSupportedVersion(Version) || header[0] != 0x54 || header[1] != 0x4c || header[2] != 0x4b || header[3] != Version
-            || header[4] < 1 || header[4] > (byte)LastPacket)
+            || header[4] < 1 || header[4] > (byte)LastPacketFor(Version))
             throw new InvalidDataException("TalosLink 版本或消息类型不支持");
         var count = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(5));
         // 帧以外的所有消息都不能迫使受控端分配大块内存。

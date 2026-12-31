@@ -28,7 +28,8 @@ internal sealed class TalosSessionManager : IDisposable
     // 复核等待过短会把接管中的瞬时断开态误判为会话断开并抢先 tscon，打断正在建立的 RDP 连接。
     internal const int ConsoleDisconnectSettleMs = 2000;
     // 远程断开无接管后续，短等待只为尽快归还控制台并验证（不必等控制台断开的 2 秒）。
-    // Windows 默认 RDP 断开即锁会话，tscon 切回后通常停在锁屏，由工作进程上报 SignInRequired，解锁由系统完成。
+    // 远程断开后由服务（LocalSystem）执行 tscon 切回物理控制台；部分系统切回后直接回到 Default 桌面，
+    // 若系统策略要求重新登录则由工作进程如实上报 SignInRequired，由对端在授权模式下完成解锁。
     internal const int RemoteDisconnectSettleMs = 600;
     private const int RecoverAttempts = 2;
 
@@ -53,24 +54,38 @@ internal sealed class TalosSessionManager : IDisposable
         lock (_gate) return _connection;
     }
 
-    /// <summary>纯决策函数：优先活动会话，其次已断开会话；只接受非 0 且已有登录用户的交互会话。</summary>
-    internal static (int SessionId, string UserName, int State)? SelectTarget(IEnumerable<(int SessionId, int State, string? UserName)> sessions)
+    /// <summary>
+    /// 纯决策函数：已登录的物理控制台活动会话优先，其次最小号活动会话，最后已断开会话兜底；
+    /// 只接受非 0 且已有登录用户的交互会话。远协助面向本机交互桌面，不以 RDP 会话或服务端为前提（Win10 家庭版同样适用）。
+    /// </summary>
+    internal static (int SessionId, string UserName, int State)? SelectTarget(IEnumerable<(int SessionId, int State, string? UserName)> sessions, int consoleSessionId = 0)
     {
-        (int SessionId, string UserName, int State)? active = null, disconnected = null;
+        (int SessionId, string UserName, int State)? consoleActive = null, active = null, disconnected = null;
         foreach (var (id, state, user) in sessions)
         {
             if (id <= 0 || string.IsNullOrWhiteSpace(user)) continue;
             if (state == WtsActive)
             {
-                if (active is null || id < active.Value.SessionId) active = (id, user!, state);
+                if (id == consoleSessionId) consoleActive = (id, user!, state);
+                else if (active is null || id < active.Value.SessionId) active = (id, user!, state);
             }
             else if (state == WtsDisconnected)
             {
                 if (disconnected is null || id < disconnected.Value.SessionId) disconnected = (id, user!, state);
             }
         }
-        return active ?? disconnected;
+        return consoleActive ?? active ?? disconnected;
     }
+
+    /// <summary>当前物理控制台会话号；非交互终端或系统查询失败返回 0（不影响其它活动会话选择）。</summary>
+    internal static int ActiveConsoleSessionId()
+    {
+        try { return unchecked((int)WTSGetActiveConsoleSessionId()); }
+        catch (EntryPointNotFoundException) { return 0; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint WTSGetActiveConsoleSessionId();
 
     /// <summary>异步触发一次启动对账（不阻塞调用方，开启共享流程用）。</summary>
     public void StartReconcile() => _ = ReconcileSafeAsync();
@@ -88,7 +103,7 @@ internal sealed class TalosSessionManager : IDisposable
             AppLog.Write($"TalosLink 会话对账枚举失败：{ex.GetType().Name} {ex.Message}");
             return;
         }
-        var target = SelectTarget(sessions);
+        var target = SelectTarget(sessions, ActiveConsoleSessionId());
         if (target is null)
         {
             AppLog.Write("TalosLink 会话对账：当前没有已登录的交互会话");

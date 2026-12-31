@@ -624,6 +624,8 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
         }, AutoReconnectHealthy);
 
         RequestSessionRefresh(session);
+        // 初始画面即跟随窗格画幅：让远端显示器比例贴近窗格，等比缩放后铺满，不必等用户先拖动窗口。
+        if (session is TalosClient) RequestResize();
 
         // 挂接完成但首帧未上屏时：会话其实已活着，立刻通知状态栏撤掉「已断开」，遮罩改为等待画面/桌面状态而非一直「正在连接…」。
         if (_overlay.IsVisible)
@@ -952,6 +954,10 @@ public sealed class RemotePane : Grid, IAgentRemote, IDisposable
 
     private void RequestResize()
     {
+        // 尚未布局(或最小化)时 Bounds 为 0,不发兜底尺寸让远端多切一次分辨率;量出真实尺寸后由 OnSizeChanged 补发。
+        if (Bounds.Width < 1 || Bounds.Height < 1)
+            return;
+
         var (width, height) = MeasureTarget();
         _session?.Resize(width, height);
     }

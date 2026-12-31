@@ -198,7 +198,7 @@ public sealed class TalosUdpVideoTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, TalosMode.Control,
             identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
-        Assert.Equal(6, client.ProtocolVersion);
+        Assert.Equal(7, client.ProtocolVersion);
         var frameSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.Frame += f =>
         {

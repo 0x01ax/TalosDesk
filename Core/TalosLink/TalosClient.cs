@@ -509,7 +509,19 @@ public sealed class TalosClient : IRemoteSession
         }
         if (mode == TalosMode.View) ModeChanged?.Invoke(mode);
     }
-    public void Resize(int width, int height) { }
+    private readonly object _resizeGate = new();
+    private int _resizeWidth, _resizeHeight;
+    public void Resize(int width, int height)
+    {
+        // v5/v6 对端不认识 Resize 包，静默跳过以免断连。
+        if (_wire.Version < 7 || TalosDisplayModePlanner.NormalizeTarget(width, height) is not { } target || !IsAlive) return;
+        lock (_resizeGate)
+        {
+            if (_resizeWidth == target.Width && _resizeHeight == target.Height) return;
+            _resizeWidth = target.Width; _resizeHeight = target.Height;
+        }
+        Queue(TalosPacket.Resize, TalosWire.Pack(w => { w.Write(target.Width); w.Write(target.Height); }));
+    }
     public void SendKey(bool down, int keysym) => Input(TalosPacket.Key, w => { w.Write(down); w.Write(keysym); });
     public void SendText(string text)
     { if (System.Text.Encoding.UTF8.GetByteCount(text) <= 8192) Input(TalosPacket.Text, w => TalosWire.Text(w, text)); }

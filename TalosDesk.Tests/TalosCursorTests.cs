@@ -30,8 +30,8 @@ public sealed class TalosCursorTests
             Assert.Throws<InvalidDataException>(() => TalosCapabilities.Parse(capabilities.Pack(), version));
         }
         Assert.Throws<InvalidDataException>(() => TalosCapabilities.Parse((capabilities with { Features = TalosFeatures.None }).Pack()));
-        Assert.Equal(2, TalosWire.Protocols.Count); Assert.Equal(TalosWire.V6, TalosWire.Protocols[0]); Assert.Equal(TalosWire.V5, TalosWire.Protocols[1]);
-        Assert.Equal(6, TalosWire.NegotiatedVersion(TalosWire.V6)); Assert.Equal(5, TalosWire.NegotiatedVersion(TalosWire.V5));
+        Assert.Equal(3, TalosWire.Protocols.Count); Assert.Equal(TalosWire.V7, TalosWire.Protocols[0]); Assert.Equal(TalosWire.V6, TalosWire.Protocols[1]); Assert.Equal(TalosWire.V5, TalosWire.Protocols[2]);
+        Assert.Equal(7, TalosWire.NegotiatedVersion(TalosWire.V7)); Assert.Equal(6, TalosWire.NegotiatedVersion(TalosWire.V6)); Assert.Equal(5, TalosWire.NegotiatedVersion(TalosWire.V5));
         Assert.Throws<InvalidDataException>(() => TalosWire.NegotiatedVersion(default));
     }
 
@@ -161,7 +161,7 @@ public sealed class TalosCursorTests
             await using var server = new TalosServer(host, desktop, "test", 0, IPAddress.Loopback);
             using var client = await TalosClient.Connect(IPAddress.Loopback, server.Port, server.VerifyCode, mode,
                 identity, (fp, _) => Task.FromResult(fp == host.Fingerprint), timeout.Token);
-            Assert.Equal(6, client.ProtocolVersion); Assert.True(client.HasIndependentCursor);
+            Assert.Equal(7, client.ProtocolVersion); Assert.True(client.HasIndependentCursor);
             var seen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var moved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var hidden = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

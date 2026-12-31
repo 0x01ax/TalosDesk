@@ -6,7 +6,7 @@ using TalosDesk.TalosLink;
 namespace TalosDesk.PlatformSupport;
 
 /// <summary>GDI 捕获当前输入桌面，SendInput 注入；锁屏及 UAC 安全桌面绝不回退捕获。</summary>
-internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate, ITalosCursorSource, ITalosInputThread, ITalosDesktopStatus
+internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefreshRate, ITalosCursorSource, ITalosInputThread, ITalosDesktopStatus, ITalosDisplayResize
 {
     private readonly bool _manageSession;
     private readonly object _gate = new();
@@ -133,6 +133,64 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
         }
         finally { CloseDesktop(desktop); }
     }
+    private const uint CdsTest = 0x2, DmPelsWidth = 0x80000, DmPelsHeight = 0x100000;
+
+    /// <summary>优先切到窗格等比的精确分辨率（虚拟显卡常支持任意尺寸）；驱动不支持时回退到宽高比最接近的可用模式。flags=0 不写注册表。</summary>
+    public bool TrySetDisplaySize(string? monitorId, int width, int height)
+    {
+        if (TalosDisplayModePlanner.NormalizeTarget(width, height) is not { } target || _disposed) return false;
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            var prevDpi = EnterPhysicalPixels();
+            try
+            {
+                EnsureDesktop();
+                var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>() };
+                nint handle = nint.TryParse(monitorId, out var parsed) ? parsed : 0;
+                if (handle == 0 || !GetMonitorInfo(handle, ref info))
+                {
+                    handle = 0;
+                    foreach (var key in _monitors.Keys)
+                    {
+                        if (nint.TryParse(key, out var candidate) && candidate != 0 && GetMonitorInfo(candidate, ref info))
+                        { handle = candidate; break; }
+                    }
+                }
+                if (handle == 0 || string.IsNullOrEmpty(info.Device)) return false;
+                var device = info.Device;
+                if (info.Monitor.Right - info.Monitor.Left == target.Width && info.Monitor.Bottom - info.Monitor.Top == target.Height) return true;
+
+                var mode = new DevMode { Size = (ushort)Marshal.SizeOf<DevMode>(), Fields = DmPelsWidth | DmPelsHeight,
+                    PelsWidth = (uint)target.Width, PelsHeight = (uint)target.Height };
+                if (ChangeDisplaySettingsEx(device, ref mode, 0, CdsTest, 0) != 0)
+                {
+                    var candidates = new List<(int Width, int Height)>();
+                    var seen = new HashSet<(int Width, int Height)>();
+                    var probe = new DevMode { Size = (ushort)Marshal.SizeOf<DevMode>() };
+                    for (var i = 0; EnumDisplaySettings(device, i, ref probe); i++)
+                    {
+                        var pair = ((int)probe.PelsWidth, (int)probe.PelsHeight);
+                        if (pair.Item1 > 0 && pair.Item2 > 0 && seen.Add(pair)) candidates.Add(pair);
+                    }
+                    if (TalosDisplayModePlanner.SelectBestMode(candidates, target.Width, target.Height) is not { } best) return false;
+                    mode.PelsWidth = (uint)best.Width; mode.PelsHeight = (uint)best.Height;
+                    if (ChangeDisplaySettingsEx(device, ref mode, 0, CdsTest, 0) != 0) return false;
+                }
+                if (ChangeDisplaySettingsEx(device, ref mode, 0, 0, 0) != 0) return false;
+                ResetCapture();
+                Volatile.Write(ref _desktopVerifiedAt, 0);
+                return true;
+            }
+            catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or ObjectDisposedException)
+            {
+                AppLog.Write($"TalosLink 切换远端显示模式未完成：{ex.Message}");
+                return false;
+            }
+            finally { LeavePhysicalPixels(prevDpi); }
+        }
+    }
+
     public TalosCapture Capture(string monitorId) => CaptureCore(monitorId, onlyNew: false)!;
     public TalosCapture? CaptureIfUpdated(string monitorId) => CaptureCore(monitorId, onlyNew: true);
 
@@ -542,4 +600,5 @@ internal sealed partial class WindowsTalosDesktop : ITalosDesktop, ITalosRefresh
     }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetMonitorInfo(nint monitor, ref MonitorInfoEx info);
     [DllImport("user32.dll", EntryPoint = "EnumDisplaySettingsW", CharSet = CharSet.Unicode)] private static extern bool EnumDisplaySettings(string? deviceName, int modeNum, ref DevMode devMode);
+    [DllImport("user32.dll", EntryPoint = "ChangeDisplaySettingsExW", CharSet = CharSet.Unicode)] private static extern int ChangeDisplaySettingsEx(string? deviceName, ref DevMode devMode, nint hwnd, uint flags, nint param);
 }

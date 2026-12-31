@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using TalosDesk.Platform;
+using TalosDesk.TalosLink;
 
 namespace TalosDesk.PlatformSupport;
 
@@ -190,11 +192,158 @@ internal static class TalosServiceHost
         }
     }
 
+    internal static bool IsTalosDeskProcessPath(string? processPath) =>
+        !string.IsNullOrWhiteSpace(processPath)
+        && Path.GetFileNameWithoutExtension(processPath).StartsWith("TalosDesk", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>只有本地用户手动开启协助才允许为安装/启动服务弹 UAC；自动恢复与捕获路径绝不弹窗。</summary>
+    internal static bool ShouldOfferServiceInstall(bool userToggledShare, bool serviceRunning) => userToggledShare && !serviceRunning;
+
+    /// <summary>
+    /// 把用户目录下 DPAPI 加密的文件重加密为机器作用域后复制到服务目录：目标已存在则跳过（不覆盖服务已轮换的验证码/身份），
+    /// 源缺失或解密失败只记日志不阻断安装，也不删除用户原文件（未接入服务时进程内共享仍可继续使用）。
+    /// </summary>
+    internal static int MigrateUserFiles(string sourceDir, string targetDir, ISecretProtector userSecrets, ISecretProtector machineSecrets, IEnumerable<string> fileNames)
+    {
+        var migrated = 0;
+        foreach (var name in fileNames)
+        {
+            if (string.IsNullOrWhiteSpace(name) || !string.Equals(Path.GetFileName(name), name, StringComparison.Ordinal)) continue;
+            try
+            {
+                var src = Path.Combine(sourceDir, name);
+                var dst = Path.Combine(targetDir, name);
+                if (File.Exists(dst) || !File.Exists(src)) continue;
+                var plain = userSecrets.Unprotect(File.ReadAllText(src));
+                Directory.CreateDirectory(targetDir);
+                var temp = dst + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(temp, machineSecrets.Protect(plain));
+                    File.Move(temp, dst);
+                    migrated++;
+                }
+                finally
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                AppLog.Write($"TalosLink 迁移用户文件 {name} 到服务目录跳过：{ex.Message}");
+            }
+        }
+        return migrated;
+    }
+
+    private static void MigrateCurrentUserFiles()
+    {
+        try
+        {
+            var userDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppPaths.AppFolderName);
+            var serviceDir = new TalosServicePaths().DataDirectory;
+            var count = MigrateUserFiles(userDir, serviceDir, new DpapiSecretProtector(), new DpapiSecretProtector(machineScope: true),
+                ["taloslink-identity.dat", TalosVerifyStore.FileName]);
+            if (count > 0) AppLog.Write($"TalosLink 服务安装：已继承当前用户 {count} 项身份/验证码配置");
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppLog.Write("TalosLink 服务安装迁移用户配置失败（不影响服务安装）：" + ex.Message);
+        }
+    }
+
+    /// <summary>只读查询服务是否已注册（普通用户可查，不弹 UAC）。</summary>
+    internal static bool IsInstalled() => TryQueryServiceState(out _);
+
+    /// <summary>只读查询服务进程是否处于 SCM Running 状态。</summary>
+    internal static bool IsRunning() => TryQueryServiceState(out var state) && state == ServiceStateRunning;
+
+    private static bool TryQueryServiceState(out uint state)
+    {
+        state = 0;
+        if (!OperatingSystem.IsWindows()) return false;
+        var scm = OpenSCManagerW(null, null, ScManagerConnect);
+        if (scm == IntPtr.Zero) return false;
+        try
+        {
+            var service = OpenServiceW(scm, ServiceName, ServiceQueryStatus);
+            if (service == IntPtr.Zero) return false;
+            try { return QueryServiceStatus(service, out var status) && (state = status.CurrentState) != 0; }
+            finally { CloseServiceHandle(service); }
+        }
+        finally { CloseServiceHandle(scm); }
+    }
+
+    private static async Task<bool> WaitForServiceIpcAsync(int budgetMs)
+    {
+        var deadline = Environment.TickCount64 + budgetMs;
+        while (true)
+        {
+            var status = await TalosServiceClient.QueryAsync(600).ConfigureAwait(false);
+            if (status is { Running: true }) return true;
+            if (Environment.TickCount64 >= deadline) return false;
+            await Task.Delay(200).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 确保 TalosLink 系统服务已安装并在运行：返回 true 后调用方应重新 QueryAsync 接入服务共享。
+    /// 服务未运行且 allowPrompt 为 true（仅限用户手动开启协助）时执行一次 --install-service（一次 UAC）；
+    /// 用户取消、超时或安装失败均返回 false，由调用方回退到进程内共享，不影响 Win10 家庭版本地会话直接使用。
+    /// </summary>
+    internal static async Task<bool> EnsureInstalledAndRunningAsync(bool allowPrompt)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        if (await WaitForServiceIpcAsync(800).ConfigureAwait(false)) return true;
+        if (!ShouldOfferServiceInstall(allowPrompt, IsRunning())) return false;
+        var exe = Environment.ProcessPath;
+        if (!IsTalosDeskProcessPath(exe)) return false;
+        try
+        {
+            if (TalosSessionReattach.IsProcessElevated())
+            {
+                if (RunInstall() != 0) return false;
+            }
+            else
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo(exe!, InstallSwitch)
+                {
+                    Verb = "runas", UseShellExecute = true, WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
+                };
+                using var proc = System.Diagnostics.Process.Start(psi);
+                if (proc is null) return false;
+                using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+                try { await proc.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException)
+                {
+                    try { proc.Kill(); } catch (InvalidOperationException) { }
+                    return false;
+                }
+                if (proc.ExitCode != 0) return false;
+            }
+        }
+        catch (Win32Exception ex)
+        {
+            // 1223 = 用户取消 UAC。
+            AppLog.Write($"TalosLink 服务安装授权未完成：{ex.NativeErrorCode} {ex.Message}");
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or PlatformNotSupportedException)
+        {
+            AppLog.Write("TalosLink 服务安装/启动异常：" + ex.Message);
+            return false;
+        }
+        return await WaitForServiceIpcAsync(10_000).ConfigureAwait(false);
+    }
+
     private static int RunInstall()
     {
         var exe = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(exe) || !Path.GetFileNameWithoutExtension(exe).StartsWith("TalosDesk", StringComparison.OrdinalIgnoreCase))
+        if (!IsTalosDeskProcessPath(exe))
             return Fail("当前进程不能安装 TalosLink 服务");
+        // 必须在启动服务之前迁移：服务一旦先启动就会自行生成另一套设备身份与验证码。
+        MigrateCurrentUserFiles();
         var binPath = $"\"{exe}\" {ServiceSwitch}";
         var scm = OpenSCManagerW(null, null, ScManagerAllAccess);
         if (scm == IntPtr.Zero) return FailWin32("打开服务控制管理器失败");

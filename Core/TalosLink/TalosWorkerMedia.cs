@@ -265,6 +265,13 @@ internal sealed class TalosWorkerMedia : IAsyncDisposable
 
     public Task SendRefreshAsync(CancellationToken token) => SendControlAsync(TalosWorkerMessage.Refresh, token);
 
+    public Task SendResizeAsync(int width, int height, CancellationToken token)
+    {
+        var stream = Volatile.Read(ref _stream);
+        return stream is null || token.IsCancellationRequested ? Task.CompletedTask
+            : TryWriteAsync(stream, TalosWorkerMessage.Resize, TalosWire.Pack(w => { w.Write(width); w.Write(height); }), token);
+    }
+
     public Task SendKeyFrameRequestAsync(CancellationToken token) => SendControlAsync(TalosWorkerMessage.KeyFrameRequest, token);
 
     private Task SendControlAsync(TalosWorkerMessage type, CancellationToken token)

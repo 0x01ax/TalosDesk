@@ -220,6 +220,12 @@ internal static class LiveCrossCheck
             target.RequestFullUpdate();
         }
         Attach(client);
+        var resize = Get(options, "resize");
+        var resize2 = Get(options, "resize2");
+        var resize2At = double.TryParse(Get(options, "resize2-at", "12"), out var r2at) ? r2at : 12;
+        var resize2Sent = false;
+        if (TryParseResize(resize, out var rw0, out var rh0))
+        { client.Resize(rw0, rh0); Emit("resize-sent", new { at = 0, width = rw0, height = rh0 }); }
 
         var startedAt = Stopwatch.GetTimestamp();
         var nextReport = 1.0;
@@ -278,6 +284,12 @@ internal static class LiveCrossCheck
                     Emit("input-sent", new { inputStep, width = client.Width, height = client.Height });
                 }
             }
+            if (!resize2Sent && resize2.Length > 0 && elapsed >= resize2At)
+            {
+                resize2Sent = true;
+                if (TryParseResize(resize2, out var rw2, out var rh2))
+                { client.Resize(rw2, rh2); Emit("resize-sent", new { at = Math.Round(elapsed, 1), width = rw2, height = rh2 }); }
+            }
             if (resumeTest && !resumeDone && elapsed >= seconds / 2)
             {
                 resumeDone = true;
@@ -311,6 +323,14 @@ internal static class LiveCrossCheck
         Emit("summary", new { stats.TotalFrames, stats.H264Frames, stats.BgraFrames, stats.GenChanges, stats.MaxGapMs, stats.MinLumaSpread, stats.MaxLumaSpread, stats.LumaHashes.Count, sizes = stats.Sizes.ToArray(), client.IsAlive, client.CloseReason, client.CodecFallbackReason, activeCodec = client.ActiveCodec.ToString(), finalSnap, resumedOk, wrongResumeRejected });
         client.Dispose();
         AppLog.Shutdown();
+    }
+
+    private static bool TryParseResize(string text, out int width, out int height)
+    {
+        width = height = 0;
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var parts = text.Split('x', 'X', '*');
+        return parts.Length == 2 && int.TryParse(parts[0], out width) && int.TryParse(parts[1], out height);
     }
 
     private static (long OffsetTicks, double MinRttMs) SyncClock(IPAddress host, int syncPort)

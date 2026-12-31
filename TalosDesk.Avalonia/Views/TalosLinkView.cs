@@ -1127,6 +1127,22 @@ public sealed class TalosLinkView : UserControl, IAsyncDisposable
             return;
         }
         if (_server is not null) return;
+#if TALOS_WINDOWS
+        // 手动开启协助优先交给系统服务：LocalSystem 服务在 RDP 断开后才有权限把会话切回物理控制台并拉起会话工作进程。
+        // 用户取消 UAC 或服务安装失败时静默回退进程内共享（Win10 家庭版本地控制台会话本就不依赖服务/tscon）。
+        if (_userToggledShare && await PlatformSupport.TalosServiceHost.EnsureInstalledAndRunningAsync(allowPrompt: true).ConfigureAwait(false) && !_disposed)
+        {
+            var serviceStatus = await TalosServiceClient.QueryAsync(1500).ConfigureAwait(false);
+            if (serviceStatus is { Running: true })
+            {
+                _desktop?.Dispose();
+                _desktop = null;
+                await InitializeServiceAsync(serviceStatus).ConfigureAwait(false);
+                if (!_disposed && _service is not null && !_service.Sharing) await StartSharing();
+                return;
+            }
+        }
+#endif
         ClearShareStatus();
         // 开启协助前补一次检测/更新(不阻塞启动;失败也不影响局域网与认证)。
         if (_allowPublic.IsChecked == true && _ddns is { } ddns && ddns.Config.Configured)

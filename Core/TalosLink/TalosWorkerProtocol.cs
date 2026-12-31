@@ -6,7 +6,7 @@ namespace TalosDesk.TalosLink;
 internal enum TalosWorkerMessage : byte
 {
     Hello = 1, Frame = 2, Cursor = 3, DesktopState = 4, ClipboardChanged = 5, Performance = 6, Log = 7,
-    Configure = 10, StopPeer = 11, Ack = 12, Refresh = 13, KeyFrameRequest = 14, Permission = 15, ReleaseAll = 16, Input = 17, Shutdown = 19,
+    Configure = 10, StopPeer = 11, Ack = 12, Refresh = 13, KeyFrameRequest = 14, Permission = 15, ReleaseAll = 16, Input = 17, Resize = 18, Shutdown = 19,
 }
 
 /// <summary>本机管道帧格式：[1B 类型][4B 小端负载长度][负载]。管道为字节流，负载边界由长度字段保证。</summary>

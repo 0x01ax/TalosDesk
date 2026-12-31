@@ -188,6 +188,19 @@ internal sealed class TalosWorkerEngine
                 if (payload.Length != 0) throw new InvalidDataException("工作进程刷新消息非法");
                 Interlocked.Exchange(ref _refresh, 1); Interlocked.Exchange(ref _cursorRefresh, 1);
                 break;
+            case TalosWorkerMessage.Resize:
+                {
+                    using var reader = TalosWire.Reader(payload);
+                    var rw = reader.ReadInt32(); var rh = reader.ReadInt32();
+                    TalosWire.End(reader);
+                    var desktop = Volatile.Read(ref _desktop);
+                    var activeMonitor = Volatile.Read(ref _activeMonitorId);
+                    if (desktop is ITalosDisplayResize resizer
+                        && TalosDisplayModePlanner.NormalizeTarget(rw, rh) is { } size
+                        && resizer.TrySetDisplaySize(activeMonitor.Length != 0 ? activeMonitor : desktop.Monitors.FirstOrDefault()?.Id, size.Width, size.Height))
+                    { Interlocked.Exchange(ref _refresh, 1); Interlocked.Exchange(ref _cursorRefresh, 1); }
+                    break;
+                }
             case TalosWorkerMessage.KeyFrameRequest:
                 if (payload.Length != 0) throw new InvalidDataException("工作进程关键帧消息非法");
                 Interlocked.Exchange(ref _refresh, 1);

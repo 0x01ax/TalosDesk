@@ -529,6 +529,20 @@ public sealed class TalosServer : IAsyncDisposable, ITalosShareHost
                         ModeChanged?.Invoke(Mode);
                         continue;
                     }
+                    if (packet.Type == TalosPacket.Resize)
+                    {
+                        using var resizeReader = TalosWire.Reader(packet.Data);
+                        var rw = resizeReader.ReadInt32(); var rh = resizeReader.ReadInt32();
+                        TalosWire.End(resizeReader);
+                        if (TalosDisplayModePlanner.NormalizeTarget(rw, rh) is { } targetSize)
+                        {
+                            if (_worker is { } workerResize) await workerResize.SendResizeAsync(targetSize.Width, targetSize.Height, token).ConfigureAwait(false);
+                            else if (_desktop is ITalosDisplayResize resizer
+                                && resizer.TrySetDisplaySize(Volatile.Read(ref _activeMonitor) ?? _monitor, targetSize.Width, targetSize.Height))
+                            { Interlocked.Exchange(ref _refresh, 1); Interlocked.Exchange(ref _cursorRefresh, 1); }
+                        }
+                        continue;
+                    }
                     if (_worker is { } workerInput) await ProcessInputWorkerAsync(workerInput, packet.Type, packet.Data, token).ConfigureAwait(false);
                     else ProcessInput(inputQueue, packet.Type, packet.Data);
                 }

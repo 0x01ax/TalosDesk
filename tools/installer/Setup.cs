@@ -8,11 +8,13 @@
 // 所以读取载荷要按 PE 安全目录避开证书表,不能直接看文件末尾。
 // 安装动作:解到 %LOCALAPPDATA%\Programs\TalosDesk,建快捷方式和卸载项,然后启动。
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -161,7 +163,131 @@ internal static class Setup
 
         NotifyShell(desktopLink, programsLink);
         Register(TotalSize(InstallDir), iconLocation);
+        TryInstallService(exe);
         form.Refresh();
+    }
+
+    // 服务以 LocalSystem 常驻：RDP 断开后才能把会话切回物理控制台；Win10 家庭版无 RDP 服务端时服务同样可用。
+    // 安装或授权被取消不阻断安装完成，界面手动开启协助时还会再尝试一次，或回退进程内共享。
+    private const string ServiceName = "TalosDeskTalosLink";
+    private const string InstallServiceSwitch = "--install-service";
+
+    private static bool IsElevated()
+    {
+        try
+        {
+            var identity = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch (Exception) { return false; }
+    }
+
+    private static void TryInstallService(string exe)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = InstallServiceSwitch,
+                UseShellExecute = !IsElevated(),
+                CreateNoWindow = IsElevated(),
+                WindowStyle = ProcessWindowStyle.Hidden,
+            };
+            if (psi.UseShellExecute) psi.Verb = "runas";
+            using (var proc = Process.Start(psi))
+            {
+                if (proc == null) return;
+                var waitMs = psi.UseShellExecute ? 120000 : 45000;
+                if (!proc.WaitForExit(waitMs))
+                {
+                    try { proc.Kill(); } catch (Exception) { }
+                }
+            }
+        }
+        catch (Win32Exception ex)
+        {
+            // 1223 = 用户取消 UAC，安装结果仍然有效。
+            Debug.WriteLine("TalosLink service install skipped: " + ex.Message);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("TalosLink service install failed: " + ex.Message);
+        }
+    }
+
+    private static void StopService()
+    {
+        if (QueryServiceState() != 4) return; // 4 = SERVICE_RUNNING
+        RunScStop(false);
+        if (QueryServiceState() == 4 && !IsElevated()) RunScStop(true);
+        for (var i = 0; i < 40 && QueryServiceState() != 1; i++) Thread.Sleep(200);
+    }
+
+    private static void RunScStop(bool elevate)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "sc.exe",
+                Arguments = "stop " + ServiceName,
+                UseShellExecute = elevate,
+                CreateNoWindow = !elevate,
+                WindowStyle = ProcessWindowStyle.Hidden,
+            };
+            if (elevate) psi.Verb = "runas";
+            using (var proc = Process.Start(psi))
+            {
+                if (proc != null) proc.WaitForExit(elevate ? 60000 : 10000);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("Stop TalosLink service failed: " + ex.Message);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceStatus
+    {
+        public uint ServiceType;
+        public uint CurrentState;
+        public uint ControlsAccepted;
+        public uint Win32ExitCode;
+        public uint ServiceSpecificExitCode;
+        public uint CheckPoint;
+        public uint WaitHint;
+    }
+
+    [DllImport("advapi32.dll", EntryPoint = "OpenSCManagerW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenSCManagerW(string machineName, string databaseName, uint desiredAccess);
+
+    [DllImport("advapi32.dll", EntryPoint = "OpenServiceW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenServiceW(IntPtr scManager, string serviceName, uint desiredAccess);
+
+    [DllImport("advapi32.dll", EntryPoint = "QueryServiceStatus", SetLastError = true)]
+    private static extern bool QueryServiceStatus(IntPtr service, out ServiceStatus status);
+
+    [DllImport("advapi32.dll", EntryPoint = "CloseServiceHandle", SetLastError = true)]
+    private static extern bool CloseServiceHandle(IntPtr handle);
+
+    private static uint QueryServiceState()
+    {
+        var scm = OpenSCManagerW(null, null, 1);
+        if (scm == IntPtr.Zero) return 0;
+        try
+        {
+            var service = OpenServiceW(scm, ServiceName, 4);
+            if (service == IntPtr.Zero) return 0;
+            try
+            {
+                ServiceStatus status;
+                return QueryServiceStatus(service, out status) ? status.CurrentState : 0;
+            }
+            finally { CloseServiceHandle(service); }
+        }
+        finally { CloseServiceHandle(scm); }
     }
 
     /// <summary>
@@ -226,6 +352,8 @@ internal static class Setup
 
     private static void StopRunning()
     {
+        // 先停服务再杀进程：服务配置了失败 5 秒自动拉起，不先 sc stop 会在覆盖解压时把新删掉的 exe 又拉起来锁住目录。
+        StopService();
         // 新旧壳进程名不同(旧 WPF 为 TalosDesk,现在为 TalosDesk.Avalonia),一并收掉
         foreach (var name in new[] { "TalosDesk", "TalosDesk.Avalonia" })
         {

@@ -98,7 +98,7 @@ internal sealed class TalosSessionWorkerConnection : ITalosWorkerConnection
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            var target = TalosSessionManager.SelectTarget(TalosSessionReattach.EnumerateSessions());
+            var target = TalosSessionManager.SelectTarget(TalosSessionReattach.EnumerateSessions(), TalosSessionManager.ActiveConsoleSessionId());
             if (target is { } found)
             {
                 if (!logged) AppLog.Write($"TalosLink 选定交互会话 {found.SessionId}（{found.UserName}，状态 {found.State}）");
